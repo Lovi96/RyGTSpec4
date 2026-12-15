@@ -304,6 +304,18 @@ void Pad::SetTriggerCommand(int slot, int trigger, const std::uint8_t* command) 
     ++output.sequence;
 }
 
+// FEAT-GT7-256: hands the triggers back to the renderer's own effects (telemetry), as if the game
+// had never sent a trigger command.
+void Pad::ClearTriggerCommands(int slot) {
+    std::lock_guard lock(stateMutex);
+    PadOutputState& output = slotAt(slot).output;
+    if (!output.triggerTouched) return;
+    output.trigger[0] = PadTriggerRequest{};
+    output.trigger[1] = PadTriggerRequest{};
+    output.triggerTouched = false;
+    ++output.sequence;
+}
+
 void Pad::ResetOrientation(int slot) {
     std::lock_guard lock(stateMutex);
     Slot& p = slotAt(slot);

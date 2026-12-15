@@ -1165,6 +1165,15 @@ namespace RyGT
             padExtras.Controls.Add(new Heading("Adaptive triggers"));
             AddFeel(SharedControls.Triggers);
             padExtras.Controls.Add(Note("Pedal feel on L2 and R2. With ABS or wheelspin at 0%, the pedal keeps its resistance instead of vibrating."));
+            if (game.Kind == GameKind.GT7)
+            {
+                // FEAT-GT7-256: GT7's own trigger effects, as the PS5 version sends them (the runtime's
+                // Gt7Triggers.cpp reads Input.gt7_ps5_triggers once a second, so it applies while playing).
+                var ps5Triggers = new ToggleRow { Text = "PS5 trigger effects", Checked = readInt("Input", "gt7_ps5_triggers", 0) == 1, NoLine = true };
+                ps5Triggers.CheckedChanged += delegate { Try(() => write("Input", "gt7_ps5_triggers", ps5Triggers.Checked ? 1 : 0)); };
+                padExtras.Controls.Add(ps5Triggers);
+                padExtras.Controls.Add(Note("GT7 only, experimental: the game's own trigger effects from the PS5 version in place of the ones above. Overall strength still applies."));
+            }
             padExtras.Controls.Add(new Heading("HD rumble"));
             AddFeel(SharedControls.Rumble);
             padExtras.Controls.Add(Note("On the controller's body, from the car's telemetry, on top of the normal rumble. Needs a DualSense on a USB cable: if it was on Bluetooth, turn it off first (hold PS for 10 s), then plug it in."));
