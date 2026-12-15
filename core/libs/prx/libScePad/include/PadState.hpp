@@ -61,6 +61,9 @@ void Initialize();
 void InstallWideCamera();
 // Hybrid CPUs: pins the busy threads to the P-cores, without power throttling (CoreBoost.cpp).
 void InstallCoreBoost();
+// FEAT-GT7-256: GT7's own (PS5) adaptive trigger requests, when the player turns them on
+// (Gt7Triggers.cpp). slotOfHandle maps the game's pad handle to a slot, or -1.
+void InstallGt7Triggers(int (*slotOfHandle)(int));
 PadData ReadState(int slot);
 // FEAT-RT-057: the published handbrake pull for player 1's steering wheel.
 std::uint16_t ReadHandbrake();
@@ -69,6 +72,7 @@ void SetVibration(int slot, std::uint8_t large, std::uint8_t small);
 void SetVibrationMode(int slot, int mode);
 void SetLightBar(int slot, bool valid, std::uint8_t r, std::uint8_t g, std::uint8_t b);
 void SetTriggerCommand(int slot, int trigger, const std::uint8_t* command);
+void ClearTriggerCommands(int slot);
 void ResetOrientation(int slot);
 void SetMotionEnabled(int slot, bool enabled);
 }

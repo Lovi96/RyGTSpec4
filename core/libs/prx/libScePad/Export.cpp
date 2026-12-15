@@ -257,6 +257,7 @@ int APS5_VABI scePadInit_nid_postfix(void) {
  Pad::Initialize();
  Pad::InstallWideCamera();
  Pad::InstallCoreBoost();
+ Pad::InstallGt7Triggers(&SlotOfHandle);
  return PAD_OK;
 }
 

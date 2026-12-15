@@ -5,6 +5,7 @@ add_library(libScePad SHARED EXCLUDE_FROM_ALL
     ${CMAKE_CURRENT_SOURCE_DIR}/src/WheelInput.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/WideCamera.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/CoreBoost.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/Gt7Triggers.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../libSceVideoOut/src/InputMapping.cpp
 )
 target_include_directories(libScePad PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/SDL2/include)
@@ -26,6 +27,9 @@ if(BUILD_TESTING)
     add_test_executable(t300_protocol_tests ${LIBS_INCLUDE_DIR}/tests/T300Protocol.cpp)
     target_include_directories(t300_protocol_tests PRIVATE ${LIBS_INCLUDE_DIR})
     add_test(NAME t300_protocol COMMAND t300_protocol_tests)
+    add_test_executable(gt7_trigger_request_tests ${LIBS_INCLUDE_DIR}/tests/Gt7TriggerRequest.cpp)
+    target_include_directories(gt7_trigger_request_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    add_test(NAME gt7_trigger_request COMMAND gt7_trigger_request_tests)
     add_test_executable(guest_pad_tests ${LIBS_INCLUDE_DIR}/tests/GuestPad.cpp)
     target_include_directories(guest_pad_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_pad_tests PRIVATE libScePad libc)
