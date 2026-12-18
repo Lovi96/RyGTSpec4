@@ -1,0 +1,40 @@
+# Test build of claude/project-thread-i1g59g (FEAT-SGT-475): a Release renderer and launcher to drop over an existing RyGT folder.
+# Lives only on this throwaway branch.
+name: MFG-Unlocker test build
+on:
+  push:
+    branches: [claude/mfg-test-build]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - name: Support long paths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Build launcher and renderer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./ci/setup-hosted-windows.ps1
+          & ./ci/build-windows.ps1 -Target Launcher
+          & ./ci/build-windows.ps1 -Target Renderer
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rygt-mfg-test-${{ github.sha }}
+          path: |
+            artifacts/launcher/RyGTLauncher.exe
+            artifacts/renderer/*.prx
+            artifacts/renderer/*.exe
+            artifacts/renderer/ryGT_dlss.dll
+          if-no-files-found: error
+          retention-days: 14
