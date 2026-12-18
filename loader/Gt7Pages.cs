@@ -239,7 +239,7 @@ namespace RyGT
                                       "A little softer, less shimmer. It comes on top of Texture sharpness.";
                 fgNote.Text = fg.SelectedIndex == 0 ? "Off: the game's own frame rate."
                             : fg.SelectedIndex == 1 ? (fsr3Installed ? "About 2x the frames on any GPU." : "Needs amd_fidelityfx_vk.dll next to Gran Turismo 7.exe.")
-                            : dlssgOk ? "Generated frames between game frames. RTX 40 or newer."
+                            : dlssgOk ? "Generated frames between game frames. RTX 40 or newer; RTX 20/30 with MFG-Unlocker 1.7.3 placed in the dlss folder."
                                       : "RTX 40 or newer. Download the NVIDIA files above first.";
                 // The launcher turns the label + list rows into SettingRows (Rowify), so the row on
                 // screen is the list's parent, not multRow.

@@ -272,7 +272,7 @@ namespace RyGT
                 dlss.Text = dlssInstalled ? "Upscale with NVIDIA DLSS (RTX cards; instead of FSR)"
                                           : "Upscale with NVIDIA DLSS (add the DLSS files first)";
                 dlss.Enabled = dlssInstalled;
-                dlssg.Text = dlssgInstalled ? "DLSS frame generation: about 2x the frames (RTX 40+)"
+                dlssg.Text = dlssgInstalled ? "DLSS frame generation: about 2x the frames (RTX 40+; RTX 20/30 with MFG-Unlocker in the dlss folder)"
                                             : "DLSS frame generation (add the DLSS files first)";
                 dlssg.Enabled = dlssgInstalled;
             };
