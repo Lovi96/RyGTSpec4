@@ -278,8 +278,6 @@ namespace RyGT
         const string Original = "C9A594AEA8799E6925100B2C60DC6B33886A8C622F2FF594E73B1426E973AA20";
         const string Extended = "F72A350FBF5BEB1E4682440271AA13A9ABC541C23312021B2F6FE9C95B833AD0";
         const string Prepared = "50D1F9446FF9CC68E68B87073E835424F1049370B88DEEDC94349DB59AAF6883";
-        // The 1.71 Offline mode patch ported to 1.73 (patches\CUSA24769-01.73.xml in this fork).
-        const string PreparedPort = "F8C5DB1DCC9D0EDF2169098DA8D37B5EDDCA541290318CB485A92CF7E26E1FF8";
         internal const string Stamp = "GT7-01.73-" + Prepared;
         const int Code = 0x4000, Split = 0x5238000, Page = 0x4000, CodeSize = 0x5237540;
 
@@ -366,8 +364,7 @@ namespace RyGT
 
         static void Verify(byte[] elf)
         {
-            string hash = GameLayout.Sha256(elf);
-            if ((hash != Prepared && hash != PreparedPort) || Self.HeaderProblem(elf) != null)
+            if (GameLayout.Sha256(elf) != Prepared || Self.HeaderProblem(elf) != null)
                 throw new InvalidDataException("Mismatched GT7 1.73 offline profile. Check " + PatchName + ".");
         }
 
