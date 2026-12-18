@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -7,6 +8,7 @@
 #include <new>
 #include <optional>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -66,6 +68,38 @@ std::optional<std::int64_t> ReadGuestStaged(GuestReadBuffer& storage, void* targ
     observe(GuestReadPhase::Prepare, copied, [&] { prepare(target, copied); });
     observe(GuestReadPhase::Copy, copied, [&] { std::memcpy(target, scratch, copied); });
     return received;
+}
+
+// FIX-RT-149: a disk file gives fewer bytes than asked only at its end. Wine also does when a page
+// of the buffer is protected again while the host copies into it (the renderer's page tracking;
+// Windows fails the whole read instead): the count stops at that page. GT7 reads its course shapes
+// with one sceKernelPread each, throws "Too Short File" on such a count and never starts the race
+// it was loading. So what follows the `done` bytes of a short read is read through host memory,
+// which nothing protects; nothing more to read means the file ended there.
+// read(target, done, count) reads the `count` bytes that follow the first `done` ones. Returns the
+// bytes in `target` afterwards.
+template <typename TRead, typename TPrepare>
+std::size_t CompleteGuestRead(void* target, std::size_t bytes, std::size_t done, TRead&& read,
+                              TPrepare&& prepare) {
+    const auto more = [&](char* scratch, std::size_t room) {
+        const std::size_t count = std::min(bytes - done, room);
+        const std::int64_t received = read(scratch, done, count);
+        if (received <= 0) return false;
+        if (static_cast<std::uint64_t>(received) > count)
+            throw std::runtime_error("File read returned more bytes than requested");
+        const auto copied = static_cast<std::size_t>(received);
+        prepare(static_cast<char*>(target) + done, copied);
+        std::memcpy(static_cast<char*>(target) + done, scratch, copied);
+        done += copied;
+        return done < bytes;
+    };
+    // The end of the file is the usual case: a few bytes on the stack answer it (guest threads
+    // have small stacks) without touching the heap.
+    char probe[256];
+    if (done >= bytes || !more(probe, sizeof(probe))) return done;
+    std::vector<char> rest(bytes - done);
+    while (more(rest.data(), rest.size())) {}
+    return done;
 }
 
 }

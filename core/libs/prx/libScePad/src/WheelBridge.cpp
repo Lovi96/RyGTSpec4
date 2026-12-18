@@ -33,6 +33,9 @@ namespace {
 std::atomic<WheelInput*> wheel{nullptr};
 std::atomic<bool> started{false};
 std::atomic<bool> ready{false};
+// FIX-RT-156: PadStopWheelForces asks the wheel thread to close the wheels; the thread answers and ends.
+std::atomic<bool> stopRequested{false};
+std::atomic<bool> stopped{false};
 // When the wheel thread started; titles ask for a wheel during the first seconds after that.
 std::atomic<std::int64_t> startedAt{0};
 std::atomic<bool> wheelOpened{false};
@@ -222,6 +225,12 @@ void wheelThread() {
     static WheelInput input(config);
     wheel.store(&input);
     for (;;) {
+        if (stopRequested.load()) {
+            // FIX-RT-156: SDL stays on this thread, and the thread ends so nothing plays a force again.
+            input.CloseAll();
+            stopped.store(true);
+            return;
+        }
         SDL_PumpEvents();
         SDL_Event event;
         while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_JOYDEVICEADDED, SDL_JOYDEVICEREMOVED) > 0) input.HandleEvent(event);
@@ -518,4 +527,10 @@ bool Readable(const void* address, std::size_t size) {
     return true;
 }
 
+}
+
+extern "C" void PadStopWheelForces_nid_postfix() {
+    if (!started.load()) return;
+    stopRequested.store(true);
+    for (int waited = 0; waited < 100 && !stopped.load(); waited += 2) std::this_thread::sleep_for(std::chrono::milliseconds(2));
 }

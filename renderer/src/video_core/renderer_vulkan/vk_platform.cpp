@@ -13,10 +13,15 @@
 #define VK_USE_PLATFORM_XLIB_KHR
 #endif
 
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 #include <fmt/ranges.h>
 
 #include "common/assert.h"
+#include "common/game_title.h"
 #include "common/logging/log.h"
 #include "common/path_util.h"
 #include "core/emulator_settings.h"
@@ -26,6 +31,12 @@
 #include "ryty_gpu/ryty_dlss.h"
 #include "ryty_gpu/ryty_xess.h"
 #include "ryty_gpu/ryty_dlssg.h"
+#endif
+
+#if defined(VK_USE_PLATFORM_WIN32_KHR) && defined(RYTY_GPU)
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+#include "common/scope_exit.h"
 #endif
 
 #ifdef __APPLE__
@@ -203,6 +214,9 @@ std::vector<const char*> GetInstanceExtensions(Frontend::WindowSystemType window
 
     if (EmulatorSettings.IsHdrAllowed()) {
         extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+#ifdef _WIN32
+        extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+#endif
     }
 
     if (enable_debug_utils) {
@@ -270,6 +284,247 @@ std::vector<const char*> GetInstanceLayers(bool enable_validation, bool enable_c
 #endif
 }
 
+static vk::ApplicationInfo GetApplicationInfo(u32 api_version) {
+    // AMD-317: the driver and AMD Software see the game; the engine name is unchanged.
+    return {
+        .pApplicationName = "Gran Turismo Sport",
+        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+        .pEngineName = "shadPS4 Vulkan",
+        .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+        .apiVersion = api_version,
+    };
+}
+
+bool HybridHdrAllowed() {
+#if defined(VK_USE_PLATFORM_WIN32_KHR) && defined(RYTY_GPU)
+    // FIX-SGT-472
+    static const bool under_wine = [] {
+        const auto kernel = GetModuleHandleW(L"kernel32.dll");
+        return kernel && GetProcAddress(kernel, "wine_get_unix_file_name");
+    }();
+    if (under_wine) {
+        return false;
+    }
+    if (!EmulatorSettings.IsHdrAllowed()) {
+        return false;
+    }
+    // FIX-GT7-270
+    if (const char* setting = std::getenv("SHADGT_HYBRID_HDR"); setting && *setting) {
+        return std::strcmp(setting, "1") == 0;
+    }
+    return Common::IsGt7();
+#else
+    return false;
+#endif
+}
+
+#if defined(VK_USE_PLATFORM_WIN32_KHR) && defined(RYTY_GPU)
+// FIX-GT7-268
+static bool WindowOutputIsHdr(HWND hwnd) {
+    const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+    if (!monitor) {
+        return false;
+    }
+    const HMODULE module = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) {
+        return false;
+    }
+    SCOPE_EXIT { FreeLibrary(module); };
+    const auto create_factory = reinterpret_cast<decltype(&CreateDXGIFactory1)>(
+        GetProcAddress(module, "CreateDXGIFactory1"));
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (!create_factory || FAILED(create_factory(IID_PPV_ARGS(&factory)))) {
+        return false;
+    }
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    for (UINT i = 0; factory->EnumAdapters1(i, adapter.ReleaseAndGetAddressOf()) == S_OK; ++i) {
+        Microsoft::WRL::ComPtr<IDXGIOutput> output;
+        for (UINT j = 0; adapter->EnumOutputs(j, output.ReleaseAndGetAddressOf()) == S_OK; ++j) {
+            Microsoft::WRL::ComPtr<IDXGIOutput6> output6;
+            DXGI_OUTPUT_DESC1 desc{};
+            if (SUCCEEDED(output.As(&output6)) && SUCCEEDED(output6->GetDesc1(&desc)) &&
+                desc.Monitor == monitor && desc.AttachedToDesktop) {
+                return desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+            }
+        }
+    }
+    return false;
+}
+
+static bool HasExtension(std::span<const vk::ExtensionProperties> extensions, std::string_view name) {
+    return std::ranges::any_of(extensions, [name](const auto& extension) {
+        return name == extension.extensionName.data();
+    });
+}
+
+static bool CanImportD3D12Resources(vk::PhysicalDevice physical,
+                                    const vk::detail::DispatchLoaderDynamic& dispatch) {
+    const auto [result, extensions] = physical.enumerateDeviceExtensionProperties(nullptr, dispatch);
+    if (result != vk::Result::eSuccess ||
+        !HasExtension(extensions, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) ||
+        !HasExtension(extensions, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME)) {
+        return false;
+    }
+    const auto features = physical.getFeatures2<vk::PhysicalDeviceFeatures2,
+                                                 vk::PhysicalDeviceTimelineSemaphoreFeatures>(
+        dispatch);
+    if (!features.get<vk::PhysicalDeviceTimelineSemaphoreFeatures>().timelineSemaphore) {
+        return false;
+    }
+    constexpr auto fence_handle = vk::ExternalSemaphoreHandleTypeFlagBits::eD3D12Fence;
+    const vk::SemaphoreTypeCreateInfo timeline{.semaphoreType = vk::SemaphoreType::eTimeline};
+    const auto fence = physical.getExternalSemaphoreProperties(
+        {.pNext = &timeline, .handleType = fence_handle}, dispatch);
+    if (!(fence.compatibleHandleTypes & fence_handle) ||
+        !(fence.externalSemaphoreFeatures & vk::ExternalSemaphoreFeatureFlagBits::eImportable)) {
+        return false;
+    }
+
+    constexpr auto image_handle = vk::ExternalMemoryHandleTypeFlagBits::eD3D12Resource;
+    const vk::PhysicalDeviceExternalImageFormatInfo external{.handleType = image_handle};
+    constexpr auto usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc |
+                           vk::ImageUsageFlagBits::eSampled;
+    constexpr std::array formats{SURFACE_FORMAT_HDR.format, vk::Format::eR32Sfloat,
+                                 vk::Format::eR16G16Sfloat};
+    return std::ranges::all_of(formats, [&](vk::Format format) {
+        const vk::PhysicalDeviceImageFormatInfo2 info{
+            .pNext = &external,
+            .format = format,
+            .type = vk::ImageType::e2D,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = usage,
+        };
+        const auto [format_result, image] =
+            physical.getImageFormatProperties2<vk::ImageFormatProperties2,
+                                               vk::ExternalImageFormatProperties>(info, dispatch);
+        const auto& memory =
+            image.get<vk::ExternalImageFormatProperties>().externalMemoryProperties;
+        return format_result == vk::Result::eSuccess &&
+               (memory.compatibleHandleTypes & image_handle) &&
+               (memory.externalMemoryFeatures & vk::ExternalMemoryFeatureFlagBits::eImportable);
+    });
+}
+
+// FIX-GT7-268
+static std::string_view HybridHdrUnavailable(const Frontend::WindowSDL& window, s32 device_index,
+                                             std::string_view device_uuid) {
+    const auto& info = window.GetWindowInfo();
+    const auto hwnd = static_cast<HWND>(info.render_surface);
+    if (info.type != Frontend::WindowSystemType::Windows || !hwnd) {
+        return "no Win32 window";
+    }
+    if (!WindowOutputsHdr10(window)) {
+        return "active HDR10 was not confirmed on the window's monitor";
+    }
+
+    const vk::detail::DynamicLoader loader;
+    const auto get_proc = loader.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
+    if (!get_proc) {
+        return "Vulkan loader unavailable";
+    }
+    vk::detail::DispatchLoaderDynamic dispatch{get_proc};
+    if (!dispatch.vkEnumerateInstanceVersion || !dispatch.vkEnumerateInstanceExtensionProperties ||
+        !dispatch.vkCreateInstance) {
+        return "Vulkan instance entry points unavailable";
+    }
+    const auto [version_result, version] = vk::enumerateInstanceVersion(dispatch);
+    if (version_result != vk::Result::eSuccess || version < TargetVulkanApiVersion) {
+        return "Vulkan 1.3 unavailable";
+    }
+    const auto [extensions_result, supported] = vk::enumerateInstanceExtensionProperties(nullptr, dispatch);
+    if (extensions_result != vk::Result::eSuccess ||
+        !HasExtension(supported, VK_KHR_SURFACE_EXTENSION_NAME) ||
+        !HasExtension(supported, VK_KHR_WIN32_SURFACE_EXTENSION_NAME)) {
+        return "Win32 Vulkan surface extensions unavailable";
+    }
+    std::vector<const char*> extensions{VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
+                                        VK_KHR_SURFACE_EXTENSION_NAME};
+    for (const char* extension : {VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME,
+                                  VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME}) {
+        if (HasExtension(supported, extension)) {
+            extensions.push_back(extension);
+        }
+    }
+    const auto app_info = GetApplicationInfo(version);
+    const auto [instance_result, instance] = vk::createInstanceUnique(
+        {.pApplicationInfo = &app_info,
+         .enabledExtensionCount = static_cast<u32>(extensions.size()),
+         .ppEnabledExtensionNames = extensions.data()},
+        nullptr, dispatch);
+    if (instance_result != vk::Result::eSuccess) {
+        return "could not create a Vulkan probe instance";
+    }
+    dispatch.init(*instance);
+    if (!dispatch.vkCreateWin32SurfaceKHR || !dispatch.vkDestroySurfaceKHR ||
+        !dispatch.vkGetPhysicalDeviceSurfaceFormatsKHR) {
+        return "Vulkan surface entry points unavailable";
+    }
+    const auto hinstance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE));
+    if (!hinstance) {
+        return "SDL window instance unavailable";
+    }
+    const auto [surface_result, surface] = instance->createWin32SurfaceKHRUnique(
+        {.hinstance = hinstance, .hwnd = hwnd}, nullptr, dispatch);
+    if (surface_result != vk::Result::eSuccess) {
+        return "could not create a Vulkan surface for the SDL window";
+    }
+    const auto [devices_result, devices] = instance->enumeratePhysicalDevices(dispatch);
+    if (devices_result != vk::Result::eSuccess) {
+        return "Vulkan GPU enumeration failed";
+    }
+    const auto physical = SelectPhysicalDevice(devices, device_index, device_uuid, dispatch, false);
+    if (!physical) {
+        return "selected Vulkan GPU unavailable";
+    }
+    const auto properties = physical.getProperties2<vk::PhysicalDeviceProperties2,
+                                                    vk::PhysicalDeviceIDProperties>(dispatch);
+    const auto& gpu = properties.get<vk::PhysicalDeviceProperties2>().properties;
+    const auto& id = properties.get<vk::PhysicalDeviceIDProperties>();
+    if (gpu.vendorID != 0x10de || gpu.apiVersion < TargetVulkanApiVersion ||
+        !id.deviceLUIDValid) {
+        return "selected Vulkan GPU does not qualify for NVIDIA D3D12 interop";
+    }
+    const auto [formats_result, formats] = physical.getSurfaceFormatsKHR(*surface, dispatch);
+    if (formats_result != vk::Result::eSuccess || formats.empty()) {
+        return "Vulkan window formats unavailable";
+    }
+    if (std::ranges::find(formats, SURFACE_FORMAT_HDR) != formats.end()) {
+        return "native Vulkan HDR10 is available";
+    }
+    if (!CanImportD3D12Resources(physical, dispatch)) {
+        return "selected Vulkan GPU cannot import the required D3D12 images and timeline fence";
+    }
+    return RytyDlssG::HybridDlssgUnavailable(id);
+}
+#endif
+
+bool WindowOutputsHdr10(const Frontend::WindowSDL& window) {
+#if defined(VK_USE_PLATFORM_WIN32_KHR) && defined(RYTY_GPU)
+    const auto info = window.GetWindowInfo();
+    return info.type == Frontend::WindowSystemType::Windows && info.render_surface &&
+           WindowOutputIsHdr(static_cast<HWND>(info.render_surface));
+#else
+    return false;
+#endif
+}
+
+vk::UniqueInstance CreateInstance(const Frontend::WindowSDL& window, bool enable_validation,
+                                  bool enable_crash_diagnostic, s32 physical_device_index,
+                                  std::string_view device_uuid) {
+#if defined(VK_USE_PLATFORM_WIN32_KHR) && defined(RYTY_GPU)
+    if (RytyDlssG::HybridEligible()) {
+        const auto refusal = HybridHdrUnavailable(window, physical_device_index, device_uuid);
+        if (refusal.empty()) {
+            RytyDlssG::SetHybridRequested(true);
+            LOG_INFO(Render_Vulkan, "HYBRID-DLSSG: selecting D3D12 Streamline for Hybrid HDR10");
+        } else {
+            LOG_INFO(Render_Vulkan, "HYBRID-DLSSG: keeping the Vulkan route because {}", refusal);
+        }
+    }
+#endif
+    return CreateInstance(window.GetWindowInfo().type, enable_validation, enable_crash_diagnostic);
+}
+
 vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool enable_validation,
                                   bool enable_crash_diagnostic) {
     LOG_INFO(Render_Vulkan, "Creating vulkan instance");
@@ -310,14 +565,7 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
     const auto layers = GetInstanceLayers(enable_validation, enable_crash_diagnostic);
     const auto extensions = GetLayerExtensions(GetInstanceExtensions(window_type, true), layers);
 
-    // AMD-317: the driver and AMD Software see the game; the engine name is unchanged.
-    const vk::ApplicationInfo application_info = {
-        .pApplicationName = "Gran Turismo Sport",
-        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
-        .pEngineName = "shadPS4 Vulkan",
-        .engineVersion = VK_MAKE_VERSION(1, 0, 0),
-        .apiVersion = available_version,
-    };
+    const auto application_info = GetApplicationInfo(available_version);
 
     const std::string extensions_string = fmt::format("{}", fmt::join(extensions, ", "));
     const std::string layers_string = fmt::format("{}", fmt::join(layers, ", "));

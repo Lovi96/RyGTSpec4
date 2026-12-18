@@ -4,6 +4,7 @@
 #include <imgui_internal.h>
 #include <backends/imgui_impl_dx11.h>
 #include "ryty_gpu/ryty_camera.h"
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <vector>
@@ -11,7 +12,9 @@ namespace ImGui::Core { int captures{}; bool IsGamepadInputCaptured(){return cap
 void assert_fail_debug_msg(const char* s) { std::fprintf(stderr,"ImGui assertion: %s\n",s); std::abort(); }
 namespace Ryty { bool ControllerOverlayOpen(){return false;} }
 namespace Ryty::Camera {
-Store& Presets(){static Store s("preview-presets.json");return s;}
+// FEAT-GT7-259: --gt7 draws GT7's menu (its driving cameras and race field of view).
+bool gt7_preview=false;
+Store& Presets(){static Store s(gt7_preview?"preview-presets-gt7.json":"preview-presets.json",gt7_preview?Game::Gt7:Game::Gts);return s;}
 void InitializeRuntime(){}
 std::uint32_t CurrentCar(){return 2148;}
 View observed_view=View::Cockpit;
@@ -20,6 +23,10 @@ std::string CarName(std::uint32_t){return "Mazda Roadster S '15 (ID 2148)";}
 std::string RuntimeStatus(){return "Camera controls ready.";}
 std::string RuntimeDiagnostics(){return "Camera callbacks: 240 | Vehicle samples: 120 | Raw ID: 2148 | Flags: 1";}
 float NativeFov(View){return 50;}
+bool RaceFovMode(){return gt7_preview;}
+bool CameraHooksReady(){return true;}
+RaceFovStatus SyncRaceFov(){return RaceFovStatus::Unavailable;}
+void SetRaceFov(float percent){Presets().SetRaceFov(percent);}
 float MinimumHeight(View){return -0.35f;}
 int selection_requests{};
 void RequestView(View){++selection_requests;}
@@ -46,6 +53,8 @@ int main(int argc,char** argv){
     for(int a=1;a<argc;++a) if(std::strcmp(argv[a],"--chase")==0)chase_preview=true;
     for(int a=1;a<argc;++a) if(std::strcmp(argv[a],"--resize-regression")==0)resize_regression=true;
     for(int a=1;a<argc;++a) if(std::strcmp(argv[a],"--sensitivity-regression")==0)sensitivity_regression=true;
+    for(int a=1;a<argc;++a) if(std::strcmp(argv[a],"--gt7")==0)Ryty::Camera::gt7_preview=true;
+    std::vector<std::string> tabs;
     if (dock_regression) {
         io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
         ImGui::LoadIniSettingsFromMemory("[Window][RytyCameraSettings]\nPos=0,0\nSize=1280,800\nCollapsed=0\nDockId=0x08BD597D\n\n[Docking][Data]\nDockSpace ID=0x08BD597D Window=0x1BBC0F80 Pos=0,0 Size=1280,800 CentralNode=1\n");
@@ -116,11 +125,14 @@ int main(int argc,char** argv){
             std::printf("Frame %d down=%d clicked=%d hovered=%u active=%u\n",frame,io.MouseDown[0],io.MouseClicked[0],GImGui->HoveredId,GImGui->ActiveId);
             for (int i = 0; i < GImGui->TabBars.GetMapSize(); ++i) if (auto* bar = GImGui->TabBars.TryGetMapData(i)) {
                 std::printf("Tabs selected=%u next=%u at %.1f %.1f\n",bar->SelectedTabId,bar->NextSelectedTabId,bar->BarRect.Min.x,bar->BarRect.Min.y);
-                for (auto& tab : bar->Tabs) std::printf("Tab %s id=%u x=%.1f width=%.1f\n",bar->TabsNames.c_str()+tab.NameOffset,tab.ID,tab.Offset,tab.Width);
+                for (auto& tab : bar->Tabs) {
+                    std::printf("Tab %s id=%u x=%.1f width=%.1f\n",bar->TabsNames.c_str()+tab.NameOffset,tab.ID,tab.Offset,tab.Width);
+                    if (frame == 20) tabs.emplace_back(bar->TabsNames.c_str()+tab.NameOffset);
+                }
             }
         }
         const float clear[]{0.08f,0.10f,0.13f,1};context->OMSetRenderTargets(1,&rtv,nullptr);context->ClearRenderTargetView(rtv,clear);ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        if(frame==22)save("overlay-global.bmp");
+        if(frame==22)save(Ryty::Camera::gt7_preview?"overlay-gt7.bmp":"overlay-global.bmp");
         if(ImGui::GetDrawData()->TotalVtxCount==0)++errors;
     }
     std::printf("GLOBAL_CHASE_SENSITIVITY %.6f\n", Ryty::Camera::Presets().ReadGlobal(Ryty::Camera::View::Chase).sensitivity);
@@ -128,6 +140,10 @@ int main(int argc,char** argv){
     Ryty::Camera::CloseOverlay();ImGui_ImplDX11_NewFrame();ImGui::NewFrame();Ryty::Camera::DrawOverlay();ImGui::Render();
     if(ImGui::Core::captures || !(io.ConfigFlags & ImGuiConfigFlags_NavEnableGamepad))++errors;
     if(!chase_preview && clicks.empty() && Ryty::Camera::selection_requests)++errors;
+    // GT7: its driving cameras and every race camera's field of view; no car presets yet.
+    const auto has=[&](const char* name){return std::find(tabs.begin(),tabs.end(),name)!=tabs.end();};
+    if(Ryty::Camera::gt7_preview && (!has("Driving Cameras") || !has("All Race Cameras") || has("Custom Car Presets")))++errors;
+    if(!Ryty::Camera::gt7_preview && !chase_preview && !dock_regression && !has("Custom Car Presets"))++errors;
     std::printf("%s real ImGui overlay renders offscreen, no gamepad capture, navigation restored on close\n",errors?"FAIL":"PASS");
     ImGui_ImplDX11_Shutdown();ImGui::DestroyContext();rtv->Release();target->Release();context->Release();device->Release();return errors?1:0;
 }

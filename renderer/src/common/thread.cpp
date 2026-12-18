@@ -989,6 +989,146 @@ void EndForegroundCompile() {
     }
 }
 
+namespace {
+// PERF-SGT-301 (SHADGT_RENDERER_CORES=0: off): under Wine and Proton the CPU set functions are
+// missing, so none of the placements above apply (PERF-GT7-048's core owners included), and the
+// game's job threads share hardware threads with the renderer's. The command processor, the
+// recorder, the Vulkan command thread and the binder each wait for the one before them all frame.
+// Here each gets a physical core of its own by affinity, from the second core on (the first takes
+// most interrupts), as many as leave four cores to the rest, and every 2 s the process's other
+// threads are moved off those cores. On a Ryzen 7 8700G (8 cores, SMT) under Proton, a GT7 replay
+// ran at 45.0 FPS against 41.7 and its pre-replay screen at 59.6 against 58.0 (4 and 5 passes);
+// with the four threads placed but the others left anywhere, 43.4 and 58.8 (6 passes). With SMT
+// only (measured so), never on CPUs with two kinds of cores.
+bool RendererCoresOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RENDERER_CORES");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+RendererCorePlan MakeRendererCorePlan() {
+    // With CPU sets (Windows), PERF-GT7-048 places these threads, off by default (FIX-GTS-408).
+    if (!RendererCoresOn() || KernelProc<GetThreadSelectedCpuSetsFn>("GetThreadSelectedCpuSets")) {
+        return {};
+    }
+    DWORD_PTR process_mask = 0, system_mask = 0;
+    if (GetActiveProcessorGroupCount() != 1 ||
+        !GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask) ||
+        process_mask != system_mask) {
+        return {}; // over 64 processors, or the process was restricted from outside
+    }
+    DWORD bytes = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
+    std::vector<u8> buffer(bytes);
+    if (bytes == 0 ||
+        !GetLogicalProcessorInformationEx(
+            RelationProcessorCore,
+            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &bytes)) {
+        return {};
+    }
+    std::vector<u64> cores;
+    BYTE lowest = 255, highest = 0;
+    for (DWORD offset = 0; offset < bytes;) {
+        const auto& entry = *reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(
+            buffer.data() + offset);
+        if (entry.Size == 0)
+            break;
+        if (entry.Relationship == RelationProcessorCore && entry.Processor.GroupCount == 1) {
+            cores.push_back(u64(entry.Processor.GroupMask[0].Mask & process_mask));
+            lowest = std::min(lowest, entry.Processor.EfficiencyClass);
+            highest = std::max(highest, entry.Processor.EfficiencyClass);
+        }
+        offset += entry.Size;
+    }
+    const size_t core_count = std::ranges::count_if(cores, [](u64 mask) { return mask != 0; });
+    auto plan = PlanRendererCores(std::move(cores), lowest == highest);
+    if (plan.skipped) {
+        LOG_WARNING(Common, "PERF-SGT-301: the renderer's threads keep every core ({})",
+                    plan.skipped);
+    } else {
+        const auto given = std::ranges::count_if(plan.cores, [](u64 mask) { return mask != 0; });
+        LOG_WARNING(Common,
+                    "PERF-SGT-301: {} renderer threads get a core of their own (processors {:#x}), "
+                    "{} of {} cores left to the other threads",
+                    given, plan.reserved, core_count - given, core_count);
+    }
+    return plan;
+}
+
+const RendererCorePlan& GetRendererCorePlan() {
+    static const RendererCorePlan plan = MakeRendererCorePlan();
+    return plan;
+}
+
+std::mutex renderer_core_mutex;
+std::vector<DWORD> renderer_core_threads; // the threads given a core, under renderer_core_mutex
+} // namespace
+
+void ClaimRendererCore(RendererCore role) {
+    const KAFFINITY mask = KAFFINITY(GetRendererCorePlan().cores[size_t(role)]);
+    if (mask == 0) {
+        return;
+    }
+    {
+        std::scoped_lock lock{renderer_core_mutex};
+        renderer_core_threads.push_back(GetCurrentThreadId());
+    }
+    if (!SetThreadAffinityMask(GetCurrentThread(), mask)) {
+        LOG_WARNING(Common, "PERF-SGT-301: no core of its own for renderer thread {} ({})",
+                    u32(role), GetLastError());
+    }
+}
+
+void KeepOffRendererCores() {
+    const u64 reserved = GetRendererCorePlan().reserved;
+    if (reserved == 0) {
+        return;
+    }
+    // THREAD_BASIC_INFORMATION, which only the driver kit declares.
+    struct BasicInformation {
+        LONG exit_status;
+        PVOID teb;
+        HANDLE process;
+        HANDLE thread;
+        KAFFINITY affinity;
+        LONG priority;
+        LONG base_priority;
+    };
+    using QueryFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    static const auto query = [] {
+        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll ? reinterpret_cast<QueryFn>(reinterpret_cast<void*>(
+                           GetProcAddress(ntdll, "NtQueryInformationThread")))
+                     : nullptr;
+    }();
+    if (!query) {
+        return;
+    }
+    std::vector<DWORD> own;
+    {
+        std::scoped_lock lock{renderer_core_mutex};
+        own = renderer_core_threads;
+    }
+    // Wine's server asks for THREAD_SET_INFORMATION to change an affinity (the limited right is
+    // enough on Windows only).
+    ForEachProcessThread(
+        THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION,
+        [&](void* handle, unsigned long id) {
+            if (std::ranges::find(own, DWORD(id)) != own.end())
+                return false;
+            BasicInformation info{};
+            if (query(handle, 0 /* ThreadBasicInformation */, &info, sizeof(info), nullptr) < 0) {
+                return false;
+            }
+            if (const u64 rest = AffinityOffRendererCores(info.affinity, reserved)) {
+                SetThreadAffinityMask(handle, DWORD_PTR(rest));
+            }
+            return false;
+        });
+}
+
 int CurrentCoreIsFast() {
     const auto& classes = GetCoreClasses();
     if (!classes.hybrid) {
@@ -1063,6 +1203,8 @@ void SetCompileInPlay(bool) {}
 bool CompileThreadsLow() { return false; }
 void BeginForegroundCompile() {}
 void EndForegroundCompile() {}
+void ClaimRendererCore(RendererCore) {}
+void KeepOffRendererCores() {}
 
 void PreferPerformanceCores() {}
 

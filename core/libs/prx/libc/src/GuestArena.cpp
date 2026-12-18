@@ -250,6 +250,14 @@ void GuestArenaMap_nid_postfix(void* pointer, std::size_t bytes, void* section, 
     WindowsMappings::Get().Map(pointer, bytes, section, offset, protection);
 }
 
+void GuestArenaRememberSection_nid_postfix(void* section) {
+    WindowsMappings::Get().RememberSection(section); // PERF-RT-160
+}
+
+void GuestArenaForgetSection_nid_postfix(void* section) {
+    WindowsMappings::Get().ForgetSection(section); // PERF-RT-160
+}
+
 // Called from other runtimes (the MSVC-built renderer), so no C++ exception may leave it: a
 // range that cannot be aliased returns null.
 void* GuestArenaMapAlias_nid_postfix(std::uintptr_t address, std::size_t bytes) {

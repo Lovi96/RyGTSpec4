@@ -78,14 +78,17 @@ static std::int64_t NativePositioned(int descriptor, void* buf, std::size_t nbyt
                            (static_cast<std::uint64_t>(descriptor) << 48) |
                            static_cast<std::uint64_t>(offset));
         }
-        return ReadIntoGuest(buf, nbytes, [&](void* target) -> std::int64_t {
-            OVERLAPPED at = overlapped;
+        return ReadIntoGuest(buf, nbytes, [&](void* target, std::size_t skip, std::size_t count) -> std::int64_t {
+            const std::uint64_t start = static_cast<std::uint64_t>(offset) + skip;
+            OVERLAPPED at{};
+            at.Offset = static_cast<DWORD>(start);
+            at.OffsetHigh = static_cast<DWORD>(start >> 32u);
             DWORD got = 0;
             DWORD error = ERROR_SUCCESS;
             {
                 // The host read alone, for the read diagnostics (zone 85).
-                KernelDiagScope diag(static_cast<KernelDiagZone>(85), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(nbytes)));
-                if (!::ReadFile(handle, target, static_cast<DWORD>(nbytes), &got, &at)) error = ::GetLastError();
+                KernelDiagScope diag(static_cast<KernelDiagZone>(85), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(count)));
+                if (!::ReadFile(handle, target, static_cast<DWORD>(count), &got, &at)) error = ::GetLastError();
             }
             if (error == ERROR_SUCCESS) return got;
             if (error == ERROR_HANDLE_EOF) { ::SetLastError(error); return 0; }
@@ -101,12 +104,12 @@ static std::int64_t NativePositioned(int descriptor, void* buf, std::size_t nbyt
             // retrying those resource errors briefly.
             constexpr std::uint64_t Piece = 8ull << 20;
             std::uint64_t total = 0;
-            for (int attempt = 0; total < nbytes && attempt < 50;) {
-                const std::uint64_t position = static_cast<std::uint64_t>(offset) + total;
+            for (int attempt = 0; total < count && attempt < 50;) {
+                const std::uint64_t position = start + total;
                 OVERLAPPED piece_at{};
                 piece_at.Offset = static_cast<DWORD>(position);
                 piece_at.OffsetHigh = static_cast<DWORD>(position >> 32u);
-                const DWORD want = static_cast<DWORD>(std::min<std::uint64_t>(Piece, nbytes - total));
+                const DWORD want = static_cast<DWORD>(std::min<std::uint64_t>(Piece, count - total));
                 DWORD piece_got = 0;
                 if (::ReadFile(handle, static_cast<char*>(target) + total, want, &piece_got, &piece_at)) {
                     total += piece_got;
@@ -118,7 +121,7 @@ static std::int64_t NativePositioned(int descriptor, void* buf, std::size_t nbyt
                 if (error != ERROR_NO_SYSTEM_RESOURCES && error != ERROR_WORKING_SET_QUOTA &&
                     error != ERROR_NOT_ENOUGH_MEMORY && error != ERROR_NOT_ENOUGH_QUOTA) {
                     std::fprintf(stderr, "[file] read of %zu bytes at %lld failed: Windows error %lu\n",
-                                 nbytes, static_cast<long long>(offset), error);
+                                 count, static_cast<long long>(start), error);
                     ::SetLastError(error);
                     errno = EIO;
                     return -1;
@@ -126,9 +129,9 @@ static std::int64_t NativePositioned(int descriptor, void* buf, std::size_t nbyt
                 ++attempt;
                 ::Sleep(20);
             }
-            if (total < nbytes && error != ERROR_HANDLE_EOF && total == 0) {
+            if (total < count && error != ERROR_HANDLE_EOF && total == 0) {
                 std::fprintf(stderr, "[file] read of %zu bytes at %lld failed after retries: Windows error %lu\n",
-                             nbytes, static_cast<long long>(offset), error);
+                             count, static_cast<long long>(start), error);
                 ::SetLastError(error);
                 errno = EIO;
                 return -1;
@@ -136,7 +139,7 @@ static std::int64_t NativePositioned(int descriptor, void* buf, std::size_t nbyt
             static std::atomic<unsigned> logged{0};
             if (logged.fetch_add(1) < 10) {
                 std::fprintf(stderr, "[file] FIX-GTS-READ-001: %zu-byte read refused (Windows error %lu); read in pieces\n",
-                             nbytes, error);
+                             count, error);
             }
             return static_cast<std::int64_t>(total);
         });
@@ -310,7 +313,10 @@ int APS5_VABI _open_nid_postfix(const char* path, int flags, ...) {
 
 int64_t APS5_VABI pread_nid_postfix(int d, void* buf, size_t nbytes, int64_t offset) {
     if (buf == nullptr) {
-        APS5_INVALID_ARG_EX;
+        // FIX-RT-146: 0 for a 0-byte call, EFAULT otherwise, as on the PS4.
+        if (nbytes == 0) return 0;
+        errno = GUEST_EFAULT;
+        return -1;
     }
     if (offset < 0) {
         APS5_INVALID_ARG_EX;
@@ -342,7 +348,10 @@ int64_t APS5_VABI pread_nid_postfix(int d, void* buf, size_t nbytes, int64_t off
 
 int64_t APS5_VABI pwrite_nid_disambig1_nid_postfix(int d, const void* buf, size_t nbytes, int64_t offset) {
     if (buf == nullptr) {
-        APS5_INVALID_ARG_EX;
+        // FIX-RT-146: 0 for a 0-byte call, EFAULT otherwise, as on the PS4.
+        if (nbytes == 0) return 0;
+        errno = GUEST_EFAULT;
+        return -1;
     }
     if (offset < 0) {
         APS5_INVALID_ARG_EX;

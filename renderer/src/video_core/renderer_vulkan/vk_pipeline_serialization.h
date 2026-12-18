@@ -35,7 +35,8 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
 /// PERF-038: the program hash and permutation index of stored shader metadata, without decoding
 /// the rest (decoding registers SRT walker code, which only the GPU thread may do).
 /// FEAT-GTS-470: writes a stored graphics pipeline file at once (see RegisterPipelineData).
-bool WriteStoredGraphicsPipeline(const std::filesystem::path& file, const GraphicsPipelineKey& key,
+/// PERF-SGT-443: stored in the shader store (its pack) as `name` (g_<hash>), written now.
+bool WriteStoredGraphicsPipeline(const std::string& name, const GraphicsPipelineKey& key,
                                  GraphicsPipeline::SerializationSupport& sdata);
 bool PeekShaderMeta(std::vector<u8>&& blob, u64& pgm_hash, size_t& perm_idx);
 /// FIX-SGT-119: a stored permutation's specialization as LoadShaderMeta reads it, without its

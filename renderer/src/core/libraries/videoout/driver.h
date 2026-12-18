@@ -30,13 +30,15 @@ struct VideoOutPort {
     SceVideoOutVblankStatus vblank_status;
     std::vector<Kernel::OrbisKernelEqueue> flip_events;
     std::vector<Kernel::OrbisKernelEqueue> vblank_events;
+    // FIX-GT7-271: serialize vblank delivery and subscriptions independently of flip-label waits.
+    std::mutex vblank_mutex;
     std::mutex vo_mutex;
     std::mutex port_mutex;
     std::condition_variable vo_cv;
     std::condition_variable vblank_cv;
     std::atomic<int> flip_rate{0};
     int prev_index = -1;
-    bool is_open = false;
+    std::atomic<bool> is_open{false};
     bool is_hdr = false;
 
     s32 FindFreeGroup() const {
@@ -131,6 +133,8 @@ private:
     void SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop,
                             Common::FrameQueueTrace::Ticket trace, u64 anti_lag_frame);
     void PresentThread(std::stop_token token);
+    void VblankThread(std::stop_token token, std::chrono::nanoseconds period);
+    void DeliverVblank();
 
     std::mutex mutex;
     std::condition_variable request_cv;

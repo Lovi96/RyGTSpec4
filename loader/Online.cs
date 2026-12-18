@@ -343,6 +343,35 @@ namespace RyGT
             File.WriteAllText(UsersPath(root), serializer.Serialize(users), new UTF8Encoding(false));
         }
 
+        /// FEAT-RT-154: player 1's np_country in user\users.json (the flag), lowercase; "us" when there is none.
+        public static string PlayerCountry(string root)
+        {
+            try
+            {
+                var users = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(UsersPath(root))) as Dictionary<string, object>;
+                var player = users == null ? null : FirstPlayer(users);
+                string country = player != null && player.ContainsKey("np_country") ? Convert.ToString(player["np_country"]) : "";
+                return country.Length == 2 ? country.ToLowerInvariant() : PlayerProfile.DefaultCountry;
+            }
+            catch (Exception) { return PlayerProfile.DefaultCountry; }
+        }
+
+        /// FEAT-RT-154: sets player 1's np_country (an ISO 3166-1 alpha-2 code), making user\users.json the way
+        /// GT7's first start does when there is none yet.
+        public static void SetPlayerCountry(string root, string country)
+        {
+            country = (country ?? "").ToLowerInvariant();
+            if (!PlayerProfile.KnownCountry(country)) throw new ArgumentException("not a country code: " + country);
+            if (!File.Exists(UsersPath(root))) WriteDefaultUsers(root);
+            var serializer = new JavaScriptSerializer();
+            var users = serializer.DeserializeObject(File.ReadAllText(UsersPath(root))) as Dictionary<string, object>;
+            var player = users == null ? null : FirstPlayer(users);
+            if (player == null) throw new InvalidOperationException("user\\users.json has no players.");
+            if (Convert.ToString(player.ContainsKey("np_country") ? player["np_country"] : "") == country) return;
+            player["np_country"] = country;
+            File.WriteAllText(UsersPath(root), serializer.Serialize(users), new UTF8Encoding(false));
+        }
+
         static void WriteDefaultUsers(string root)
         {
             var list = Enumerable.Range(1, 4).Select(i => new Dictionary<string, object> {
@@ -551,7 +580,7 @@ namespace RyGT
             hostState = Hint("");
             host.Controls.Add(hostState);
             host.Controls.Add(FieldLabel("Invite code"));
-            inviteCode = new Label { Text = "-", AutoSize = true, Font = new Font("Consolas", 13f, FontStyle.Bold), Margin = new Padding(0, 2, 0, 4) };
+            inviteCode = new Label { Text = "-", AutoSize = true, Font = Dark.Mono(13f, FontStyle.Bold), Margin = new Padding(0, 2, 0, 4) };
             host.Controls.Add(inviteCode);
             var codeRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0), BackColor = Color.Transparent };
             var copyCode = new Button { Text = "Copy", AutoSize = true, Margin = new Padding(0, 0, 10, 0) };
@@ -886,7 +915,7 @@ namespace RyGT
         Control ServerRow(string code, string name)
         {
             var row = new Card(Dark.Field) { AutoSize = false, Size = new Size(520, 52), Radius = 3, Edge = Color.Empty, Padding = new Padding(14, 8, 8, 8), Margin = new Padding(0, 0, 0, 6) };
-            var title = new Label { Text = name, AutoEllipsis = true, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Font = new Font("Segoe UI Semibold", 10f) };
+            var title = new Label { Text = name, AutoEllipsis = true, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Font = Dark.Semibold(10f) };
             var join = new Button { Text = "Join", Tag = "accent", Dock = DockStyle.Right, Width = 96 };
             var ping = new Label { Text = "...", Dock = DockStyle.Right, Width = 90, TextAlign = ContentAlignment.MiddleRight, ForeColor = Dark.DimText };
             string host, token;

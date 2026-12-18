@@ -190,6 +190,12 @@ void RunWindowThread() {
         (*controllers)[slot]->SetTriggerFeedback(released, released, 0, 0);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50)); // Flush queued HID releases.
+    // FIX-SGT-362: libScePad's PadStopWheelForces (FIX-RT-156) closes the wheels, found by its
+    // export name like PadSetRaceViewFov. Under Wine a force left playing outlived the game until
+    // the launcher closed.
+    if (const HMODULE pad = GetModuleHandleA("libScePad.prx")) {
+        if (const auto stop = reinterpret_cast<void (*)()>(GetProcAddress(pad, "zQzG7bbLmys"))) stop();
+    }
     try {
         if (Vulkan::SaveDriverCacheAtExit())
             LOG_INFO(Render_Vulkan, "CACHE-EXIT: driver pipeline save attempted before process termination");
@@ -344,51 +350,6 @@ void DrawPrecompileProgress() {
     DrawProgressBar(shown, state, doing, "Shaders ready", 0.90f);
 }
 
-// PERF-100: while a new shader compiles and the game is held, a translucent notice with a
-// moving bar over the last frame. Not for compiles shorter than 0.15 s.
-void DrawCompileNotice() {
-    using Clock = std::chrono::steady_clock;
-    static Clock::time_point paused_since{};
-    static Clock::time_point last_paused{};
-    const auto now = Clock::now();
-    if (Common::GuestClock::IsPaused() || Vulkan::CompileSlowMotion() ||
-        Vulkan::CompilationInProgress()) {
-        if (paused_since == Clock::time_point{} || now - last_paused > std::chrono::milliseconds{300}) {
-            paused_since = now;
-        }
-        last_paused = now;
-    }
-    if (paused_since == Clock::time_point{} || now - paused_since < std::chrono::milliseconds{150} ||
-        now - last_paused > std::chrono::milliseconds{300}) {
-        return;
-    }
-    const char* text = "Compiling new shaders...";
-    auto* draw = ImGui::GetForegroundDrawList();
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const ImVec2 size = ImGui::CalcTextSize(text);
-    // Bottom left: the text, with a small bar under it.
-    const float margin = 18.0f;
-    const float width = std::max(size.x, 160.0f);
-    const float bar_height = 4.0f;
-    const ImVec2 bar_min{viewport->Pos.x + margin,
-                         viewport->Pos.y + viewport->Size.y - margin - bar_height};
-    const ImVec2 bar_max{bar_min.x + width, bar_min.y + bar_height};
-    draw->AddRectFilled(bar_min, bar_max, IM_COL32(25, 80, 190, 70), bar_height * 0.5f);
-    // A segment sweeping across: the time a compile takes is not known.
-    const float t = std::fmod(std::chrono::duration<float>(now.time_since_epoch()).count(), 1.2f) / 1.2f;
-    const float segment = width * 0.3f;
-    const float x0 = bar_min.x + (width + segment) * t - segment;
-    draw->AddRectFilled({std::max(x0, bar_min.x), bar_min.y},
-                        {std::min(x0 + segment, bar_max.x), bar_max.y},
-                        IM_COL32(70, 150, 255, 175), bar_height * 0.5f);
-    const ImVec2 at{bar_min.x, bar_min.y - size.y - 5.0f};
-    for (const ImVec2 offset : {ImVec2{-1, 0}, ImVec2{1, 0}, ImVec2{0, -1}, ImVec2{0, 1},
-                                ImVec2{1, 1}, ImVec2{2, 2}}) {
-        draw->AddText({at.x + offset.x, at.y + offset.y}, IM_COL32(0, 0, 0, 150), text);
-    }
-    draw->AddText(at, IM_COL32(255, 255, 255, 235), text);
-}
-
 // FEAT-SGT-045: the renderer's build type, so a screenshot says whether it shows a Release build
 // or one with diagnostics (RelWithDebInfo, slower) or a Debug one.
 constexpr const char* BuildType() {
@@ -458,10 +419,7 @@ void DrawFpsCounter() {
     DrawWatermark();
     Ryty::DrawControllerOverlay();
     Ryty::Camera::DrawOverlay();
-    DrawPrecompileProgress();
-    if (!Vulkan::GetPrecompileProgress().active) {
-        DrawCompileNotice();
-    }
+    DrawPrecompileProgress(); // FIX-SGT-411: PERF-100's "Compiling new shaders..." notice is gone
     if (!EmulatorSettings.IsShowFpsCounter()) {
         return;
     }
@@ -818,7 +776,8 @@ void Ryty::RytyLibraryInitialize() {
     // initialization) returns once the splash precompile is done. The window, the splash screen
     // and the precompile run on their own threads meanwhile.
     const auto gate_start = std::chrono::steady_clock::now();
-    if (Common::GuestClock::WaitStartGate(std::chrono::seconds{900})) {
+    // FIX-SGT-440: as long as the precompile holds the game (no limit unless set).
+    if (Common::GuestClock::WaitStartGate(Common::GuestClock::PrecompileHoldMax())) {
         LOG_WARNING(Lib_GnmDriver, "FIX-SGT-134: the game goes on after the splash precompile ({:.1f} s at "
                     "the start gate)",
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - gate_start).count());
@@ -931,6 +890,17 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
         // Vulkan loader reads this when the renderer creates its instance, later.
         if (GetEnvironmentVariableW(L"VK_LOADER_LAYERS_DISABLE", nullptr, 0) == 0) {
             SetEnvironmentVariableW(L"VK_LOADER_LAYERS_DISABLE", L"~implicit~");
+            // FIX-SGT-361: Steam's overlay is the implicit layer VK_LAYER_VALVE_steam_overlay, so
+            // the line above kept it out and Shift+Tab never showed the overlay in GT7 or GT Sport
+            // started from Steam (as a non-Steam game, directly or through the launcher). The allow
+            // filter exempts that one layer from the disable filter; the layer still loads only when
+            // Steam started the game (its manifest needs ENABLE_VK_LAYER_VALVE_steam_overlay_1=1,
+            // which Steam sets). The game now ends with TerminateProcess, without a Vulkan teardown.
+            // A loader without the allow filter ignores it and leaves the layer out, as before.
+            // DISABLE_VK_LAYER_VALVE_steam_overlay_1=1 keeps it out.
+            if (GetEnvironmentVariableW(L"VK_LOADER_LAYERS_ALLOW", nullptr, 0) == 0) {
+                SetEnvironmentVariableW(L"VK_LOADER_LAYERS_ALLOW", L"VK_LAYER_VALVE_steam_overlay");
+            }
         }
         if (HostIsConvertedGame()) {
             RytyProtectGuestRedZones();

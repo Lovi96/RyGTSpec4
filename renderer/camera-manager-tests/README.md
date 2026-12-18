@@ -1,16 +1,15 @@
 # Camera Manager tests
 
-These tests compile the actual Camera Manager sources from a separate patched
-shadGT checkout. They do not require game files or send force-feedback output.
+These tests compile the actual Camera Manager sources from this repository's
+`renderer` folder. They do not require game files or send force-feedback output.
 They currently target Windows using Clang with the MSVC ABI and Windows SDK.
 
-On shadGT `1d13c88d2e57bc63ce1586fe0b8f3342b6afdd19`, apply
-`renderer/shadGT-patches/0065-in-game-camera-manager.patch` with `git apply`.
-Initialize that checkout's pinned submodules. With the normal Windows Clang/SDK
-build environment active, configure this directory with:
+Initialize the renderer's submodules. `tests/runtime_stubs.h` stands in for the
+renderer's game and display queries the camera runtime calls (FIX-SGT-317). With
+the normal Windows Clang/SDK build environment active, configure this directory with:
 
 ```text
-cmake -S renderer/camera-manager-tests -B build/camera-manager-tests -G Ninja -DSHADGT=<absolute-patched-shadGT-path> -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl
+cmake -S renderer/camera-manager-tests -B build/camera-manager-tests -G Ninja -DSHADGT=<absolute-path-to-renderer> -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl
 cmake --build build/camera-manager-tests
 ctest --test-dir build/camera-manager-tests --output-on-failure
 ```
@@ -30,9 +29,17 @@ Executable validation tests cover the nine camera/helper function signatures,
 all eight hook slots, PE section bounds and permissions, unrelated PE metadata,
 unreadable/guarded memory, installation failures and hook rollback. They use a
 synthetic image and do not execute game code. Optionally run
-`camera_validation_tests <path-to-converted-GTSport.exe>` to validate a local
-image after mapping its sections and applying its PE relocations in private memory;
-the executable on disk is not modified and is not part of the test payload.
+`camera_validation_tests <path-to-converted-GTSport.exe> [<path-to-converted-GT7.exe>]`
+(`-` in place of GT Sport's to skip it) to validate local images after mapping
+their sections and applying their PE relocations in private memory; the
+executables on disk are not modified and are not part of the test payload.
+
+GT7's driving cameras (FEAT-GT7-259) take one hook, on the onboard camera update.
+The validation tests also validate and install it in a synthetic GT7 image.
+`camera_gt7_runtime_tests` plays the game's update and checks each mount's view,
+the menu's angle, height and distance, and that the game's own values go back into
+a camera state before its next update (otherwise the chase view's distance would
+add up from frame to frame). `camera_overlay_preview --gt7` draws GT7's menu.
 Startup validation writes `logs/camera-validation.log` beside the game executable.
 Each session appends signature results, all eight slot validations, successful
 hook installations and the final ready/failure state. No per-frame logging is used.

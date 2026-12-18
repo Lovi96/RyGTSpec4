@@ -675,9 +675,8 @@ bool Temporal::Evaluate(vk::PhysicalDevice physical_device, vk::Device device,
         ffxCreateContextDescUpscale desc{};
         desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
         desc.header.pNext = version_override.versionId ? &version_override.header : &backend.header;
-        // Like the DLSS pass: display-encoded color, depth not inverted, motion vectors at the
-        // render size without jitter.
-        desc.flags = 0;
+        // FIX-GT7-273: GT7 supplies reverse depth (near = 1); preserve GT Sport's non-inverted depth.
+        desc.flags = Common::IsGt7() ? FFX_UPSCALE_ENABLE_DEPTH_INVERTED : 0;
         desc.maxRenderSize = {frame.render_size.width, frame.render_size.height};
         desc.maxUpscaleSize = {frame.output_size.width, frame.output_size.height};
         desc.fpMessage = OnMessage;
@@ -747,9 +746,11 @@ bool Temporal::Evaluate(vk::PhysicalDevice physical_device, vk::Device device,
     dispatch.frameTimeDelta = frame.frame_time_ms;
     dispatch.preExposure = 1.0f;
     dispatch.reset = frame.reset;
-    dispatch.cameraNear = 0.1f;
-    dispatch.cameraFar = 1000.0f;
-    dispatch.cameraFovAngleVertical = 1.0f;
+    // FIX-GT7-273: GT7 reverse depth (near = 1) with estimated 1 cm / 1000 m planes
+    // in FidelityFX inverted-depth order (cameraNear > cameraFar).
+    dispatch.cameraNear = Common::IsGt7() ? 1000.0f : 0.1f;
+    dispatch.cameraFar = Common::IsGt7() ? 0.01f : 1000.0f;
+    dispatch.cameraFovAngleVertical = Common::IsGt7() ? frame.vertical_fov : 1.0f;
     dispatch.viewSpaceToMetersFactor = 1.0f;
     dispatch.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
     if (const auto result = g_api.dispatch(&context, &dispatch.header);

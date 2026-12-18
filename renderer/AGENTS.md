@@ -122,6 +122,13 @@ libSceUserService, ...) are described in this table too: the launcher reads ever
 runtime modules included, and takes a description from whichever file has it. Add their lines under
 `Runtime` (or the group that fits) and say which module reads them.
 
+**A switch that changes how a stored pipeline is built** (shader translation, SPIR-V, the shader
+store, pipeline layouts or creation, libraries, shader objects, what the precompile builds, the
+driver's cache) must also be added to `counted` in `SwitchesHash`
+(`src/video_core/renderer_vulkan/vk_pipeline_cache_prewarm.cpp`, PERF-SGT-363). Only listed
+switches make the precompile record stale; an unlisted one never rebuilds the stored pipelines,
+so a missing entry leaves the driver's cache without the new builds.
+
 **When you change or remove a switch**, update or delete its line.
 
 - A switch without a line still shows in the launcher, under "Not described in this renderer build".

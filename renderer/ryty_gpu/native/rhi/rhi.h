@@ -56,6 +56,7 @@ enum BufferUsage : u32 {
     BufferUsageTransferSrc = 1 << 6,
     BufferUsageTransferDst = 1 << 7,
     BufferUsageDeviceAddress = 1 << 8,
+    BufferUsageConditionalRendering = 1 << 9, ///< FIX-SGT-314: a conditional rendering predicate
 };
 
 struct BufferDesc {

@@ -28,6 +28,10 @@ bool GuestArenaCollectWrites_nid_postfix(std::uintptr_t address, std::size_t byt
 void GuestArenaCommit_nid_postfix(void* pointer, std::size_t bytes, std::uint32_t protection, std::size_t granule);
 void GuestArenaReset_nid_postfix(void* pointer, std::size_t bytes);
 void GuestArenaMap_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection);
+// PERF-RT-160: a section its owner keeps open until GuestArenaForgetSection, which it calls before
+// closing it; maps of it then share one copy of the handle.
+void GuestArenaRememberSection_nid_postfix(void* section);
+void GuestArenaForgetSection_nid_postfix(void* section);
 void* GuestArenaMapAlias_nid_postfix(std::uintptr_t address, std::size_t bytes);
 void GuestArenaUnmapAlias_nid_postfix(void* alias);
 #endif

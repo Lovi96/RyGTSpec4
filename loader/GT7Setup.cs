@@ -50,9 +50,25 @@ namespace RyGT
                 throw new InvalidDataException("The base game needs its contents folder with the gt*.vol archives.");
             var sfo = ReadSfo(Get("sce_sys\\param.sfo"));
             Version = Value(sfo, "APP_VER");
-            // FIX-RT-034: the update level is the sfo's VERSION (APP_VER stays 01.00 in a merged dump).
-            string update = Value(sfo, "VERSION");
-            Update = update != "unknown" && update.Trim().Length > 0 ? update.Trim() : null;
+            Update = UpdateLevel(sfo);
+        }
+
+        /// FIX-RT-147: the update level is the higher of the sfo's VERSION and APP_VER. A merged dump keeps
+        /// APP_VER 01.00 and has the update in VERSION (FIX-RT-034); other dumps have it the other way
+        /// round (RyGT #259). Null when neither says.
+        public static string UpdateLevel(Dictionary<string, string> sfo)
+        {
+            string best = null;
+            Version bestVersion = null;
+            foreach (string key in new[] { "VERSION", "APP_VER" })
+            {
+                string value = Value(sfo, key).Trim();
+                if (value == "unknown" || value.Length == 0) continue;
+                Version parsed;
+                if (!System.Version.TryParse(value, out parsed)) { if (best == null) best = value; continue; }
+                if (bestVersion == null || parsed > bestVersion) { best = value; bestVersion = parsed; }
+            }
+            return best;
         }
 
         /// FIX-RT-034: the only GT7 update RyGT runs; the runtime and renderer patch its code by address.

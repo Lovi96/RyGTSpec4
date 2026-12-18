@@ -86,7 +86,8 @@ int APS5_VABI sceSystemServiceGetHdrToneMapLuminance(SystemServiceHdrToneMapLumi
   return SYSTEM_SERVICE_ERROR_PARAMETER;
  }
  // FIX-GT7-141: the display's luminance when HDR output is allowed and Windows runs a display
- // in HDR (HdrLuminance.hpp); 100 / 100 / 0 as before otherwise.
+ // in HDR, or under Wine (FIX-GT7-262) whose DXGI cannot tell (HdrLuminance.hpp); 100 / 100 / 0
+ // as before otherwise.
  const HdrLuminance::Luminance& display = HdrLuminance::ForGame();
  luminance->max_full_frame_tone_map_luminance = display.full_frame;
  luminance->max_tone_map_luminance = display.peak;

@@ -41,10 +41,18 @@ class CompileNoticeUI final : public ImGui::Layer {
 public:
     void Draw() override;
     bool ShouldKeepDrawing() override {
-        return Stalled(Clock::now());
+        return Showing(Clock::now());
     }
 
 private:
+    /// FIX-SGT-411: stalled while shaders new to this session are translated or their pipelines
+    /// built. A stall with only cache hits behind it (shader store, pipeline or driver cache,
+    /// stored and precompiled pipelines) or with no build at all shows nothing.
+    bool Showing(Clock::time_point now) {
+        const bool stalled = Stalled(now); // always: it keeps the frame count current
+        return stalled && Vulkan::NewShaderWorkRecent(now);
+    }
+
     /// True while the game has shown no new frame for ShowAfter (after its first one).
     bool Stalled(Clock::time_point now) {
         if (!Enabled()) {
@@ -73,24 +81,26 @@ void CompileNoticeUI::Draw() {
     const auto now = Clock::now();
     // PERF-GT7-108: the compile pack's start-up compile shows its progress while it runs.
     const bool pack = Enabled() && Vulkan::CompilePack::g_running.load(std::memory_order_acquire);
-    const bool stalled = Stalled(now);
-    if (!stalled && !pack) {
+    const bool compiling = Showing(now); // FIX-SGT-411
+    if (!compiling && !pack) {
         return;
     }
     const double stalled_s =
         std::chrono::duration<double>(now.time_since_epoch() -
                                       Clock::duration{changed_ns.load(std::memory_order_relaxed)})
             .count();
-    const u32 jobs = Vulkan::g_build_jobs.load(std::memory_order_relaxed);
+    // FIX-SGT-411: the new-shader work, not every pipeline build (Vulkan::g_build_jobs).
+    const u32 jobs = Vulkan::g_new_shader_work.load(std::memory_order_relaxed);
     char text[96];
-    if (!stalled) {
+    if (!compiling) {
         std::snprintf(text, sizeof(text), "Compiling shader pack  %u / %u",
                       Vulkan::CompilePack::g_done.load(std::memory_order_relaxed),
                       Vulkan::CompilePack::g_total.load(std::memory_order_relaxed));
     } else if (jobs != 0) {
         std::snprintf(text, sizeof(text), "Compiling shaders (%u)  %.0f s", jobs, stalled_s);
     } else {
-        std::snprintf(text, sizeof(text), "Loading  %.0f s", stalled_s);
+        // Between a translation and its pipeline build (NewShaderWorkRecent's last second).
+        std::snprintf(text, sizeof(text), "Compiling shaders  %.0f s", stalled_s);
     }
 
     const auto& io = ImGui::GetIO();

@@ -113,7 +113,7 @@ namespace RyGT
             grid.DefaultCellStyle.ForeColor = Dark.Text;
             grid.DefaultCellStyle.SelectionBackColor = Dark.ButtonHover;
             grid.DefaultCellStyle.SelectionForeColor = Dark.Text;
-            grid.DefaultCellStyle.Font = new Font("Consolas", 9f);
+            grid.DefaultCellStyle.Font = Dark.Mono(9f);
             grid.ColumnHeadersDefaultCellStyle.BackColor = Dark.Button;
             grid.ColumnHeadersDefaultCellStyle.ForeColor = Dark.DimText;
             grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = Dark.Button;

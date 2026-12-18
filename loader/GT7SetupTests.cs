@@ -285,6 +285,19 @@ namespace RyGT
                 File.Delete(Path.Combine(baseDir, "contents", "gt01.vol"));
                 Reject(() => new GameLayout(baseDir, null, runtime), "Missing base volumes accepted");
                 Check(!GameLayout.PatchKnownExecutable(new byte[64]), "Unknown executable patched");
+                // FIX-RT-147: the update level is the higher of VERSION and APP_VER (RyGT #259).
+                Func<string, string, System.Collections.Generic.Dictionary<string, string>> sfoValues = (version, appVer) =>
+                {
+                    var values = new System.Collections.Generic.Dictionary<string, string>();
+                    if (version != null) values["VERSION"] = version;
+                    if (appVer != null) values["APP_VER"] = appVer;
+                    return values;
+                };
+                Check(GameLayout.UpdateLevel(sfoValues("01.71", "01.00")) == "01.71", "Merged dump: update in VERSION");
+                Check(GameLayout.UpdateLevel(sfoValues("01.00", "01.71")) == "01.71", "Update in APP_VER (RyGT #259)");
+                Check(GameLayout.UpdateLevel(sfoValues(null, "01.71")) == "01.71", "Only APP_VER");
+                Check(GameLayout.UpdateLevel(sfoValues("01.00", "01.00")) == "01.00", "Unpatched game");
+                Check(GameLayout.UpdateLevel(sfoValues(null, null)) == null, "No update level");
                 OfflineChecks(root);
                 if (args.Length == 2)
                 {

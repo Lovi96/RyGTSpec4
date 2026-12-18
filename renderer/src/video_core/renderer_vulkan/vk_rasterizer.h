@@ -6,6 +6,7 @@
 #include <deque>
 #include <memory>
 
+#include "common/diagnostics.h"
 #include "common/recycling_pool.h"
 
 #include <optional>
@@ -42,6 +43,15 @@ namespace Vulkan {
 class GraphicsPipeline;
 class Runtime;
 class NativeRenderer;
+
+#ifdef SHADGT_DIAGNOSTICS
+// NAT-130, DIAG-168 (SHADGT_TRACE_RANGE): checked by each traced-range test before the range is
+// read (PERF-SGT-368).
+inline constinit Common::DiagSwitch g_trace_range{[] {
+    const char* env = Common::DiagEnv("SHADGT_TRACE_RANGE");
+    return env && *env;
+}};
+#endif
 
 class Rasterizer {
 public:
@@ -375,9 +385,21 @@ public:
     /// touch guest memory in [lo, hi) are logged all run long (NAT-130 lines), as the frame dump's
     /// events. The hooks run when this or the dump wants them.
     static std::pair<VAddr, VAddr> TraceRange();
+    /// PERF-SGT-368: whether SHADGT_TRACE_RANGE is set at all, a load and a branch where it is
+    /// asked. TraceRange is a call and a thread-safe static, and Traced asked it at each texture
+    /// a draw binds: TraceRange and RefreshSources around it (inlined in Release) were 1.3 % of
+    /// the recorder thread in a GT7 replay.
+    static bool TraceRangeSet() noexcept {
+#ifdef SHADGT_DIAGNOSTICS
+        return g_trace_range.On();
+#else
+        return false; // TraceRange is empty: Common::DiagEnv reads no switch in Release
+#endif
+    }
 #ifndef NDEBUG
     bool FrameDumpActive() const noexcept {
-        return frame_dump_collecting || TraceRange().first != TraceRange().second;
+        return frame_dump_collecting ||
+               (TraceRangeSet() && TraceRange().first != TraceRange().second);
     }
 #elif defined(SHADGT_DIAGNOSTICS)
     // F1/F8 captures in an optimized diagnostics build: only the dump, no trace range.
@@ -388,6 +410,9 @@ public:
 #endif
     /// NAT-130: whether [address, address + size) meets the traced range.
     static bool Traced(VAddr address, u64 size) {
+        if (!TraceRangeSet()) {
+            return false;
+        }
         const auto [lo, hi] = TraceRange();
         return lo != hi && ((address < hi && address + std::max<u64>(size, 1) > lo) ||
                             TracedElsewhere(address, size));

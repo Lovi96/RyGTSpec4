@@ -1,0 +1,848 @@
+// REFACTOR-SGT-308: NativeRenderer's render targets, wide UI and stage binding, moved from vk_rasterizer_native.cpp.
+#include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+
+namespace Vulkan {
+
+namespace {
+
+
+void LogWide(const char* what) {
+    static std::atomic<u32> logged{};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 12) {
+        std::fprintf(stderr, "[wide] %s\n", what);
+    }
+}
+} // namespace
+
+
+// WIDE-001: temporal DLSS reconstructed the composed scene at the output's size; the display
+// buffer only got a 1080p copy of it. That reconstruction becomes the proxy's picture (whole for a
+// race scene, else in the 16:9 middle), and the HUD then draws over it.
+void NativeRenderer::SeedWideUi(const Native::ImageEntry& target, bool full) {
+    if (!UiHires::Wide()) {
+        return;
+    }
+    auto& state = UiHires::Get();
+    std::scoped_lock lock{state.mutex};
+    const auto found = state.proxies.find(target.info.guest_address);
+    if (found == state.proxies.end() || found->second.size.width == 0 ||
+        found->second.phase != UiHires::Phase::Idle) {
+        return;
+    }
+    auto& proxy = found->second;
+    if (!UiHires::CreateImages(r.instance, proxy, target.info.pixel_format)) {
+        proxy.phase = UiHires::Phase::Off;
+        return;
+    }
+    r.scheduler.EndRendering();
+    const vk::CommandBuffer cmd = r.scheduler.DirectCommandBuffer();
+    UiHires::ClearProxyForBlit(cmd, proxy);
+    const vk::Rect2D rect = full ? vk::Rect2D{{0, 0}, proxy.size} : UiHires::UiRect(proxy);
+    const bool seeded = r.temporalDlss.BlitOutputInto(proxy.image, rect);
+    UiHires::ProxyBarrier(cmd, proxy, vk::ImageLayout::eGeneral, UiHires::DrawStages,
+                          UiHires::DrawAccess);
+    if (!seeded) {
+        return; // the next draw takes the display buffer's copy (UpscaleNative)
+    }
+    UiHires::ClearUiLayer(cmd, proxy);
+    proxy.dlss_used = true;
+    proxy.full = full;
+    proxy.phase = UiHires::Phase::Ui;
+    // A race picture is wider than what the display buffer got: reads take the 16:9 middle.
+    UiHires::MarkStale(proxy, full);
+    LogWide(full ? "race picture: DLSS reconstruction at the full output size"
+                 : "menu picture: DLSS reconstruction in the 16:9 middle");
+}
+
+void NativeRenderer::ResolveUiDisplay(VAddr address, bool keep) {
+    auto& state = UiHires::Get();
+    std::scoped_lock lock{state.mutex};
+    const auto found = state.proxies.find(address);
+    if (found == state.proxies.end() || found->second.phase != UiHires::Phase::Ui) {
+        return;
+    }
+    auto& proxy = found->second;
+    if (!proxy.native_stale) {
+        if (!keep) {
+            proxy.phase = UiHires::Phase::Off;
+        }
+        return;
+    }
+    auto* entry = registry->FindExisting(
+        address,
+        [&](const Native::ImageEntry& candidate) {
+            return !candidate.from_cpu && !candidate.info.props.is_depth &&
+                   candidate.info.num_samples == 1 && candidate.info.resources.levels == 1 &&
+                   candidate.info.resources.layers == 1 &&
+                   candidate.info.size.width >= proxy.native.width &&
+                   candidate.info.size.height >= proxy.native.height;
+        },
+        true);
+    if (!entry) {
+        return;
+    }
+    const bool changed = proxy.native_stale;
+    Splice();
+    r.scheduler.EndRendering();
+    UiHires::ResolveNative(r.scheduler.DirectCommandBuffer(),
+                           vk::Image{Handle<VkImage_T>(entry->image->NativeHandle())}, proxy, keep);
+    if (changed) {
+        Written(entry);
+        if (++ui_resolves == 1) {
+            LOG_INFO(
+                Render_Vulkan,
+                "Native UI: synchronized output-resolution UI to a guest display read at {:#x}",
+                address);
+        }
+    }
+    entry->last_use.store(frame, std::memory_order_relaxed);
+}
+
+void NativeRenderer::SyncUiReads(std::span<const Shader::Info* const> stages) {
+    if (!UiHires::Enabled()) {
+        return;
+    }
+    const bool dirty = UiHires::Get().stale.load(std::memory_order_relaxed) != 0;
+    for (const auto* stage : stages) {
+        if (!stage) {
+            continue;
+        }
+        for (const auto& image : stage->images) {
+            if (!dirty && !image.is_written) {
+                continue;
+            }
+            const auto sharp = image.GetSharp(*stage);
+            if (UiHires::KnownAddress(sharp.Address())) {
+                ResolveUiDisplay(sharp.Address(), !image.is_written);
+            }
+        }
+    }
+}
+
+void NativeRenderer::SyncUiRange(VAddr address, u64 size, bool keep) {
+    if (!UiHires::Enabled() || size == 0) {
+        return;
+    }
+    std::vector<VAddr> overlaps;
+    auto& state = UiHires::Get();
+    {
+        std::scoped_lock lock{state.mutex};
+        for (const auto& [base, proxy] : state.proxies) {
+            if (proxy.phase != UiHires::Phase::Ui) {
+                continue;
+            }
+            const auto* entry = registry->FindExisting(base, [](const Native::ImageEntry& image) {
+                return !image.from_cpu && !image.info.props.is_depth;
+            });
+            const u64 bytes =
+                entry ? entry->info.guest_size : u64(proxy.native.width) * proxy.native.height * 4;
+            if ((base >= address && base - address < size) ||
+                (address >= base && address - base < bytes)) {
+                overlaps.push_back(base);
+            }
+        }
+    }
+    for (const auto base : overlaps) {
+        ResolveUiDisplay(base, keep);
+    }
+}
+
+bool NativeRenderer::PrepareUiTarget(Targets& targets, const GraphicsPipeline& pipeline) {
+    auto& state = UiHires::Get();
+    state.scale = 0.f;
+    hud_spread = false;
+    menu_ui = false;
+    const bool ui_layer = pipeline.GetGraphicsKey().color_buffers[0].hdr_ui_layer;
+    if (!UiHires::Enabled()) {
+        return !ui_layer;
+    }
+    std::unique_lock lock{state.mutex};
+    for (u32 cb = 0; cb < targets.state.num_color_attachments; ++cb) {
+        const auto* entry = targets.colors[cb];
+        if (!entry) {
+            continue;
+        }
+        const auto found = state.proxies.find(entry->info.guest_address);
+        if (found == state.proxies.end() || found->second.size.width == 0) {
+            continue;
+        }
+        auto& proxy = found->second;
+        const bool supported = targets.state.num_color_attachments == 1 && !targets.depth &&
+                               entry->info.num_samples == 1 && entry->info.resources.layers == 1 &&
+                               entry->info.resources.levels == 1 &&
+                               entry->info.size.width >= proxy.native.width &&
+                               entry->info.size.height >= proxy.native.height &&
+                               targets.state.width >= proxy.native.width &&
+                               targets.state.height >= proxy.native.height;
+        if (proxy.phase == UiHires::Phase::Off) {
+            return !ui_layer;
+        }
+        if (!supported) {
+            if (proxy.phase == UiHires::Phase::Ui) {
+                lock.unlock();
+                ResolveUiDisplay(entry->info.guest_address, false);
+            } else {
+                proxy.phase = UiHires::Phase::Off;
+            }
+            return !ui_layer;
+        }
+        // WIDE-001: the race's composition draws straight into the proxy, filling it.
+        bool full = false;
+        if (!ui_layer && proxy.phase == UiHires::Phase::Idle) {
+            const auto* fs = pipeline.GetStages()[u32(Shader::SwStage::Fragment)];
+            if (fs && IsWideRaceComposition(fs->pgm_hash) &&
+                UiHires::CreateImages(r.instance, proxy, targets.color_formats[cb])) {
+                Splice();
+                r.scheduler.EndRendering();
+                UiHires::StartWithoutScene(r.scheduler, proxy);
+                proxy.full = true;
+                full = true;
+                LogWide("race picture: composed at the full output size");
+            } else {
+                proxy.phase = UiHires::Phase::Scene;
+                return true;
+            }
+        }
+        if (proxy.phase != UiHires::Phase::Ui) {
+            if (!UiHires::CreateImages(r.instance, proxy, targets.color_formats[cb])) {
+                proxy.phase = UiHires::Phase::Off;
+                return !ui_layer;
+            }
+            if (proxy.phase == UiHires::Phase::Idle) {
+                Splice();
+                r.scheduler.EndRendering();
+                UiHires::StartWithoutScene(r.scheduler, proxy);
+            } else {
+                auto* source = CropDisplay(*targets.colors[cb], proxy.native);
+                if (!source) {
+                    proxy.phase = UiHires::Phase::Off;
+                    return !ui_layer;
+                }
+                Splice();
+                r.scheduler.EndRendering();
+                VideoCore::ImageViewInfo view_info{};
+                view_info.format = targets.color_formats[cb];
+                const auto view = View(*source, view_info, ViewUse::Sampled);
+                if (!view) {
+                    proxy.phase = UiHires::Phase::Off;
+                    return !ui_layer;
+                }
+                UiHires::UpscaleNative(r.scheduler.DirectCommandBuffer(),
+                                       vk::Image{Handle<VkImage_T>(source->image->NativeHandle())},
+                                       view, view_info.format, proxy);
+            }
+        }
+        auto& attachment = targets.state.color_attachments[cb];
+        attachment.image_view =
+            ui_layer ? *proxy.ui_view
+                     : UiHires::View(r.instance, proxy, targets.color_formats[cb], false);
+        attachment.image_layout = vk::ImageLayout::eGeneral;
+        targets.state.width = proxy.size.width;
+        targets.state.height = proxy.size.height;
+        proxy.ui_used |= ui_layer;
+        UiHires::MarkStale(proxy, true);
+        UiHires::SetMapping(state, proxy, full); // WIDE-001: the HUD in the 16:9 middle
+        // WIDE-008: while the race camera runs (driving, paused, in the pits) the HUD's side
+        // elements go to the screen's edges; what is in the middle stays. The screens before
+        // the start and the results keep their layout.
+        // WIDE-014: only once the race camera has run for a moment, so the pre-race screen
+        // fading out over the first race frames keeps its layout.
+        static std::atomic<u64> race_view_since{0};
+        bool race_view_settled = false;
+        if (Ryty::Camera::RaceViewActive()) {
+            const u64 now = GetTickCount64();
+            u64 since = race_view_since.load(std::memory_order_relaxed);
+            if (since == 0) {
+                race_view_since.store(now, std::memory_order_relaxed);
+                since = now;
+            }
+            race_view_settled = now - since >= 400;
+        } else {
+            race_view_since.store(0, std::memory_order_relaxed);
+        }
+        // WIDE-051: a replay's TV and track cameras spread the HUD too, like its driving cameras
+        // (the replay is known from those; it ends with the race session).
+        if (!RytyGtsRaceSession()) {
+            Ryty::Camera::EndReplay();
+        }
+        // WIDE-056: and only while the replay's letterboxed picture is on screen: the pre-race
+        // screen after a replay (same race session) was spread too.
+        const bool replay_any_camera =
+            Ryty::Camera::ReplayOn() && RytyGtsRaceSession() &&
+            GetTickCount64() - g_letterbox_ms.load(std::memory_order_relaxed) < 1000;
+        // RACE-002: once the race has ended the results keep their 16:9 layout.
+        if (!full && UiHires::Wide() && RytyHudSpread() &&
+            (race_view_settled || replay_any_camera) && !Ryty::Camera::RaceFinished()) {
+            hud_spread = true; // WIDE-005
+            WideHud::passes = state.frames;
+            hud_rect = UiHires::UiRect(proxy);
+            proxy.spread = true;
+        } else if (!full && UiHires::Wide() && proxy.phase == UiHires::Phase::Ui &&
+                   !RytyGtsRaceSession()) {
+            menu_ui = true; // WIDE-019
+            WideHud::menu_frame = state.frames; // WIDE-025
+            hud_rect = UiHires::UiRect(proxy);
+            hud_image = ui_layer ? vk::Image{} : vk::Image{proxy.image};
+            hud_size = proxy.size;
+        }
+        if (++ui_draws == 1) {
+            LOG_INFO(Render_Vulkan,
+                     "Native UI: drawing {}x{} over a {}x{} scene; DLSS {}, HDR layer {}",
+                     proxy.size.width, proxy.size.height, proxy.native.width, proxy.native.height,
+                     proxy.dlss_used, ui_layer);
+        }
+        return true;
+    }
+    return !ui_layer;
+}
+
+bool NativeRenderer::TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline,
+                                     Targets& out) {
+    TargetsMemo& m = Ctx().targets_memo;
+    const auto& key = pipeline.GetGraphicsKey();
+    if (!m.valid ||
+        m.generation != registry->Generation() + unmap_generation.load(std::memory_order_relaxed) ||
+        m.mrt_mask != key.mrt_mask || m.color_mode != u32(regs.color_control.mode) ||
+        m.target_mask != regs.color_target_mask.raw) {
+        return false;
+    }
+    for (u32 cb = 0; cb < m.num_colors; ++cb) {
+        if (std::memcmp(&m.color_buffers[cb], &regs.color_buffers[cb], sizeof(AmdGpu::ColorBuffer)) !=
+                0 ||
+            m.cb_extents[cb].raw != r.liverpool->DrawCbExtent(cb).raw) {
+            return false;
+        }
+    }
+    const bool depth_used = (regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
+                            (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid());
+    if (depth_used != m.depth_used) {
+        return false;
+    }
+    if (depth_used &&
+        (m.depth_flags != (u32(regs.depth_control.depth_enable) |
+                           (u32(regs.depth_control.stencil_enable) << 1) |
+                           (u32(regs.depth_control.depth_write_enable) << 2)) ||
+         std::memcmp(&m.depth_buffer, &regs.depth_buffer, sizeof(AmdGpu::DepthBuffer)) != 0 ||
+         std::memcmp(&m.depth_view, &regs.depth_view, sizeof(AmdGpu::DepthView)) != 0 ||
+         m.htile != regs.depth_htile_data_base.GetAddress() ||
+         m.db_extent.raw != r.liverpool->DrawDbExtent().raw)) {
+        return false;
+    }
+    // The pictures, views and ranges are the ones the lookups would give; what each draw does
+    // to them (pending rewrites, depth twins, clears of their metadata, their last use) is done
+    // as without the memo.
+    out = m.targets;
+    for (u32 cb = 0; cb < m.num_colors; ++cb) {
+        auto* entry = const_cast<Native::ImageEntry*>(out.colors[cb]);
+        if (!entry) {
+            continue;
+        }
+        entry->last_use.store(frame, std::memory_order_relaxed);
+        ApplyRewrite(*entry); // NAT-120
+        auto& attachment = out.state.color_attachments[cb];
+        const bool is_clear = m.cmasks[cb] != 0 && cleared_meta.erase(m.cmasks[cb]) != 0;
+        attachment.clear_value =
+            is_clear ? LiverpoolToVK::ColorBufferClearValue(regs.color_buffers[cb]).color.uint32
+                     : std::array<u32, 4>{};
+        attachment.is_clear = is_clear;
+    }
+    if (auto* entry = const_cast<Native::ImageEntry*>(out.depth)) {
+        entry->last_use.store(frame, std::memory_order_relaxed);
+        ApplyRewrite(*entry); // NAT-120
+        SyncDepthTwin(*entry); // FIX-212
+        bool meta_clear = false;
+        if (m.htile != 0) {
+            meta_clear = cleared_meta.erase(m.htile) != 0;
+            if (!meta_clear && m.htile_meta && !entry->from_cpu &&
+                entry->write_version.load(std::memory_order_relaxed) == 0) {
+                meta_clear = true; // FIX-156
+                NATIVE_DIAGNOSTIC(++stats.meta_clears);
+            }
+        }
+        const auto aspects = DepthStencilClearAspects(regs.depth_buffer, regs.depth_control,
+                                                      regs.depth_render_control, meta_clear);
+        const bool depth_clear = bool(aspects & vk::ImageAspectFlagBits::eDepth);
+        const bool stencil_clear = bool(aspects & vk::ImageAspectFlagBits::eStencil);
+        auto& db = out.state.depth_stencil_attachment;
+        if (db.has_depth) {
+            db.clear_value[0] = depth_clear ? std::bit_cast<u32>(regs.depth_clear) : 0u;
+            db.depth_clear = depth_clear;
+        }
+        if (db.has_stencil) {
+            db.clear_value[1] = stencil_clear ? regs.stencil_clear : 0u;
+            db.stencil_clear = stencil_clear;
+        }
+    }
+    NATIVE_DIAGNOSTIC(++stats.targets_reused);
+    return true;
+}
+
+bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline,
+                                    Targets& out) {
+    Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Targets}; // DIAG-SGT-023
+    static const bool reuse = [] {
+        const char* env = std::getenv("SHADGT_NATIVE_REUSE");
+        return !(env && env[0] == '0');
+    }();
+    const bool memo = reuse && Native::WatchedTextures().empty() && !r.FrameDumpActive();
+    if (memo && TargetsFromMemo(regs, pipeline, out)) return true;
+    const u64 generation = registry->Generation() + unmap_generation.load(std::memory_order_relaxed);
+    bool htile_meta = false;
+    const auto& key = pipeline.GetGraphicsKey();
+    RenderState& state = out.state;
+    state = {};
+    out.colors = {};
+    out.depth = nullptr;
+    u32 width = r.instance.GetMaxFramebufferWidth();
+    u32 height = r.instance.GetMaxFramebufferHeight();
+    u32 num_layers = std::numeric_limits<u16>::max();
+    state.num_color_attachments = static_cast<u16>(std::bit_width(key.mrt_mask));
+    const bool skip_cb = regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
+    for (u32 cb = 0; cb < state.num_color_attachments; ++cb) {
+        auto& attachment = state.color_attachments[cb];
+        attachment = {};
+        attachment.image_layout = vk::ImageLayout::eGeneral;
+        const auto& col_buf = regs.color_buffers[cb];
+        if (skip_cb || !col_buf || !regs.color_target_mask.GetMask(cb) ||
+            (key.mrt_mask & (1u << cb)) == 0) {
+            continue;
+        }
+        const VideoCore::TextureCache::ImageDesc desc{col_buf, r.liverpool->DrawCbExtent(cb)};
+        Native::ImageEntry* entry = registry->Find(desc.info, true, frame);
+        if (!entry) {
+            NATIVE_DIAGNOSTIC(++stats.null_images);
+            continue;
+        }
+        const vk::ImageView view = View(*entry, desc.view_info, ViewUse::Attachment);
+        if (!view) {
+            continue;
+        }
+        ApplyRewrite(*entry); // NAT-120
+#if !defined(NDEBUG)
+        if (Native::WatchedTexture(entry->info.guest_address, entry->info.guest_address + 1) &&
+            Native::WatchSample()) {
+            LOG_WARNING(Render_Vulkan, "FIX-153 watch: draw into target {:#x} {}x{} layers {} "
+                        "({:#x} bytes), view layers {}+{} mip {}",
+                        entry->info.guest_address, entry->info.size.width,
+                        entry->info.size.height, entry->info.resources.layers,
+                        entry->info.guest_size, desc.view_info.range.base.layer,
+                        desc.view_info.range.extent.layers, desc.view_info.range.base.level);
+        }
+#endif
+        out.colors[cb] = entry;
+        out.color_formats[cb] = desc.view_info.format;
+        out.color_ranges[cb] = {.mip = desc.view_info.range.base.level,
+                                .mips = 1,
+                                .layer = desc.view_info.range.base.layer,
+                                .layers = desc.view_info.range.extent.layers}; // FIX-208
+        // FIX-154: the draw covers the target it names, not the larger picture it may share
+        // (a clear of the small one must leave the rest alone).
+        const u32 mip = desc.view_info.range.base.level;
+        width = std::min<u32>(width, std::max(std::min(entry->info.size.width,
+                                                       desc.info.size.width) >> mip, 1u));
+        height = std::min<u32>(height, std::max(std::min(entry->info.size.height,
+                                                         desc.info.size.height) >> mip, 1u));
+        num_layers = std::min<u32>(num_layers, desc.view_info.range.extent.layers);
+        const VAddr cmask = col_buf.CmaskAddress();
+        bool is_clear = false;
+        if (cmask != 0) {
+            known_meta.insert(cmask);
+            is_clear = cleared_meta.erase(cmask) != 0;
+        }
+        attachment.image_view = view;
+        attachment.clear_value =
+            is_clear ? LiverpoolToVK::ColorBufferClearValue(col_buf).color.uint32
+                     : std::array<u32, 4>{};
+        attachment.is_clear = is_clear;
+    }
+    auto& db = state.depth_stencil_attachment;
+    db = {};
+    db.image_layout = vk::ImageLayout::eGeneral;
+    if ((regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
+        (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid())) {
+        const VAddr htile = regs.depth_htile_data_base.GetAddress();
+        const VideoCore::TextureCache::ImageDesc desc{regs.depth_buffer, regs.depth_view,
+                                                      regs.depth_control, htile,
+                                                      r.liverpool->DrawDbExtent()};
+        htile_meta = desc.info.meta_info.htile_addr != 0;
+        Native::ImageEntry* entry = registry->Find(desc.info, true, frame);
+        const vk::ImageView view =
+            entry ? View(*entry, desc.view_info, ViewUse::Attachment) : vk::ImageView{};
+        if (view) {
+            ApplyRewrite(*entry); // NAT-120
+            SyncDepthTwin(*entry); // FIX-212
+            if (regs.depth_buffer.StencilValid() && entry->info.props.has_stencil) {
+                auto& owners = stencil_owners[regs.depth_buffer.StencilAddress()];
+                if (std::ranges::find(owners, entry) == owners.end()) {
+                    owners.push_back(entry);
+                }
+            }
+            bool meta_clear = false;
+            bool fresh = false;
+            htile_meta = desc.info.meta_info.htile_addr != 0; // OPT-013
+            if (htile != 0) {
+                known_meta.insert(htile);
+                meta_clear = cleared_meta.erase(htile) != 0;
+                // FIX-156: a depth buffer with HTILE the GPU never drew into starts out cleared,
+                // as in the old renderer (a new depth image's HTILE counts as cleared). The game
+                // fast-clears the HTILE before the first pass that uses the buffer, while that
+                // memory is not yet known as metadata. GT Sport draws the track from above once
+                // while a race loads, and the cockpit's night lighting reads a map made of that
+                // depth: started from the zeros of fresh memory, every fragment failed the depth
+                // test, the map came out empty, and the cockpit went dark but for the odd frame.
+                if (!meta_clear && desc.info.meta_info.htile_addr != 0 && !entry->from_cpu &&
+                    entry->write_version.load(std::memory_order_relaxed) == 0) {
+                    meta_clear = fresh = true;
+                    NATIVE_DIAGNOSTIC(++stats.meta_clears);
+                }
+            }
+            const auto aspects =
+                DepthStencilClearAspects(regs.depth_buffer, regs.depth_control,
+                                         regs.depth_render_control, meta_clear);
+            const bool depth_clear = bool(aspects & vk::ImageAspectFlagBits::eDepth);
+            const bool stencil_clear = bool(aspects & vk::ImageAspectFlagBits::eStencil);
+#if !defined(NDEBUG)
+            if (Native::WatchedTexture(entry->info.guest_address, entry->info.guest_address + 1) &&
+                Native::WatchSample()) {
+                const auto& dc = regs.depth_control;
+                LOG_WARNING(Render_Vulkan, "FIX-156 watch: depth pass {:#x} {}x{} htile {:#x} "
+                            "(tile surface {}) version {} meta clear {}{} -> depth clear {} ({}) "
+                            "stencil clear {} | test {} write {} func {} stencil {} | render "
+                            "control clear {}/{} (frame {})",
+                            entry->info.guest_address, entry->info.size.width,
+                            entry->info.size.height, htile,
+                            u32(regs.depth_buffer.z_info.tile_surface_enable),
+                            entry->write_version.load(), meta_clear, fresh ? " (fresh)" : "",
+                            depth_clear, regs.depth_clear, stencil_clear, u32(dc.depth_enable),
+                            u32(dc.depth_write_enable), u32(dc.depth_func),
+                            u32(dc.stencil_enable),
+                            u32(regs.depth_render_control.depth_clear_enable),
+                            u32(regs.depth_render_control.stencil_clear_enable), frame);
+            }
+#endif
+            db.image_view = view;
+            if (r.FrameDumpCollecting() && entry->info.guest_address == 0x100ca70000) {
+                r.FrameDumpEvent(fmt::format(
+                    "shadow binding: target {}x{} layers {}, view layer {}+{}, instances {}, "
+                    "indices {}, depth clear {}, stencil clear {}",
+                    entry->info.size.width, entry->info.size.height, entry->info.resources.layers,
+                    desc.view_info.range.base.layer, desc.view_info.range.extent.layers,
+                    regs.num_instances.NumInstances(), regs.num_indices, depth_clear, stencil_clear));
+            }
+            if (regs.depth_buffer.DepthValid()) {
+                db.clear_value[0] = depth_clear ? std::bit_cast<u32>(regs.depth_clear) : 0u;
+                db.has_depth = true;
+                db.depth_clear = depth_clear;
+            }
+            if (regs.depth_buffer.StencilValid() && entry->info.props.has_stencil) {
+                db.clear_value[1] = stencil_clear ? regs.stencil_clear : 0u;
+                db.has_stencil = true;
+                db.stencil_clear = stencil_clear;
+            }
+            width = std::min<u32>(width, std::min(entry->info.size.width, desc.info.size.width));
+            height =
+                std::min<u32>(height, std::min(entry->info.size.height, desc.info.size.height));
+            num_layers = std::min<u32>(num_layers, desc.view_info.range.extent.layers);
+            out.depth = entry;
+        } else {
+            NATIVE_DIAGNOSTIC(++stats.null_images);
+        }
+    }
+    state.width = static_cast<u16>(std::min<u32>(width, 0xffff));
+    state.height = static_cast<u16>(std::min<u32>(height, 0xffff));
+    state.num_layers = static_cast<u16>(
+        num_layers == std::numeric_limits<u16>::max() ? 1u : std::max(num_layers, 1u));
+    TargetsMemo& m = Ctx().targets_memo; // OPT-013
+    m.valid = memo;
+    if (memo) {
+        m.generation = generation;
+        m.mrt_mask = key.mrt_mask;
+        m.color_mode = u32(regs.color_control.mode);
+        m.target_mask = regs.color_target_mask.raw;
+        m.num_colors = state.num_color_attachments;
+        for (u32 cb = 0; cb < m.num_colors; ++cb) {
+            m.color_buffers[cb] = regs.color_buffers[cb];
+            m.cb_extents[cb] = r.liverpool->DrawCbExtent(cb);
+            m.cmasks[cb] = regs.color_buffers[cb].CmaskAddress();
+        }
+        m.depth_used = (regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
+                       (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid());
+        m.depth_flags = u32(regs.depth_control.depth_enable) |
+                        (u32(regs.depth_control.stencil_enable) << 1) |
+                        (u32(regs.depth_control.depth_write_enable) << 2);
+        m.depth_buffer = regs.depth_buffer;
+        m.depth_view = regs.depth_view;
+        m.htile = regs.depth_htile_data_base.GetAddress();
+        m.db_extent = r.liverpool->DrawDbExtent();
+        m.htile_meta = htile_meta;
+        m.targets = out;
+    }
+    return true;
+}
+
+void NativeRenderer::BindStagesStable(std::span<const Shader::Info* const> stages,
+                                      const AmdGpu::Regs& regs, bool compute, DrawBindings& b) {
+    DropDuePerFrameRegions(); // FIX-GT7-122: before this work binds anything
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADGT_NATIVE_STABLE_BINDINGS");
+        return !env || env[0] != '0';
+    }();
+    if (!enabled) {
+        BindStages(stages, regs, compute, b);
+        return;
+    }
+    if (BindRegionsStable([&] { return regions_taken_in; }, [&] {
+            BindStages(stages, regs, compute, b);
+            return !b.failed;
+        }, [&] {
+            b.Clear();
+            b.push = UserData(regs);
+        })) return;
+    if (b.failed) return;
+    // Do not submit descriptors that might refer to a retired region.
+    b.failed = true;
+    LOG_WARNING(Render_Vulkan, "FIX-GT7-090: region bindings did not stabilize");
+}
+
+void NativeRenderer::BindStages(std::span<const Shader::Info* const> stages,
+                                const AmdGpu::Regs& regs, bool compute, DrawBindings& b) {
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
+    const u64 nulls_before = stats.null_images; // DIAG-170
+    const auto reasons_before = stats.null_reasons;
+#endif
+    size_t total = 0;
+    for (const auto* stage : stages) {
+        if (stage) {
+            total += stage->buffers.size() + stage->images.size() + stage->samplers.size();
+        }
+    }
+    b.writes.reserve(total);
+    std::array<StageResourceBindings, Shader::MaxStageTypes> plans{};
+    for (u32 i = 0; i < stages.size(); ++i) {
+        const auto* stage = stages[i];
+        if (!stage) {
+            continue;
+        }
+        // SHD-002: each stage binds in its own set, from its own start.
+        plans[i] = PlanStageResourceBindings(*stage, Shader::Backend::StageStart(u32(stage->sw_stage)),
+                                             false); // PERF-SGT-214: the end is not read here
+        auto buffer_binding = plans[i].buffers;
+        PhaseClock clock{stats.phase_ns[2]};
+        PartClock part{compute ? &stats.dispatch_bind_ns[1] : nullptr}; // DIAG-GT7-004
+        BindBuffers(*stage, regs, compute, buffer_binding, b);
+    }
+    for (u32 i = 0; i < stages.size(); ++i) {
+        if (const auto* stage = stages[i]) {
+            auto texture_binding = plans[i].textures;
+            PhaseClock clock{stats.phase_ns[3]};
+            PartClock part{compute ? &stats.dispatch_bind_ns[2] : nullptr}; // DIAG-GT7-004
+            BindTextures(*stage, regs, texture_binding, b);
+        }
+    }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
+    // DIAG-169 (diagnosis, SHADGT_WATCH_DRAW_TEXTURE=<w>x<h>[,<w>x<h>...]): for draws sampling a
+    // picture of that size, what guest memory holds now under each buffer they read.
+    static const std::vector<std::pair<u32, u32>> watch_sizes = [] {
+        std::vector<std::pair<u32, u32>> list;
+        const char* env = Common::DiagEnv("SHADGT_WATCH_DRAW_TEXTURE");
+        for (const char* at = env; at && *at;) {
+            char* end = nullptr;
+            const u32 w = u32(std::strtoul(at, &end, 10));
+            if (end == at || *end != 'x') {
+                break;
+            }
+            const u32 h = u32(std::strtoul(end + 1, &end, 10));
+            list.emplace_back(w, h);
+            at = *end == ',' ? end + 1 : end;
+        }
+        return list;
+    }();
+    probe_buffers.clear();
+    probe_bound_hashes.clear();
+    for (const auto* stage : stages) {
+        if (stage) {
+            history_program = stage->pgm_hash; // DIAG-187: the last stage's
+        }
+    }
+    for (const auto* stage : stages) {
+        if (stage && !compute) {
+            NoteProgramTextures(stage->pgm_hash, b); // DIAG-184 (diagnosis)
+        }
+    }
+    // DIAG-233 (diagnosis, SHADGT_DIAG_STAGE_TEXTURES=<hex program hash>): every texture of the draws
+    // using that program, once a frame (400 lines at most).
+    static const u64 diag233_program = [] {
+        const char* env = Common::DiagEnv("SHADGT_DIAG_STAGE_TEXTURES");
+        return env && *env ? u64(std::strtoull(env, nullptr, 16)) : u64{0};
+    }();
+    static u32 diag233_lines = 0;
+    static u64 diag233_frame = ~u64{0};
+    if (diag233_program != 0 && diag233_lines < 400 && diag233_frame != frame &&
+        std::ranges::any_of(stages, [](const auto* stage) {
+            return stage && stage->pgm_hash == diag233_program;
+        })) {
+        diag233_frame = frame;
+        for (const auto* sampled : b.sampled) {
+            if (!sampled || diag233_lines >= 400) {
+                continue;
+            }
+            ++diag233_lines;
+            LOG_WARNING(Render_Vulkan, "DIAG-233: frame {} {} {:#x}+{:#x} {}x{} mips {} layers {} {} "
+                        "made frame {}",
+                        frame, sampled->from_cpu ? "texture" : "target",
+                        sampled->info.guest_address, sampled->info.guest_size,
+                        sampled->info.size.width, sampled->info.size.height,
+                        sampled->info.resources.levels, sampled->info.resources.layers,
+                        vk::to_string(sampled->info.pixel_format), sampled->made_frame);
+            if (sampled->info.resources.levels > 1 && diag233_lines < 400) {
+                std::string mips;
+                for (u32 m = 0; m < sampled->info.resources.levels; ++m) {
+                    const auto& mip = sampled->info.mips_layout[m];
+                    mips += fmt::format(" {}:{:#x}+{:#x}p{}", m, mip.offset, mip.size, mip.pitch);
+                }
+                ++diag233_lines;
+                LOG_WARNING(Render_Vulkan, "DIAG-233: {:#x} tile {} array {} pitch {} micro mips {}:{}",
+                            sampled->info.guest_address, u32(sampled->info.tile_mode),
+                            u32(sampled->info.array_mode), sampled->info.pitch,
+                            sampled->info.micro_tiled_mips, mips);
+            }
+        }
+    }
+    if (!diag_program_textures.empty() && diag185_lines < 200) {
+        diag_what.clear(); // DIAG-185: the work's programs
+        for (const auto* stage : stages) {
+            if (stage) {
+                diag_what += fmt::format(" {:#x}", stage->pgm_hash);
+            }
+        }
+    }
+    if (DiagFrame()) {
+        // DIAG-178: this work's programs.
+        diag_what.clear();
+        for (const auto* stage : stages) {
+            if (stage) {
+                diag_what += fmt::format(" {:#x}", stage->pgm_hash);
+            }
+        }
+    }
+    if (strip_frame == frame) {
+        // DIAG-173: what this draw or dispatch is, for the strip's pixel history.
+        strip_what.clear();
+        for (const auto* stage : stages) {
+            if (stage) {
+                strip_what += fmt::format(" {:#x}", stage->pgm_hash);
+            }
+        }
+        strip_what += " |";
+        for (const auto* entry : b.sampled) {
+            strip_what += fmt::format(" {:#x}:{}x{}l{}{}", entry->info.guest_address,
+                                      entry->info.size.width, entry->info.size.height,
+                                      entry->info.resources.layers,
+                                      entry->from_cpu ? "t" : "");
+        }
+    }
+    // SHADGT_PROBE_AFTER=<seconds>: DIAG-169/170 only from then on (the game runs at full speed
+    // until the scene to look at).
+    static const auto watch_from = [] {
+        const char* env = Common::DiagEnv("SHADGT_PROBE_AFTER");
+        return std::chrono::steady_clock::now() +
+               std::chrono::seconds(env && *env ? std::atoi(env) : 0);
+    }();
+    if (!watch_sizes.empty() && !compute && std::chrono::steady_clock::now() >= watch_from) {
+        const Native::ImageEntry* hit = nullptr;
+        for (const auto* entry : b.sampled) {
+            for (const auto& [w, h] : watch_sizes) {
+                if (entry && entry->info.size.width == w && entry->info.size.height == h) {
+                    hit = entry;
+                }
+            }
+        }
+        if (hit) {
+            std::string text;
+            for (const auto* stage : stages) {
+                if (!stage) {
+                    continue;
+                }
+                u32 index = 0;
+                for (const auto& desc : stage->buffers) {
+                    const u32 buffer_index = index++;
+                    if (desc.IsSpecial()) {
+                        continue;
+                    }
+                    const auto vsharp = desc.GetSharp(*stage);
+                    const u64 size = std::min<u64>(vsharp.GetSize(), 512);
+                    std::array<u32, 128> words{};
+                    const bool read =
+                        size != 0 &&
+                        Core::RytyMemory::GuardedCopy(words.data(),
+                                                      reinterpret_cast<const void*>(
+                                                          VAddr(vsharp.base_address)),
+                                                      size);
+                    // The whole buffer's hash in guest memory, and whether a region (the GPU's
+                    // copy) holds it, so draws of different frames compare.
+                    const u64 whole = std::min<u64>(vsharp.GetSize(), 256_KB);
+                    std::vector<u8> all(whole);
+                    const bool read_all =
+                        whole != 0 && Core::RytyMemory::GuardedCopy(
+                                          all.data(),
+                                          reinterpret_cast<const void*>(VAddr(vsharp.base_address)),
+                                          whole);
+                    bool in_region = false;
+                    {
+                        std::shared_lock map_lock{buffer_map_mutex};
+                        in_region = RegionOver(VAddr(vsharp.base_address),
+                                               std::max<u64>(vsharp.GetSize(), 1)) != nullptr;
+                    }
+                    text += fmt::format(" | {:#x} b{} {:#x}+{:#x}{} h{:016x}:", stage->pgm_hash,
+                                        buffer_index, VAddr(vsharp.base_address),
+                                        vsharp.GetSize(), in_region ? " region" : "",
+                                        read_all ? XXH3_64bits(all.data(), whole) : 0);
+                    if (read && probe_buffers.size() < 2) {
+                        probe_buffers.emplace_back(VAddr(vsharp.base_address), size); // DIAG-170
+                        probe_bound_hashes += fmt::format(
+                            " {:016x}", XXH3_64bits(words.data(), size));
+                    }
+                    for (u64 w = 0; read && w < std::min<u64>(size, 64) / 4; ++w) {
+                        text += fmt::format(" {:08x}", words[w]);
+                    }
+                }
+            }
+            static const bool quiet = [] {
+                const char* env = Common::DiagEnv("SHADGT_PROBE_AT");
+                return env && *env; // DIAG-170 says what it needs
+            }();
+            if (!quiet) {
+                std::string sampled_text;
+                for (const auto* entry : b.sampled) {
+                    if (entry) {
+                        sampled_text += fmt::format(" {:#x}{}", entry->info.guest_address,
+                                                    entry->from_cpu ? "t" : "");
+                    }
+                }
+                LOG_WARNING(Render_Vulkan, "DIAG-169: draw sampling {:#x} {}x{} (frame {}) images{}{}",
+                            hit->info.guest_address, hit->info.size.width,
+                            hit->info.size.height, frame, sampled_text, text);
+            }
+        }
+        probe_sampled = hit; // DIAG-170
+        if (hit) {
+            probe_bound = fmt::format("{} empty", stats.null_images - nulls_before);
+            for (size_t k = 0; k < stats.null_reasons.size(); ++k) {
+                if (stats.null_reasons[k] != reasons_before[k]) {
+                    probe_bound += fmt::format(" (reason {})", k);
+                }
+            }
+            for (const auto& image : b.images) {
+                probe_bound += fmt::format(" {:x}", u64(static_cast<VkImageView>(image.imageView)) & 0xffffff);
+            }
+            for (const auto* entry : b.sampled) {
+                probe_bound += fmt::format(" [{:#x} {}x{}{}]", entry->info.guest_address,
+                                           entry->info.size.width, entry->info.size.height,
+                                           entry->from_cpu ? " tex" : "");
+            }
+        }
+    }
+#endif
+}
+
+} // namespace Vulkan

@@ -8,6 +8,38 @@ get_filename_component(SHADGT_ROOT "../.." ABSOLUTE)
 set(SHADGT_FMT_INCLUDE "${SHADGT_ROOT}/externals/fmt/include" CACHE PATH "fmt headers")
 set(SHADGT_MAGIC_ENUM_INCLUDE "${SHADGT_ROOT}/externals/magic_enum/include" CACHE PATH "magic_enum headers")
 
+# REFACTOR-SGT-308: vk_rasterizer_native.cpp is split into a private header and themed parts; the
+# extractors read them joined, header first, then the main file and the parts.
+set(NATIVE_RASTERIZER_DIR "${SHADGT_ROOT}/src/video_core/renderer_vulkan")
+set(NATIVE_RASTERIZER_SOURCES
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_internal.h"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_images.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_passes.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_writebacks.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_regions.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_one_offs.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_guest_buffers.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_targets.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_probes.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_bindings.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_vertices.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_sync.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_draw.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_temporal.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_prepared.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_dispatch.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_memory.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_eviction.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_present.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_reports.cpp"
+)
+set(NATIVE_RASTERIZER_ALL "${CMAKE_CURRENT_BINARY_DIR}/vk_rasterizer_native_all.cpp")
+add_custom_command(OUTPUT "${NATIVE_RASTERIZER_ALL}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/concat_sources.py" "${NATIVE_RASTERIZER_ALL}"
+        ${NATIVE_RASTERIZER_SOURCES}
+    DEPENDS concat_sources.py ${NATIVE_RASTERIZER_SOURCES} VERBATIM)
+
 add_executable(parallel_admission_metadata_test parallel_admission_metadata_test.cpp)
 target_compile_features(parallel_admission_metadata_test PRIVATE cxx_std_23)
 target_include_directories(parallel_admission_metadata_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
@@ -21,12 +53,12 @@ set(admission_fragments admission-stage-type.inc admission-stage-build.inc admis
 list(TRANSFORM admission_fragments PREPEND "${CMAKE_CURRENT_BINARY_DIR}/")
 add_custom_command(OUTPUT ${admission_fragments}
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_parallel_admission.py"
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+        "${NATIVE_RASTERIZER_ALL}"
         "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp"
         "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_graphics_pipeline.h"
         "${CMAKE_CURRENT_BINARY_DIR}"
     DEPENDS extract_parallel_admission.py
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+        "${NATIVE_RASTERIZER_ALL}"
         "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp"
         "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_graphics_pipeline.h" VERBATIM)
 target_sources(parallel_admission_metadata_test PRIVATE ${admission_fragments})
@@ -98,9 +130,9 @@ endif()
 add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/vertex-direct-hint-under-test.inc"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_vertex_direct_hint.py"
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+        "${NATIVE_RASTERIZER_ALL}"
         "${CMAKE_CURRENT_BINARY_DIR}/vertex-direct-hint-under-test.inc"
-    DEPENDS extract_vertex_direct_hint.py "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+    DEPENDS extract_vertex_direct_hint.py "${NATIVE_RASTERIZER_ALL}"
     VERBATIM)
 target_sources(parallel_vertex_direct_hint_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/vertex-direct-hint-under-test.inc")
 add_test(NAME parallel_vertex_direct_hint COMMAND parallel_vertex_direct_hint_test)
@@ -114,8 +146,8 @@ else()
 endif()
 add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/image-batch-producer.inc" "${CMAKE_CURRENT_BINARY_DIR}/image-batch-start.inc" "${CMAKE_CURRENT_BINARY_DIR}/image-batch-end.inc" "${CMAKE_CURRENT_BINARY_DIR}/image-batch-skip.inc" "${CMAKE_CURRENT_BINARY_DIR}/image-batch-inside.inc" "${CMAKE_CURRENT_BINARY_DIR}/image-batch-factory.inc"
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_image_batch.py" "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp" "${CMAKE_CURRENT_BINARY_DIR}" "${SHADGT_ROOT}/ryty_gpu/native/descriptor_snapshot.h"
-    DEPENDS extract_image_batch.py "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp" "${SHADGT_ROOT}/ryty_gpu/native/descriptor_snapshot.h" VERBATIM)
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_image_batch.py" "${NATIVE_RASTERIZER_ALL}" "${CMAKE_CURRENT_BINARY_DIR}" "${SHADGT_ROOT}/ryty_gpu/native/descriptor_snapshot.h"
+    DEPENDS extract_image_batch.py "${NATIVE_RASTERIZER_ALL}" "${SHADGT_ROOT}/ryty_gpu/native/descriptor_snapshot.h" VERBATIM)
 target_sources(parallel_image_batch_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/image-batch-producer.inc" "${CMAKE_CURRENT_BINARY_DIR}/image-batch-start.inc" "${CMAKE_CURRENT_BINARY_DIR}/image-batch-end.inc" "${CMAKE_CURRENT_BINARY_DIR}/image-batch-skip.inc" "${CMAKE_CURRENT_BINARY_DIR}/image-batch-inside.inc" "${CMAKE_CURRENT_BINARY_DIR}/image-batch-factory.inc")
 add_test(NAME parallel_image_batch COMMAND parallel_image_batch_test)
 add_executable(parallel_buffer_prefix_test parallel_buffer_prefix_test.cpp)
@@ -128,8 +160,8 @@ else()
 endif()
 add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/buffer-prefix-producer.inc" "${CMAKE_CURRENT_BINARY_DIR}/buffer-prefix-recorder.inc" "${CMAKE_CURRENT_BINARY_DIR}/buffer-prefix-end.inc" "${CMAKE_CURRENT_BINARY_DIR}/buffer-prefix-loop.inc" "${CMAKE_CURRENT_BINARY_DIR}/buffer-prefix-empty-final.inc" "${CMAKE_CURRENT_BINARY_DIR}/native-vi-admission.inc"
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_buffer_prefix.py" "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp" "${CMAKE_CURRENT_BINARY_DIR}"
-    DEPENDS extract_buffer_prefix.py "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp" VERBATIM)
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_buffer_prefix.py" "${NATIVE_RASTERIZER_ALL}" "${CMAKE_CURRENT_BINARY_DIR}"
+    DEPENDS extract_buffer_prefix.py "${NATIVE_RASTERIZER_ALL}" VERBATIM)
 target_sources(parallel_buffer_prefix_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/buffer-prefix-producer.inc" "${CMAKE_CURRENT_BINARY_DIR}/buffer-prefix-recorder.inc" "${CMAKE_CURRENT_BINARY_DIR}/buffer-prefix-end.inc" "${CMAKE_CURRENT_BINARY_DIR}/buffer-prefix-loop.inc" "${CMAKE_CURRENT_BINARY_DIR}/buffer-prefix-empty-final.inc" "${CMAKE_CURRENT_BINARY_DIR}/native-vi-admission.inc")
 add_test(NAME parallel_buffer_prefix COMMAND parallel_buffer_prefix_test)
 add_executable(parallel_freshness_certificate_test parallel_freshness_certificate_test.cpp)
@@ -144,10 +176,10 @@ add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/freshness-log-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/freshness-admission-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/freshness-first-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/freshness-recheck-under-test.inc"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_freshness_certificate.py"
         "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.h"
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+        "${NATIVE_RASTERIZER_ALL}"
         "${CMAKE_CURRENT_BINARY_DIR}"
     DEPENDS extract_freshness_certificate.py "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.h"
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+        "${NATIVE_RASTERIZER_ALL}"
     VERBATIM)
 target_sources(parallel_freshness_certificate_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/freshness-log-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/freshness-admission-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/freshness-first-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/freshness-recheck-under-test.inc")
 add_test(NAME parallel_freshness_certificate COMMAND parallel_freshness_certificate_test)
@@ -162,9 +194,9 @@ endif()
 add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/vertex-owner-hint-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/vertex-native-receipt-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/vertex-receipt-select.inc" "${CMAKE_CURRENT_BINARY_DIR}/index-receipt-select.inc"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_vertex_owner_hint.py"
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+        "${NATIVE_RASTERIZER_ALL}"
         "${CMAKE_CURRENT_BINARY_DIR}/vertex-owner-hint-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/vertex-native-receipt-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/vertex-receipt-select.inc" "${CMAKE_CURRENT_BINARY_DIR}/index-receipt-select.inc"
-    DEPENDS extract_vertex_owner_hint.py "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+    DEPENDS extract_vertex_owner_hint.py "${NATIVE_RASTERIZER_ALL}"
     VERBATIM)
 target_sources(parallel_vertex_owner_hint_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/vertex-owner-hint-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/vertex-native-receipt-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/vertex-receipt-select.inc" "${CMAKE_CURRENT_BINARY_DIR}/index-receipt-select.inc")
 add_test(NAME parallel_vertex_owner_hint COMMAND parallel_vertex_owner_hint_test)
@@ -192,10 +224,10 @@ endif()
 add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/cpu-stack-on.inc" "${CMAKE_CURRENT_BINARY_DIR}/cpu-stack-sort.inc" "${CMAKE_CURRENT_BINARY_DIR}/cpu-stack-copy.inc" "${CMAKE_CURRENT_BINARY_DIR}/cpu-stack-drop.inc" "${CMAKE_CURRENT_BINARY_DIR}/cpu-stack-unwatch.inc" "${CMAKE_CURRENT_BINARY_DIR}/cpu-stack-release.inc"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_cpu_stack.py"
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+        "${NATIVE_RASTERIZER_ALL}"
         "${CMAKE_CURRENT_BINARY_DIR}/cpu-stack-on.inc" "${CMAKE_CURRENT_BINARY_DIR}/cpu-stack-sort.inc" "${CMAKE_CURRENT_BINARY_DIR}/cpu-stack-copy.inc"
         "${CMAKE_CURRENT_BINARY_DIR}/cpu-stack-drop.inc" "${CMAKE_CURRENT_BINARY_DIR}/cpu-stack-unwatch.inc" "${CMAKE_CURRENT_BINARY_DIR}/cpu-stack-release.inc"
-    DEPENDS extract_cpu_stack.py "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+    DEPENDS extract_cpu_stack.py "${NATIVE_RASTERIZER_ALL}"
     VERBATIM)
 target_sources(cpu_stack_paths_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/cpu-stack-on.inc" "${CMAKE_CURRENT_BINARY_DIR}/cpu-stack-sort.inc" "${CMAKE_CURRENT_BINARY_DIR}/cpu-stack-copy.inc")
 add_test(NAME cpu_stack_registry COMMAND cpu_stack_registry_test)
@@ -233,14 +265,14 @@ endif()
 
 add_test(NAME parallel_snapshot_source_fragments
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/verify_parallel_snapshot_fragments.py"
-            "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+            "${NATIVE_RASTERIZER_ALL}"
             "${CMAKE_CURRENT_SOURCE_DIR}/parallel_mixed_snapshot_test.cpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/parallel_producer_oom_test.cpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/parallel_descriptor_actions_test.cpp")
 
 add_test(NAME ahead_capture_safety
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/verify_ahead_capture_safety.py"
-            "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp")
+            "${NATIVE_RASTERIZER_ALL}")
 
 add_executable(parallel_direct_try_parts_test parallel_direct_try_parts_test.cpp)
 target_compile_features(parallel_direct_try_parts_test PRIVATE cxx_std_23)
@@ -313,17 +345,17 @@ endif()
 add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/upload-backing-proof.inc" "${CMAKE_CURRENT_BINARY_DIR}/upload-incarnation-bump.inc" "${CMAKE_CURRENT_BINARY_DIR}/upload-commit-proof.inc"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_upload_receipt.py"
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp" "${CMAKE_CURRENT_BINARY_DIR}"
-    DEPENDS extract_upload_receipt.py "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp" VERBATIM)
+        "${NATIVE_RASTERIZER_ALL}" "${CMAKE_CURRENT_BINARY_DIR}"
+    DEPENDS extract_upload_receipt.py "${NATIVE_RASTERIZER_ALL}" VERBATIM)
 target_sources(parallel_upload_receipt_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/upload-backing-proof.inc" "${CMAKE_CURRENT_BINARY_DIR}/upload-incarnation-bump.inc" "${CMAKE_CURRENT_BINARY_DIR}/upload-commit-proof.inc")
 add_test(NAME parallel_upload_receipt COMMAND parallel_upload_receipt_test)
 
 add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/descriptor-stage-under-test.inc"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_descriptor_stage.py"
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+        "${NATIVE_RASTERIZER_ALL}"
         "${CMAKE_CURRENT_BINARY_DIR}/descriptor-stage-under-test.inc"
-    DEPENDS extract_descriptor_stage.py "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp" VERBATIM)
+    DEPENDS extract_descriptor_stage.py "${NATIVE_RASTERIZER_ALL}" VERBATIM)
 target_sources(descriptor_update_batch_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/descriptor-stage-under-test.inc")
 
 add_executable(parallel_pass_closure_test parallel_pass_closure_test.cpp)
@@ -337,10 +369,10 @@ endif()
 add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/pass-closure-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/emit-pass-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/inline-safe-under-test.inc"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_pass_closure.py"
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+        "${NATIVE_RASTERIZER_ALL}"
         "${CMAKE_CURRENT_BINARY_DIR}/pass-closure-under-test.inc"
         "${SHADGT_ROOT}/ryty_gpu/native/parallel_pass_recording.h" "${CMAKE_CURRENT_BINARY_DIR}/emit-pass-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/inline-safe-under-test.inc"
-    DEPENDS extract_pass_closure.py "${SHADGT_ROOT}/ryty_gpu/native/parallel_pass_recording.h" "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp" VERBATIM)
+    DEPENDS extract_pass_closure.py "${SHADGT_ROOT}/ryty_gpu/native/parallel_pass_recording.h" "${NATIVE_RASTERIZER_ALL}" VERBATIM)
 target_sources(parallel_pass_closure_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/pass-closure-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/emit-pass-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/inline-safe-under-test.inc")
 add_test(NAME parallel_pass_closure COMMAND parallel_pass_closure_test)
 
@@ -355,9 +387,9 @@ endif()
 add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/inline-continuation-under-test.inc"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_inline_continuation.py"
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+        "${NATIVE_RASTERIZER_ALL}"
         "${CMAKE_CURRENT_BINARY_DIR}/inline-continuation-under-test.inc"
-    DEPENDS extract_inline_continuation.py "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp" VERBATIM)
+    DEPENDS extract_inline_continuation.py "${NATIVE_RASTERIZER_ALL}" VERBATIM)
 target_sources(parallel_inline_continuation_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/inline-continuation-under-test.inc")
 add_test(NAME parallel_inline_continuation COMMAND parallel_inline_continuation_test)
 add_executable(async_mirror_buffer_test async_mirror_buffer_test.cpp)
@@ -382,14 +414,14 @@ endif()
 add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mirror-resume-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/mirror-probe-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/mirror-merge-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/mirror-prepare-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/mirror-priority-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/mirror-requeue-under-test.inc"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_mirror_probe.py"
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+        "${NATIVE_RASTERIZER_ALL}"
         "${CMAKE_CURRENT_BINARY_DIR}/mirror-resume-under-test.inc"
         "${CMAKE_CURRENT_BINARY_DIR}/mirror-probe-under-test.inc"
         "${CMAKE_CURRENT_BINARY_DIR}/mirror-merge-under-test.inc"
         "${CMAKE_CURRENT_BINARY_DIR}/mirror-prepare-under-test.inc"
         "${CMAKE_CURRENT_BINARY_DIR}/mirror-priority-under-test.inc"
         "${CMAKE_CURRENT_BINARY_DIR}/mirror-requeue-under-test.inc"
-    DEPENDS extract_mirror_probe.py "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+    DEPENDS extract_mirror_probe.py "${NATIVE_RASTERIZER_ALL}"
     VERBATIM)
 target_sources(mirror_probe_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/direct-try-parts-under-test.inc"
     "${CMAKE_CURRENT_BINARY_DIR}/mirror-resume-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/mirror-probe-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/mirror-merge-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/mirror-prepare-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/mirror-priority-under-test.inc" "${CMAKE_CURRENT_BINARY_DIR}/mirror-requeue-under-test.inc")
@@ -488,8 +520,8 @@ if(MSVC)
 endif()
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/compute_policy.inc"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_compute_policy.py"
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer.cpp" "${CMAKE_CURRENT_BINARY_DIR}/compute_policy.inc"
-    DEPENDS extract_compute_policy.py "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer.cpp" VERBATIM)
+        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_ahead.cpp" "${CMAKE_CURRENT_BINARY_DIR}/compute_policy.inc"
+    DEPENDS extract_compute_policy.py "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_ahead.cpp" VERBATIM)
 target_sources(compute_menu_policy_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/compute_policy.inc")
 add_test(NAME compute_menu_policy_release COMMAND compute_menu_policy_test)
 foreach(case IN ITEMS "--legacy-negative" "--legacy-negative-same" "--legacy-negative-null")
@@ -509,10 +541,10 @@ if(MSVC)
 endif()
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/worker-identity-defer.inc"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_worker_identity_defer.py"
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+        "${NATIVE_RASTERIZER_ALL}"
         "${CMAKE_CURRENT_BINARY_DIR}/worker-identity-defer.inc"
     DEPENDS extract_worker_identity_defer.py
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp" VERBATIM)
+        "${NATIVE_RASTERIZER_ALL}" VERBATIM)
 target_sources(worker_identity_defer_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/worker-identity-defer.inc")
 add_test(NAME worker_identity_defer_release COMMAND worker_identity_defer_test)
 add_test(NAME worker_identity_eager_negative
@@ -525,10 +557,10 @@ add_test(NAME worker_identity_eager_negative
 set(NATIVE_DIAGNOSTIC_CONTEXT "${CMAKE_CURRENT_BINARY_DIR}/native-diagnostic-context.h")
 add_custom_command(OUTPUT "${NATIVE_DIAGNOSTIC_CONTEXT}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_native_diagnostic.py"
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+        "${NATIVE_RASTERIZER_ALL}"
         "${NATIVE_DIAGNOSTIC_CONTEXT}"
     DEPENDS extract_native_diagnostic.py
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+        "${NATIVE_RASTERIZER_ALL}"
     VERBATIM)
 get_directory_property(NATIVE_TEST_TARGETS BUILDSYSTEM_TARGETS)
 foreach(NATIVE_TEST_TARGET IN LISTS NATIVE_TEST_TARGETS)
@@ -562,11 +594,11 @@ set(chunk_fragments chunk-closure-types.inc chunk-end-rendering.inc chunk-close-
 list(TRANSFORM chunk_fragments PREPEND "${CMAKE_CURRENT_BINARY_DIR}/")
 add_custom_command(OUTPUT ${chunk_fragments}
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract_parallel_chunk_submission.py"
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+        "${NATIVE_RASTERIZER_ALL}"
         "${SHADGT_ROOT}/ryty_gpu/native/parallel_rotate_segment.h"
         "${CMAKE_CURRENT_BINARY_DIR}"
     DEPENDS extract_parallel_chunk_submission.py
-        "${SHADGT_ROOT}/src/video_core/renderer_vulkan/vk_rasterizer_native.cpp"
+        "${NATIVE_RASTERIZER_ALL}"
         "${SHADGT_ROOT}/ryty_gpu/native/parallel_rotate_segment.h" VERBATIM)
 target_sources(parallel_chunk_submission_test PRIVATE ${chunk_fragments})
 add_test(NAME parallel_chunk_submission COMMAND parallel_chunk_submission_test)
@@ -593,3 +625,6 @@ foreach(name IN ITEMS draw_publication stream_coordinator)
     target_sources(${name}_test PRIVATE ${stream_contract_fragments})
     add_test(NAME ${name} COMMAND ${name}_test)
 endforeach()
+
+# Added after the loop above, which gives every target the diagnostic context: this one compiles nothing.
+add_custom_target(native_rasterizer_all ALL DEPENDS "${NATIVE_RASTERIZER_ALL}")

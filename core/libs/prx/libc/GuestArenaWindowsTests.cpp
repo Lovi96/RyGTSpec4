@@ -155,6 +155,39 @@ int main() {
         UnmapViewOfFile(backing);
         CloseHandle(pool);
 
+        // PERF-RT-094: GT Sport loads a track as consecutive 64 KB fixed maps inside the guest
+        // window's placeholder, each made used in the arena (a Reserve of space it holds) before
+        // it is mapped, with reads of the mapped pages between them. Every page after the first is
+        // carved from what the previous one left, without a query; each is one exact view.
+        {
+            constexpr std::size_t Piece = 0x10000;
+            constexpr int Pieces = 8;
+            auto* track = reinterpret_cast<std::uint8_t*>(0x2910000000ull);
+            Require(Query(track).State == MEM_RESERVE && Query(track).RegionSize > Pieces * Piece, "track pages are not in a guest placeholder");
+            HANDLE pages = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, Pieces * Piece, nullptr);
+            Require(pages != nullptr, "could not create track backing");
+            auto& mappings = WindowsMappings::Get();
+            const auto hits = mappings.CarveHits();
+            for (int i = 0; i < Pieces; ++i) {
+                GuestArenaMarkUsed_nid_postfix(track + i * Piece, Piece);
+                GuestArenaMap_nid_postfix(track + i * Piece, Piece, pages, i * Piece, PAGE_READWRITE);
+                std::uint32_t protection = 0;
+                Require(GuestArenaProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(track + i * Piece), &protection) && protection == PAGE_READWRITE, "track page protection");
+                track[i * Piece] = static_cast<std::uint8_t>(30 + i);
+            }
+            Require(mappings.CarveHits() - hits == Pieces - 1, "track pages were not carved from the placeholder the previous page left");
+            for (int i = 0; i < Pieces; ++i) {
+                const auto view = Query(track + i * Piece);
+                Require(view.Type == MEM_MAPPED && view.AllocationBase == track + i * Piece && view.RegionSize == Piece, "track page is not one exact view");
+                Require(track[i * Piece] == 30 + i, "track page maps the wrong backing offset");
+            }
+            Require(Query(track + Pieces * Piece).State == MEM_RESERVE, "placeholder after the track pages was lost");
+            GuestArenaReset_nid_postfix(track, Pieces * Piece);
+            Require(Query(track).State == MEM_RESERVE && Query(track).RegionSize == Pieces * Piece, "track pages were not released");
+            GuestArenaRelease_nid_postfix(track, Pieces * Piece);
+            CloseHandle(pages);
+        }
+
         // FIX-GT7-105: a range larger than the view chunk (2 MB) is mapped as views cut at guest
         // addresses that are multiples of it; releasing a chunk unmaps its view only, and a release
         // inside a chunk remaps the rest of that chunk only.
@@ -192,9 +225,46 @@ int main() {
             GuestArenaRelease_nid_postfix(big, 5 * Chunk);
             CloseHandle(bigPool);
         }
+
+        // PERF-RT-160: the maps of a remembered section share one copy of its handle. Its views,
+        // an alias across them and a partial release keep the backing after the owner forgets and
+        // closes it, and a section made afterwards (which may get the same handle value) maps its
+        // own backing.
+        {
+            constexpr std::size_t Piece = 0x10000;
+            auto* kept = reinterpret_cast<std::uint8_t*>(0xf3fc000000ull);
+            GuestArenaMarkUsed_nid_postfix(kept, 2 * Piece);
+            HANDLE owner = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, 2 * Piece, nullptr);
+            Require(owner != nullptr, "could not create a remembered backing");
+            GuestArenaRememberSection_nid_postfix(owner);
+            GuestArenaMap_nid_postfix(kept, Piece, owner, Piece, PAGE_READWRITE);
+            GuestArenaMap_nid_postfix(kept + Piece, Piece, owner, 0, PAGE_READWRITE);
+            kept[0] = 31;
+            kept[Piece] = 32;
+            GuestArenaForgetSection_nid_postfix(owner);
+            CloseHandle(owner);
+            HANDLE other = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, Piece, nullptr);
+            Require(other != nullptr, "could not create a second backing");
+            auto* alias = static_cast<std::uint8_t*>(GuestArenaMapAlias_nid_postfix(reinterpret_cast<std::uintptr_t>(kept), 2 * Piece));
+            Require(alias != nullptr && alias[0] == 31 && alias[Piece] == 32, "an alias of a forgotten section's views lost its backing");
+            GuestArenaUnmapAlias_nid_postfix(alias);
+            GuestArenaReset_nid_postfix(kept, Piece);
+            Require(kept[Piece] == 32, "a partial release damaged the rest of a forgotten section's views");
+            GuestArenaMap_nid_postfix(kept, Piece, other, 0, PAGE_READWRITE);
+            kept[0] = 41;
+            auto* view = static_cast<std::uint8_t*>(MapViewOfFile(other, FILE_MAP_ALL_ACCESS, 0, 0, Piece));
+            Require(view != nullptr && view[0] == 41, "a new section was mapped as the forgotten one");
+            UnmapViewOfFile(view);
+            alias = static_cast<std::uint8_t*>(GuestArenaMapAlias_nid_postfix(reinterpret_cast<std::uintptr_t>(kept), Piece));
+            Require(alias != nullptr && alias[0] == 41, "a new section's view kept the forgotten one's handle");
+            GuestArenaUnmapAlias_nid_postfix(alias);
+            GuestArenaReset_nid_postfix(kept, 2 * Piece);
+            GuestArenaRelease_nid_postfix(kept, 2 * Piece);
+            CloseHandle(other);
+        }
         VirtualFree(driverBase, 0, MEM_RELEASE);
         VirtualFree(largeHost, 0, MEM_RELEASE);
-        std::puts("PASS: partitioned arena, host collisions, reuse, fixed mappings, partial unmap, shared aliases, streamed pieces, chunked views");
+        std::puts("PASS: partitioned arena, host collisions, reuse, fixed mappings, partial unmap, shared aliases, streamed pieces, track pages, chunked views, remembered sections");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s (Windows error %lu)\n", error.what(), GetLastError());

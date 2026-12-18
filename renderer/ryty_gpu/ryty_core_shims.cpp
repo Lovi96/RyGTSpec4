@@ -549,6 +549,58 @@ static std::optional<GuestRange> GuestRangeOf(VAddr address) {
     return std::nullopt;
 }
 
+// PERF-SGT-297: whether region queries are answered from the intervals known not to be mapped
+// (SHADGT_UNMAPPED_QUERY_CACHE=0: every query asks Windows, and a reported change drops the whole
+// unmapped interval it touches, as before).
+bool UnmappedQueryCacheOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_UNMAPPED_QUERY_CACHE");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+// PERF-SGT-297: VirtualQuery, answered from the area cache where guest memory is known not to be
+// mapped. Under Wine, a query in reserved memory reads one protection byte per page up to the end
+// of the reservation. In GT7 that reservation is about 97 GB of the guest arena, and when a replay
+// starts, page tracking, code checks and sparse copies of memory the game had released asked
+// about it about 300 times a second, 1.3 ms a query: under Proton the recorder spent about 70 % of
+// the replay's first seconds there, and few frames came out. Like LookupArea, an answer that is
+// not committed is kept as an unmapped interval until Ryty reports a change in it.
+bool QueryRegion(VAddr address, MEMORY_BASIC_INFORMATION& info) {
+    auto& cache = GetAreaCache();
+    const auto range = GuestRangeOf(address);
+    const bool caching = range && UnmappedQueryCacheOn() && cache.enabled.load(std::memory_order_acquire);
+    u64 generation = 0;
+    if (caching) {
+        AcquireSRWLockShared(&cache.lock);
+        const auto it = cache.Find(address);
+        const VAddr unmapped_end = it != cache.intervals.end() && !it->second.mapped ? it->second.end : 0;
+        generation = cache.generation;
+        ReleaseSRWLockShared(&cache.lock);
+        if (unmapped_end != 0) {
+            constexpr VAddr Page = 0x1000;
+            const VAddr base = address & ~(Page - 1);
+            info = {};
+            info.BaseAddress = reinterpret_cast<void*>(base);
+            info.RegionSize = unmapped_end - base;
+            info.State = MEM_RESERVE;
+            return true;
+        }
+    }
+    if (::VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) != sizeof(info)) {
+        return false;
+    }
+    if (caching && !IsCommitted(info)) {
+        const VAddr start = reinterpret_cast<VAddr>(info.BaseAddress);
+        const VAddr end = std::min<VAddr>(start + info.RegionSize, range->end);
+        if (start < end) {
+            StoreInterval(start, {end, false, true, false, false, false}, generation);
+        }
+    }
+    return true;
+}
+
 AreaAnswer LookupArea(VAddr virtual_addr, VAddr limit) {
     const auto range = GuestRangeOf(virtual_addr);
     if (!range) {
@@ -710,6 +762,23 @@ void NoteMappingChange(VAddr address, u64 size) {
             interval.end = std::min(interval.end, address);
             interval.complete = false;
             ++it;
+        } else if (!interval.mapped && UnmappedQueryCacheOn()) {
+            // PERF-SGT-297: the memory on either side of the change is still not mapped. GT7 maps
+            // and releases about 1,500 ranges a second when a replay starts, in the reservation
+            // that QueryRegion keeps known.
+            constexpr VAddr Page = 0x4000;
+            const VAddr start = it->first;
+            const VAddr end = interval.end;
+            const VAddr below = address & ~(Page - 1);
+            const VAddr above = (change_end + Page - 1) & ~(Page - 1);
+            const auto next = cache.intervals.erase(it);
+            if (start < below) {
+                cache.intervals.emplace_hint(next, start, AreaCache::Interval{below, false, true, false, false, false});
+            }
+            if (above < end) {
+                cache.intervals.emplace_hint(next, above, AreaCache::Interval{end, false, true, false, false, false});
+            }
+            it = next;
         } else {
             it = cache.intervals.erase(it);
         }
@@ -943,7 +1012,7 @@ std::vector<ExecRange> ExecRanges(VAddr virtual_addr, u64 size) {
         MEMORY_BASIC_INFORMATION info;
         VAddr next = end;
         bool executable = false;
-        if (VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info))) {
+        if (QueryRegion(address, info)) {
             next = std::min<VAddr>(end, reinterpret_cast<VAddr>(info.BaseAddress) + info.RegionSize);
             executable = IsCommitted(info) && IsExecutable(info.Protect);
         }
@@ -1054,7 +1123,7 @@ void AddressSpace::Protect(VAddr virtual_addr, u64 size, MemoryPermission perms)
     }
     while (address < end) {
         MEMORY_BASIC_INFORMATION info{};
-        if (VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) != sizeof(info)) {
+        if (!RytyMemory::QueryRegion(address, info)) { // PERF-SGT-297
             break;
         }
         const VAddr region_end = std::min<VAddr>(
@@ -1095,7 +1164,7 @@ void MemoryManager::CopySparseMemory(VAddr virtual_addr, u8* dest, u64 size) {
     while (size) {
         MEMORY_BASIC_INFORMATION info;
         u64 chunk = size;
-        if (::VirtualQuery(reinterpret_cast<void*>(virtual_addr), &info, sizeof(info))) {
+        if (RytyMemory::QueryRegion(virtual_addr, info)) { // PERF-SGT-297
             const VAddr region_end = reinterpret_cast<VAddr>(info.BaseAddress) + info.RegionSize;
             chunk = std::min<u64>(size, region_end - virtual_addr);
             if (!IsCommitted(info)) {

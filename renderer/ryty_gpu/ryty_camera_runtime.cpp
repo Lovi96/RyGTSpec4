@@ -1,5 +1,6 @@
 #include "common/game_title.h"
 #include "ryty_gpu/ryty_camera.h"
+#include "ryty_gpu/ryty_scene_camera.h"
 #include "ryty_gpu/ryty_camera_validation.h"
 #include "ryty_gpu/ryty_taller_view.h"
 #include <windows.h>
@@ -288,11 +289,24 @@ void ResetData(Hook& hook) {
     QueryPerformanceFrequency(reinterpret_cast<LARGE_INTEGER*>(b + 136));
     hook.minimum.store(-5, std::memory_order_relaxed);
 }
-void Offset(float* view, float height, float forward) {
-    const float x = view[4], y = view[5], z = view[6], w = view[7], backward = -forward;
-    view[0] += 2 * (x*z + w*y) * backward;
-    view[1] += 2 * (y*z - w*x) * backward + height;
-    view[2] += (1 - 2 * (x*x + y*y)) * backward;
+// Moves a camera up by height and forward along its view: its rotation (quaternion x y z w) turns
+// +z to the back. GT Sport keeps floats, GT7 doubles (FEAT-GT7-259).
+template <typename T>
+void Offset(T* position, const T* rotation, float height, float forward) {
+    const T x = rotation[0], y = rotation[1], z = rotation[2], w = rotation[3], backward = -forward;
+    position[0] += 2 * (x*z + w*y) * backward;
+    position[1] += 2 * (y*z - w*x) * backward + height;
+    position[2] += (1 - 2 * (x*x + y*y)) * backward;
+}
+void Offset(float* view, float height, float forward) { Offset(view, view + 4, height, forward); }
+// The driving view on screen (CurrentView) and the angle the game gave it (NativeFov), for the menu.
+void PublishView(View view) {
+    current_view.store(view, std::memory_order_relaxed);
+    view_updated.store(Milliseconds(), std::memory_order_release);
+}
+void PublishNativeFov(View view, float degrees) {
+    if (std::isfinite(degrees) && degrees > 0 && degrees < 180)
+        hooks[static_cast<unsigned>(view)].native_fov.store(degrees);
 }
 // WIDE-003: when a race camera last built its view (the race picture is then shot by a camera the
 // renderer can show full width), and a probe of that view for a 16:9 aspect.
@@ -379,16 +393,13 @@ std::uintptr_t __attribute__((sysv_abi)) CameraView(void* a, void* b, void* c, f
     }
     if (!valid) return result;
     WideProbe(view, index, flags, a == active_camera && Milliseconds() - active_updated <= 250);
-    if (a == active_camera && Milliseconds() - active_updated <= 250) {
-        current_view.store(camera, std::memory_order_relaxed);
-        view_updated.store(Milliseconds(), std::memory_order_release);
-    }
+    if (a == active_camera && Milliseconds() - active_updated <= 250) PublishView(camera);
     ++camera_frames;
     // The native onboard callback establishes that there is an active camera. Identity is
     // needed only for per-car presets, not for global edits or camera selection. Delay the
     // selector until this callback has finished and released the camera state lock.
     struct DispatchRequest { void* object; ~DispatchRequest() { if (object == active_camera) ProcessViewRequest(); } } dispatch{a};
-    if (std::isfinite(view[22]) && view[22] > 0 && view[22] < 180) hook.native_fov.store(view[22]);
+    PublishNativeFov(camera, view[22]);
     if (settings.fov != 0) view[22] = settings.fov;
     // FEAT-SGT-207: the camera writes its angle every frame (0x86b030: 52 or 40 degrees for the
     // chase view), so it is opened up from that each time, a preset's angle included.
@@ -447,24 +458,21 @@ std::filesystem::path GamePath() {
     if (!length || length >= file.size()) throw std::runtime_error("Cannot locate the game executable.");
     file.resize(length); return std::filesystem::path(file);
 }
-bool InstallCameraHooks(Validation::Inspect inspect = Validation::InspectImage, const Validation::Report& report = {}) {
-    constexpr ViewFunction functions[] = {&CameraView<View::Cockpit>, &CameraView<View::Chase>, &CameraView<View::Bumper>, &CameraView<View::Roof>};
-    struct Patch { std::uintptr_t slot, original; void* replacement; };
-    std::array<Patch, 8> patches{};
-    std::array<Validation::HookSite, 8> sites{};
-    for (unsigned i = 0; i < hooks.size(); ++i) {
-        patches[i] = {hooks[i].slot, hooks[i].original, reinterpret_cast<void*>(functions[i])};
-        patches[i + 4] = {hooks[i].slot - 0x50, 0x8a5560, reinterpret_cast<void*>(&PrepareView)};
-    }
-    for (unsigned i = 0; i < patches.size(); ++i) sites[i] = {patches[i].slot, patches[i].original};
-    const auto validation = Validation::Validate(image, sites, inspect, report);
+struct Patch { std::uintptr_t slot, original; void* replacement; };
+// Validates a game's camera hooks (Validation::Layout), then replaces every slot or none: a slot that
+// cannot be replaced puts the ones before it back (FEAT-GT7-259: GT Sport's hooks and GT7's).
+bool InstallPatches(const Validation::Layout& layout, std::span<const Patch> patches,
+                    Validation::Inspect inspect, const Validation::Report& report) {
+    std::vector<Validation::HookSite> sites;
+    for (const auto& patch : patches) sites.push_back({patch.slot, patch.original});
+    const auto count = std::to_string(patches.size());
+    const auto validation = Validation::Validate(layout, image, sites, inspect, report);
     if (!validation.empty()) {
         status = validation;
         if (report) report("VALIDATION FAILED: " + validation + " No camera hooks were installed.");
         return false;
     }
-    if (report) report("VALIDATION SUCCESS: all 8/8 hook slots passed; installing hooks.");
-    for (auto& hook : hooks) ResetData(hook);
+    if (report) report("VALIDATION SUCCESS: all " + count + "/" + count + " hook slots passed; installing hooks.");
     unsigned installed = 0;
     std::string failure;
     for (const auto& hook : patches) {
@@ -486,10 +494,10 @@ bool InstallCameraHooks(Validation::Inspect inspect = Validation::InspectImage, 
             failure = Validation::At("Cannot restore camera hook protection", hook.slot) +
                 " (Windows error " + std::to_string(restore_error) + ")."; break;
         }
-        if (report) report(Validation::At(("HOOK INSTALLED " + std::to_string(installed) + "/8").c_str(), hook.slot));
+        if (report) report(Validation::At(("HOOK INSTALLED " + std::to_string(installed) + "/" + count).c_str(), hook.slot));
     }
     if (failure.empty()) {
-        if (report) report("INSTALLATION SUCCESS: all 8/8 camera hooks installed.");
+        if (report) report("INSTALLATION SUCCESS: all " + count + "/" + count + " camera hooks installed.");
         return true;
     }
     unsigned incomplete = 0;
@@ -507,8 +515,32 @@ bool InstallCameraHooks(Validation::Inspect inspect = Validation::InspectImage, 
     if (report) report("INSTALLATION FAILED: " + status);
     return false;
 }
+bool InstallCameraHooks(Validation::Inspect inspect = Validation::InspectImage, const Validation::Report& report = {}) {
+    constexpr ViewFunction functions[] = {&CameraView<View::Cockpit>, &CameraView<View::Chase>, &CameraView<View::Bumper>, &CameraView<View::Roof>};
+    std::array<Patch, 8> patches{};
+    for (unsigned i = 0; i < hooks.size(); ++i) {
+        patches[i] = {hooks[i].slot, hooks[i].original, reinterpret_cast<void*>(functions[i])};
+        patches[i + 4] = {hooks[i].slot - 0x50, 0x8a5560, reinterpret_cast<void*>(&PrepareView)};
+    }
+    for (auto& hook : hooks) ResetData(hook);
+    return InstallPatches(Validation::GtSport, patches, inspect, report);
 }
-Store& Presets() { static Store store(GamePath().parent_path() / L"user" / L"camera_presets.json"); return store; }
+#include "ryty_gpu/ryty_camera_gt7.inc"
+}
+// FIX-GT7-273: reject stale driving camera samples older than 100 ms.
+SceneCamera ReadDrivingView() {
+    std::lock_guard lock(Gt7::view_mutex);
+    const auto now = Milliseconds();
+    if (Gt7::sample_time == 0 || now < Gt7::sample_time || now - Gt7::sample_time > 100)
+        return {};
+    return Gt7::latest;
+}
+Store& Presets() {
+    static Store store(GamePath().parent_path() / L"user" / L"camera_presets.json",
+                       RaceFovMode() ? Game::Gt7 : Game::Gts);
+    return store;
+}
+bool CameraHooksReady() { return runtime_ready.load(); }
 void RequestView(View view) {
     std::lock_guard lock(request_mutex); request = {static_cast<int>(view), CurrentCar(), Milliseconds()};
     request_pending.store(true, std::memory_order_release);
@@ -550,6 +582,33 @@ bool RaceCameraShown() {
     return Milliseconds() - view_updated.load(std::memory_order_acquire) <= 250;
 }
 float NativeFov(View view) { return hooks[static_cast<unsigned>(view)].native_fov.load(); }
+// FEAT-SGT-316
+bool RaceFovMode() { return Common::IsGt7(); }
+namespace {
+std::atomic<RaceFovStatus> race_fov_status{RaceFovStatus::Waiting};
+// libScePad's PadSetRaceViewFov (FEAT-GT7-258), found by its export name as the input bridge finds
+// the pad exports: it keeps the value until the game has set up its pad.
+RaceFovStatus HandRaceFov(float percent) {
+    using SetFov = int (*)(float);
+    static std::atomic<SetFov> set{};
+    auto function = set.load(std::memory_order_relaxed);
+    if (!function) {
+        const HMODULE pad = GetModuleHandleA("libScePad.prx");
+        if (!pad) return RaceFovStatus::Waiting;
+        function = reinterpret_cast<SetFov>(GetProcAddress(pad, "epstNbquECA"));
+        if (!function) return RaceFovStatus::NoRuntime;
+        set.store(function, std::memory_order_relaxed);
+    }
+    const int answer = function(percent);
+    return answer == 0 ? RaceFovStatus::Waiting : answer == 1 ? RaceFovStatus::Active : RaceFovStatus::Unavailable;
+}
+void PushRaceFov() { race_fov_status.store(HandRaceFov(Presets().ReadRaceFov())); }
+}
+RaceFovStatus SyncRaceFov() {
+    if (race_fov_status.load(std::memory_order_relaxed) == RaceFovStatus::Waiting) PushRaceFov();
+    return race_fov_status.load(std::memory_order_relaxed);
+}
+void SetRaceFov(float percent) { Presets().SetRaceFov(percent); PushRaceFov(); }
 float MinimumHeight(View view) { return hooks[static_cast<unsigned>(view)].minimum.load(); }
 std::string RuntimeStatus() { std::lock_guard lock(runtime_mutex); return status; }
 std::string RuntimeDiagnostics() {
@@ -583,7 +642,13 @@ void InitializeRuntime() {
             std::string error;
             const bool loaded = Presets().Load(error);
             image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-            if (!InstallCameraHooks(Validation::InspectImage, report)) return;
+            // FEAT-SGT-316: GT7's race view takes its saved field of view, whatever becomes of
+            // its camera hooks.
+            const bool gt7 = RaceFovMode();
+            if (gt7) PushRaceFov();
+            // GT Sport 1.69's eight hooks, or GT7's driving cameras (FEAT-GT7-259).
+            if (!(gt7 ? Gt7::InstallHooks(Validation::InspectImage, report)
+                      : InstallCameraHooks(Validation::InspectImage, report))) return;
             status = loaded ? "Camera controls ready." : "Camera controls ready. Presets could not be loaded: " + error;
             runtime_ready.store(true);
             report("RUNTIME READY: " + status);

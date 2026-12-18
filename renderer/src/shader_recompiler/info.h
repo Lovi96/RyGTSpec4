@@ -147,6 +147,9 @@ struct Info : InfoPersistent {
     std::vector<u32> flattened_ud_buf;
     // Guest source address of each flattened dword, or zero for user data and unread slots.
     std::vector<u64> flattened_ud_src;
+    // PERF-SGT-463: the sources may hold something else than zeros (RefreshFlatBuf fills them; a
+    // draw that takes its dwords from the selection zeroes them and says so here).
+    bool flattened_ud_src_filled = true;
     PersistentSrtInfo srt_info;
     // Outside the serialized POD: keeps executable walker storage alive across Info copies.
     std::shared_ptr<void> srt_walker_owner;
@@ -156,6 +159,9 @@ struct Info : InfoPersistent {
     // False for a shader loaded from a cache entry stored without loads/stores (FIX-012); its
     // flags are recovered when a rect/quad-list helper shader needs them.
     bool attribute_flags_known{true};
+    // FIX-SGT-411: translated in this session for a draw because the shader store had no match
+    // (not read from the store, the manifest or the precompile). Outside the serialized POD.
+    bool new_this_session{};
 
     ReadConstType readconst_types{};
     CopyShaderData gs_copy_data;
@@ -253,6 +259,7 @@ struct Info : InfoPersistent {
     }
 
     void RefreshFlatBuf() {
+        flattened_ud_src_filled = true; // PERF-SGT-463
         if (t_replay && t_replay->flat) { // PB-1
             flattened_ud_buf = *t_replay->flat;
             flattened_ud_buf.resize(std::max<size_t>(flattened_ud_buf.size(), srt_info.flattened_bufsize_dw));

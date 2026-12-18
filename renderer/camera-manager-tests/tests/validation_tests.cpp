@@ -16,13 +16,16 @@ static void* TestExchange(void* volatile* slot, void* value, void* expected) {
 #undef InterlockedCompareExchangePointer
 #define InterlockedCompareExchangePointer TestExchange
 #include "ryty_gpu/ryty_camera_runtime.cpp"
+#include "runtime_stubs.h"
 #undef VirtualProtect
 #undef InterlockedCompareExchangePointer
 namespace Ryty::Camera { bool OverlayOpen() { return false; } }
 using namespace Ryty::Camera;
 
+// FEAT-GT7-259: room for GT7's converted executable (0x7c2d000 bytes mapped), not only GT Sport's.
+constexpr std::uintptr_t Reserved = 0x8000000;
 static bool InspectFixture(std::uintptr_t base, std::uintptr_t at, std::size_t size, bool code) {
-    if (!size || at < base || at - base >= 0x4000000 || size > 0x4000000 - (at - base)) return false;
+    if (!size || at < base || at - base >= Reserved || size > Reserved - (at - base)) return false;
     for (auto cursor = at; cursor < at + size;) {
         MEMORY_BASIC_INFORMATION info{};
         if (!VirtualQuery(reinterpret_cast<void*>(cursor), &info, sizeof(info)) ||
@@ -35,21 +38,27 @@ static bool InspectFixture(std::uintptr_t base, std::uintptr_t at, std::size_t s
     }
     return true;
 }
+// A game's code and data sections around its camera hooks.
+struct Shape { std::uint32_t code_size, data_rva, data_size, image_size; };
+constexpr Shape GtsShape{0x2600000, 0x2800000, 0xa00000, 0x3200000};
+// GT7: its code from 0x10000, its vtables in the converted executable's .elf2.
+constexpr Shape Gt7Shape{0x4f2c000, 0x5010000, 0x572000, 0x5600000};
 struct Fixture {
-    std::uintptr_t base = reinterpret_cast<std::uintptr_t>(VirtualAlloc(nullptr, 0x4000000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    Fixture() {
+    const Validation::Layout& layout;
+    std::uintptr_t base = reinterpret_cast<std::uintptr_t>(VirtualAlloc(nullptr, Reserved, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    explicit Fixture(const Validation::Layout& game = Validation::GtSport, Shape shape = GtsShape) : layout(game) {
         if (!base) std::abort();
         auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base); dos->e_magic = IMAGE_DOS_SIGNATURE; dos->e_lfanew = 0x80;
         auto& nt = Nt(); nt.Signature = IMAGE_NT_SIGNATURE; nt.FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
         nt.FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64); nt.FileHeader.NumberOfSections = 2;
-        nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC; nt.OptionalHeader.SizeOfImage = 0x3200000;
+        nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC; nt.OptionalHeader.SizeOfImage = shape.image_size;
         nt.OptionalHeader.SizeOfHeaders = 0x1000;
-        auto* sections = Sections(); sections[0].VirtualAddress = 0x10000; sections[0].Misc.VirtualSize = 0x2600000;
+        auto* sections = Sections(); sections[0].VirtualAddress = 0x10000; sections[0].Misc.VirtualSize = shape.code_size;
         sections[0].Characteristics = IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE;
-        sections[1].VirtualAddress = 0x2800000; sections[1].Misc.VirtualSize = 0xa00000;
+        sections[1].VirtualAddress = shape.data_rva; sections[1].Misc.VirtualSize = shape.data_size;
         sections[1].Characteristics = IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
-        for (const auto& s : Validation::Signatures) std::memcpy(reinterpret_cast<void*>(base + s.rva), s.bytes.data(), s.bytes.size());
-        for (const auto& s : Validation::HookSites) *reinterpret_cast<std::uintptr_t*>(base + s.slot) = base + s.original;
+        for (const auto& s : layout.signatures) std::memcpy(reinterpret_cast<void*>(base + s.rva), s.bytes.data(), s.bytes.size());
+        for (const auto& s : layout.sites) *reinterpret_cast<std::uintptr_t*>(base + s.slot) = base + s.original;
         ProtectSections();
     }
     ~Fixture() { VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE); }
@@ -69,9 +78,9 @@ struct Fixture {
         if (!VirtualProtect(p, sizeof(T), PAGE_READWRITE, &old)) std::abort();
         std::memcpy(p, &value, sizeof(T)); VirtualProtect(p, sizeof(T), old, &ignored);
     }
-    std::string Check() { return Validation::Validate(base, Validation::HookSites, InspectFixture); }
+    std::string Check() { return Validation::Validate(layout, base, layout.sites, InspectFixture); }
     bool OriginalSlots() {
-        for (const auto& s : Validation::HookSites) if (*reinterpret_cast<std::uintptr_t*>(base+s.slot) != base+s.original) return false;
+        for (const auto& s : layout.sites) if (*reinterpret_cast<std::uintptr_t*>(base+s.slot) != base+s.original) return false;
         return true;
     }
     void Load(const std::filesystem::path& file) {
@@ -79,14 +88,14 @@ struct Fixture {
         std::vector<char> bytes((std::istreambuf_iterator<char>(input)), {});
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(bytes.data());
         const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(bytes.data()+dos->e_lfanew);
-        if (nt->OptionalHeader.SizeOfImage > 0x4000000 || nt->OptionalHeader.SizeOfHeaders > bytes.size()) std::abort();
-        DWORD old{}; VirtualProtect(reinterpret_cast<void*>(base), 0x4000000, PAGE_READWRITE, &old);
-        std::memset(reinterpret_cast<void*>(base), 0, 0x4000000);
+        if (nt->OptionalHeader.SizeOfImage > Reserved || nt->OptionalHeader.SizeOfHeaders > bytes.size()) std::abort();
+        DWORD old{}; VirtualProtect(reinterpret_cast<void*>(base), Reserved, PAGE_READWRITE, &old);
+        std::memset(reinterpret_cast<void*>(base), 0, Reserved);
         std::memcpy(reinterpret_cast<void*>(base), bytes.data(), nt->OptionalHeader.SizeOfHeaders);
         const auto* sections = IMAGE_FIRST_SECTION(nt);
         for (unsigned i=0; i<nt->FileHeader.NumberOfSections; ++i) {
             const auto& s=sections[i]; const auto count=(std::min)(s.SizeOfRawData,s.Misc.VirtualSize);
-            if (s.PointerToRawData+std::uint64_t(count)>bytes.size() || s.VirtualAddress+std::uint64_t(count)>0x4000000) std::abort();
+            if (s.PointerToRawData+std::uint64_t(count)>bytes.size() || s.VirtualAddress+std::uint64_t(count)>Reserved) std::abort();
             std::memcpy(reinterpret_cast<void*>(base+s.VirtualAddress),bytes.data()+s.PointerToRawData,count);
         }
         const auto reloc=Nt().OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
@@ -185,13 +194,44 @@ int main(int argc,char** argv) {
     check(InstallCameraHooks(InspectFixture,report) && exchange_calls==8,"all eight hooks install only after full validation");
     check(std::count_if(messages.begin(),messages.end(),[](const auto& s){return s.starts_with("HOOK VALIDATED");})==8,"log contains all eight successful slot validations");
     check(std::count_if(messages.begin(),messages.end(),[](const auto& s){return s.starts_with("HOOK INSTALLED");})==8 && messages.back().starts_with("INSTALLATION SUCCESS:"),"log contains eight installed hooks and final success confirmation");
-    if(argc==2) {
+    // FEAT-GT7-259: GT7's driving cameras take one hook, validated and installed the same way.
+    Fixture g(Gt7::Layout,Gt7Shape);
+    check(g.Check().empty(),"GT7's onboard camera layout validates at a relocated image base");
+    check(!Validation::Validate(Gt7::Layout,f.base,Gt7::Sites,InspectFixture).empty() &&
+          !Validation::Validate(g.base,Validation::HookSites,InspectFixture).empty(),"neither game's executable validates as the other's");
+    {
+        const auto& s=Gt7::Signatures[0];const unsigned char changed=s.bytes[40]^1;g.Write(s.rva+40,changed);
+        const auto error=g.Check();
+        check(error.find("signature mismatch")!=std::string::npos && error.find(s.name)!=std::string::npos,"a changed GT7 onboard update is rejected with its name");
+        g.Write(s.rva+40,s.bytes[40]);
+    }
+    const auto& site=Gt7::Sites[0];
+    g.Write(site.slot,g.base+site.original+1);
+    check(g.Check().find("hook conflict")!=std::string::npos,"a GT7 onboard slot taken by another hook is rejected");
+    g.Write(site.slot,g.base+site.original);
+    image=g.base;messages.clear();protect_calls=exchange_calls=0;fail_protect=1;
+    check(!Gt7::InstallHooks(InspectFixture,report) && g.OriginalSlots() && status.find("writable")!=std::string::npos,"GT7 hook left as the game's when its slot cannot be written");
+    fail_protect=0;protect_calls=exchange_calls=0;messages.clear();
+    const auto slot_value=[&]{return *reinterpret_cast<std::uintptr_t*>(g.base+site.slot);};
+    check(Gt7::InstallHooks(InspectFixture,report) && exchange_calls==1 && slot_value()==reinterpret_cast<std::uintptr_t>(&Gt7::OnboardView) &&
+          reinterpret_cast<std::uintptr_t>(Gt7::original)==g.base+site.original,"GT7's onboard hook installs after validation and keeps the game's update");
+    check(std::count(messages.begin(),messages.end(),"INSTALLATION SUCCESS: all 1/1 camera hooks installed.")==1 &&
+          std::count_if(messages.begin(),messages.end(),[](const auto& s){return s.starts_with("HOOK VALIDATED 1/1");})==1,"GT7 log counts its one hook");
+    exchange_calls=0;
+    check(!Gt7::InstallHooks(InspectFixture) && exchange_calls==0 && slot_value()==reinterpret_cast<std::uintptr_t>(&Gt7::OnboardView),"a second GT7 installation finds the hook in place and writes nothing");
+    // Real images: a converted GT Sport (or - to skip it), then a converted GT7.
+    if(argc>=2 && std::string_view(argv[1])!="-") {
         Fixture actual;actual.Load(std::filesystem::path(argv[1]));
         const auto error=actual.Check();if(!error.empty())std::printf("REAL IMAGE: %s\n",error.c_str());
         check(error.empty(),"real converted GT Sport image validates after PE relocation");
         actual.Nt().OptionalHeader.Subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI;
         actual.Nt().FileHeader.TimeDateStamp^=1;
         check(actual.Check().empty(),"real image remains compatible after unrelated PE metadata changes");
+    }
+    if(argc>=3) {
+        Fixture actual(Gt7::Layout,Gt7Shape);actual.Load(std::filesystem::path(argv[2]));
+        const auto error=actual.Check();if(!error.empty())std::printf("REAL GT7 IMAGE: %s\n",error.c_str());
+        check(error.empty(),"real converted GT7 image validates after PE relocation");
     }
     std::printf("Validation failures: %u\n",errors);return errors?1:0;
 }

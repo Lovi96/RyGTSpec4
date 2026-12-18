@@ -937,6 +937,8 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         Native::ShadowCheckPipeline(selected ? selected->pipeline : nullptr, selected != nullptr);
     }
 #endif
+    // PERF-SGT-299: the pipeline selected ahead is built; read-ahead would only find it again.
+    const bool built_ahead = selected && !selected->is_compute && selected->pipeline != nullptr;
     // PERF-062: the upload epoch this draw is decoded in; its pages are hashed now, on this
     // thread, and the recorder uses those hashes for this draw.
     const u32 decode_epoch = VideoCore::g_upload_epoch.load(std::memory_order_acquire);
@@ -1089,7 +1091,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     job.SetPrefetchHint(1, delta_hint, delta_hint_bytes);
     draw_pipe->Push(std::move(job), kind, std::move(prepare), std::move(order));
     if (read_ahead_states && !compute) {
-        OfferDrawState(ahead_sequence
+        OfferDrawState(ahead_sequence, built_ahead
 #ifndef NDEBUG
             , ReadAheadPair::Metadata{pair_token, indirect != nullptr}
 #endif
@@ -1119,7 +1121,19 @@ static bool FilteredDraw(const Regs& state) {
            mode == OperationMode::Resolve;
 }
 
-void Liverpool::OfferDrawState(u64 sequence
+// PERF-SGT-299 (SHADGT_READ_AHEAD_SKIP_BUILT=0: off): a draw whose pipeline the command thread
+// selected ahead and found built is not queued for read-ahead. Its state was copied (about 8 KB of
+// registers) and hashed three times to be looked up again and found: ~0.75 ms of decoding per GT7
+// submission (pre-race, Proton), for nothing once its pipelines are built.
+static bool ReadAheadSkipBuilt() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_READ_AHEAD_SKIP_BUILT");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+void Liverpool::OfferDrawState(u64 sequence, bool built
 #ifndef NDEBUG
     , ReadAheadPair::Metadata metadata
 #endif
@@ -1128,7 +1142,7 @@ void Liverpool::OfferDrawState(u64 sequence
     // register its pipeline key comes from was written since the previous draw.
     if (pipeline_regs_written && read_ahead_states->Space() > 0) {
         pipeline_regs_written = false;
-        if (!FilteredDraw(regs)) {
+        if (!(built && ReadAheadSkipBuilt()) && !FilteredDraw(regs)) {
             read_ahead_states->Offer(regs.reg_array, sequence
 #ifndef NDEBUG
                                      , metadata
@@ -1567,6 +1581,7 @@ void Liverpool::Process(std::stop_token stoken) {
 #endif
     Common::SetCurrentThreadName("shadGT:GpuCommandProcessor");
     Common::PreferPerformanceCores(); // PERF-088
+    Common::ClaimRendererCore(Common::RendererCore::CommandProcessor); // PERF-SGT-301
     Common::GuestClock::MarkGpuCommandThread(); // FIX-044
     Common::SamplingProfiler::RegisterCurrentThread("GpuCommandProcessor"); // DIAG-048
     gpu_id = std::this_thread::get_id();
@@ -2312,12 +2327,44 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::SetPredication: {
+                bool handled = false;
+#ifdef RYTY_GPU
+                // FIX-SGT-314: the native renderer draws the next draws only if the query's
+                // count says so.
+                if (rasterizer && rasterizer->Native() &&
+                    Vulkan::NativeRenderer::OcclusionPredicationOn()) {
+                    const auto predication = Vulkan::GuestPredication::Decode(
+                        reinterpret_cast<const u32*>(header)[1],
+                        reinterpret_cast<const u32*>(header)[2]);
+                    RecordSafe([this, predication] {
+                        rasterizer->Native()->SetPredication(predication);
+                    });
+                    handled = true;
+                }
+#endif
                 // Keep the unsupported command visible without formatting and
                 // enqueueing the same warning hundreds of times per second.
                 static thread_local u64 packets = 0;
-                const auto total = ++packets;
-                if (total <= 3 || total % 4096 == 0)
-                    LOG_WARNING(Render, "Unimplemented IT_SET_PREDICATION ({} packets)", total);
+                if (!handled) {
+                    const auto total = ++packets;
+                    if (total <= 3 || total % 4096 == 0)
+                        LOG_WARNING(Render, "Unimplemented IT_SET_PREDICATION ({} packets)", total);
+                }
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
+                // DIAG-SGT-313: in a capture, where predication starts and stops among the draws.
+                if (rasterizer && rasterizer->FrameDumpActive()) {
+                    const u32 lo = reinterpret_cast<const u32*>(header)[1];
+                    const u32 hi = reinterpret_cast<const u32*>(header)[2];
+                    Record(
+                        [this, lo, hi] {
+                            rasterizer->FrameDumpEvent(fmt::format(
+                                "set-predication op {} action {} hint {} continue {} at {:#x}",
+                                (hi >> 16) & 7, (hi >> 8) & 1, (hi >> 12) & 1, hi >> 31,
+                                (u64(hi & 0xff) << 32) | (lo & ~0xfu)));
+                        },
+                        "predication trace");
+                }
+#endif
                 break;
             }
             case PM4ItOpcode::IndexType: {
@@ -2678,6 +2725,28 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         const u64 counter = pixel_counter;
                         pixel_counter += OcclusionCounterStep;
                         // PERF-031: written in order with the draws before it.
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
+                        if (rasterizer && rasterizer->FrameDumpActive()) { // DIAG-SGT-313
+                            Record(
+                                [this, results] {
+                                    rasterizer->FrameDumpEvent(fmt::format(
+                                        "zpass-done {} at {:#x}",
+                                        (reinterpret_cast<VAddr>(results) & 8) ? "end" : "begin",
+                                        reinterpret_cast<VAddr>(results)));
+                                },
+                                "occlusion trace");
+                        }
+#endif
+#ifdef RYTY_GPU
+                        // FIX-SGT-314: the native renderer counts the query's draws itself.
+                        if (rasterizer && rasterizer->Native() &&
+                            Vulkan::NativeRenderer::OcclusionPredicationOn()) {
+                            const VAddr address = reinterpret_cast<VAddr>(results);
+                            RecordSafe([this, address] {
+                                rasterizer->Native()->OnZpassDone(address);
+                            });
+                        }
+#endif
                         const auto write_results = [results, counter, pairs = num_counter_pairs] {
 #ifdef RYTY_GPU
                             // FIX-072: GT Sport races crashed on the recorder writing these

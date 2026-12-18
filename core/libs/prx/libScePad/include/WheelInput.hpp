@@ -62,6 +62,8 @@ public:
     void HandleEvent(const SDL_Event& event);
     // Samples every open device; returns true when the merged state changed.
     bool Update();
+    // FIX-RT-156: closes every device, its effects first, as when it is unplugged.
+    void CloseAll();
     void Apply(PadInputState& state) const;
     WheelState State() const;
     bool HasGameControllerWheel() const;

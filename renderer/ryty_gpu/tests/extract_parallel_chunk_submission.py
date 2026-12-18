@@ -3,6 +3,7 @@
 """Extract renderer control flow; mocks supply only its external dependencies."""
 import sys
 from pathlib import Path
+from native_items import pass_close_types
 
 source = Path(sys.argv[1]).read_text(encoding="utf-8")
 rotation = Path(sys.argv[2]).read_text(encoding="utf-8")
@@ -14,7 +15,7 @@ def emit(name, text, start, end):
     last = text.index(end, first)
     (output / name).write_text(text[first:last], encoding="utf-8")
 
-emit("chunk-closure-types.inc", source, "enum PassCloseReason : u32", "static bool CanInlineContinuation(")
+(output / "chunk-closure-types.inc").write_text(pass_close_types(source), encoding="utf-8")
 emit("chunk-end-rendering.inc", source, "void NativeRenderer::EndRendering(u32 reason)",
      "bool NativeRenderer::ContinueSmallParallelPass(")
 emit("chunk-close-before-draw.inc", source, "        u32 close_reason=0;", "        const bool split_now=")

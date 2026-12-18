@@ -24,10 +24,15 @@ int APS5_VABI sceKernelUnlink(const char* path);
 // renderer that write-protects guest pages it caches drop them; the write would otherwise fail
 // on a protected page instead of faulting.
 void PrepareGuestWrite(void* buffer, std::size_t bytes);
-// Reads into guest memory: read(target) returns bytes read or -1. The renderer can protect the
-// buffer again (a GPU write to it) between PrepareGuestWrite and the read; Windows then fails the
-// read instead of faulting, and the error escaped as a C++ exception into the game's file thread.
-// A failed read is made again into host memory and copied, so the copy faults like a guest store.
-std::int64_t ReadIntoGuest(void* buffer, std::size_t bytes, const std::function<std::int64_t(void*)>& read);
+// Reads into guest memory: read(target, done, count) reads the `count` bytes that follow the
+// first `done` ones (a read at an offset adds `done` to it, a read at the file's position goes on
+// from there) and returns bytes read or -1. The renderer can protect the buffer again (a GPU write
+// to it) between PrepareGuestWrite and the read; Windows then fails the read instead of faulting,
+// and the error escaped as a C++ exception into the game's file thread. A failed read is made
+// again into host memory and copied, so the copy faults like a guest store. Wine gives a short
+// count instead when that happens while it copies; a short count is completed the same way
+// (FIX-RT-149), so a source whose short counts are final answers 0 when `done` is not 0.
+using GuestRead = std::function<std::int64_t(void* target, std::size_t done, std::size_t count)>;
+std::int64_t ReadIntoGuest(void* buffer, std::size_t bytes, const GuestRead& read);
 
 #endif

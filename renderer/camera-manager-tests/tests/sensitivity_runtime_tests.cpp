@@ -6,6 +6,7 @@ static BOOL WINAPI TestFrequency(LARGE_INTEGER* value) { value->QuadPart = 12000
 #define QueryPerformanceCounter TestClock
 #define QueryPerformanceFrequency TestFrequency
 #include "ryty_gpu/ryty_camera_runtime.cpp"
+#include "runtime_stubs.h"
 #undef QueryPerformanceCounter
 #undef QueryPerformanceFrequency
 #include "ryty_gpu/ryty_camera_input.h"

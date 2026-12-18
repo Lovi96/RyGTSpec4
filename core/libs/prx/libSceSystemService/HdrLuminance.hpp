@@ -17,9 +17,18 @@
 //     monitor's data), the primary display first; 1000 / 600 when Windows cannot say.
 // RYGT_HDR_DISPLAY_NITS overrides all of it: the same text, or 0 for the answer of before.
 //
+// FIX-GT7-262: under Wine (Linux, Steam Proton) a "no display in HDR" from DXGI is not taken.
+// Wine's own DXGI says it of every display (Wine 11.23 with either display driver, Proton
+// Experimental 11 with its Wayland one and HDR on; KDE Plasma 6.8 in HDR), while the game can be
+// shown in HDR all the same (Wine's Wayland driver offers an HDR10 surface). The display then
+// counts as one Windows cannot describe. A DXGI that does say HDR is still believed: GE-Proton 11's
+// with its Wayland driver, which gives the desktop's peak (800 / 480 on that desktop).
+//
 // What this cannot see is the renderer's own decision: if it shows the game in SDR on a display
 // Windows runs in HDR (no HDR10 surface from the driver, or a renderer without GT7's HDR
-// support), the game is told an HDR display all the same. Not tried.
+// support), the game is told an HDR display all the same. Tried under Wine's X11 driver, which
+// offers no HDR10 surface: GT7 in SDR told 800 / 480 shows the picture it shows told 100 (world
+// map captures 0.3 / 255 apart, as two captures of one session).
 //
 // The minimum stays 0 unless it is given: only 0 was tried in play.
 #pragma once
@@ -117,7 +126,7 @@ inline std::string ConfigValue(const std::string& config, const char* key) {
 }
 
 enum class DisplayState {
-    Unknown,   // Windows could not be asked (or this is not Windows)
+    Unknown,   // Windows could not be asked (or this is not Windows, or Wine said no HDR)
     NoHdr,     // Windows runs no display in HDR
     Hdr,       // a display in HDR, with usable numbers
     HdrSilent, // a display in HDR that names no peak
@@ -127,6 +136,13 @@ struct Display {
     DisplayState state = DisplayState::Unknown;
     Luminance luminance = Unset;
 };
+
+/// FIX-GT7-262: what DXGI said, as far as it can be believed. Under Wine "no display in HDR" is
+/// not: Wine's DXGI says it of every display.
+inline Display Believed(Display display, bool wine) {
+    if (wine && display.state == DisplayState::NoHdr) display.state = DisplayState::Unknown;
+    return display;
+}
 
 /// The setting asks for the display's own data: a number that is 0.
 inline bool AsksDisplay(const std::string& text) {
@@ -168,6 +184,12 @@ Answer Decide(const char* override_text, const std::string& config, AskDisplay&&
 }
 
 #ifdef _WIN32
+/// Wine (Linux, Steam Proton): its kernel32 has wine_get_unix_file_name, the launcher's test too.
+inline bool OnWine() {
+    const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+    return kernel != nullptr && GetProcAddress(kernel, "wine_get_unix_file_name") != nullptr;
+}
+
 /// The display Windows runs in HDR (the primary one first, else the first found), through DXGI,
 /// loaded here only: nothing else in this library needs it. Windows' own dxgi.dll, never one
 /// placed beside the game (a wrapper would be started just to be asked this).
@@ -223,7 +245,7 @@ inline Display AskWindows() {
     factory->Release();
     FreeLibrary(dxgi);
     if (!found && asked) result.state = DisplayState::NoHdr;
-    return result;
+    return Believed(result, OnWine());
 }
 
 /// The launcher's settings next to the game's exe, or "".

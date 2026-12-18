@@ -40,7 +40,7 @@ namespace RyGT
             // which the Download button fetches from NVIDIA's GitHub; DlssDownload.cs), or a
             // self-built ryGT_dlss.dll when Streamline's DLSS plugin is absent. Settings:
             // GPU.fsr_enabled, fsr3_enabled, dlss_enabled, rcas_enabled and upscale_quality (the game
-            // gets the last as RYGT_UPSCALE_QUALITY).
+            // gets the last as SHADGT_UPSCALE_QUALITY).
             bool fsr3Installed = File.Exists(Path.Combine(root, "amd_fidelityfx_vk.dll"));
             string dlssDir = Path.Combine(root, "dlss");
             Func<string, DarkComboBox, Label, FlowLayoutPanel> comboRow = (text, combo, note) =>
@@ -67,6 +67,12 @@ namespace RyGT
             dlssAdvice.ForeColor = Dark.AccentText;
             dlssAdvice.Visible = false;
             upscaling.Controls.Add(dlssAdvice);
+            // FIX-RT-168: an accent line while AMD FSR is the method, until the FSR crashes are fixed.
+            var fsrAdvice = noteLabel();
+            fsrAdvice.ForeColor = Dark.AccentText;
+            fsrAdvice.Text = FsrCrashAdvice;
+            fsrAdvice.Visible = false;
+            upscaling.Controls.Add(fsrAdvice);
             // FEAT-GT7-180: shown when a configuration saved before has both NVIDIA DLSS and the PS4 Pro
             // 3200 x 1800 picture on (see the PS4 Pro mode section).
             var methodProWarning = noteLabel();
@@ -123,7 +129,7 @@ namespace RyGT
 
             // Frame generation: one at a time, AMD's (any GPU, about 2x) or NVIDIA's (RTX 40 and
             // newer, Windows' hardware-accelerated GPU scheduling on; 2x-6x, the multiplier is
-            // GPU.dlssg_frames, which the game gets as RYGT_DLSSG_FRAMES). Settings:
+            // GPU.dlssg_frames, which the renderer gets as SHADGT_DLSSG_FRAMES). Settings:
             // GPU.framegen_enabled, dlssg_enabled.
             var fg = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 210, FlatStyle = FlatStyle.Flat };
             fg.Items.AddRange(new object[] { "Off", "AMD FSR 3.1 (any GPU)", "NVIDIA DLSS (RTX 40+)" });
@@ -182,6 +188,7 @@ namespace RyGT
                                          : "RTX cards only. Download the NVIDIA files below first.";
                 dlssAdvice.Text = m == 3 ? DlssAdvice : "";
                 dlssAdvice.Visible = m == 3;
+                fsrAdvice.Visible = m == 1 || m == 2;
                 bool scaler = m == 2 || m == 3;
                 quality.Enabled = scaler;
                 int q = Math.Max(0, quality.SelectedIndex);
@@ -193,7 +200,7 @@ namespace RyGT
                     qualityNote.Text = q == 1 ? "FSR 3.1 anti-aliases the scene at the full render resolution."
                                               : DlssModeGuide(q).Replace("DLAA", "FSR 3.1 native anti-aliasing");
                 else if (q == 0)
-                    qualityNote.Text = "Auto targets the window size (1920 × 1080 → 3840 × 2160 in a 4K window).";
+                    qualityNote.Text = "Auto targets the window size (1920 × 1080 " + Dark.Arrow + " 3840 × 2160 in a 4K window).";
                 else
                 {
                     int w = (int)Math.Round(1920 * qualityScales[q]), h = (int)Math.Round(1080 * qualityScales[q]);
@@ -232,12 +239,15 @@ namespace RyGT
                                       "A little softer, less shimmer. It comes on top of Texture sharpness.";
                 fgNote.Text = fg.SelectedIndex == 0 ? "Off: the game's own frame rate."
                             : fg.SelectedIndex == 1 ? (fsr3Installed ? "About 2x the frames on any GPU." : "Needs amd_fidelityfx_vk.dll next to Gran Turismo 7.exe.")
-                            : dlssgOk ? "Generated frames between game frames. RTX 40 or newer."
+                            : dlssgOk ? "Generated frames between game frames. RTX 40 or newer; RTX 20/30 with MFG-Unlocker 1.7.3 placed in the dlss folder."
                                       : "RTX 40 or newer. Download the NVIDIA files above first.";
                 // The launcher turns the label + list rows into SettingRows (Rowify), so the row on
                 // screen is the list's parent, not multRow.
                 (mult.Parent ?? multRow).Visible = fg.SelectedIndex == 2;
-                fgAdvice.Visible = fg.SelectedIndex == 2;
+                // FIX-RT-168: AMD FSR frame generation gets the FSR crash advice.
+                fgAdvice.Text = fg.SelectedIndex == 1 ? FsrCrashAdvice
+                              : "Not recommended for now: in our tests the game ran smoother without NVIDIA DLSS frame generation.";
+                fgAdvice.Visible = fg.SelectedIndex == 1 || fg.SelectedIndex == 2;
                 var missing = new List<string>();
                 if (!has("nvngx_dlss.dll")) missing.Add("nvngx_dlss.dll");
                 if (!has("sl.interposer.dll") || !has("sl.common.dll")) missing.Add("Streamline");
@@ -1280,10 +1290,11 @@ namespace RyGT
                         start.EnvironmentVariables["RYGT_MANIFEST_RECORD"] = "1";
                         start.EnvironmentVariables["RYGT_MANIFEST_PRETRANSLATE"] = "1";
                     }
-                    // DLSS frame multiplier from the Graphics page (generated frames, 1-5).
-                    start.EnvironmentVariables["RYGT_DLSSG_FRAMES"] = DlssgFrames(root).ToString();
-                    // Upscaling quality from the Graphics page (the size DLSS and FSR 3.1 scale to).
-                    start.EnvironmentVariables["RYGT_UPSCALE_QUALITY"] = GpuSetting(root, "upscale_quality") as string ?? "auto";
+                    // FIX-GT7-269
+                    if (!start.EnvironmentVariables.ContainsKey("SHADGT_DLSSG_FRAMES"))
+                        start.EnvironmentVariables["SHADGT_DLSSG_FRAMES"] = DlssgFrames(root).ToString();
+                    if (!start.EnvironmentVariables.ContainsKey("SHADGT_UPSCALE_QUALITY"))
+                        start.EnvironmentVariables["SHADGT_UPSCALE_QUALITY"] = GpuSetting(root, "upscale_quality") as string ?? "auto";
                     // Texture sharpness from the Graphics page (detail levels added to every sampler's bias).
                     start.EnvironmentVariables["RYGT_TEXTURE_LOD_BIAS"] = GpuSetting(root, "texture_lod_bias") as string ?? "0";
                     // FEAT-RT-032: the game language from the Display page (a PS4 language id). Never

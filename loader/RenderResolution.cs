@@ -17,6 +17,17 @@ namespace RyGT
             return !File.Exists(exe) && File.Exists(legacy) ? legacy : exe;
         }
 
+        // FEAT-RT-154: whether the game's exe has these bytes at this RVA (a patch's original bytes).
+        internal static bool GameHasBytes(string root, bool gt7, int rva, string hex)
+        {
+            try {
+                using (var exe = new BinaryReader(File.OpenRead(GameExePath(root, gt7))))
+                    RequireSignature(exe, rva, hex);
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
         internal static readonly string[] DlssModes = { "auto", "native", "quality", "balanced", "performance", "ultra_performance" };
         internal static readonly string[] DlssLabels = { "Auto", "DLAA (native resolution)", "Quality", "Balanced", "Performance", "Ultra Performance" };
 

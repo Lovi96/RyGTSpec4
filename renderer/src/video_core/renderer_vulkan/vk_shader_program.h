@@ -21,6 +21,8 @@ struct Program {
         u64 spv_hash{};
         /// PERF-032: listed from the shader store; its module is loaded the first time it matches.
         bool stored{};
+        /// FIX-SGT-396: its module was read from the store, which can read it again.
+        bool reloadable{};
         /// PERF-GT7-058: the inputs it last matched with, as StageSpecialization::PackInputs packs
         /// them; R7 confirms it again from these when they are the same.
         struct SpecInputs {

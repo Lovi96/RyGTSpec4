@@ -1,0 +1,51 @@
+From: RyGT-Team
+Subject: [PATCH] FIX-RT-148: Wine: list controllers whose vendor or product ID is 0 through DirectInput
+
+Wine refuses DIPROP_VIDPID when a device's vendor or product ID is 0; the Moza R16/R21
+bases' product ID is 0. SDL's DirectInput backend then dropped the wheel and, with it,
+its force feedback, and Windows.Gaming.Input (which reads the same property) listed it
+with no IDs or name. Under Wine only, the IDs are read from the product GUID instead,
+and the nameless Windows.Gaming.Input copy is ignored. Windows is unchanged.
+---
+diff --git a/src/joystick/windows/SDL_dinputjoystick.c b/src/joystick/windows/SDL_dinputjoystick.c
+index 91431a6..bf35b9e 100644
+--- a/src/joystick/windows/SDL_dinputjoystick.c
++++ b/src/joystick/windows/SDL_dinputjoystick.c
+@@ -331,7 +331,19 @@ static SDL_bool QueryDeviceInfo(LPDIRECTINPUTDEVICE8 device, Uint16 *vendor_id,
+     dipdw.dwData = 0;
+ 
+     if (FAILED(IDirectInputDevice8_GetProperty(device, DIPROP_VIDPID, &dipdw.diph))) {
+-        return SDL_FALSE;
++        DIDEVICEINSTANCE instance;
++
++        /* FIX-RT-148: Wine refuses DIPROP_VIDPID when the vendor or product ID is 0 (Moza R16/R21 bases);
++         * the product GUID holds the same vendor and product IDs. */
++        if (!WIN_IsWine()) {
++            return SDL_FALSE;
++        }
++        SDL_zero(instance);
++        instance.dwSize = sizeof(instance);
++        if (FAILED(IDirectInputDevice8_GetDeviceInfo(device, &instance))) {
++            return SDL_FALSE;
++        }
++        dipdw.dwData = instance.guidProduct.Data1;
+     }
+ 
+     *vendor_id = LOWORD(dipdw.dwData);
+diff --git a/src/joystick/windows/SDL_windows_gaming_input.c b/src/joystick/windows/SDL_windows_gaming_input.c
+index ff032b9..7156d10 100644
+--- a/src/joystick/windows/SDL_windows_gaming_input.c
++++ b/src/joystick/windows/SDL_windows_gaming_input.c
+@@ -499,6 +499,12 @@ static HRESULT STDMETHODCALLTYPE IEventHandler_CRawGameControllerVtbl_InvokeAdde
+             name = SDL_strdup("");
+         }
+ 
++        /* FIX-RT-148: Wine gives no IDs or name for a controller whose vendor or product ID is 0 (Moza R16/R21);
++         * DirectInput lists it with its IDs, so this nameless copy would be a second device. */
++        if (WIN_IsWine() && !vendor && !product) {
++            ignore_joystick = SDL_TRUE;
++        }
++
+ #ifdef SDL_JOYSTICK_HIDAPI
+         if (!ignore_joystick && HIDAPI_IsDevicePresent(vendor, product, version, name)) {
+             ignore_joystick = SDL_TRUE;

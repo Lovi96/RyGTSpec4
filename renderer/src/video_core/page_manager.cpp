@@ -1184,6 +1184,7 @@ struct SignalImpl : public PageManager::Impl {
             // DIAG-049: which GPU-thread code touched protected guest memory. A fault on the
             // command thread drains the recorder and may wait for the GPU.
             // Per thread, so the recorder's faults do not hide the command thread's.
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
             static thread_local u32 logged = 0;
             if (logged++ < 48) {
                 LOG_WARNING(Render,
@@ -1195,11 +1196,16 @@ struct SignalImpl : public PageManager::Impl {
                             Shader::LastComputeBindProgram().load(std::memory_order_relaxed),
                             Common::SamplingProfiler::DescribeStack());
             }
+#endif
         }
         const VAddr fault_page = PageManager::GetPageAddr(addr);
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(NDEBUG)
         // DIAG-198 (diagnosis, SHADGT_PROFILE=2): game threads are sampled from their first fault
         // on (Ryty makes them, so they are not registered where shadGT makes its own).
+        // FIX-SGT-338: only where the profiler is built. With NDEBUG RegisterGuestThread is empty,
+        // but the thread's name was still looked up here, in the fault handler of every game
+        // thread's first fault, and GT7 crashed in that lookup under Wine (a write through
+        // WideCharToMultiByte's last argument, null in the source but not in the call).
         static thread_local bool profiled = false;
         if (!profiled && !is_gpu_thread) {
             profiled = true;

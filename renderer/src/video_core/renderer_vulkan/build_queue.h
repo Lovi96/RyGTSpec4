@@ -17,8 +17,63 @@
 
 namespace Vulkan {
 
-/// FIX-GT7-100: pipeline builds queued or running, for the compile notice.
+/// FIX-GT7-100: pipeline builds queued or running (FIX-SGT-411: no longer what the compile notice
+/// reads; see g_new_shader_work).
 inline std::atomic<u32> g_build_jobs{0};
+
+/// FIX-SGT-411: work on shaders that are new to this session, the only work the compile notice
+/// counts. The notice read g_build_jobs, so every pipeline build said "Compiling shaders": stored
+/// pipelines the precompile builds in the background, read-ahead builds, and builds the driver's
+/// cache or the pipeline cache serves in milliseconds, whenever the game showed no new frame for
+/// half a second. Counted now: a draw's shader translated because the shader store has no match
+/// (on the command thread, or queued or running on a translation worker), and a pipeline build of
+/// a draw that uses such a shader, until it is built or cancelled. Shaders read from the shader
+/// store, the manifest's and the precompile's translations, and pipelines of stored shaders are
+/// never counted, however long the driver takes over them.
+inline std::atomic<u32> g_new_shader_work{0};
+/// FIX-SGT-411: when the last such work ended (steady clock, ns), so the notice does not blink
+/// out between a translation and the pipeline build that uses it.
+inline std::atomic<s64> g_new_shader_work_end_ns{0};
+
+/// FIX-SGT-411: one piece of new-shader work. Take and Release may come from different threads;
+/// both are idempotent, and the destructor releases, so a cancelled or dropped job never leaves
+/// the count up.
+class NewShaderWork {
+public:
+    NewShaderWork() = default;
+    ~NewShaderWork() {
+        Release();
+    }
+    NewShaderWork(const NewShaderWork&) = delete;
+    NewShaderWork& operator=(const NewShaderWork&) = delete;
+
+    void Take() {
+        if (!held.exchange(true, std::memory_order_acq_rel)) {
+            g_new_shader_work.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    void Release() {
+        if (held.exchange(false, std::memory_order_acq_rel)) {
+            g_new_shader_work_end_ns.store(
+                std::chrono::steady_clock::now().time_since_epoch().count(),
+                std::memory_order_relaxed);
+            g_new_shader_work.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+
+private:
+    std::atomic<bool> held{};
+};
+
+/// FIX-SGT-411: new-shader work is going on, or ended within the last second.
+inline bool NewShaderWorkRecent(std::chrono::steady_clock::time_point now) {
+    if (g_new_shader_work.load(std::memory_order_relaxed) != 0) {
+        return true;
+    }
+    const s64 end = g_new_shader_work_end_ns.load(std::memory_order_relaxed);
+    return end != 0 && now.time_since_epoch().count() - end <
+                           std::chrono::nanoseconds{std::chrono::seconds{1}}.count();
+}
 
 /// FIX-GT7-109: the game is in play (a race: slow frames for a second; FIX-GT7-120: kept by a
 /// heavy scene), as PipelineCache::UpdateCatchUp measures it. Compile work then stays on its

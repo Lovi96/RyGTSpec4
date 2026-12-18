@@ -14,6 +14,7 @@
 #include <mutex>
 #include <thread>
 
+#include "common/diagnostics.h"
 #include "common/types.h"
 #include "common/unique_function.h"
 
@@ -40,7 +41,15 @@ enum class Part : u32 {
 };
 inline constexpr u32 PartCount = static_cast<u32>(Part::Count);
 #ifdef SHADGT_DIAGNOSTICS
-bool On();
+// PERF-SGT-367: checked by every scope and job (Common::DiagSwitch).
+inline constinit Common::DiagSwitch g_on{[] {
+    const char* ab = Common::DiagEnv("SHADGT_NATIVE_AB");
+    const char* parts = Common::DiagEnv("SHADGT_DIAG_RECORDER_PARTS");
+    return (ab && ab[0] == '1') || (parts && parts[0] == '1');
+}};
+inline bool On() {
+    return g_on.On();
+}
 /// The recorder runs jobs from here to the end of the scope (Jobs until a part starts).
 class Running {
 public:
@@ -55,14 +64,28 @@ private:
 /// A part, from here to the end of the scope (nothing outside Running, or on other threads).
 class Scope {
 public:
-    explicit Scope(Part part) noexcept;
-    ~Scope();
+    // PERF-SGT-367: while the parts are off, a scope is a load and a branch where it is made,
+    // not two calls (0.4 % of the recorder thread in a GT7 replay). Only Running sets t_running,
+    // and only while On(): Enter finds out whether a Running encloses this scope.
+    explicit Scope(Part part) noexcept {
+        if (On()) [[unlikely]] {
+            Enter(part);
+        }
+    }
+    ~Scope() {
+        if (active) [[unlikely]] {
+            Leave();
+        }
+    }
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
 
 private:
+    void Enter(Part part) noexcept;
+    void Leave() noexcept;
+
     Part previous{};
-    bool active;
+    bool active = false;
 };
 /// This thread's nanoseconds by part since the last call.
 std::array<u64, PartCount> Take();
