@@ -38,5 +38,6 @@ jobs:
             artifacts/renderer/*.exe
             artifacts/renderer/ryGT_dlss.dll
             artifacts/runtime/**
+            patches/CUSA24769-01.73.xml
           if-no-files-found: error
           retention-days: 30
