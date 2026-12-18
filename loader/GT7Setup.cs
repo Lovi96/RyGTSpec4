@@ -10,6 +10,111 @@ using System.Xml;
 
 namespace RyGT
 {
+    // FEAT-GT7-275: check the Windows module without loading it. The guest also opens it via /app0.
+    internal static class MozaModule
+    {
+        internal const string Name = "libMozaSDK-PS4.prx";
+        static readonly string[] Required = {
+            "+XRGP7Uu5Vk", "+bin7nCzMNU", "0lGk4IlCuqY", "1OQQb0igwTQ", "1m48DDt5fHo",
+            "6eHA0kZqHbg", "7AtU0RIyC4M", "AId08nFoC8U", "CrRzNITH7lE", "D11ccm5hcng",
+            "D1MXMJw+QbA", "GYC2vqyLwvw", "LV3fdYIqRw4", "MGE6xdAIBkU", "NX0040hWU1o",
+            "OsQ-8K8PcV4", "QXd5QsGfhbM", "RFE8w0JXToI", "RSnsd3mKffE", "S-UzQwKrHI8",
+            "SANTFgJzOaU", "WS1yxSOr3Qc", "XVSHybf8TFQ", "XaXh6xNWCmc", "bTe2P0yZi6g",
+            "d1U8ykcY3tg", "f0mPPtDYvrg", "itxqBoPGcS8", "jV2YGoK80tQ", "kCisyrvhCEw",
+            "kEkXWTBOzbI", "kNaHX8ZApOc", "kRwlBuMfAXg", "kyKOqzPkQDA", "mXNthcfsxQo",
+            "mvMzjgp1bto", "orJl-aX4XkU", "pckXyjlibxY", "r07kleKF+mg", "r1DWWRb2V4U",
+            "rFhYtMY5g4E", "t+PsixMYrJ8", "u8jgSER6nFE", "yOrZ44R2fOA",
+        };
+
+        // Resolve only file-backed portions of a PE32+ export directory, not its import strings.
+        internal static int Count(byte[] image)
+        {
+            if (image == null || image.Length < 256 || image[0] != 'M' || image[1] != 'Z') return 0;
+            int nt = BitConverter.ToInt32(image,60);
+            if (nt < 64 || nt > image.Length - 144 || BitConverter.ToUInt32(image,nt) != 0x4550 ||
+                BitConverter.ToUInt16(image,nt+4) != 0x8664 || BitConverter.ToUInt16(image,nt+24) != 0x20b ||
+                (BitConverter.ToUInt16(image,nt+22) & 0x2000) == 0) return 0;
+            int n = BitConverter.ToUInt16(image,nt+6), opt = BitConverter.ToUInt16(image,nt+20);
+            if (opt < 120 || opt > image.Length - nt - 24 || BitConverter.ToUInt32(image,nt+132) < 1) return 0;
+            int tab = nt + 24 + opt;
+            if (n < 1 || n > 96 || n > (image.Length - tab)/40) return 0;
+            Func<uint,int,int> off = (rva, length) =>
+            {
+                for (int i = 0; i < n; ++i)
+                {
+                    int h = tab + 40*i;
+                    long delta = (long)rva - BitConverter.ToUInt32(image,h+12);
+                    if (delta < 0 || delta + length > BitConverter.ToUInt32(image,h+16)) continue;
+                    long at = BitConverter.ToUInt32(image,h+20) + delta;
+                    if (at > 0 && at + length <= image.Length) return (int)at;
+                }
+                return -1;
+            };
+            int dir = off(BitConverter.ToUInt32(image,nt+136),40);
+            if (dir < 0 || BitConverter.ToUInt32(image,nt+140) < 40) return 0;
+            int count = BitConverter.ToInt32(image,dir+24), funcs = BitConverter.ToInt32(image,dir+20);
+            if (count < 1 || count > 65536 || funcs < 1 || funcs > 65536) return 0;
+            int strings = off(BitConverter.ToUInt32(image,dir+32),count*4);
+            int indexes = off(BitConverter.ToUInt32(image,dir+36),count*2);
+            int ptrs = off(BitConverter.ToUInt32(image,dir+28),funcs*4);
+            if (strings < 0 || indexes < 0 || ptrs < 0) return 0;
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < count; ++i)
+            {
+                int at = off(BitConverter.ToUInt32(image,strings+4*i),12);
+                if (at < 0 || image[at+11] != 0) continue;
+                int ordinal = BitConverter.ToUInt16(image,indexes+2*i);
+                if (ordinal >= funcs || off(BitConverter.ToUInt32(image,ptrs+4*ordinal),1)<0) continue;
+                names.Add(Encoding.ASCII.GetString(image,at,11));
+            }
+            return Required.Count(names.Contains);
+        }
+
+        internal static bool Complete(string path)
+        {
+            return File.Exists(path) && new FileInfo(path).Length <= 64L*1024*1024 &&
+                   Count(File.ReadAllBytes(path)) == Required.Length;
+        }
+
+        internal static void Check(string root)
+        {
+            string path = Path.Combine(root,"libs",Name);
+            if (!Complete(path))
+                throw new InvalidDataException("GT7 1.73 cannot load all 44 MOZA functions. Install the matching RyGT runtime with the Windows MOZA placeholder.");
+        }
+
+        // Startup imports resolve against libs. The later /app0 request goes through
+        // AppOverlay instead, so supply the same host library in the top layer.
+        // Do not write through an old hardlink, junction or symlink to a PS4 file.
+        internal static void Stage(string root, string top)
+        {
+            Check(root);
+            var source = Path.Combine(root,"libs",Name);
+            var dest = Path.Combine(top,Name);
+            if (!Directory.Exists(Path.Combine(top,"sce_module")) ||
+                (File.GetAttributes(top) & FileAttributes.ReparsePoint) != 0 ||
+                (File.GetAttributes(Directory.GetParent(Path.GetFullPath(top)).FullName) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException("Check the local RyGT app0 folder and run Set up GT7.");
+            var bytes = File.ReadAllBytes(source);
+            if (Count(bytes)!=Required.Length) throw new InvalidDataException("The Windows MOZA library changed during setup.");
+            string hash = GameLayout.Sha256(bytes);
+            if (File.Exists(dest))
+            {
+                if ((File.GetAttributes(dest) & FileAttributes.ReparsePoint) == 0 &&
+                    new FileInfo(dest).Length == bytes.Length && GameLayout.Sha256(File.ReadAllBytes(dest)) == hash) return;
+                throw new InvalidDataException("The MOZA library in RyGT app0 differs. Run Set up GT7 to rebuild the game layer. Keep the PS4 folder unchanged.");
+            }
+            string temp = dest + ".new-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                using (var s = new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)) s.Write(bytes,0,bytes.Length);
+                if (GameLayout.Sha256(File.ReadAllBytes(temp))!=hash) throw new IOException("MOZA layer copy failed.");
+                File.Move(temp,dest);
+            }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
+        }
+    }
+
     internal sealed class GameLayout
     {
         public const string TitleId = "CUSA24769";
@@ -71,10 +176,8 @@ namespace RyGT
             return best;
         }
 
-        /// FIX-RT-034: the only GT7 update RyGT runs; the runtime and renderer patch its code by address.
         public const string RequiredUpdate = "01.71";
 
-        /// The update level from the game's param.sfo VERSION ("01.71"), or null when it has none.
         public readonly string Update;
 
         static string Value(Dictionary<string, string> values, string key)
@@ -165,6 +268,125 @@ namespace RyGT
         internal static string Sha256(byte[] data)
         {
             using (var sha = SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "");
+        }
+    }
+
+    // FEAT-GT7-275: 1.73 has a different segment layout and different guest addresses.
+    internal static class Gt7Update173
+    {
+        internal const string PatchName = "CUSA24769-01.73.xml";
+        const string Original = "C9A594AEA8799E6925100B2C60DC6B33886A8C622F2FF594E73B1426E973AA20";
+        const string Extended = "F72A350FBF5BEB1E4682440271AA13A9ABC541C23312021B2F6FE9C95B833AD0";
+        const string Prepared = "50D1F9446FF9CC68E68B87073E835424F1049370B88DEEDC94349DB59AAF6883";
+        internal const string Stamp = "GT7-01.73-" + Prepared;
+        const int Code = 0x4000, Split = 0x5238000, Page = 0x4000, CodeSize = 0x5237540;
+
+        internal static bool Candidate(string update)
+        {
+            return update == "01.73" || update == "1.73" || update == "13.37";
+        }
+
+        internal static bool Selected(string game, string update)
+        {
+            foreach (string dir in new[] { update, game })
+            {
+                if (String.IsNullOrWhiteSpace(dir)) continue;
+                string path = Path.Combine(dir, "sce_sys", "param.sfo");
+                if (!File.Exists(path)) continue;
+                var sfo = GameLayout.ReadSfo(path);
+                string title;
+                if (!sfo.TryGetValue("TITLE_ID", out title) || title != GameLayout.TitleId)
+                    throw new InvalidDataException("The selected folder is not GT7 CUSA24769.");
+                return Candidate(GameLayout.UpdateLevel(sfo));
+            }
+            return false;
+        }
+
+        internal static void NormalizeModule(byte[] elf)
+        {
+            if (elf.Length >= 64 && Self.IsElf(elf) && elf[4] == 2 && elf[5] == 1 &&
+                BitConverter.ToUInt64(elf, 40) == 0 && BitConverter.ToUInt16(elf, 60) == 0)
+                elf[62] = elf[63] = 0;
+        }
+
+        internal static byte[] Load(string source, OfflinePatch patch)
+        {
+            long size = new FileInfo(source).Length;
+            if (size != 109123973 && size != 109146949 && size != 108949893 && size != 108966277)
+                throw new InvalidDataException("Unrecognized GT7 1.73 executable size.");
+            byte[] bytes = File.ReadAllBytes(source);
+            string hash = GameLayout.Sha256(bytes);
+            if (hash != Original && hash != Extended &&
+                hash != "6AB7F168969C8696B70F6CCE34D467E94F3930F40B0754B84705FF6C51E9149E" &&
+                hash != "CB8CEDA6BF6D1C061EC374B37B73778AE7E57EAE8BF73170B7627BB23B077157")
+                throw new InvalidDataException("Unknown GT7 1.73 input. Check the CUSA24769 dump.");
+            return Prepare(Self.RelroToLoad(Self.ToElf(bytes, "eboot.bin")), patch);
+        }
+
+        internal static byte[] Prepare(byte[] elf, OfflinePatch patch)
+        {
+            string hash = GameLayout.Sha256(elf);
+            if (hash != Original && hash != Extended)
+                throw new InvalidDataException("The executable is not a verified GT7 1.73 image.");
+            if (patch == null || patch.Version != "1.73")
+                throw new InvalidDataException("GT7 1.73 needs a separate " + PatchName + " offline profile.");
+            if (hash == Original)
+            {
+                // Grow the first PT_LOAD by one aligned page. Move all later file offsets,
+                // including those for non-loadable headers. Guest addresses stay put.
+                var grown = new byte[elf.Length + Page];
+                Buffer.BlockCopy(elf, 0, grown, 0, Split);
+                Buffer.BlockCopy(elf, Split, grown, Split + Page, elf.Length - Split);
+                elf = grown;
+                int ph = (int)BitConverter.ToUInt64(elf, 32);
+                for (int i = 0; i < BitConverter.ToUInt16(elf, 56); i++)
+                {
+                    int at = ph + 56 * i + 8;
+                    long offset = BitConverter.ToInt64(elf, at);
+                    if (offset >= Split) BitConverter.GetBytes(offset + Page).CopyTo(elf, at);
+                }
+                int bss = ph + 2 * 56 + 40;
+                BitConverter.GetBytes(BitConverter.ToInt64(elf, bss) + 16).CopyTo(elf, bss);
+            }
+            else elf = (byte[])elf.Clone();
+            NormalizeModule(elf);
+            BitConverter.GetBytes((long)CodeSize).CopyTo(elf, 96);
+            BitConverter.GetBytes((long)CodeSize).CopyTo(elf, 104);
+            foreach (var write in patch.Writes)
+            {
+                if (write.Key < 0 || write.Key > CodeSize - write.Value.Length)
+                    throw new InvalidDataException("A GT7 1.73 patch line is outside the code segment.");
+                write.Value.CopyTo(elf, Code + (int)write.Key);
+            }
+            Verify(elf);
+            return elf;
+        }
+
+        static void Verify(byte[] elf)
+        {
+            if (GameLayout.Sha256(elf) != Prepared || Self.HeaderProblem(elf) != null)
+                throw new InvalidDataException("Mismatched GT7 1.73 offline profile. Check " + PatchName + ".");
+        }
+
+        internal static void VerifyOutput(byte[] image, byte[] elf, OfflinePatch patch)
+        {
+            Verify(elf);
+            // Verify in memory. A converter relocation must never change these bytes at load time.
+            var ranges = new List<KeyValuePair<long, byte[]>>();
+            foreach (var edit in patch.Writes)
+            {
+                for (int offset = 0; offset < edit.Value.Length; )
+                {
+                    long address = edit.Key + offset;
+                    int count = Math.Min(edit.Value.Length - offset, 4096 - (int)(address & 4095));
+                    var bytes = new byte[count];
+                    Buffer.BlockCopy(elf, Code + (int)address, bytes, 0, count);
+                    ranges.Add(new KeyValuePair<long, byte[]>(address, bytes));
+                    offset += count;
+                }
+            }
+            if (OfflinePatch.Overlay(image, elf, ranges, true) != 0)
+                throw new InvalidDataException("The converter relocated a GT7 1.73 offline routine.");
         }
     }
 
@@ -305,7 +527,7 @@ namespace RyGT
         // Writes the patch into the converted program after checking that each target still holds the
         // layout ELF's bytes there. Base relocations inside the new bytes would rebase the injected code
         // when Windows loads the program elsewhere, so they are turned into padding entries.
-        internal static int Overlay(byte[] image, byte[] layout, List<KeyValuePair<long, byte[]>> writes)
+        internal static int Overlay(byte[] image, byte[] layout, List<KeyValuePair<long, byte[]>> writes, bool checkExecution = false)
         {
             int pe = image.Length >= 0x40 ? BitConverter.ToInt32(image, 0x3c) : -1;
             if (pe < 0 || pe > image.Length - 24 || BitConverter.ToUInt32(image, pe) != 0x4550 || BitConverter.ToUInt16(image, pe + 24) != 0x20b)
@@ -320,6 +542,9 @@ namespace RyGT
                     int at = table + i * 40;
                     long start = BitConverter.ToUInt32(image, at + 12), raw = BitConverter.ToUInt32(image, at + 16);
                     if (guest && Encoding.ASCII.GetString(image, at, 4) != ".elf") continue;
+                    if (guest && checkExecution && rva >= start && rva + length <= start + raw &&
+                        (BitConverter.ToUInt32(image, at + 36) & 0x20000000u) == 0)
+                        throw new InvalidDataException("GT7 1.73 offline code is outside the executable pages.");
                     if (rva >= start && rva + length <= start + raw) return checked((int)(BitConverter.ToUInt32(image, at + 20) + rva - start));
                 }
                 throw new InvalidDataException("The converted GT7.exe has no section at 0x" + rva.ToString("x") + " for the " + GroupName + " patch.");

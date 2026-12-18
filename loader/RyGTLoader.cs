@@ -2886,7 +2886,7 @@ namespace RyGT
             else
             {
                 boxes[1] = AddRow(files, "Base game (CUSA24769)", s.Game);
-                boxes[2] = AddRow(files, "Update 1.71 (if separate)", s.Update); // FIX-RT-034
+                boxes[2] = AddRow(files, "Update 1.71 or 1.73 (if separate)", s.Update); // FIX-RT-034
                 boxes[3] = AddRow(files, "System modules", s.Modules);
                 boxes[4] = AddRow(files, "Fonts", s.Fonts);
             }
@@ -5355,13 +5355,14 @@ namespace RyGT
         }
 
 
-        void Unwrap(string source, string destination, OfflinePatch offline = null)
+        void Unwrap(string source, string destination, OfflinePatch offline = null, bool module173 = false)
         {
             var bytes = File.ReadAllBytes(source);
             byte[] elf;
             try
             {
                 elf = Self.ToElf(bytes, Path.GetFileName(source));
+                if (module173) Gt7Update173.NormalizeModule(elf);
                 // FIX-RT-029: an ELF the converter can't read means the dump is not decrypted (RyGT#87).
                 string problem = Self.HeaderProblem(elf);
                 if (problem != null)

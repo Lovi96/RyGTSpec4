@@ -570,6 +570,71 @@ namespace RyGT
             return patches;
         }
 
+        // FEAT-GT7-275: Recognize GT7 1.73 from its scene setup in the converted PE.
+        // All requested edits still undergo individual signature checks.
+        static bool Scene173(BinaryReader exe)
+        {
+            try {
+                RequireSignature(exe, 0x1640e86, "bb8007000041bf38040000b938040000ba80070000");
+                return true;
+            } catch (InvalidOperationException) { return false; }
+        }
+
+        static void Canvas173(BinaryReader exe, List<string> patches, int rva, string first, string second)
+        {
+            const int scene = 0x5d63230, canvas = 0x41d5e40;
+            RequireSignature(exe, rva - 4, first);
+            RequireSignature(exe, rva + 4, second);
+            for (int i=0; i<2; ++i) {
+                int operand = rva + i*6;
+                int next = operand + 4;
+                patches.Add(operand.ToString("x") + ":" + Word(scene + 4*i - next) + ":" + Word(canvas + 4*i - next));
+            }
+        }
+
+        static List<string> NativePatches173(BinaryReader exe, Size size, bool pro1080, Size scene)
+        {
+            const int width = 1920, height = 1080;
+            // The 1.73 allocator uses 172 MiB in base mode and 439 MiB for Pro.
+            const int pool = 0x0ac00000, proPool = 0x1b700000;
+            int count = (size.Width * size.Height + width * height - 1) / (width * height);
+            int stride = Math.Max(2048, ((size.Width * 2048 + width * 256 - 1) / (width * 256)) * 256);
+            RequireSignature(exe, 0x1640ee2, "890d4c237204891542237204");
+            RequireSignature(exe, 0x25289c2, "b90000701b");
+            RequireSignature(exe, 0x25289d8, "803d5139280400");
+            var patches = new List<string> {
+                "1640ea2:813d8823720439040000:813d88237204ffffff7f",
+                Immediate(0x1640e86, "bb", width, size.Width),
+                Immediate(0x1640e8b, "41bf", height, size.Height),
+                Immediate(0x1640e96, "ba", width, scene.Width),
+                Immediate(0x1640e91, "b9", height, scene.Height),
+                "2528d96:48b98007000038040000:48b9" + Word(scene.Width) + Word(scene.Height),
+                Immediate(0x25289d3, "b8", pool, pool * count),
+                pro1080 ? "2528bc9:0500080000:b8" + Word(Math.Max(4096, stride))
+                        : Immediate(0x2528bc9, "05", 2048, stride),
+                Immediate(0x2528bd3, "c74604", 2 * height, 2 * Math.Max(height, size.Height))
+            };
+            if (scene != size) {
+                patches.Add("1641515:448b05141d7204:41b8" + Word(size.Width) + "90");
+                patches.Add("164151c:448b0d111d7204:41b9" + Word(size.Height) + "90");
+            }
+            if (scene.Width < width || scene.Height < height) {
+                // Five direct width/height pairs in this build, six in 1.71.
+                RequireSignature(exe, 0x41d5e40, "8007000038040000");
+                Canvas173(exe, patches, 0x16f96e0, "c5ba2a3d", "8b0d");
+                Canvas173(exe, patches, 0x16fe968, "c5ba2a3d", "8b0d");
+                Canvas173(exe, patches, 0x18c3dbc, "c5ba2a3d", "8b0d");
+                Canvas173(exe, patches, 0x18c4044, "c5ba2a3d", "8b05");
+                Canvas173(exe, patches, 0x3181df4, "c5da2a15", "8b05");
+            }
+            if (pro1080) {
+                patches.Add(Immediate(0x1640edd, "b8", 3840, size.Width));
+                patches.Add(Immediate(0x1640ef1, "b8", 2160, size.Height));
+                patches.Add(Immediate(0x25289c2, "b9", proPool, proPool + pool * (count - 1)));
+            }
+            return patches;
+        }
+
         public static void ConfigureNative(ProcessStartInfo start, string root, bool gt7, string patchVariable, Size size, bool pro1080 = false, Size? scene = null)
         {
             // FEAT-RT-051: also a GT7 scene taller than 16:9 (1920 x 1200): the same sites take it.
@@ -580,8 +645,10 @@ namespace RyGT
                 !String.IsNullOrEmpty(start.EnvironmentVariables["RYGT_PATCH"]))
                 throw new InvalidOperationException("Native resolution conflicts with another game patch or scene scale.");
             if (pro1080 || size != new Size(1920, 1080) || (scene.HasValue && scene.Value != size)) {
-                var patches = NativePatches(gt7, size, pro1080, scene ?? size);
+                List<string> patches;
                 using (var exe = new BinaryReader(File.OpenRead(GameExePath(root, gt7)))) {
+                    patches = gt7 && Scene173(exe) ? NativePatches173(exe, size, pro1080, scene ?? size)
+                                                  : NativePatches(gt7, size, pro1080, scene ?? size);
                     foreach (var patch in patches) {
                         var parts = patch.Split(':');
                         RequireSignature(exe, Convert.ToInt32(parts[0], 16), parts[1]);

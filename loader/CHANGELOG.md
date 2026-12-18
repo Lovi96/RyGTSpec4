@@ -51,6 +51,9 @@ release here and `Version.cs` disagree.
   missing character only from the fonts linked to Tahoma, which Proton's prefixes have and a plain Wine prefix does
   not. Under Wine the launcher now writes a symbol only where a font draws it: capitals without the hair space,
   "Up" or "X" for an arrow, » and × for → and ✕, and drawn triangles. Windows and Proton are unchanged.
+* FEAT-GT7-275, FIX-GT7-276: experimental setup for verified GT7 CUSA24769 1.73 dumps. Set up
+  applies a local Offline mode profile to the converted executable and requires the MOZA placeholder.
+  The Online play switch still controls how RyGT launches the game. The bundled profile remains for 1.71.
 
 ## 0.4.1 - 2026-12-03
 
