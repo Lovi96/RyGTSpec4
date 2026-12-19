@@ -101,6 +101,7 @@ constexpr u64 kEyeFov = 0x640c1b0;      // left eye, then right: left, right, up
 constexpr u64 kFovHeight = 0x640c1d0;   // (up - down) / 2
 constexpr u64 kEyePictures = 0x62df3e0; // three descriptors of 0x40 bytes, used in turn
 constexpr u64 kManager = 0x6da01e8;     // -> object, +0xc8 -> the frame manager
+constexpr u32 kMirrorWidth = 1024, kMirrorHeight = 256; // each eye's picture of the car's mirrors
 constexpr u64 kVrOn = 0x62df608, kVrFlat = 0x62df609, kNoHeadset = 0x62df60a;
 // In the frame manager: the requests its loop takes, and the state that guards them.
 constexpr u64 kState = 0x160, kDisplayRequest = 0x164, kNoHeadsetRequest = 0x174;
@@ -1981,6 +1982,25 @@ void Start(const Instance& instance, u32 queue_family, u32 queue_index) {
     FocusStart(instance.GetAllocator(), instance.GetDevice(), EyePixels(), &Dev);
     // The game ends with TerminateProcess: the thread runs until then.
     std::thread{[queue_family, queue_index] { Headset{queue_family, queue_index}.Run(); }}.detach();
+}
+
+bool SkipMirrorDraw(u32 width, u32 height) {
+    // Command processor's thread only. The mirrors are one stretch of a frame's draws, about 800 among
+    // 3400 others: the first one after a longer stretch of others starts a frame's mirrors.
+    static u32 others = 0;
+    static bool skip = false;
+    if (width != kMirrorWidth || height != kMirrorHeight) {
+        ++others;
+        return false;
+    }
+    if (std::exchange(others, 0) > 500) {
+        static const char* const env = std::getenv("SHADGT_VR_MIRROR_HALF");
+        static const bool wanted = !(env && env[0] == '0');
+        const bool stereo = g_game && g_game[kVrOn] && !g_game[kVrFlat] &&
+                            g_running.load(std::memory_order_relaxed);
+        skip = stereo && wanted && !Dev("mirrorall") && !skip;
+    }
+    return skip;
 }
 
 bool TakeEarlyFrameEnd() {

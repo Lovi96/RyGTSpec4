@@ -57,6 +57,12 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
 bool TakeEarlyFrameEnd();
 void FrameEndOnGpu();
 
+/// In stereo the car's mirrors are drawn every other frame (SHADGT_VR_MIRROR_HALF, on by default): they
+/// take a fifth of the frame's draws, for both eyes. Asked by the command processor before it spends
+/// anything on a draw, with the size of its target; true: leave the draw out, the mirrors keep their
+/// picture.
+bool SkipMirrorDraw(u32 width, u32 height);
+
 /// The commands of RecordFrame were submitted and signal `tick`.
 void FrameSubmitted(Scheduler& scheduler, u64 tick);
 
@@ -87,6 +93,9 @@ inline bool WantsQueue() {
 inline void Start(const Instance&, u32, u32) {}
 inline void RecordFrame(NativeRenderer&, Scheduler&, vk::Image, u32, u32, vk::Format, vk::Format) {}
 inline void FrameSubmitted(Scheduler&, u64) {}
+inline bool SkipMirrorDraw(u32, u32) {
+    return false;
+}
 inline bool TakeEarlyFrameEnd() {
     return false;
 }

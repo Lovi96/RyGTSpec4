@@ -876,6 +876,13 @@ static bool FilteredDraw(const Regs& state);
 
 void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bool direct_draw,
                            const IndirectSgprs* indirect) {
+    if (!compute) { // FEAT-GT7-300
+        const CbDbExtent target =
+            (regs.color_target_mask.raw & 0xf) != 0 ? last_cb_extent[0] : last_db_extent;
+        if (Vulkan::RytyVr::SkipMirrorDraw(target.width, target.height)) {
+            return;
+        }
+    }
 #ifndef NDEBUG
     const auto pair_token = !compute ? ReadAheadPair::NewToken() : 0;
     ReadAheadPair::Scope pair_scope{pair_token, false};

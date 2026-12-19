@@ -40,6 +40,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_VR|flag|VR|off|1 = on (needs a build with OpenXR)|Shows GT7 in a PC headset through OpenXR: races in stereo with head tracking, the menus on a flat screen. Experimental.",
     "RYGTSW1|SHADGT_VR_EYE_PIXELS|int|VR|the game's 1344x1512|960-4096|Width and height of each eye's picture in a headset. Higher is sharper and costs graphics time and memory.",
     "RYGTSW1|SHADGT_VR_FOVEATION|bool|VR|1||Foveated rendering in a headset: full detail where the eyes look, less around it. 0 draws everything in full detail.",
+    "RYGTSW1|SHADGT_VR_MIRROR_HALF|flag|VR|on|0 = off|In a race in the headset the car's mirrors are drawn every other frame: they take a fifth of the frame's draws.",
     "RYGTSW1|SHADGT_VR_FOCUS|flag|VR|off|1 = on|Draws the part you look at a second time, at the headset's own sharpness (follows the eyes if the headset tracks them). Eyes get SHADGT_VR_EYE_PIXELS, or 2048.",
     "RYGTSW1|SHADGT_VR_RATE|int|VR|90|61-120 Hz; 60 or less = the normal 60 Hz|How often a second a race moves on in a headset. Set it to the headset's refresh rate.",
     // Shader objects & caches
@@ -614,7 +615,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_P2P_PORT|int|Runtime|3658|1..65535|UDP port used for peer-to-peer online play.",
     "RYGTSW1|SHADGT_PAINTS|flag|Runtime|off|1 (first char) = on|Unlocks every special paint (GTS-004). Off by default: the paints unlock but don't show on the car.",
     "RYGTSW1|SHADGT_PATCH|string|Runtime|unset (no patches)|<hex rva>:<hex original bytes>:<hex new bytes>[,...]; each applied only where the original bytes match; under 4096 chars|Applies byte patches to the game exe, each only where its original bytes are found. For testing patches.",
-    "RYGTSW1|SHADGT_GT7_OCCLUSION|choice|Runtime|gpu|gpu; cpu|GT7 1.71, gpu (GAME-007): the game's own choice, compute shaders by default, far lighter on the GPU. cpu: culls its scenery on the CPU as GT Sport does (GAME-003).",
+    "RYGTSW1|SHADGT_GT7_OCCLUSION|choice|Runtime|gpu (cpu with SHADGT_VR=1)|gpu; cpu|GT7 1.71, gpu (GAME-007): the game's own choice, compute shaders by default, far lighter on the GPU. cpu: culls its scenery on the CPU as GT Sport does (GAME-003).",
     "RYGTSW1|SHADGT_GT7_JOB_IDLE_US|int|Runtime|500|microseconds; 0 = off (Job#0 spins as on a PS4)|GT7 1.71: its job thread Job#0 sleeps once it has found no work for this long, instead of spinning a whole core (GAME-008).",
     "RYGTSW1|SHADGT_GT7_JOB_SLEEP_US|int|Runtime|250|microseconds, 10 or more|GT7 1.71: how long Job#0 sleeps each time it finds no work after SHADGT_GT7_JOB_IDLE_US (GAME-008). Longer saves more CPU but picks up new work later.",
     "RYGTSW1|SHADGT_GT7_SHAPE_PUMP_MS|int|Runtime|8|milliseconds a frame, 1..12; 0 = off|GT7 1.71: while a race session waits for its scene, the course geometry loads several chunks a frame instead of four, which shortens the wait (PERF-GT7-260); this is the time a frame may spend on it.",

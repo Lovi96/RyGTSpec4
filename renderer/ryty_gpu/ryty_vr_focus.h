@@ -52,8 +52,8 @@ inline bool FocusPicture(VkCommandBuffer, VkImage, FocusShown&) {
 }
 inline void FocusStart(VmaAllocator, VkDevice, u32, bool (*)(const char*)) {}
 inline void FocusNoteImage(VkImage, const VkImageCreateInfo&) {}
-inline void FocusDropImage(VkImage image); ///< before it is destroyed, the GPU being done with it
-void FocusNotePipeline(VkPipeline, const std::string&) {}
+inline void FocusDropImage(VkImage) {}
+inline void FocusNotePipeline(VkPipeline, const std::string&) {}
 inline void FocusFlip(bool) {}
 inline bool FocusPushes(u64) {
     return false;

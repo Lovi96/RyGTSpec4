@@ -184,8 +184,11 @@ that is for is not known, and it was left alone.
 ## The sharp view (`SHADGT_VR_FOCUS=1`)
 
 `ryty_vr_focus.cpp`. A part of each eye's picture, 2048 pixels for 42 degrees, the density the headset asks
-for, is drawn a second time and laid over the wide picture as a second projection layer with a soft edge. It
-follows the gaze; without eye tracking it stays in the middle. Its side is the wide one's
+for, is drawn a second time. The headset gets both as one layer of four views (`XR_VARJO_quad_views`), and the
+runtime puts the sharp pair over the wide one. (Without that extension: a second projection layer with a soft
+edge. Varjo's runtime gives a second layer its own mask of hidden corners, black around the sharp part: the
+user's screenshot of 2026-12-19. Pictures read back from the layers do not show it, only what the headset
+shows does: the Varjo Base window.) It follows the gaze; without eye tracking it stays in the middle. Its side is the wide one's
 (`SHADGT_VR_EYE_PIXELS`, 2048 if not given), so that the sizes the game keeps in constants hold in both.
 
 - Each eye-size pass's commands are kept and run again with the viewport enlarged, into "twins" of its targets.
@@ -269,10 +272,25 @@ rest: 10 cm right, up or back 40, 31, 40; 20 cm right, down or back 0; 20 cm lef
 foveation. Home makes the place the head is at the middle again. The code that does it was not found; the
 helmet test `0x2498ad0` and the sound listener `0x1eeb840` use the pose too, but are not it.
 
-## What limits the frame rate
+## Draws a frame, and what was cut (2026-12-19)
 
-2026-12-19, standing in a race: 56 to 60 pictures a second at 1344 an eye, 44 to 48 with a 2048 sharp view;
-45 is what the 90 Hz headset needs at half rate. The GPU draws about 150 W of 575. The game builds a frame in
-17 to 20 ms, most of it waiting on a chain of about 32 dependent compute submits, each behind graphics work.
-Tried without gain: a second GPU queue for the compute work that uses no pictures (local branch
-`exp/async-compute`), recording on more threads. Crashed: fences told early, frame end told early.
+2026-12-19, standing in a race at 2048 with the sharp view, RTX 5090. Another program used about half the GPU,
+so pictures a second are rough; counts and the recorder's time per frame are not affected as much.
+
+- The limit is the recorder's thread: 19 to 20 ms a frame, 60 % of it in draws. Not shader compilation: while
+  standing no build thread is busy. The game waits for a frame's end on the GPU before it submits the next.
+- A frame has 4200 to 4450 draws, 231 to 246 passes, 214 to 244 dispatches. Word `passcount` (builds with
+  `RYGT_VR_DEV`) prints them by size: eyes 2700 draws, mirrors (1024x256, both eyes) 800 and 104 dispatches,
+  shadows 420.
+- Scenery culled on the CPU (`SHADGT_GT7_OCCLUSION=cpu`, GAME-003): 28 became 35 and 36 became 41 pictures a
+  second in two pairs of runs. Now the default with `SHADGT_VR=1`. No scenery seen missing, standing only.
+- Mirrors every other frame (`SHADGT_VR_MIRROR_HALF`, on): draws a frame alternate between about 4500 and 3700.
+  The mirrors kept a correct picture; the gain in frame time is not measured. Their dispatches still run.
+- `SHADGT_NATIVE_PREPARE=1` with `_FORCE=1`: runs, no gain (22 ms of recorder a frame).
+- A release build should have `RYGT_RELEASE_LTO_PGO` on, as upstream's. Not measured here yet.
+- Not retried: a second GPU queue for compute (`exp/async-compute`), more recording threads: no gain. Fences or
+  the frame's end told early: crashed.
+
+PS4 Pro mode: the game turns motion blur off itself in VR (`0x1c00888` to `0x1c01aaf`), whatever the preset says.
+The eyes are full 2048x2048 targets with one sample. Whether Pro mode or its `lod` option (1.3 instead of 1.0)
+changes the eyes' picture or draw count is not measured yet.

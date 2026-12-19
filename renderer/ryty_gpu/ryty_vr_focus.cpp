@@ -935,6 +935,47 @@ void VKAPI_CALL SampleLocations(VkCommandBuffer cmd, const VkSampleLocationsInfo
         Real.vkCmdSetSampleLocationsEXT(to, &copy);
     });
 }
+#ifdef RYGT_VR_DEV
+// --- What a frame consists of ("passcount"): its passes in order with their draws and dispatches --------
+struct Counted {
+    std::string name;
+    u32 passes{}, draws{}, dispatches{};
+};
+std::atomic<bool> g_count{};
+std::mutex g_count_mutex;
+std::vector<Counted> g_counted;
+void CountPass(const std::string& name) {
+    std::scoped_lock lock{g_count_mutex};
+    if (g_counted.empty() || g_counted.back().name != name) g_counted.push_back({name});
+    ++g_counted.back().passes;
+}
+void CountWork(bool draw) {
+    std::scoped_lock lock{g_count_mutex};
+    if (g_counted.empty()) g_counted.push_back({"before"});
+    ++(draw ? g_counted.back().draws : g_counted.back().dispatches);
+}
+void CountFrame(bool wanted) {
+    static int frames = 0;
+    if (!wanted) {
+        frames = 0;
+        g_count = false;
+        return;
+    }
+    if (frames > 4) return;
+    std::scoped_lock lock{g_count_mutex};
+    if (g_count) {
+        u32 passes = 0, draws = 0, dispatches = 0;
+        for (const Counted& c : g_counted) {
+            std::fprintf(stderr, "[count] %u %s passes %u draws %u dispatches %u\n", frames, c.name.c_str(), c.passes,
+                         c.draws, c.dispatches);
+            passes += c.passes, draws += c.draws, dispatches += c.dispatches;
+        }
+        std::fprintf(stderr, "[count] %u total passes %u draws %u dispatches %u\n", frames, passes, draws, dispatches);
+    }
+    g_counted.clear();
+    g_count = ++frames <= 4;
+}
+#endif
 template <auto Member>
 struct DrawHook;
 template <typename... Args, void(VKAPI_PTR* Table::*Member)(VkCommandBuffer, Args...)>
@@ -942,6 +983,7 @@ struct DrawHook<Member> {
     static void VKAPI_CALL Call(VkCommandBuffer cmd, Args... args) {
         (Real.*Member)(cmd, args...);
 #ifdef RYGT_VR_DEV
+        if (g_count.load(std::memory_order_relaxed)) CountWork(true);
         if (Tracked(cmd)) TraceDraw(cmd);
 #endif
         if (!Tracked(cmd)) return;
@@ -965,6 +1007,13 @@ void Drawing() {
 
 void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info) {
     Real.vkCmdBeginRendering(cmd, info);
+#ifdef RYGT_VR_DEV
+    if (g_count.load(std::memory_order_relaxed)) {
+        CountPass(std::to_string(info->renderArea.extent.width) + "x" + std::to_string(info->renderArea.extent.height) +
+                  "x" + std::to_string(info->layerCount) + " c" + std::to_string(info->colorAttachmentCount) +
+                  (info->pDepthAttachment && info->pDepthAttachment->imageView ? " depth" : ""));
+    }
+#endif
     if (!Tracked(cmd)) return;
 #ifdef RYGT_VR_DEV
     if (g_log.load(std::memory_order_relaxed)) {
@@ -1102,6 +1151,7 @@ void VKAPI_CALL ClearColor(VkCommandBuffer cmd, VkImage image, VkImageLayout lay
 #ifdef RYGT_VR_DEV
 void VKAPI_CALL Dispatch(VkCommandBuffer cmd, u32 x, u32 y, u32 z) {
     Real.vkCmdDispatch(cmd, x, y, z);
+    if (g_count.load(std::memory_order_relaxed)) CountWork(false);
     if (!Tracked(cmd)) return;
     if (g_log.load(std::memory_order_relaxed)) {
         std::scoped_lock lock{g_trace_mutex};
@@ -1326,6 +1376,7 @@ void FocusFlip(bool eyes) {
     g_log = log && !logged; // one frame
     logged = log;
     g_compute = g_word("twincs");
+    CountFrame(g_word("passcount"));
 #endif
     if (on && !g_on) g_since = g_flips.load();
     g_on = on;

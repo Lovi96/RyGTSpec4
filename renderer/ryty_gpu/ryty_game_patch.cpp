@@ -2268,6 +2268,8 @@ void InstallGtsRaceStartSignal(u8* base) {
 // (FIX-GTS-520). With that fixed, the compute culling shows no drops, cold or warm, and takes
 // 18 ms of GPU time a frame where the CPU culling's frames took 38-48 ms on the same replay.
 // SHADGT_GT7_OCCLUSION=cpu applies GAME-003.
+// FEAT-GT7-300: on by default for a headset. There the recorder's time per draw is the limit, not the
+// GPU's, and the answers read back from the GPU cost a wait each: 36 pictures a second became 41.
 constexpr u64 kGt7OcclusionMode = 0x363f2b0;
 constexpr u8 kGt7OcclusionModeCode[] = {
     0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x1d,
@@ -2296,7 +2298,7 @@ void InstallGt7CpuOcclusion(u8* base) {
         return;
     }
     const char* env = std::getenv("SHADGT_GT7_OCCLUSION");
-    if (!(env && std::string_view{env} == "cpu")) {
+    if (!(env ? std::string_view{env} == "cpu" : Vulkan::RytyVr::Requested())) {
         std::fprintf(stderr, "[patch] GAME-003: off (GAME-007 default, SHADGT_GT7_OCCLUSION=cpu "
                              "turns it on), GT7 picks its occlusion culling itself\n");
         return;
