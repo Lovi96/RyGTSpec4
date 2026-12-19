@@ -431,6 +431,27 @@ namespace RyGT
                 try { WriteSetting("GPU", "texture_lod_bias", sharpnessValues[sharpness.SelectedIndex]); }
                 catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
             };
+            // FEAT-SGT-476: shadow distance (GPU.shadow_range, the game gets it as SHADGT_GT7_SHADOW_RANGE):
+            // GT7's real-time shadows reach further before the coarse whole-circuit shadow map takes
+            // over. The Advanced page's SHADGT_GT7_SHADOW_RANGE wins, for other values.
+            var shadowValues = new[] { "1", "2", "4" };
+            var shadowRange = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230, FlatStyle = FlatStyle.Flat };
+            shadowRange.Items.AddRange(new object[] { "Game default", "Longer (2x)", "Longest (4x)" });
+            graphics.Controls.Add(new SettingRow("Shadow distance", shadowRange) { NoLine = true });
+            var shadowHint = Hint("Sharp shadows further from the car. Costs some GPU time.");
+            shadowHint.AutoSize = false;
+            shadowHint.MaximumSize = Size.Empty;
+            shadowHint.Dock = DockStyle.Fill;
+            shadowHint.Height = 28;
+            shadowHint.Margin = new Padding(0);
+            shadowHint.Paint += (sender, e) => { using (var line = new Pen(Dark.Line)) e.Graphics.DrawLine(line, 0, shadowHint.Height - 1, shadowHint.Width, shadowHint.Height - 1); };
+            graphics.Controls.Add(shadowHint);
+            shadowRange.SelectedIndex = Math.Max(0, Array.IndexOf(shadowValues, ReadStringSetting("GPU", "shadow_range", "1")));
+            shadowRange.SelectedIndexChanged += delegate
+            {
+                try { WriteSetting("GPU", "shadow_range", shadowValues[shadowRange.SelectedIndex]); }
+                catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
+            };
             // Shader cache size (GPU.driver_cache_gb, GPU.driver_cache_unlimited; the game gets it as
             // RYGT_DRIVER_CACHE_MAX_MB): the renderer's saved GPU shader cache, like NVIDIA's own
             // setting. 0 turns it off; a bigger cache keeps more cars and tracks compiled, and is saved
@@ -1330,6 +1351,10 @@ namespace RyGT
                         start.EnvironmentVariables["SHADGT_UPSCALE_QUALITY"] = GpuSetting(root, "upscale_quality") as string ?? "auto";
                     // Texture sharpness from the Graphics page (detail levels added to every sampler's bias).
                     start.EnvironmentVariables["RYGT_TEXTURE_LOD_BIAS"] = GpuSetting(root, "texture_lod_bias") as string ?? "0";
+                    // FEAT-SGT-476: shadow distance from the Graphics page; the game default sets nothing.
+                    string shadowRange = GpuSetting(root, "shadow_range") as string;
+                    if (!string.IsNullOrEmpty(shadowRange) && shadowRange != "1")
+                        start.EnvironmentVariables["SHADGT_GT7_SHADOW_RANGE"] = shadowRange;
                     // FEAT-RT-032: the game language from the Display page (a PS4 language id). Never
                     // chosen: nothing is set, so an RTY_SYSTEM_LANGUAGE set by hand still applies.
                     string language = GameSetting(root, "General", "system_language") as string;

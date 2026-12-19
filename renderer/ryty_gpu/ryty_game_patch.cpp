@@ -5435,6 +5435,83 @@ void Install(u8* base) {
 }
 } // namespace Gt7NativeMenu
 
+// FEAT-SGT-476: GT7's real-time shadow range. The scene setup (1.71 eboot 0x1c3563c, 1.73
+// 0x1a4dbfa, the same code) reads the course's EnvironmentSetting RealtimeShadowSetting (general,
+// or onboard in a cockpit view): shadowFar into xmm10, firstSplitDistance into xmm9 and
+// maxShadowFar (general only, 0 = no limit) is already in xmm11. Past shadowFar the ground only
+// gets the whole-circuit shadow map, which is far coarser than the cascades. Those six
+// position-independent loads (30 bytes, nothing branches into them) move to a stub that also
+// scales the three distances. SHADGT_GT7_SHADOW_RANGE=<far scale> or far=<scale>,split=<scale>
+// (the Graphics page's "Shadow distance"); unset or 1: off.
+namespace Gt7ShadowRange {
+constexpr u8 kLoads[30] = {
+    0xc4, 0x41, 0x7a, 0x10, 0x08,                   // vmovss xmm9, [r8]
+    0xc5, 0x7a, 0x10, 0x17,                         // vmovss xmm10, [rdi]
+    0x49, 0x8d, 0x8a, 0x20, 0xff, 0xff, 0xff,       // lea rcx, [r10 - 0xe0]
+    0x4c, 0x8b, 0x6d, 0x30,                         // mov r13, [rbp + 0x30]
+    0x44, 0x8b, 0x93, 0xcc, 0x06, 0x00, 0x00,       // mov r10d, [rbx + 0x6cc]
+    0x44, 0x8b, 0x1e,                               // mov r11d, [rsi]
+};
+constexpr u32 kSites[] = {0x1c4563c /* 1.71 */, 0x1a5dbfa /* 1.73 */};
+
+void Install(u8* base) {
+    if (!Common::IsGt7()) return;
+    const char* env = std::getenv("SHADGT_GT7_SHADOW_RANGE");
+    if (!env || !*env) return;
+    float far_scale = 1.0f;
+    float split_scale = 1.0f;
+    const std::string text{env};
+    for (size_t start = 0; start < text.size();) {
+        const size_t end = std::min(text.find(',', start), text.size());
+        const std::string item = text.substr(start, end - start);
+        if (item.rfind("far=", 0) == 0) far_scale = std::strtof(item.c_str() + 4, nullptr);
+        else if (item.rfind("split=", 0) == 0) split_scale = std::strtof(item.c_str() + 6, nullptr);
+        else far_scale = std::strtof(item.c_str(), nullptr);
+        start = end + 1;
+    }
+    const auto valid = [](float v) { return v >= 0.25f && v <= 16.0f; };
+    if (!valid(far_scale) || !valid(split_scale)) {
+        std::fprintf(stderr, "[patch] GT7 shadow range: '%s' is out of range (0.25-16), not applied\n", env);
+        return;
+    }
+    if (far_scale == 1.0f && split_scale == 1.0f) return;
+    for (const u32 site : kSites) {
+        if (!ReadableRange(base + site, sizeof(kLoads)) ||
+            std::memcmp(base + site, kLoads, sizeof(kLoads)) != 0) {
+            continue;
+        }
+        Native::NearCode near_code{base};
+        u8* memory = near_code.Alloc(128);
+        if (!memory) return;
+        const s64 offset = memory - (base + site + 5);
+        if (std::abs(offset) > INT32_MAX - 128) return;
+        Xbyak::CodeGenerator code(128, memory);
+        Xbyak::Label far_value, split_value;
+        code.db(kLoads, sizeof(kLoads));
+        code.vmulss(code.xmm10, code.xmm10, code.ptr[code.rip + far_value]);
+        code.vmulss(code.xmm11, code.xmm11, code.ptr[code.rip + far_value]);
+        code.vmulss(code.xmm9, code.xmm9, code.ptr[code.rip + split_value]);
+        code.jmp(base + site + sizeof(kLoads), Xbyak::CodeGenerator::T_NEAR);
+        code.L(far_value);
+        code.dd(std::bit_cast<u32>(far_scale));
+        code.L(split_value);
+        code.dd(std::bit_cast<u32>(split_scale));
+        FlushInstructionCache(GetCurrentProcess(), memory, code.getSize());
+        std::vector<u8> jump(sizeof(kLoads), 0x90);
+        jump[0] = 0xe9;
+        const s32 rel = static_cast<s32>(offset);
+        std::memcpy(jump.data() + 1, &rel, 4);
+        if (Apply(base, Patch{site, {std::begin(kLoads), std::end(kLoads)}, jump,
+                              "FEAT-SGT-476 GT7 shadow range"})) {
+            std::fprintf(stderr, "[patch] GT7 shadow range: far x%g, first split x%g\n", far_scale,
+                         split_scale);
+        }
+        return;
+    }
+    std::fprintf(stderr, "[patch] GT7 shadow range: unsupported executable, not applied\n");
+}
+} // namespace Gt7ShadowRange
+
 void RytyApplyGamePatches() {
     Gt7CarSign::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallPhotoExport();
@@ -5456,6 +5533,7 @@ void RytyApplyGamePatches() {
     InstallUi4kImages(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMirrorHalfRate(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMotionBlurOption(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
+    Gt7ShadowRange::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-SGT-476
     InstallUi4kImagesGt7(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // DLSS-GT7-005
     if (!WetReflectionsWanted()) {
         // jne (reflect when wet) -> two nops
