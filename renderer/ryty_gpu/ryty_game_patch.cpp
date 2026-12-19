@@ -5559,6 +5559,68 @@ void Install(u8* base) {
 }
 } // namespace Gt7ShadowRange
 
+// FEAT-SGT-477: GT7's real-time shadow cascades at 2048 or 4096 texels instead of 1024. The
+// render-target setup (1.71 eboot 0x27baee3, 1.73 0x2518eb3) describes the cascade array as
+// 1024x1024, four layers (movabs rax, 0x40000000400); the shadow pass and the shaders take the
+// size from that target. Its pool (base mode mov eax, Pro mode mov ecx, set before the targets are
+// made) grows by the extra bytes. Runs after the launcher's SHADGT_PATCH, which may have resized
+// the same pools for the scene, and adds to whatever value is there.
+// SHADGT_GT7_SHADOW_MAP_SIZE=2048|4096 (the Graphics page's "Shadow resolution"); unset: 1024.
+namespace Gt7ShadowMapSize {
+struct Sites {
+    u32 target; // movabs rax, 0x40000000400
+    u32 pool;   // mov eax, imm32
+    u32 pro;    // mov ecx, imm32
+};
+constexpr Sites kSites[] = {{0x27caee3, 0x27caa03, 0x27ca9f2} /* 1.71 */,
+                            {0x2528eb3, 0x25289d3, 0x25289c2} /* 1.73 */};
+
+void Install(u8* base) {
+    if (!Common::IsGt7()) return;
+    const char* env = std::getenv("SHADGT_GT7_SHADOW_MAP_SIZE");
+    if (!env || !*env) return;
+    const u32 size = static_cast<u32>(std::strtoul(env, nullptr, 10));
+    if (size == 1024) return;
+    if (size != 2048 && size != 4096) {
+        std::fprintf(stderr, "[patch] GT7 shadow map size: '%s' is not 2048 or 4096, not applied\n", env);
+        return;
+    }
+    const std::vector<u8> original{0x48, 0xb8, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00};
+    for (const Sites& site : kSites) {
+        if (!ReadableRange(base + site.target, original.size()) ||
+            std::memcmp(base + site.target, original.data(), original.size()) != 0 ||
+            !ReadableRange(base + site.pool, 5) || base[site.pool] != 0xb8 ||
+            !ReadableRange(base + site.pro, 5) || base[site.pro] != 0xb9) {
+            continue;
+        }
+        // Four 32-bit depth layers.
+        const u64 extra = (u64{size} * size - 1024u * 1024u) * 4 * 4;
+        const auto grow = [&](u32 rva, const char* name) {
+            u32 value;
+            std::memcpy(&value, base + rva + 1, 4);
+            if (u64{value} + extra > 0xffffffffull) return false;
+            std::vector<u8> before{base + rva, base + rva + 5};
+            std::vector<u8> after = before;
+            const u32 grown = static_cast<u32>(value + extra);
+            std::memcpy(after.data() + 1, &grown, 4);
+            return Apply(base, Patch{rva, before, after, name});
+        };
+        std::vector<u8> replacement = original;
+        std::memcpy(replacement.data() + 2, &size, 4);
+        std::memcpy(replacement.data() + 6, &size, 4);
+        if (grow(site.pool, "FEAT-SGT-477 GT7 render target pool") &&
+            grow(site.pro, "FEAT-SGT-477 GT7 render target pool (Pro)") &&
+            Apply(base, Patch{site.target, original, replacement,
+                              "FEAT-SGT-477 GT7 shadow cascades"})) {
+            std::fprintf(stderr, "[patch] GT7 shadow cascades: %ux%u, pools +%llu MB\n", size,
+                         size, static_cast<unsigned long long>(extra >> 20));
+        }
+        return;
+    }
+    std::fprintf(stderr, "[patch] GT7 shadow map size: unsupported executable, not applied\n");
+}
+} // namespace Gt7ShadowMapSize
+
 void RytyApplyGamePatches() {
     Gt7CarSign::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallPhotoExport();
@@ -5610,6 +5672,7 @@ void RytyApplyGamePatches() {
     ApplyEnvironmentPatches(base);
     Gt7NativeMenu::Install(base);
     InstallWideSceneAllocation(base); // WIDE-001: after the launcher's scene size
+    Gt7ShadowMapSize::Install(base);  // FEAT-SGT-477: after the launcher's pool sizes
 }
 
 namespace Vulkan {

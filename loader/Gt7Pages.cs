@@ -452,6 +452,18 @@ namespace RyGT
                 try { WriteSetting("GPU", "shadow_range", shadowValues[shadowRange.SelectedIndex]); }
                 catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
             };
+            // FEAT-SGT-477: shadow resolution (GPU.shadow_map_size, the game gets it as
+            // SHADGT_GT7_SHADOW_MAP_SIZE): the real-time shadow cascades at 2048 or 4096 texels.
+            var shadowSizes = new[] { "1024", "2048", "4096" };
+            var shadowSize = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230, FlatStyle = FlatStyle.Flat };
+            shadowSize.Items.AddRange(new object[] { "Game default (1024)", "High (2048)", "Ultra (4096)" });
+            graphics.Controls.Add(new SettingRow("Shadow resolution", shadowSize));
+            shadowSize.SelectedIndex = Math.Max(0, Array.IndexOf(shadowSizes, ReadStringSetting("GPU", "shadow_map_size", "1024")));
+            shadowSize.SelectedIndexChanged += delegate
+            {
+                try { WriteSetting("GPU", "shadow_map_size", shadowSizes[shadowSize.SelectedIndex]); }
+                catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
+            };
             // Shader cache size (GPU.driver_cache_gb, GPU.driver_cache_unlimited; the game gets it as
             // RYGT_DRIVER_CACHE_MAX_MB): the renderer's saved GPU shader cache, like NVIDIA's own
             // setting. 0 turns it off; a bigger cache keeps more cars and tracks compiled, and is saved
@@ -1355,6 +1367,10 @@ namespace RyGT
                     string shadowRange = GpuSetting(root, "shadow_range") as string;
                     if (!string.IsNullOrEmpty(shadowRange) && shadowRange != "1")
                         start.EnvironmentVariables["SHADGT_GT7_SHADOW_RANGE"] = shadowRange;
+                    // FEAT-SGT-477: shadow resolution from the Graphics page; the game default sets nothing.
+                    string shadowMapSize = GpuSetting(root, "shadow_map_size") as string;
+                    if (shadowMapSize == "2048" || shadowMapSize == "4096")
+                        start.EnvironmentVariables["SHADGT_GT7_SHADOW_MAP_SIZE"] = shadowMapSize;
                     // FEAT-RT-032: the game language from the Display page (a PS4 language id). Never
                     // chosen: nothing is set, so an RTY_SYSTEM_LANGUAGE set by hand still applies.
                     string language = GameSetting(root, "General", "system_language") as string;
