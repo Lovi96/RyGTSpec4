@@ -313,6 +313,35 @@ protected:
     }
 };
 
+// FIX-GT7-295: the light-count texture and the two material V#s live in
+// different SRTs. The walker may place them in any order in the snapshot.
+TEST(Gt7ResultBuffers, OnlyZeroLightCountsDisableMaterialLists) {
+    constexpr u64 material = 0x1012340000ull;
+    constexpr u64 lights = 0x4522340000ull;
+    const std::array<u32, 6> regs{u32(material), 0x70000010, 0, 0, u32(lights), 0x45};
+    for (const u32 control : {0x94800000u, 0x94800020u, 0u}) {
+        Shader::Info info{};
+        info.user_data = regs;
+        info.flattened_ud_src.resize(48);
+        info.flattened_ud_buf.resize(48, 123);
+        info.flattened_ud_src[40] = lights + 0x87 * sizeof(u32);
+        info.flattened_ud_buf[40] = control;
+        for (size_t i = 0; i < 18; ++i) {
+            info.flattened_ud_src[16 + i] = material + (0x4f + i) * sizeof(u32);
+        }
+        const auto sources = info.flattened_ud_src;
+        info.GuardGt7ResultBuffers();
+        for (size_t i = 0; i < 18; ++i) {
+            const bool clear = control == 0x94800000u &&
+                               ((i >= 1 && i <= 4) || (i >= 13 && i <= 16));
+            EXPECT_EQ(info.flattened_ud_src[16 + i], clear ? 0u : sources[16 + i]);
+            EXPECT_EQ(info.flattened_ud_buf[16 + i], clear ? 0u : 123u);
+        }
+        EXPECT_EQ(info.flattened_ud_buf[40], control);
+        EXPECT_EQ(info.flattened_ud_src[40], sources[40]);
+    }
+}
+
 TEST_F(DescriptorGuards, BranchOffEmptiesTheDescriptorsOnly) {
     Build({});
     Walk(0);

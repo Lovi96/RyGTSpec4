@@ -11,6 +11,7 @@
 #include <vector>
 #include <boost/container/static_vector.hpp>
 #include "common/assert.h"
+#include "common/game_title.h"
 #include "common/read_capture.h"
 #include "common/types.h"
 #include "common/fetch_code_snapshot.h"
@@ -258,6 +259,46 @@ struct Info : InfoPersistent {
         }
     }
 
+    // FIX-GT7-295: PS 0x0c4fac70 uses a light-count texture with constant zero
+    // channels for GT7's result medal. IMAGE_LOAD at 0x614 then sets all three
+    // loop counts in v21 to zero. Specializing on the unused material buffers
+    // produces new pipelines and drops draws as their unrelated contents change.
+    void GuardGt7ResultBuffers() {
+        if (user_data.size() < 6) {
+            return;
+        }
+        const auto table = [&](size_t reg) {
+            return user_data[reg] | (u64{user_data[reg + 1] & 0xffffu} << 32);
+        };
+        const u64 material = table(0);
+        const u64 lights = table(4);
+        if (!material || !lights) {
+            return;
+        }
+
+        // Match guest source addresses, independent of the cached walker layout.
+        // T# at s[4:5] + 0x84 dwords, word 3: 2D image, all DST_SEL fields zero.
+        for (size_t i = 0; i < flattened_ud_src.size(); ++i) {
+            if (flattened_ud_src[i] != lights + 0x87 * sizeof(u32)) {
+                continue;
+            }
+            if ((flattened_ud_buf[i] & 0xf0000fffu) != 0x90000000u) {
+                return;
+            }
+            // Only the two V#s loaded at 0x1400 and 0x5d0.
+            for (size_t j = 0; j < flattened_ud_src.size(); ++j) {
+                const u64 offset = flattened_ud_src[j] - material;
+                if ((offset >= 0x50 * sizeof(u32) && offset < 0x54 * sizeof(u32)) ||
+                    (offset >= 0x5c * sizeof(u32) && offset < 0x60 * sizeof(u32))) {
+                    flattened_ud_buf[j] = 0;
+                    flattened_ud_src[j] = 0;
+                    flattened_ud_src[SrtWalkerGuardEmptied] = 1;
+                }
+            }
+            return;
+        }
+    }
+
     void RefreshFlatBuf() {
         flattened_ud_src_filled = true; // PERF-SGT-463
         if (t_replay && t_replay->flat) { // PB-1
@@ -287,6 +328,11 @@ struct Info : InfoPersistent {
             const auto walker_lease = srt_walker_owner;
             srt_info.walker_func(user_data.data(), flattened_ud_buf.data(),
                                  flattened_ud_src.data());
+#ifdef RYTY_GPU
+            if (pgm_hash == 0x0c4fac70 && Common::IsGt7()) {
+                GuardGt7ResultBuffers(); // FIX-GT7-295
+            }
+#endif
             // FIX-SGT-115: a guard emptied descriptors on a word read from memory the GPU may
             // still write for this draw: the shader may take the branch after all, so they are
             // copied as before guards.

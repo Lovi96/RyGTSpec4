@@ -347,15 +347,15 @@ static void DrawHudEditor(ImVec2 origin, ImVec2 size) {
         draw->AddTriangleFilled(ImVec2{p1.x, p1.y - handle}, p1, ImVec2{p1.x - handle, p1.y},
                                 colour);
         ImGui::PushID(static_cast<int>(i));
+        // FIX-GT7-285: the corner must get the click before the overlapping move hitbox.
+        ImGui::SetCursorScreenPos(ImVec2{p1.x - handle, p1.y - handle});
+        ImGui::InvisibleButton("size", ImVec2{handle, handle});
+        const bool sizing = ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left);
         // Moving.
         ImGui::SetCursorScreenPos(p0);
         ImGui::InvisibleButton("move", ImVec2{std::max(p1.x - p0.x, 4.0f),
                                               std::max(p1.y - p0.y, 4.0f)});
         const bool moving = ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left);
-        // Resizing (the corner), keeping the piece's shape when it is placed.
-        ImGui::SetCursorScreenPos(ImVec2{p1.x - handle, p1.y - handle});
-        ImGui::InvisibleButton("size", ImVec2{handle, handle});
-        const bool sizing = ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left);
         if (moving || sizing) {
             const float dx = io.MouseDelta.x / size.x;
             const float dy = io.MouseDelta.y / size.y;
@@ -416,6 +416,11 @@ static void DrawHudEditor(ImVec2 origin, ImVec2 size) {
         }
     }
     ImGui::End();
+    // FIX-GT7-283: the game can hide the system cursor while the HUD editor needs it.
+    // The camera and controller overlays have already set their own cursor request this frame.
+    if (Common::IsGt7() && layout.editing) {
+        ImGui::GetIO().MouseDrawCursor = true;
+    }
 }
 
 static vk::Rect2D FitImage(s32 frame_width, s32 frame_height, s32 swapchain_width,
