@@ -5455,8 +5455,11 @@ void Install(u8* base) {
 // maxShadowFar (general only, 0 = no limit) is already in xmm11. Past shadowFar the ground only
 // gets the whole-circuit shadow map, which is far coarser than the cascades. Those six
 // position-independent loads (30 bytes, nothing branches into them) move to a stub that also
-// scales the three distances. SHADGT_GT7_SHADOW_RANGE=<far scale> or far=<scale>,split=<scale>
-// (the Graphics page's "Shadow distance"); unset or 1: off.
+// scales the three distances. The cascades split the range by firstSplitDistance / shadowFar,
+// so a larger first split carries the sharp shadows further out (tested: far x0.25 in a chase
+// view, whose camera far stays, moved the blurry line well ahead of the car).
+// SHADGT_GT7_SHADOW_RANGE=<first split scale> (the Graphics page's "Shadow distance": 2 or 4) or
+// far=<scale>,split=<scale>; unset or 1: off.
 namespace Gt7ShadowRange {
 constexpr u8 kLoads[30] = {
     0xc4, 0x41, 0x7a, 0x10, 0x08,                   // vmovss xmm9, [r8]
@@ -5491,7 +5494,7 @@ void Install(u8* base) {
         const std::string item = text.substr(start, end - start);
         if (item.rfind("far=", 0) == 0) far_scale = std::strtof(item.c_str() + 4, nullptr);
         else if (item.rfind("split=", 0) == 0) split_scale = std::strtof(item.c_str() + 6, nullptr);
-        else far_scale = std::strtof(item.c_str(), nullptr);
+        else split_scale = std::strtof(item.c_str(), nullptr);
         start = end + 1;
     }
     const auto valid = [](float v) { return v >= 0.25f && v <= 16.0f; };
