@@ -5466,7 +5466,18 @@ constexpr u8 kLoads[30] = {
     0x44, 0x8b, 0x93, 0xcc, 0x06, 0x00, 0x00,       // mov r10d, [rbx + 0x6cc]
     0x44, 0x8b, 0x1e,                               // mov r11d, [rsi]
 };
-constexpr u32 kSites[] = {0x1c4563c /* 1.71 */, 0x1a5dbfa /* 1.73 */};
+// The caller's camera parameters can bring their own far distance (+4, 0 = none), which then
+// replaces shadowFar; scaling shadowFar alone changed nothing in a chase view. That load, with
+// the move after it, gets the same scale.
+constexpr u8 kOverride[9] = {
+    0xc4, 0xc1, 0x7a, 0x10, 0x45, 0x04, // vmovss xmm0, [r13 + 4]
+    0x49, 0x89, 0xf5,                   // mov r13, rsi
+};
+struct Sites {
+    u32 loads;
+    u32 override;
+};
+constexpr Sites kSites[] = {{0x1c4563c, 0x1c4581f} /* 1.71 */, {0x1a5dbfa, 0x1a5dddd} /* 1.73 */};
 
 void Install(u8* base) {
     if (!Common::IsGt7()) return;
@@ -5489,34 +5500,53 @@ void Install(u8* base) {
         return;
     }
     if (far_scale == 1.0f && split_scale == 1.0f) return;
-    for (const u32 site : kSites) {
-        if (!ReadableRange(base + site, sizeof(kLoads)) ||
-            std::memcmp(base + site, kLoads, sizeof(kLoads)) != 0) {
+    const auto matches = [base](u32 rva, const u8* bytes, size_t size) {
+        return ReadableRange(base + rva, size) && std::memcmp(base + rva, bytes, size) == 0;
+    };
+    for (const Sites& site : kSites) {
+        if (!matches(site.loads, kLoads, sizeof(kLoads)) ||
+            !matches(site.override, kOverride, sizeof(kOverride))) {
             continue;
         }
         Native::NearCode near_code{base};
-        u8* memory = near_code.Alloc(128);
+        u8* memory = near_code.Alloc(192);
         if (!memory) return;
-        const s64 offset = memory - (base + site + 5);
-        if (std::abs(offset) > INT32_MAX - 128) return;
+        u8* const override_stub = memory + 128;
+        if (std::abs(memory - (base + site.loads)) > INT32_MAX - 256 ||
+            std::abs(memory - (base + site.override)) > INT32_MAX - 256) {
+            return;
+        }
         Xbyak::CodeGenerator code(128, memory);
         Xbyak::Label far_value, split_value;
         code.db(kLoads, sizeof(kLoads));
         code.vmulss(code.xmm10, code.xmm10, code.ptr[code.rip + far_value]);
         code.vmulss(code.xmm11, code.xmm11, code.ptr[code.rip + far_value]);
         code.vmulss(code.xmm9, code.xmm9, code.ptr[code.rip + split_value]);
-        code.jmp(base + site + sizeof(kLoads), Xbyak::CodeGenerator::T_NEAR);
+        code.jmp(base + site.loads + sizeof(kLoads), Xbyak::CodeGenerator::T_NEAR);
         code.L(far_value);
         code.dd(std::bit_cast<u32>(far_scale));
         code.L(split_value);
         code.dd(std::bit_cast<u32>(split_scale));
-        FlushInstructionCache(GetCurrentProcess(), memory, code.getSize());
-        std::vector<u8> jump(sizeof(kLoads), 0x90);
-        jump[0] = 0xe9;
-        const s32 rel = static_cast<s32>(offset);
-        std::memcpy(jump.data() + 1, &rel, 4);
-        if (Apply(base, Patch{site, {std::begin(kLoads), std::end(kLoads)}, jump,
-                              "FEAT-SGT-476 GT7 shadow range"})) {
+        // 0 (no override) stays 0; the vucomiss after it sets the flags again.
+        Xbyak::CodeGenerator over(64, override_stub);
+        over.db(kOverride, sizeof(kOverride));
+        over.vmulss(over.xmm0, over.xmm0, over.ptr[over.rip + far_value.getAddress()]);
+        over.jmp(base + site.override + sizeof(kOverride), Xbyak::CodeGenerator::T_NEAR);
+        FlushInstructionCache(GetCurrentProcess(), memory, 192);
+        const auto jump_to = [base](u32 rva, size_t size, const u8* target) {
+            std::vector<u8> jump(size, 0x90);
+            jump[0] = 0xe9;
+            const s32 rel = static_cast<s32>(target - (base + rva + 5));
+            std::memcpy(jump.data() + 1, &rel, 4);
+            return jump;
+        };
+        const Patch loads{site.loads, {std::begin(kLoads), std::end(kLoads)},
+                          jump_to(site.loads, sizeof(kLoads), memory),
+                          "FEAT-SGT-476 GT7 shadow range"};
+        const Patch override{site.override, {std::begin(kOverride), std::end(kOverride)},
+                             jump_to(site.override, sizeof(kOverride), override_stub),
+                             "FEAT-SGT-476 GT7 shadow range (camera far)"};
+        if (Apply(base, loads) && Apply(base, override)) {
             std::fprintf(stderr, "[patch] GT7 shadow range: far x%g, first split x%g\n", far_scale,
                          split_scale);
         }
