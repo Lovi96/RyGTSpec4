@@ -153,8 +153,33 @@ with `SHADGT_DIAG_GPU_TIME=1` (GPU time by kind of work, `GPU-KIND`; each comman
 - At 4096 the GPU is the limit.
 - `SHADGT_PARALLEL_RECORDING=1` (with EXTENDED, VERTEX, 4 workers, with and without RING): no gain. It moves
   the writing of commands, not the binding. Same for `SHADGT_STAGE_WORKERS`, which native mode does not use.
-- 60 Hz vblank and the 60 fps race lock: raising both (120 Hz, no lock) gained nothing, but the new vblank
-  rate was not confirmed from a log. They will matter once a frame takes less than 16.7 ms.
+- 60 Hz vblank and the 60 fps race lock: see "90 Hz races".
+
+## 90 Hz races
+
+The race takes one step per display refresh: 1/60 s of physics and one tick of its clock, whatever the
+refresh rate. Raising only the rate makes the race run faster. In stereo races the refresh rate is now
+`SHADGT_VR_RATE` (90; up to 120; 60 or less turns this off) and the race's 60 fps lock is ignored:
+
+- `0x1ee71c0` fills the step's settings (`+0x10` length, `+0x24` ticks, `+0x28` steps this frame); hooked to
+  make a step one refresh long. Three more modules hold 1/60 s as a constant: `0x1e9a637`, `0x1edc112`,
+  `0x1eedf68`.
+- Clock ticks stay 1/60 s everywhere (lap times, rules, replays), so a third of the steps give none. The
+  choice is made in the step function `0x1f1d320`, at `0x1f1fea2`.
+- The cars' places follow the clock in milliseconds (`0x2440e40`). With ticks alone they moved at 2/3 of
+  their speed, so the 11 conversions there also add the time since the last tick.
+
+Checked 2026-12-19 at 1344 an eye: the clock went from 2.300 to 11.916 s in 9.6 s, the cars covered 0.994 to
+0.995 of what their speed says. The game made 54 to 69 pictures a second, where 60 was the ceiling before;
+building a frame is the limit now.
+
+## The interface leans with the car
+
+On a banked turn the panels in the car were rotated by the whole lean (35 degrees at Northern Isle). The eyes'
+view is made at `0x276b370` from the camera's angles, with or without its lean, by the byte `+0x24` of the
+view object. The scene sets it; the panels (`0x36dbd30`) and the marks on cars (`0x3707580`) cleared it. Both
+now set it: `xor eax, eax` at `0x36dbed0` and `0x3709e6e` became `mov al, 1`. `0x252a410` also clears it; what
+that is for is not known, and it was left alone.
 
 ## Four views (design; cost measured)
 
@@ -201,7 +226,10 @@ for the binding and the fixed 12 ms, for a margin above 45.
 ## Not tested or not done
 
 - A race driven to its finish, replays, other cameras than the cockpit in stereo.
-- The HUD by the dashboard leaned far over in one picture from a banked turn.
+- At 90 Hz: the pause menu, the finish, replays, online races, menus after a race, a lap driven by hand.
+- The marks above other cars on a banked turn, after the lean fix.
+- The inner mirror and the right door mirror show a plain dark picture in the left eye, the right one in the
+  right eye. Seen 2026-12-19, cause not looked for.
 - The game's window shows the two eyes squeezed and cropped while stereo is on.
 - Foveated rendering with a real gaze: tested with a fixed one and with the middle only.
 - HDR output on the flat screen, frame generation, and what DLSS does to two views.

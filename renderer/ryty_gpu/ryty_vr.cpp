@@ -1439,6 +1439,30 @@ void SkipEmptyReflections(Native::NearCode& code, u8* game) {
     FlushInstructionCache(GetCurrentProcess(), at, test.size());
 }
 
+/// The interface inside the car is drawn with a view kept level with the world, while the scene's leans
+/// with the car: on a banked turn it was rotated by the whole lean. It now takes the scene's view. The
+/// view objects' byte +0x24 says which; both makers (the panels, the marks on cars) clear it.
+void LeanInterface(u8* game) {
+    // xor eax, eax; then al goes to the view object's +0x18 (written again later) and +0x24.
+    static constexpr std::array<u8, 14> panels{0x31, 0xc0, 0x88, 0x85, 0xa8, 0xfe, 0xff,
+                                               0xff, 0x88, 0x85, 0xb4, 0xfe, 0xff, 0xff};
+    static constexpr std::array<u8, 8> marks{0x31, 0xc0, 0x88, 0x47, 0x18, 0x88, 0x47, 0x24};
+    static constexpr u64 kPanels = 0x36dbed0, kMarks = 0x3709e6e;
+    if (!Matches(game, kPanels, panels, "the panels' view") ||
+        !Matches(game, kMarks, marks, "the marks' view")) {
+        return;
+    }
+    for (const u64 address : {kPanels, kMarks}) {
+        u8* const at = game + address;
+        DWORD old = 0;
+        if (VirtualProtect(at, 2, PAGE_EXECUTE_READWRITE, &old)) {
+            at[0] = 0xb0, at[1] = 0x01; // mov al, 1
+            VirtualProtect(at, 2, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), at, 2);
+        }
+    }
+}
+
 /// The race steps once per display refresh: 1/60 s of physics and one tick of its clock, whatever the
 /// refresh rate. At the headset's rate a step is one refresh long. The clock's ticks stay 1/60 s
 /// everywhere (lap times, rules, replays): the steps that would put it ahead give none. What moves by
@@ -1638,6 +1662,7 @@ void InstallGamePatches(u8* exe_base) {
     if (g_pose_getter) {
         SetEyeSize(game);
         SkipEmptyReflections(code, game);
+        LeanInterface(game);
         HookRaceSteps(code, exe_base, game);
 #ifdef RYGT_VR_DEV
         g_make_target = reinterpret_cast<MakeTarget>(
