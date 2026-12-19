@@ -461,7 +461,7 @@ namespace RyGT
             graphics.Controls.Add(new SettingRow("Shadow resolution", shadowSize));
             var shadowSizeWarning = noteLabel();
             shadowSizeWarning.ForeColor = Dark.AccentText;
-            shadowSizeWarning.Text = "Very experimental: Extreme shadows use about 1 GB of extra video memory and cost a lot of " +
+            shadowSizeWarning.Text = "Very experimental: Extreme shadows use about 1 GB of extra video memory and may cost " +
                                      "frame rate. The game was never made for shadow maps this big, so it may crash or fail " +
                                      "to load a race. If it does, pick Ultra.";
             graphics.Controls.Add(shadowSizeWarning);
