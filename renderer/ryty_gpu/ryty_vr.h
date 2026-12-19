@@ -33,6 +33,10 @@ bool Requested();
 /// The hooks and patches in the game's code (DllMain, before the game runs).
 void InstallGamePatches(u8* exe_base);
 
+/// The display refreshes per second the game gets in a race, for the headset (SHADGT_VR_RATE, 90), the
+/// race's steps made as long; 0: the rate of the settings (menus, replays, no headset).
+u32 RaceRefreshRate();
+
 /// The Vulkan extensions the OpenXR runtime needs (called while the renderer creates them).
 void AddInstanceExtensions(std::vector<const char*>& extensions);
 void AddDeviceExtensions(vk::Instance instance, vk::PhysicalDevice physical_device,
@@ -71,6 +75,9 @@ inline bool Requested() {
     return false;
 }
 inline void InstallGamePatches(u8*) {}
+inline u32 RaceRefreshRate() {
+    return 0;
+}
 inline void AddInstanceExtensions(std::vector<const char*>&) {}
 inline void AddDeviceExtensions(vk::Instance, vk::PhysicalDevice,
                                 const std::function<bool(std::string_view)>&) {}

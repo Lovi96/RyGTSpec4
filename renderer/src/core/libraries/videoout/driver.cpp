@@ -21,6 +21,7 @@
 #include "ryty_gpu/ryty_vr_times.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/ryty_pro_mode.h"
+#include "ryty_gpu/ryty_vr.h"
 #endif
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
@@ -621,8 +622,17 @@ static void LimitVblankCatchUp(std::chrono::steady_clock::time_point& deadline,
 }
 
 void VideoOutDriver::PresentThread(std::stop_token token) {
-    const std::chrono::nanoseconds vblank_period(1000000000 /
-                                                 EmulatorSettings.GetVblankFrequency());
+    // FEAT-GT7-300: in a race in a headset the refreshes come at the headset's rate.
+    const auto refresh_rate = []() -> u32 {
+#ifdef RYTY_GPU
+        if (const u32 rate = Vulkan::RytyVr::RaceRefreshRate()) {
+            return rate;
+        }
+#endif
+        return EmulatorSettings.GetVblankFrequency();
+    };
+    u32 vblank_rate = refresh_rate();
+    std::chrono::nanoseconds vblank_period(1000000000 / vblank_rate);
     // FAST-FLIP (ryGT): a frame finished between two vblanks is flipped at once instead of at
     // the next vblank, so a 25 ms frame shows after 25 ms rather than 33 ms (GT Sport's races
     // otherwise snap to 30 fps). Enqueue wakes the thread between four scheduled ticks per
@@ -650,7 +660,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         }
         return fast ? 4u : 1u;
     }();
-    const auto tick_period = vblank_period / ticks_per_vblank;
+    auto tick_period = vblank_period / ticks_per_vblank;
     u32 tick = 0;
 
     // FIX-GT7-271: FSR can block Present for two refreshes. GT7 still expects a guest
@@ -677,8 +687,10 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     const auto current_flip_rate = [&] {
         // PERF-075: SHADGT_FPS_LOCK, from SHADGT_FPS_LOCK_AFTER seconds on.
         return LockedFlipRate(main_port.flip_rate.load(std::memory_order_relaxed),
-                              FpsLockActive() ? FpsLock() : 0,
-                              EmulatorSettings.GetVblankFrequency());
+                              FpsLockActive() && vblank_rate == EmulatorSettings.GetVblankFrequency()
+                                  ? FpsLock()
+                                  : 0,
+                              vblank_rate);
     };
     const auto early_allowed = [&] {
         return ticks_per_vblank > 1 && !DebugState.IsGuestThreadsPaused() &&
@@ -789,6 +801,11 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         }
         if (token.stop_requested()) {
             break;
+        }
+        if (const u32 rate = refresh_rate(); rate != vblank_rate) {
+            vblank_rate = rate;
+            vblank_period = std::chrono::nanoseconds(1000000000 / rate);
+            tick_period = vblank_period / ticks_per_vblank;
         }
         LimitVblankCatchUp(next_tick, vblank_period);
         const bool overdue = Clock::now() > next_tick;

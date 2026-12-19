@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -1438,6 +1439,141 @@ void SkipEmptyReflections(Native::NearCode& code, u8* game) {
     FlushInstructionCache(GetCurrentProcess(), at, test.size());
 }
 
+/// The race steps once per display refresh: 1/60 s of physics and one tick of its clock, whatever the
+/// refresh rate. At the headset's rate a step is one refresh long. The clock's ticks stay 1/60 s
+/// everywhere (lap times, rules, replays): the steps that would put it ahead give none. What moves by
+/// the clock (the cars' places) reads it in milliseconds, so those also count the time since the tick.
+using RaceSteps = void(PS4_SYSV_ABI*)(u8*, int);
+RaceSteps g_race_steps{};
+u32 g_race_rate = 60;                    // steps per second now
+float g_step_seconds = 0.016683333f;     // the next step's length
+u64* g_since_tick{};                     // in 1/3 ms, as the game's ticks * 50; next to its code
+// mov dword ptr [reg + offset], 1.001f / 60: the same step for the race's other modules.
+constexpr std::array<u64, 3> kStepConstants{0x1e9a637, 0x1edc112, 0x1eedf68};
+
+/// The refresh rate changed: the step's constants, and the number of refreshes in 1/60 s that most of
+/// the game's effects and cameras divide theirs by.
+void SetRaceRate(u32 rate) {
+    g_race_rate = rate;
+    g_step_seconds = 1.001f / rate;
+    *g_since_tick = 0;
+    for (const u64 at : kStepConstants) {
+        DWORD old = 0;
+        if (VirtualProtect(g_game + at, 4, PAGE_EXECUTE_READWRITE, &old)) {
+            std::memcpy(g_game + at, &g_step_seconds, 4);
+            VirtualProtect(g_game + at, 4, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), g_game + at, 4);
+        }
+    }
+    if (u8* const scale = *reinterpret_cast<u8**>(g_game + 0x58faaf0)) {
+        *reinterpret_cast<float*>(scale + 0x20) = rate / 60.0f;
+    }
+    Log("the race steps at %u Hz", rate);
+}
+
+/// 0x1ee71c0 sets up a frame's steps: their length (+0x10) and number.
+void PS4_SYSV_ABI RaceStepsHook(u8* race, int steps) {
+    g_race_steps(race, steps);
+    const u32 wanted = RaceRefreshRate();
+    if ((wanted ? wanted : 60) != g_race_rate) {
+        SetRaceRate(wanted ? wanted : 60);
+    }
+    if (g_race_rate != 60) {
+        *reinterpret_cast<float*>(*reinterpret_cast<u8**>(race + 0x2e8b8) + 0x10) = g_step_seconds;
+    }
+}
+
+/// The clock ticks the step that ends now gives (the game: +0x7e4, always 1). +0x7e1: the race runs.
+int PS4_SYSV_ABI RaceTicks(u8* session) {
+    if (g_race_rate == 60) {
+        return *reinterpret_cast<int*>(session + 0x7e4);
+    }
+    static u32 since = 0, rest = 0; // the time since the last tick, in 1/(60 * rate) s
+    since = since % g_race_rate + 60;
+    const int ticks = since >= g_race_rate ? 1 : 0;
+    since -= ticks * g_race_rate;
+    if (session[0x7e1]) {
+        *g_since_tick = since * 50 / g_race_rate;
+    }
+    // The game also counts time in whole 1/3000 s: lengths that leave nothing out.
+    rest = rest % g_race_rate + 3000;
+    g_step_seconds = rest / g_race_rate * (1.001f / 3000);
+    *reinterpret_cast<float*>(*reinterpret_cast<u8**>(session + 0x1228) + 0x10) = g_step_seconds;
+    return ticks;
+}
+
+void HookRaceSteps(Native::NearCode& code, u8* exe_base, u8* game) {
+    static constexpr std::array<u8, 13> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41,
+                                              0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+    static constexpr std::array<u8, 4> step{0x7c, 0xab, 0x88, 0x3c};
+    // movsxd r14, dword ptr [rax+0x7e4]
+    static constexpr u64 kTicks = 0x1f1fea2;
+    static constexpr std::array<u8, 7> ticks{0x4c, 0x63, 0xb0, 0xe4, 0x07, 0x00, 0x00};
+    // imul rax, qword ptr [rax+0x7c8], 50 (then / 3): the clock in milliseconds. +0x7d0 also counts
+    // before the start.
+    static constexpr std::array<u8, 8> race_ms{0x48, 0x6b, 0x80, 0xc8, 0x07, 0x00, 0x00, 0x32};
+    static constexpr std::array<u8, 8> session_ms{0x48, 0x6b, 0x80, 0xd0, 0x07, 0x00, 0x00, 0x32};
+    static constexpr std::array<u64, 11> kClocks{0x1f1d43b, 0x1f19d05, 0x1f1d407, 0x1f2dc79,
+                                                 0x1f2df6c, 0x1f36230, 0x1f3657d, 0x1f3b19d,
+                                                 0x1f9be62, 0x1f9c1e9, 0x2440eae};
+    bool known = Matches(game, 0x1ee71c0, entry, "the race's step") &&
+                 Matches(game, kTicks, ticks, "the race's clock");
+    for (const u64 at : kStepConstants) {
+        known = known && Matches(game, at, step, "the race's step");
+    }
+    for (const u64 at : kClocks) {
+        known = known && Matches(game, at, at == kClocks[0] ? session_ms : race_ms, "the race's clock");
+    }
+    u8* const cave = known ? code.Alloc(128) : nullptr;
+    if (!cave) {
+        return;
+    }
+    // At 0 the time since the tick; at 8 and 32 the two clocks, at 64 the ticks.
+    g_since_tick = reinterpret_cast<u64*>(cave);
+    const auto clock = [&](u8* at, const std::array<u8, 8>& multiply) {
+        // imul rax, qword ptr [rax+clock], 50; add rax, qword ptr [rip+cave]; ret
+        std::memcpy(at, multiply.data(), multiply.size());
+        at[8] = 0x48, at[9] = 0x03, at[10] = 0x05;
+        const s32 back = s32(cave - (at + 15));
+        std::memcpy(at + 11, &back, 4);
+        at[15] = 0xc3;
+    };
+    clock(cave + 8, session_ms);
+    clock(cave + 32, race_ms);
+    // push rax, rdi, rsi, rdx, rcx; mov rdi, rax; mov rax, RaceTicks; call rax; movsxd r14, eax; pop; ret
+    static constexpr std::array<u8, 10> before{0x50, 0x57, 0x56, 0x52, 0x51, 0x48, 0x89, 0xc7, 0x48, 0xb8};
+    static constexpr std::array<u8, 11> after{0xff, 0xd0, 0x4c, 0x63, 0xf0, 0x59,
+                                              0x5a, 0x5e, 0x5f, 0x58, 0xc3};
+    const auto give = &RaceTicks;
+    std::memcpy(cave + 64, before.data(), before.size());
+    std::memcpy(cave + 74, &give, 8);
+    std::memcpy(cave + 82, after.data(), after.size());
+    FlushInstructionCache(GetCurrentProcess(), cave, 128);
+
+    g_race_steps = reinterpret_cast<RaceSteps>(Native::HookEntry(
+        code, exe_base, 0x1ee71c0, entry, reinterpret_cast<void*>(&RaceStepsHook), "GT7 race step"));
+    if (!g_race_steps) {
+        return;
+    }
+    const auto call = [&](u64 where, size_t size, const u8* to) {
+        u8* const at = game + where;
+        DWORD old = 0;
+        if (!VirtualProtect(at, size, PAGE_EXECUTE_READWRITE, &old)) {
+            return;
+        }
+        const s32 distance = s32(to - (at + 5));
+        at[0] = 0xe8;
+        std::memcpy(at + 1, &distance, 4);
+        std::memset(at + 5, 0x90, size - 5);
+        VirtualProtect(at, size, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), at, size);
+    };
+    call(kTicks, ticks.size(), cave + 64);
+    for (const u64 at : kClocks) {
+        call(at, race_ms.size(), at == kClocks[0] ? cave + 8 : cave + 32);
+    }
+}
+
 #ifdef RYGT_VR_DEV
 /// Logs the large pictures the game makes and every one it could not (0x178df80).
 using MakeTarget = bool(PS4_SYSV_ABI*)(u64*, u32, u32, u32, u32, u32, u32, u32, u32);
@@ -1455,6 +1591,12 @@ bool PS4_SYSV_ABI MakeTargetHook(u64* out, u32 width, u32 height, u32 format, u3
 }
 #endif
 
+#ifdef RYGT_VR_DEV
+#endif
+
+#ifdef RYGT_VR_DEV
+void StartWatch(u8* game); // ryty_vr_watch.cpp
+#endif
 void InstallGamePatches(u8* exe_base) {
     if (!Requested() || !Common::IsGt7()) {
         return;
@@ -1496,14 +1638,27 @@ void InstallGamePatches(u8* exe_base) {
     if (g_pose_getter) {
         SetEyeSize(game);
         SkipEmptyReflections(code, game);
+        HookRaceSteps(code, exe_base, game);
 #ifdef RYGT_VR_DEV
         g_make_target = reinterpret_cast<MakeTarget>(
             Native::HookEntry(code, exe_base, 0x178df80, std::span{getter}.first(6),
                               reinterpret_cast<void*>(&MakeTargetHook), "GT7 render targets"));
 #endif
+#ifdef RYGT_VR_DEV
+        StartWatch(game);
+#endif
         g_game = game;
         Log("the game's VR path is ready");
     }
+}
+
+u32 RaceRefreshRate() {
+    static const u32 rate = [] {
+        const char* const env = std::getenv("SHADGT_VR_RATE");
+        const unsigned long value = env && *env ? std::strtoul(env, nullptr, 10) : 90;
+        return value > 60 ? u32(std::min(value, 120ul)) : 0u;
+    }();
+    return g_race_steps && RytyGt7RaceOnTrack() ? rate : 0;
 }
 
 void AddInstanceExtensions(std::vector<const char*>& extensions) {

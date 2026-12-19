@@ -183,6 +183,7 @@ ryty_add_library(ryty_gpu libSceVideoOut
         # GT7 in a headset through OpenXR (ryty_vr.h).
         ryty_gpu/ryty_vr.cpp
         ryty_gpu/ryty_vr_focus.cpp
+        ryty_gpu/ryty_vr_watch.cpp
         # AMD FSR 3.1 frame generation (ryty_framegen.h).
         ryty_gpu/ryty_framegen.cpp
         # NVIDIA DLSS frame generation through Streamline (ryty_dlssg.h).
@@ -260,7 +261,7 @@ if (RYGT_OPENXR_SDK)
     target_compile_definitions(ryty_gpu PRIVATE RYGT_OPENXR)
     option(RYGT_VR_DEV "Test switches and picture dumps for GT7 in a headset" OFF)
     if (RYGT_VR_DEV)
-        set_property(SOURCE ryty_gpu/ryty_vr.cpp ryty_gpu/ryty_vr_focus.cpp
+        set_property(SOURCE ryty_gpu/ryty_vr.cpp ryty_gpu/ryty_vr_focus.cpp ryty_gpu/ryty_vr_watch.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_fences.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_native_dispatch.cpp
             src/video_core/amdgpu/liverpool.cpp src/core/libraries/gnmdriver/gnmdriver.cpp
