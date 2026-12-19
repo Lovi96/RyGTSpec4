@@ -154,6 +154,8 @@ inline std::array<std::atomic<u64>, size_t(Phase::Count)> g_phase_ticks{};
 /// for the best frame rate a build gives; the 2 s lines then show zero step times.
 #ifdef SHADGT_DIAGNOSTICS
 bool LeanRun();
+// PERF-SGT-367: checked by every phase timer (DiagSwitch).
+inline constinit DiagSwitch g_phase_timers{[] { return !LeanRun(); }};
 #else
 inline constexpr bool LeanRun() noexcept { return true; }
 #endif
@@ -168,8 +170,7 @@ public:
         }
     }
     static bool Enabled() {
-        static const bool enabled = !LeanRun();
-        return enabled;
+        return g_phase_timers.On();
     }
     static u64 ReadTsc() {
 #if defined(_WIN32) || defined(__x86_64__)

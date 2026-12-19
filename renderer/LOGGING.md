@@ -24,7 +24,11 @@ archived with a UTC timestamp before its extension, for example
 the file can be attached to a GitHub issue). A numeric suffix (`-1`, `-2`, ...)
 prevents timestamp collisions from replacing an archive. Legacy logs in the
 package root are migrated into `logs` with a `-legacy` marker. Archives made by
-older builds keep their old names (`stdout.log.20261018T223045123Z`). Archives are retained until manually removed.
+older builds keep their old names (`stdout.log.20261018T223045123Z`) and are left alone.
+Each log keeps its 20 newest archives; older ones are deleted at the next start, and a log
+its session left empty is deleted instead of archived, as are empty archives of older builds
+(FIX-RT-152: under Wine the game writes to the launcher's console, and every start used to
+archive two empty files).
 The runtime preserves inherited Windows standard handles, including debugger
 or terminal redirection, as before.
 
@@ -43,7 +47,7 @@ at `afc9e36cdcf1601336776147893581650410569e` (which already contains patches
 not implement `stdout_level`.
 
 With libc tests enabled, `ctest -R '^log_files$' --output-on-failure` checks
-severity parsing, the threshold matrix, and lossless log rotation. The
+severity parsing, the threshold matrix, log rotation without overwrite, and pruning. The
 standalone launcher test can be compiled with the .NET Framework C# compiler:
 
 ```bat

@@ -86,9 +86,14 @@ void Scheduler::StartPerfMonitor() {
         std::mutex mutex;
         std::condition_variable_any cv;
         std::unique_lock lock{mutex};
-        while (!stop.stop_requested()) {
-            cv.wait_for(lock, stop, std::chrono::seconds{10}, [] { return false; });
-            if (!stop.stop_requested()) Common::ConfineDriverCompileThreads();
+        // PERF-SGT-301: the threads that start meanwhile leave the renderer's cores within 2 s.
+        for (u32 pass = 1; !stop.stop_requested(); ++pass) {
+            cv.wait_for(lock, stop, std::chrono::seconds{2}, [] { return false; });
+            if (stop.stop_requested())
+                break;
+            Common::KeepOffRendererCores();
+            if (pass % 5 == 0)
+                Common::ConfineDriverCompileThreads();
         }
         Common::ReleaseDriverCompileThreads();
     }); } catch (const std::exception& e) {
@@ -171,6 +176,7 @@ void CommandRing::WaitForSpace(size_t needed) {
 #ifndef NDEBUG
     ++full_waits;
 #endif
+    PublishHeld(); // PERF-SGT-463: the command thread frees space only past what it can see
     while (head_local + needed - tail.load(std::memory_order_acquire) > Capacity) {
         std::this_thread::yield();
     }
@@ -204,6 +210,7 @@ void Scheduler::SyncCommandThread() {
     if (!ring) {
         return;
     }
+    ring->PublishHeldHere(); // PERF-SGT-463
     const u64 target = ring->Recorded();
     if (ring->Replayed() >= target) {
         return;
@@ -233,6 +240,7 @@ void Scheduler::WaitSubmitted(u64 tick) {
     if (!ring) {
         return;
     }
+    ring->PublishHeldHere(); // PERF-SGT-463
     u64 submitted = submitted_tick.load(std::memory_order_acquire);
     while (submitted < tick) {
         submitted_tick.wait(submitted, std::memory_order_acquire);
@@ -249,6 +257,7 @@ void Scheduler::CommandThread(std::stop_token stoken) {
     SCOPE_EXIT { Common::UpdateCoreOwner(2, false); };
     Common::SetCurrentThreadName("shadGT:VkCommands");
     Common::PreferPerformanceCores(); // PERF-088
+    Common::ClaimRendererCore(Common::RendererCore::VulkanCommands); // PERF-SGT-301
     auto& commands = *ring;
     u64 position = commands.Replayed();
 #ifndef NDEBUG
@@ -473,11 +482,15 @@ void Scheduler::Wait(u64 tick, std::source_location loc) {
 }
 
 void Scheduler::PopPendingOperations() {
-    std::unique_lock lk(pending_ops_mutex);
     // PERF-045: called before every draw; reading the timeline semaphore is a driver call, so
     // only when an operation waits for the GPU. Submits and Scheduler::IsFree refresh it too.
     // -DisablePerf 57 reads it every time.
     static const bool skip_idle_refresh = Common::PerfFeatureEnabled(57);
+    // PERF-SGT-469
+    if (skip_idle_refresh && !has_pending_ops.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::unique_lock lk(pending_ops_mutex);
     if (skip_idle_refresh && pending_ops.empty()) {
         return;
     }
@@ -485,6 +498,9 @@ void Scheduler::PopPendingOperations() {
     while (!pending_ops.empty() && work_semaphore.IsFree(pending_ops.front().gpu_tick)) {
         pending_ops.front().callback();
         pending_ops.pop();
+    }
+    if (pending_ops.empty()) {
+        has_pending_ops.store(false, std::memory_order_release);
     }
 }
 

@@ -81,6 +81,16 @@ inline constexpr std::array<Signature, 9> Signatures{{
     }},
 }};
 
+// These are identity vtables and a live global, not objects that must already exist at startup.
+inline constexpr std::array<std::uint32_t, 5> DataRvas{0x2877ae8u, 0x28785f8u, 0x2854348u, 0x2896278u, 0x2bf5e48u};
+// FEAT-GT7-259: what one game's camera hooks need in its executable: the functions' first bytes,
+// the vtable slots to replace and the data they read. GT Sport's is the default.
+struct Layout {
+    std::span<const Signature> signatures;
+    std::span<const HookSite> sites;
+    std::span<const std::uint32_t> data;
+};
+inline constexpr Layout GtSport{Signatures, HookSites, DataRvas};
 using Inspect = bool (*)(std::uintptr_t, std::uintptr_t, std::size_t, bool);
 using Report = std::function<void(const std::string&)>;
 inline bool InspectImage(std::uintptr_t image, std::uintptr_t at, std::size_t size, bool executable) {
@@ -110,7 +120,7 @@ inline std::string At(const char* reason, std::uintptr_t rva) {
     out << reason << " at RVA 0x" << std::hex << rva;
     return out.str();
 }
-inline std::string Validate(std::uintptr_t image, std::span<const HookSite> sites,
+inline std::string Validate(const Layout& layout, std::uintptr_t image, std::span<const HookSite> sites,
                             Inspect inspect = InspectImage, const Report& report = {}) {
     const auto read = [&](std::uintptr_t rva, void* output, std::size_t size) {
         if (!image || rva > std::numeric_limits<std::uintptr_t>::max() - image ||
@@ -165,7 +175,7 @@ inline std::string Validate(std::uintptr_t image, std::span<const HookSite> site
         }
         return false;
     };
-    for (const auto& signature : Signatures) {
+    for (const auto& signature : layout.signatures) {
         if (!range(signature.rva, signature.bytes.size(), true))
             return At((std::string("Unsupported executable: invalid executable section for ") + signature.name).c_str(), signature.rva);
         const auto* code = reinterpret_cast<const unsigned char*>(image + signature.rva);
@@ -174,14 +184,15 @@ inline std::string Validate(std::uintptr_t image, std::span<const HookSite> site
                 return At((std::string("Unsupported executable: signature mismatch for ") + signature.name).c_str(), signature.rva + i);
         if (report) report(At((std::string("SIGNATURE PASS: ") + signature.name).c_str(), signature.rva));
     }
-    // These are identity vtables and a live global, not objects that must already exist at startup.
-    for (const auto rva : {0x2877ae8u, 0x28785f8u, 0x2854348u, 0x2896278u, 0x2bf5e48u})
+    for (const auto rva : layout.data)
         if (!range(rva, sizeof(std::uintptr_t), false))
             return At("Unsupported executable: invalid camera data section", rva);
-    if (sites.size() != HookSites.size()) return "Camera hook validation: expected all eight hook slots.";
+    const auto count = std::to_string(layout.sites.size());
+    if (sites.size() != layout.sites.size())
+        return "Camera hook validation: expected all " + count + " hook slots.";
     for (unsigned i = 0; i < sites.size(); ++i) {
         const auto& site = sites[i];
-        if (site.slot != HookSites[i].slot || site.original != HookSites[i].original)
+        if (site.slot != layout.sites[i].slot || site.original != layout.sites[i].original)
             return At("Camera hook validation: unexpected hook layout", site.slot);
         if (site.slot % alignof(void*) || !range(site.slot, sizeof(void*), false))
             return At("Camera hook validation: invalid slot section or memory", site.slot);
@@ -194,9 +205,13 @@ inline std::string Validate(std::uintptr_t image, std::span<const HookSite> site
                   << ". Close external camera tools and restart the game.";
             return error.str();
         }
-        if (report) report(At(("HOOK VALIDATED " + std::to_string(i + 1) + "/8").c_str(), site.slot) +
+        if (report) report(At(("HOOK VALIDATED " + std::to_string(i + 1) + "/" + count).c_str(), site.slot) +
             "; target " + At("", site.original));
     }
     return {};
+}
+inline std::string Validate(std::uintptr_t image, std::span<const HookSite> sites,
+                            Inspect inspect = InspectImage, const Report& report = {}) {
+    return Validate(GtSport, image, sites, inspect, report);
 }
 } // namespace Ryty::Camera::Validation

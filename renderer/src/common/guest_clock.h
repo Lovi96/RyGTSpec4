@@ -120,9 +120,14 @@ void ReleaseHold();
 /// display buffers.
 void CloseStartGate();
 void OpenStartGate(); ///< Idempotent; also on shutdown.
-/// Blocks the calling thread while the gate is closed, at most `limit` (then opens it). Returns
-/// true if it had to wait.
+/// Blocks the calling thread while the gate is closed, at most `limit` (then opens it; 0: until
+/// it is opened). Returns true if it had to wait.
 bool WaitStartGate(std::chrono::seconds limit);
+/// FIX-SGT-440: the longest the splash precompile holds the game (and the start gate stays
+/// closed): 0, no limit, it waits until every stored pipeline is built (the precompile still lets
+/// the game go when nothing moves, SHADGT_PRECOMPILE_STALL_S). SHADGT_PRECOMPILE_HOLD_MAX_S sets
+/// one (FIX-SGT-099; it was 900 s at most).
+std::chrono::seconds PrecompileHoldMax();
 
 /// DIAG-GTS-518: where a hold was taken, for the per-site totals.
 enum class HoldSite : u8 {

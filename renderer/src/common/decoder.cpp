@@ -27,4 +27,16 @@ ZyanStatus DecoderImpl::decodeInstruction(ZydisDecodedInstruction& inst,
     return ZydisDecoderDecodeFull(&m_decoder, data, size, &inst, operands);
 }
 
+ZyanStatus DecoderImpl::decodeInstruction(ZydisDecoderContext& context,
+                                          ZydisDecodedInstruction& inst, const void* data,
+                                          u64 size) {
+    return ZydisDecoderDecodeInstruction(&m_decoder, &context, data, size, &inst);
+}
+
+ZyanStatus DecoderImpl::decodeOperands(const ZydisDecoderContext& context,
+                                       const ZydisDecodedInstruction& inst,
+                                       ZydisDecodedOperand* operands) {
+    return ZydisDecoderDecodeOperands(&m_decoder, &context, &inst, operands, inst.operand_count);
+}
+
 } // namespace Common

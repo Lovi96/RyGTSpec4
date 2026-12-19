@@ -103,6 +103,31 @@ struct Writer {
         Write(s.c_str(), s.size());
     }
 
+    // PERF-SGT-298: a list that keeps its elements inside itself (static_vector) is stored as
+    // its bytes, capacity included, but its unused slots are written as zeros instead of
+    // whatever the memory held. The same list then always gives the same bytes, so a store
+    // file saved again for the same pipeline keeps them (PERF-SGT-306 only refreshes its date).
+    template <typename List>
+        requires requires { List::static_capacity; }
+    void WriteInlineList(const List& list) {
+        const auto* object = reinterpret_cast<const u8*>(&list);
+        const auto used =
+            static_cast<size_t>(reinterpret_cast<const u8*>(list.data() + list.size()) - object);
+        const auto unused = (list.capacity() - list.size()) * sizeof(*list.data());
+        ASSERT_MSG(used + unused <= sizeof(List), "List elements outside the list");
+        Write(object, used);
+        WriteZeros(unused);
+        Write(object + used + unused, sizeof(List) - used - unused);
+    }
+
+    void WriteZeros(size_t size) {
+        if (ar.offset + size >= ar.container.size()) {
+            ar.Grow(size);
+        }
+        std::memset(ar.CurrPtr(), 0, size);
+        ar.Advance(size);
+    }
+
     Writer() = delete;
     explicit Writer(Archive& ar_) : ar{ar_} {}
 

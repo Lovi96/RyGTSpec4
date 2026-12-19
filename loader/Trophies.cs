@@ -606,7 +606,7 @@ namespace RyGT
             var head = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 6, 0, 6), BackColor = Color.Transparent };
             head.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             head.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            trophySummary = new Label { Text = "", AutoSize = true, Anchor = AnchorStyles.Left, Font = new Font("Segoe UI Semibold", 11f), Margin = new Padding(0, 6, 0, 0) };
+            trophySummary = new Label { Text = "", AutoSize = true, Anchor = AnchorStyles.Left, Font = Dark.Semibold(11f), Margin = new Padding(0, 6, 0, 0) };
             var refresh = new Button { Text = "Refresh", AutoSize = true, Margin = new Padding(0) };
             refresh.Click += delegate { trophiesLoaded = false; RefreshTrophies(); };
             head.Controls.Add(trophySummary, 0, 0);
@@ -730,8 +730,8 @@ namespace RyGT
 
     class TrophyRowView : Control
     {
-        static readonly Font NameFont = new Font("Segoe UI Semibold", 10f);
-        static readonly Font DetailFont = new Font("Segoe UI", 9f);
+        static readonly Font NameFont = Dark.Semibold(10f);
+        static readonly Font DetailFont = Dark.Ui(9f);
         readonly TrophyInfo trophy;
         readonly Image icon;
 
@@ -793,7 +793,7 @@ namespace RyGT
             this.root = root;
             this.set = set;
             Text = "Trophy pop-up preview";
-            Font = new Font("Segoe UI", 9f);
+            Font = Dark.Ui(9f);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -806,7 +806,7 @@ namespace RyGT
             var outer = new TableLayoutPanel { AutoSize = true, ColumnCount = 1, Padding = new Padding(18, 14, 18, 14) };
             Controls.Add(outer);
             if (header != null)
-                outer.Controls.Add(new Label { Text = header, AutoSize = true, MaximumSize = new Size(700, 0), Font = new Font("Segoe UI Semibold", 10f), Margin = new Padding(0, 0, 0, 10), UseMnemonic = false });
+                outer.Controls.Add(new Label { Text = header, AutoSize = true, MaximumSize = new Size(700, 0), Font = Dark.Semibold(10f), Margin = new Padding(0, 0, 0, 10), UseMnemonic = false });
             var grades = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 0, 0, 10) };
             foreach (char g in "BSGP")
             {
@@ -875,8 +875,8 @@ namespace RyGT
                 }
                 catch { titleFont = null; subtitleFont = null; }
             }
-            if (titleFont == null) titleFont = new Font("Segoe UI Semibold", 30f, FontStyle.Regular, GraphicsUnit.Pixel);
-            if (subtitleFont == null) subtitleFont = new Font("Segoe UI Semibold", 24f, FontStyle.Regular, GraphicsUnit.Pixel);
+            if (titleFont == null) titleFont = Dark.Semibold(30f, FontStyle.Regular, GraphicsUnit.Pixel);
+            if (subtitleFont == null) subtitleFont = Dark.Semibold(24f, FontStyle.Regular, GraphicsUnit.Pixel);
         }
 
         void SelectGrade(char g, bool sound)

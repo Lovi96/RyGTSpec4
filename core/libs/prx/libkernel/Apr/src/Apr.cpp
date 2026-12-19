@@ -162,10 +162,10 @@ void _readFile(const Apr::ReadFileCommand& command) {
         if (::_fseeki64(raw, static_cast<std::int64_t>(command.offset), SEEK_SET) != 0)
             throw std::runtime_error("APR: seek failed for " + file.path.string());
         const auto read = ReadIntoGuest(reinterpret_cast<void*>(command.destination), static_cast<std::size_t>(command.size),
-            [&](void* target) -> std::int64_t {
+            [&](void* target, std::size_t done, std::size_t count) -> std::int64_t {
                 std::clearerr(raw);
-                if (::_fseeki64(raw, static_cast<std::int64_t>(command.offset), SEEK_SET) != 0) return -1;
-                const auto got = std::fread(target, 1, static_cast<std::size_t>(command.size), raw);
+                if (::_fseeki64(raw, static_cast<std::int64_t>(command.offset + done), SEEK_SET) != 0) return -1;
+                const auto got = std::fread(target, 1, count, raw);
                 return std::ferror(raw) ? -1 : static_cast<std::int64_t>(got);
             });
         if (read < 0) throw std::runtime_error("APR: read failed for " + file.path.string());

@@ -483,6 +483,18 @@ void ForwardInput() {
                             ClampAxis(state.axes[2]), ClampAxis(state.axes[3])};
             input.analogButtonsL2 = ClampAxis(state.axes[4]);
             input.analogButtonsR2 = ClampAxis(state.axes[5]);
+            // FIX-SGT-294
+            if (SDL_Gamepad* pad = controller.m_sdl_gamepad;
+                pad && last_output[slot].motionEnabled &&
+                SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL) &&
+                SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) &&
+                SDL_GamepadSensorEnabled(pad, SDL_SENSOR_ACCEL) &&
+                SDL_GamepadSensorEnabled(pad, SDL_SENSOR_GYRO)) {
+                input.hasMotion = true;
+                input.accel = {state.acceleration.x, state.acceleration.y, state.acceleration.z};
+                input.gyro = {state.angularVelocity.x, state.angularVelocity.y,
+                              state.angularVelocity.z};
+            }
 #ifndef NDEBUG
             if (slot == 0) {
                 input.buttons |= g_scripted_buttons.load();
@@ -503,7 +515,10 @@ void ForwardInput() {
             if (first[slot] || input.buttons != previous.buttons ||
                 input.sticks != previous.sticks ||
                 input.analogButtonsL2 != previous.analogButtonsL2 ||
-                input.analogButtonsR2 != previous.analogButtonsR2) {
+                input.analogButtonsR2 != previous.analogButtonsR2 ||
+                // FIX-SGT-294
+                input.hasMotion != previous.hasMotion ||
+                input.accel != previous.accel || input.gyro != previous.gyro) {
                 if (players > 1) {
                     publish_slot(slot, input);
                 } else {

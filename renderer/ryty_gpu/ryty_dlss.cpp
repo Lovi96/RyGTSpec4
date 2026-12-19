@@ -98,11 +98,18 @@ bool Load() {
     const std::wstring path = dir + L"\\dlss\\ryGT_dlss.dll";
     HMODULE module = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!module) {
-        LOG_WARNING(Render_Vulkan,
+        if (RytyDlssG::HybridRequested()) {
+            // FEAT-GT7-267
+            LOG_WARNING(Render_Vulkan,
+                        "Hybrid HDR DLSS: cannot load dlss\\ryGT_dlss.dll (error {}); using FSR",
+                        GetLastError());
+        } else {
+            LOG_WARNING(Render_Vulkan,
                     "ryGT DLSS: dlss_enabled is on but neither dlss\\sl.dlss.dll (the "
                     "launcher's Download NVIDIA DLSS button) nor dlss\\ryGT_dlss.dll could be "
                     "loaded (error {}); using FSR",
                     GetLastError());
+        }
         return false;
     }
     const auto version = reinterpret_cast<PFN_RygtDlss_ApiVersion>(

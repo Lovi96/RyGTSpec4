@@ -17,7 +17,7 @@ nlohmann::json EncodeSettings(const Settings& v) {
             {"invert_y", v.invert_y}, {"sensitivity", v.sensitivity},
             {"smoothing_ms", v.smoothing_ms}, {"return_seconds", v.return_seconds}};
 }
-Settings ReadSettings(const nlohmann::json& j, View view, bool legacy_sensitivity) {
+Settings ReadSettings(const nlohmann::json& j, View view, bool legacy_sensitivity, Game game = Game::Gts) {
     if (!j.is_object()) throw std::runtime_error("Camera settings must be an object.");
     Settings s;
     const auto number = [&](const char* key, float& v) {
@@ -32,9 +32,10 @@ Settings ReadSettings(const nlohmann::json& j, View view, bool legacy_sensitivit
     flag("orbit", s.orbit); flag("auto_return", s.auto_return);
     flag("invert_x", s.invert_x); flag("invert_y", s.invert_y);
     if (legacy_sensitivity && s.sensitivity == 1.f) s.sensitivity = 0;
-    return Sanitize(s, view);
+    return Sanitize(s, view, game);
 }
 }
+float SanitizeRaceFov(float percent) { return Bound(percent, RaceFov::Min, RaceFov::Max, RaceFov::Game); }
 Settings Sanitize(Settings v) {
     v.fov = v.fov == 0 ? 0 : Bound(v.fov, 30, 100);
     v.height = Bound(v.height, -5, 5); v.distance = Bound(v.distance, -5, 5);
@@ -43,9 +44,9 @@ Settings Sanitize(Settings v) {
     v.return_seconds = Bound(v.return_seconds, 0, 10, 2);
     return v;
 }
-Settings Sanitize(Settings v, View view) {
+Settings Sanitize(Settings v, View view, Game game) {
     v = Sanitize(v);
-    const auto limit = Limits(view);
+    const auto limit = Limits(view, game);
     v.height = Bound(v.height, limit.height_min, limit.height_max);
     v.distance = Bound(v.distance, limit.distance_min, limit.distance_max);
     return v;
@@ -56,6 +57,8 @@ nlohmann::json Encode(const Document& d) {
     j["appearance"] = {{"theme_version", 2}, {"scale", a.scale}, {"font_size", a.font_size}, {"opacity", a.opacity}, {"background", a.background}, {"accent", a.accent},
         {"x", a.x}, {"y", a.y}, {"width", a.width}, {"height", a.height}};
     for (unsigned i = 0; i < Keys.size(); ++i) j["global"][Keys[i]] = EncodeSettings(d.global[i]);
+    j["gt7"] = {{"fov_percent", d.race_fov}, {"global", nlohmann::json::object()}};
+    for (unsigned i = 0; i < Keys.size(); ++i) j["gt7"]["global"][Keys[i]] = EncodeSettings(d.gt7_global[i]);
     for (const auto& [id, car] : d.cars) {
         auto& c = j["cars"][std::to_string(id)]; c = nlohmann::json::object();
         for (unsigned i = 0; i < Keys.size(); ++i) if (car.enabled[i]) c[Keys[i]] = EncodeSettings(car.views[i]);
@@ -106,6 +109,22 @@ bool Decode(const nlohmann::json& j, Document& result, std::string& error) {
                 next.cars.emplace(static_cast<std::uint32_t>(id), entry);
             }
         }
+        // FEAT-SGT-316: files saved before GT7's field of view have no "gt7" object.
+        if (j.contains("gt7")) {
+            const auto& gt7 = j["gt7"];
+            if (!gt7.is_object()) throw std::runtime_error("Invalid GT7 settings.");
+            if (gt7.contains("fov_percent")) {
+                if (!gt7["fov_percent"].is_number()) throw std::runtime_error("Invalid numeric setting.");
+                next.race_fov = SanitizeRaceFov(gt7["fov_percent"].get<float>());
+            }
+            // FEAT-GT7-259: files saved before GT7's driving cameras have no "global" in "gt7".
+            if (gt7.contains("global")) {
+                if (!gt7["global"].is_object()) throw std::runtime_error("Invalid GT7 settings.");
+                for (unsigned i = 0; i < Keys.size(); ++i)
+                    if (gt7["global"].contains(Keys[i]))
+                        next.gt7_global[i] = ReadSettings(gt7["global"][Keys[i]], static_cast<View>(i), false, Game::Gt7);
+            }
+        }
         result = std::move(next); error.clear(); return true;
     } catch (const std::exception& e) { error = e.what(); return false; }
 }
@@ -113,7 +132,7 @@ Document Store::Read() const { std::lock_guard lock(mutex); return document; }
 Document::Appearance Store::ReadAppearance() const { std::lock_guard lock(mutex); return document.appearance; }
 Settings Store::ReadGlobal(View view) const {
     std::lock_guard lock(mutex); const auto i = static_cast<unsigned>(view);
-    return i < Names.size() ? document.global[i] : Settings{};
+    return i < Names.size() ? Global()[i] : Settings{};
 }
 CarPreset Store::ReadCar(std::uint32_t car) const {
     std::lock_guard lock(mutex); const auto it = document.cars.find(car);
@@ -122,12 +141,17 @@ CarPreset Store::ReadCar(std::uint32_t car) const {
 Settings Store::Effective(std::uint32_t car, View view) const {
     std::lock_guard lock(mutex); auto i = static_cast<unsigned>(view);
     if (i >= Names.size()) return {};
+    if (game == Game::Gt7) return document.gt7_global[i]; // no car presets in GT7 yet
     auto it = document.cars.find(car);
     return it != document.cars.end() && it->second.enabled[i] ? it->second.views[i] : document.global[i];
 }
+float Store::ReadRaceFov() const { std::lock_guard lock(mutex); return document.race_fov; }
+void Store::SetRaceFov(float percent) {
+    std::lock_guard lock(mutex); document.race_fov = SanitizeRaceFov(percent); ++revision;
+}
 void Store::SetGlobal(View view, Settings v) {
     auto i = static_cast<unsigned>(view); if (i >= Names.size()) return;
-    std::lock_guard lock(mutex); document.global[i] = Sanitize(v, view); ++revision;
+    std::lock_guard lock(mutex); Global()[i] = Sanitize(v, view, game); ++revision;
 }
 void Store::SetAppearance(Document::Appearance a) {
     a.scale = Bound(a.scale, 0.65f, 2, 1); a.font_size = Bound(a.font_size, 12, 32, 17);
@@ -139,7 +163,7 @@ void Store::SetAppearance(Document::Appearance a) {
     std::lock_guard lock(mutex); document.appearance = a; ++revision;
 }
 void Store::SetCar(std::uint32_t car, View view, Settings v) {
-    auto i = static_cast<unsigned>(view); if (!car || i >= Names.size()) return;
+    auto i = static_cast<unsigned>(view); if (!car || i >= Names.size() || game == Game::Gt7) return;
     std::lock_guard lock(mutex); auto& c = document.cars[car]; c.enabled[i] = true; c.views[i] = Sanitize(v, view); ++revision;
 }
 void Store::UseGlobal(std::uint32_t car, View view) {

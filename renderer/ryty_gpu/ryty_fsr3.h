@@ -109,6 +109,7 @@ struct TemporalFrame {
     float motion_scale_x;
     float motion_scale_y;
     float frame_time_ms;
+    float vertical_fov{1.f};
     float sharpness; // RCAS 0..1, negative for none
     bool reset;
 };

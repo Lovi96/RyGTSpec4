@@ -18,6 +18,8 @@
 
 #include "video_core/buffer_cache/direct_memory.h"
 #include "video_core/cache_storage.h"
+#include "video_core/shader_store_codec.h"
+#include "video_core/shader_store_prune.h"
 #include "video_core/shader_store_file.h"
 #include "video_core/shader_store_policy.h"
 #include "video_core/deferred_task_queue.h"
@@ -26,10 +28,12 @@
 
 #include <miniz.h>
 
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <mutex>
 #include <queue>
 
@@ -41,6 +45,11 @@ std::atomic_bool reported_blob_error{}; // FIX-SGT-097: not only the I/O worker 
 
 mz_zip_archive zip_ar{};
 bool ar_is_read_only{true};
+
+// FIX-SGT-442: what the tidy thread is to delete.
+std::mutex removals_mutex;
+std::condition_variable_any removals_queued;
+std::vector<std::filesystem::path> removals;
 
 } // namespace
 
@@ -91,6 +100,55 @@ void ProcessIO(const std::stop_token& stoken) {
     }
 }
 
+// PERF-SGT-443: the store's files of earlier builds (and of D10's old store) moved into its pack.
+void PackStoreFiles(BlobPack* pack, const std::filesystem::path& folder, const std::stop_token& stop) {
+    if (!pack || !pack->Writable()) return;
+    const auto start = std::chrono::steady_clock::now();
+    const auto result = PackLooseFiles(
+        *pack, folder, false,
+        [](std::string_view name) {
+            return name.ends_with(".spv") || name.ends_with(".meta") || name.ends_with(".key");
+        },
+        [](std::string_view name, std::vector<u8>&& raw) {
+            if ((name.ends_with(".spv") || name.ends_with(".meta")) && !Codec::IsCompressed(raw)) {
+                return Codec::Encode(raw, Codec::WriteLevel());
+            }
+            return std::move(raw);
+        },
+        stop);
+    if (result.packed || result.stale || result.failed) {
+        LOG_WARNING(Render, "PERF-SGT-443: {} files of {} moved into its pack, {} older than the "
+                            "pack's deleted, {} failed (left as files) in {} s",
+                    result.packed, folder.string(), result.stale, result.failed,
+                    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start)
+                        .count());
+    }
+}
+
+// FIX-SGT-442: deletes the extra stores on a low-priority thread, beside the precompile. A deletion a shutdown stops goes on at the next start.
+void TidyStores(const std::stop_token& stop, BlobPack* pack, std::filesystem::path folder) {
+    Common::SetCurrentThreadName("shadGT:StoreTidy");
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+    PackStoreFiles(pack, folder, stop);
+    while (!stop.stop_requested()) {
+        std::filesystem::path path;
+        {
+            std::unique_lock lock{removals_mutex};
+            if (!removals_queued.wait(lock, stop, [] { return !removals.empty(); })) return;
+            path = std::move(removals.back());
+            removals.pop_back();
+        }
+        const auto start = std::chrono::steady_clock::now();
+        const bool gone = Prune::Remove(path, stop);
+        LOG_WARNING(Render, "FIX-SGT-442: {} {} ({} s); a game keeps {} shader stores and driver "
+                            "caches (SHADGT_STORE_KEEP)",
+                    gone ? "deleted" : "could not delete all of", path.string(),
+                    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start)
+                        .count(),
+                    Prune::KeepCount());
+    }
+}
+
 constexpr std::string GetBlobFileExtension(BlobType type) {
     switch (type) {
     case BlobType::ShaderMeta: {
@@ -108,6 +166,22 @@ constexpr std::string GetBlobFileExtension(BlobType type) {
     default:
         UNREACHABLE();
     }
+}
+
+// FIX-SGT-311: only DataBase writes these two kinds into a directory store (ImportForeignPipelines
+// writes .key files itself), so every one on disk is in DataBase::blob_names.
+bool NameListed(BlobType type) {
+    return type == BlobType::ShaderMeta || type == BlobType::ShaderBinary;
+}
+
+/// PERF-SGT-441: the blobs kept as zstd frames in a directory store (the archive compresses its own).
+bool Compressed(BlobType type) {
+    return type == BlobType::ShaderMeta || type == BlobType::ShaderBinary;
+}
+
+/// The name a blob has in the folder, as Exists and LoadVector build it.
+std::string BlobFileName(BlobType type, const std::string& name) {
+    return std::filesystem::path{name}.replace_extension(GetBlobFileExtension(type)).string();
 }
 
 void DataBase::Open() {
@@ -277,13 +351,95 @@ void DataBase::Open() {
         }
         cache_path = *selected;
         compatible_sibling = cache_path != original;
-        if (cache_path != original)
-            LOG_INFO(Render, "Preserved incompatible shader store {}; using compatible sibling {}",
-                     original.string(), cache_path.string());
+        if (cache_path != original) {
+            std::error_code exists_error;
+            // FIX-SGT-394: the first name may be missing (a store deleted by hand).
+            if (std::filesystem::exists(original, exists_error))
+                LOG_INFO(Render, "Preserved incompatible shader store {}; using compatible sibling {}",
+                         original.string(), cache_path.string());
+            else
+                LOG_INFO(Render, "FIX-SGT-394: no shader store at {}; using compatible sibling {}",
+                         original.string(), cache_path.string());
+        }
     }
 
+    if (!archived) {
+        ListBlobNames(); // FIX-SGT-311
+        // PERF-SGT-443: the store's blobs go to its pack.
+        pack = BlobPack::Open(cache_path, BlobPack::Mode::Write);
+        if (!pack) {
+            LOG_WARNING(Render, "PERF-SGT-443: cannot open the pack in {}; a file per blob",
+                        cache_path.string());
+        } else {
+            LOG_WARNING(Render, "PERF-SGT-443: shader store pack: {} blobs, {} MB{}", pack->Count(),
+                        pack->LiveBytes() >> 20,
+                        pack->Writable() ? "" : " (read only: another process writes it)");
+            PackStoreSideFiles();
+        }
+        // FIX-SGT-442: this store is the newest; the extras beyond the kept ones go.
+        Prune::Touch(cache_path);
+        {
+            std::scoped_lock lock{removals_mutex};
+            removals.clear();
+        }
+        tidy_worker = std::jthread{TidyStores, pack.get(), cache_path};
+        RemoveLater(Prune::ExtraShaderStores(cache_path.parent_path(), game_info.GameSerial(),
+                                             cache_path, Prune::KeepCount()));
+    }
     io_worker = std::jthread{ProcessIO};
     opened = true;
+}
+
+void DataBase::RemoveLater(std::vector<std::filesystem::path>&& paths) {
+    if (paths.empty() || !tidy_worker.joinable()) {
+        return;
+    }
+    for (const auto& path : paths) {
+        LOG_WARNING(Render, "FIX-SGT-442: {} is beyond the {} kept for this game; deleting it",
+                    path.filename().string(), Prune::KeepCount());
+    }
+    {
+        std::scoped_lock lock{removals_mutex};
+        removals.insert(removals.end(), std::make_move_iterator(paths.begin()),
+                        std::make_move_iterator(paths.end()));
+    }
+    removals_queued.notify_one();
+}
+
+void DataBase::ListBlobNames() {
+    blob_names.Clear();
+    if (const char* env = std::getenv("SHADGT_STORE_NAME_INDEX"); env && env[0] == '0') {
+        return;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    const std::array<std::filesystem::path, 2> extensions{
+        "." + GetBlobFileExtension(BlobType::ShaderMeta),
+        "." + GetBlobFileExtension(BlobType::ShaderBinary)};
+    if (const auto ec = blob_names.List(cache_path, extensions)) {
+        LOG_WARNING(Render,
+                    "FIX-SGT-311: could not list the shader store {} ({}); each probe "
+                    "asks the file system",
+                    cache_path.string(), ec.message());
+        return;
+    }
+    // A warning, so the default log shows whether the list is in use (and what it cost).
+    LOG_WARNING(Render, "FIX-SGT-311: {} stored translation files listed in {} ms",
+                blob_names.Size(),
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - started)
+                    .count());
+}
+
+bool DataBase::MayExist(BlobType type, const std::string& name) const {
+    // The list holds the folder's own files: a name with a folder in it is asked of the disk.
+    return !NameListed(type) || name.find_first_of("/\\") != std::string::npos ||
+           blob_names.MayHold(BlobFileName(type, name));
+}
+
+void DataBase::NoteBlobName(BlobType type, const std::string& name) {
+    if (NameListed(type)) {
+        blob_names.Note(BlobFileName(type, name));
+    }
 }
 
 void DataBase::OpenLegacy() {
@@ -296,6 +452,18 @@ void DataBase::OpenLegacy() {
     opened = std::filesystem::is_directory(cache_path, ec);
     LOG_INFO(Render, "D10: old renderer's shader store {} at {}", opened ? "found" : "not found",
              cache_path.string());
+    if (opened) {
+        ListBlobNames(); // FIX-SGT-311
+        // PERF-SGT-443: the old store's files go into a pack of its own as well.
+        pack = BlobPack::Open(cache_path, BlobPack::Mode::Write);
+        if (pack && pack->Writable()) {
+            tidy_worker = std::jthread{[folder = cache_path, p = pack.get()](std::stop_token stop) {
+                Common::SetCurrentThreadName("shadGT:StoreTidy");
+                Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+                PackStoreFiles(p, folder, stop);
+            }};
+        }
+    }
 }
 
 void DataBase::Close() {
@@ -315,18 +483,59 @@ void DataBase::Close() {
         mz_zip_writer_end(&zip_ar);
     }
 
+    pack.reset(); // after the writers: nothing writes to it any more
     opened = false;
+    blob_names.Clear();
     LOG_INFO(Render, "Cache dumped");
 }
 
+/// PERF-SGT-306: whether a blob stored again unchanged only gets a new write time
+/// (SHADGT_STORE_REFRESH_SAME=0: written anew, as before).
+bool RefreshSameBlobs() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_STORE_REFRESH_SAME");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
 /// One blob of a directory store, published at once. True: it is on disk.
+/// PERF-SGT-441: a compressed type is compressed here, on the thread that writes it.
 template <typename T>
-bool PublishBlob(const std::filesystem::path& path, const std::vector<T>& data) {
+bool PublishBlob(BlobType type, const std::filesystem::path& path, const std::vector<T>& data,
+                 BlobPack* pack, const std::string& pack_name) {
     if (directory_writes_paused.load(std::memory_order_relaxed)) {
         return false;
     }
+    // PERF-SGT-443: into the pack. One stored again unchanged (by content: raw, or a frame of
+    // another level) only gets a new write time, as a file did (PERF-SGT-306).
+    if (pack && pack->Writable()) {
+        const std::size_t size = data.size() * sizeof(T);
+        if (RefreshSameBlobs()) {
+            std::vector<u8> stored;
+            if (pack->Get(pack_name, stored) && Codec::Decode(stored) && stored.size() == size &&
+                (size == 0 || std::memcmp(stored.data(), data.data(), size) == 0)) {
+                return pack->Touch(pack_name);
+            }
+        }
+        const int level = Compressed(type) ? Codec::WriteLevel() : 0;
+        if (pack->Put(pack_name, Codec::Encode(data, level))) {
+            return true;
+        }
+        if (!reported_blob_error.exchange(true)) {
+            LOG_WARNING(Render, "PERF-SGT-443: could not store {} in the pack; other entries will "
+                                "still be written", pack_name);
+        }
+        return false;
+    }
+    // Compared by content: a blob already on disk raw or at another level is only touched.
+    if (RefreshSameBlobs() && RefreshUnchangedBlob(path, data.data(), data.size() * sizeof(T))) {
+        return true;
+    }
+    const int level = Compressed(type) ? Codec::WriteLevel() : 0;
+    const auto bytes = Codec::Encode(data, level);
     const auto error = PublishShaderBlob(path, [&](std::FILE* file) {
-        return data.empty() || std::fwrite(data.data(), sizeof(T), data.size(), file) == data.size();
+        return bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
     });
     if (error == std::errc::no_space_on_device) {
         directory_writes_paused = true;
@@ -343,16 +552,17 @@ bool PublishBlob(const std::filesystem::path& path, const std::vector<T>& data) 
 
 template <typename T>
 bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector<T>&& v, bool archived,
-                 bool now) {
+                 bool now, BlobPack* pack, std::string pack_name) {
     if (!archived && directory_writes_paused.load(std::memory_order_relaxed)) {
         return false;
     }
     if (now && !archived) { // FIX-SGT-097 (the archive has one writer: always queued)
         path_.replace_extension(GetBlobFileExtension(type));
-        return PublishBlob(path_, v);
+        return PublishBlob(type, path_, v, pack, pack_name);
     }
     {
-        auto request = std::packaged_task<void()>{[type, path=std::move(path_), data=std::move(v), archived]() mutable {
+        auto request = std::packaged_task<void()>{[type, path=std::move(path_), data=std::move(v), archived,
+                                                   pack, pack_name = std::move(pack_name)]() mutable {
             path.replace_extension(GetBlobFileExtension(type));
             if (archived) {
                 ASSERT_MSG(!ar_is_read_only,
@@ -362,7 +572,7 @@ bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector
                     LOG_ERROR(Render, "Failed to add {} to the archive", path.string().c_str());
                 }
             } else {
-                PublishBlob(path, data);
+                PublishBlob(type, path, data, pack, pack_name);
             }
         }};
         requests.Push(std::move(request));
@@ -371,10 +581,44 @@ bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector
     return true;
 }
 
+/// PERF-SGT-441: a stored blob as its readers want it (a zstd frame decompressed). A frame that
+/// can't be read leaves the blob empty, as a missing one, and is reported once.
 template <typename T>
-void LoadVector(BlobType type, std::filesystem::path& path, std::vector<T>& v, bool archived) {
+void DecodeBlob(const std::filesystem::path& path, std::vector<T>& v) {
+    static std::atomic_bool reported{};
+    if (!Codec::Decode(v) && !reported.exchange(true)) {
+        LOG_WARNING(Render, "PERF-SGT-441: stored blob {} is a zstd frame that can't be read; "
+                            "it is treated as missing", path.string());
+    }
+}
+
+template <typename T>
+void LoadVector(BlobType type, std::filesystem::path& path, std::vector<T>& v, bool archived,
+                const BlobPack* pack = nullptr, const std::string& pack_name = {}) {
     using namespace Common::FS;
     path.replace_extension(GetBlobFileExtension(type));
+    if (pack) { // PERF-SGT-443
+        std::vector<u8> bytes;
+        if (pack->Get(pack_name, bytes)) {
+            DecodeBlob(path, bytes);
+            v.resize(bytes.size() / sizeof(T));
+            if (!v.empty()) std::memcpy(v.data(), bytes.data(), v.size() * sizeof(T));
+            return;
+        }
+        // Not packed: a file of an earlier build, if there is one (a miss asks nothing more).
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec)) {
+            // Moved into the pack just now (PackStoreFiles)?
+            if (pack->Get(pack_name, bytes)) {
+                DecodeBlob(path, bytes);
+                v.resize(bytes.size() / sizeof(T));
+                if (!v.empty()) std::memcpy(v.data(), bytes.data(), v.size() * sizeof(T));
+            } else {
+                v.clear();
+            }
+            return;
+        }
+    }
     if (archived) {
         int index{-1};
         index = mz_zip_reader_locate_file(&zip_ar, path.string().c_str(), nullptr, 0);
@@ -388,8 +632,12 @@ void LoadVector(BlobType type, std::filesystem::path& path, std::vector<T>& v, b
         mz_zip_reader_extract_to_mem(&zip_ar, index, v.data(), stat.m_uncomp_size, 0);
     } else {
         const auto file = IOFile{path, FileAccessMode::Read};
-        v.resize(file.GetSize() / sizeof(T));
-        file.Read(v);
+        // Read as bytes: a frame's size needn't be a multiple of T.
+        std::vector<u8> bytes(file.GetSize());
+        file.Read(bytes);
+        DecodeBlob(path, bytes);
+        v.resize(bytes.size() / sizeof(T));
+        if (!v.empty()) std::memcpy(v.data(), bytes.data(), v.size() * sizeof(T));
     }
 }
 
@@ -397,20 +645,30 @@ bool DataBase::Save(BlobType type, const std::string& name, std::vector<u8>&& da
     if (!opened) {
         return false;
     }
+    if (!archived) {
+        // FIX-SGT-311: listed before the file is written; Exists still asks the file system then.
+        NoteBlobName(type, name);
+    }
 
     auto path = archived ? std::filesystem::path{name}
                                                            : cache_path / name;
-    return WriteVector(type, std::move(path), std::move(data), archived, now);
+    return WriteVector(type, std::move(path), std::move(data), archived, now, pack.get(),
+                       BlobFileName(type, name));
 }
 
 bool DataBase::Save(BlobType type, const std::string& name, std::vector<u32>&& data, bool now) {
     if (!opened) {
         return false;
     }
+    if (!archived) {
+        // FIX-SGT-311: listed before the file is written; Exists still asks the file system then.
+        NoteBlobName(type, name);
+    }
 
     auto path = archived ? std::filesystem::path{name}
                                                            : cache_path / name;
-    return WriteVector(type, std::move(path), std::move(data), archived, now);
+    return WriteVector(type, std::move(path), std::move(data), archived, now, pack.get(),
+                       BlobFileName(type, name));
 }
 
 void DataBase::Load(BlobType type, const std::string& name, std::vector<u8>& data) {
@@ -420,7 +678,7 @@ void DataBase::Load(BlobType type, const std::string& name, std::vector<u8>& dat
 
     auto path = archived ? std::filesystem::path{name}
                                                            : cache_path / name;
-    return LoadVector(type, path, data, archived);
+    return LoadVector(type, path, data, archived, pack.get(), BlobFileName(type, name));
 }
 
 void DataBase::Load(BlobType type, const std::string& name, std::vector<u32>& data) {
@@ -430,7 +688,7 @@ void DataBase::Load(BlobType type, const std::string& name, std::vector<u32>& da
 
     auto path = archived ? std::filesystem::path{name}
                                                            : cache_path / name;
-    return LoadVector(type, path, data, archived);
+    return LoadVector(type, path, data, archived, pack.get(), BlobFileName(type, name));
 }
 
 bool DataBase::Exists(BlobType type, const std::string& name) const {
@@ -442,10 +700,17 @@ bool DataBase::Exists(BlobType type, const std::string& name) const {
         path.replace_extension(GetBlobFileExtension(type));
         return mz_zip_reader_locate_file(&zip_ar, path.string().c_str(), nullptr, 0) >= 0;
     }
+    if (pack && pack->Has(BlobFileName(type, name))) { // PERF-SGT-443
+        return true;
+    }
+    if (!MayExist(type, name)) { // FIX-SGT-311
+        return false;
+    }
     auto path = cache_path / name;
     path.replace_extension(GetBlobFileExtension(type));
     std::error_code ec;
-    return std::filesystem::exists(path, ec);
+    // PERF-SGT-443: or moved into the pack while this asked.
+    return std::filesystem::exists(path, ec) || (pack && pack->Has(BlobFileName(type, name)));
 }
 
 void DataBase::ForEachBlob(BlobType type, const std::function<void(std::vector<u8>&& data)>& func) {
@@ -465,13 +730,31 @@ void DataBase::ForEachBlob(BlobType type, const std::function<void(std::vector<u
             }
         }
     } else {
+        // PERF-SGT-443: the packed blobs, then files of earlier builds the pack lacks. The files
+        // are listed first: one moved into the pack meanwhile (PackStoreFiles) is then in the pack.
+        std::vector<std::filesystem::directory_entry> loose;
         for (const auto& file_name : std::filesystem::directory_iterator{cache_path}) {
+            loose.push_back(file_name);
+        }
+        if (pack) {
+            const std::string suffix = "." + ext;
+            for (const auto& blob : pack->List([&](std::string_view n) { return n.ends_with(suffix); })) {
+                std::vector<u8> data;
+                if (pack->Get(blob.name, data)) {
+                    DecodeBlob(cache_path / blob.name, data);
+                    func(std::move(data));
+                }
+            }
+        }
+        for (const auto& file_name : loose) {
+            if (pack && pack->Has(file_name.path().filename().string())) continue;
             if (file_name.path().extension().string().ends_with(ext)) {
                 using namespace Common::FS;
                 const auto& file = IOFile{file_name, FileAccessMode::Read};
                 if (file.IsOpen()) {
                     std::vector<u8> data(file.GetSize());
                     file.Read(data);
+                    DecodeBlob(file_name.path(), data); // PERF-SGT-441
                     func(std::move(data));
                 }
             }
@@ -486,10 +769,22 @@ std::vector<std::pair<std::string, std::filesystem::file_time_type>> DataBase::L
         return blobs;
     }
     const auto ext = "." + GetBlobFileExtension(type);
+    // PERF-SGT-443: files of earlier builds the pack lacks, and the packed blobs. The files are
+    // listed first: one moved into the pack meanwhile (PackStoreFiles) is then in the pack.
+    std::vector<std::filesystem::directory_entry> loose;
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator{cache_path, ec}) {
+        if (entry.path().extension().string() == ext) loose.push_back(entry);
+    }
+    if (pack) {
+        for (auto& blob : pack->List([&](std::string_view n) { return n.ends_with(ext); })) {
+            blob.name.resize(blob.name.size() - ext.size());
+            blobs.emplace_back(std::move(blob.name), blob.time);
+        }
+    }
+    for (const auto& entry : loose) {
         const auto& path = entry.path();
-        if (path.extension().string() != ext) {
+        if (pack && pack->Has(path.filename().string())) {
             continue;
         }
         std::error_code time_ec;
@@ -497,6 +792,106 @@ std::vector<std::pair<std::string, std::filesystem::file_time_type>> DataBase::L
         blobs.emplace_back(path.stem().string(), time_ec ? std::filesystem::file_time_type{} : time);
     }
     return blobs;
+}
+
+std::size_t DataBase::CountBlobs(BlobType type, std::string_view prefix) const {
+    std::size_t count = 0;
+    for (const auto& [name, time] : ListBlobs(type)) {
+        count += name.starts_with(prefix);
+    }
+    return count;
+}
+
+bool DataBase::ReadStoreFile(std::string_view name, std::vector<u8>& data, bool loose) const {
+    data.clear();
+    if (pack && pack->Get(name, data)) return true;
+    if (!loose) return false;
+    std::ifstream in{cache_path / name, std::ios::binary};
+    if (!in) return false;
+    data.assign(std::istreambuf_iterator<char>{in}, {});
+    return true;
+}
+
+std::string DataBase::ReadStoreText(std::string_view name, bool loose) const {
+    std::vector<u8> data;
+    ReadStoreFile(name, data, loose);
+    return std::string{data.begin(), data.end()};
+}
+
+bool DataBase::WriteStoreFile(std::string_view name, std::span<const u8> data) {
+    if (cache_path.empty()) return false;
+    std::error_code ec;
+    if (pack && pack->Writable()) {
+        if (!pack->Put(name, data)) return false;
+        std::filesystem::remove(cache_path / name, ec);
+        return true;
+    }
+    std::ofstream out{cache_path / name, std::ios::binary | std::ios::trunc};
+    out.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
+    return bool(out);
+}
+
+bool DataBase::AppendStoreFile(std::string_view name, std::span<const u8> data) {
+    std::scoped_lock lock{store_files_mutex};
+    std::vector<u8> whole;
+    ReadStoreFile(name, whole);
+    whole.insert(whole.end(), data.begin(), data.end());
+    return WriteStoreFile(name, whole);
+}
+
+// PERF-SGT-443: the store's own files into its pack, so its folder holds the pack alone and a file
+// deleted by hand (store-version.txt made a new, empty store) costs nothing. A file in the folder is
+// newer than the pack's copy (only an earlier build, which can't read the pack, writes one).
+void DataBase::PackStoreSideFiles() {
+    if (!pack || !pack->Writable()) return;
+    std::vector<std::string_view> moved;
+    for (const auto name : StoreFiles) {
+        std::ifstream in{cache_path / name, std::ios::binary};
+        if (!in) continue;
+        const std::vector<u8> data(std::istreambuf_iterator<char>{in}, {});
+        in.close();
+        if (pack->Put(name, data)) moved.push_back(name);
+    }
+    if (moved.empty() || !pack->Sync()) return;
+    for (const auto name : moved) {
+        std::error_code ec;
+        std::filesystem::remove(cache_path / name, ec);
+    }
+    LOG_WARNING(Render, "PERF-SGT-443: {} of the store's own files moved into its pack",
+                moved.size());
+}
+
+StoreReader::StoreReader(std::filesystem::path folder_)
+    : folder{std::move(folder_)}, pack{BlobPack::Open(folder, BlobPack::Mode::Read)} {}
+
+bool StoreReader::Read(const std::string& file_name, std::vector<u8>& data) const {
+    data.clear();
+    if (!(pack && pack->Get(file_name, data))) {
+        std::ifstream in{folder / file_name, std::ios::binary};
+        if (!in) return false;
+        data.assign(std::istreambuf_iterator<char>{in}, {});
+        if (data.empty()) return false;
+    }
+    return Codec::Decode(data);
+}
+
+std::vector<std::pair<std::string, std::filesystem::file_time_type>> StoreReader::List(
+    std::string_view prefix, std::string_view extension) const {
+    std::vector<std::pair<std::string, std::filesystem::file_time_type>> listed;
+    const auto wanted = [&](std::string_view name) {
+        return name.starts_with(prefix) && name.ends_with(extension);
+    };
+    if (pack) {
+        for (auto& blob : pack->List(wanted)) listed.emplace_back(std::move(blob.name), blob.time);
+    }
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator{folder, ec}) {
+        const auto name = entry.path().filename().string();
+        if (!wanted(name) || (pack && pack->Has(name))) continue;
+        std::error_code time_ec;
+        listed.emplace_back(name, entry.last_write_time(time_ec));
+    }
+    return listed;
 }
 
 void DataBase::FinishPreload() {

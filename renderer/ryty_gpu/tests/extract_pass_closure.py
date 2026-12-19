@@ -1,9 +1,8 @@
 import sys
 from pathlib import Path
+from native_items import item, pass_close_types
 s=Path(sys.argv[1]).read_text()
-a=s.index("enum PassCloseReason : u32")
-b=s.index("struct ParallelRuntime {",a)
-Path(sys.argv[2]).write_text(s[a:b])
+Path(sys.argv[2]).write_text(pass_close_types(s)+item(s,"static bool CanInlineContinuation("))
 
 h=Path(sys.argv[3]).read_text()
 a=h.index("template<class Begin, class Emit, class End>")

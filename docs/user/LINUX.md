@@ -44,7 +44,9 @@ The first boot builds shaders on the splash screen, as on Windows.
   adaptive triggers, touchpad and motion, turn it off for this entry: **Properties > Controller >
   Disable Steam Input**.
 - Racing wheels reach the game through Proton. Force feedback depends on the Linux driver for the
-  wheel, for example `hid-fanatecff` for Fanatec or `universal-pidff` for Moza. This is untested.
+  wheel, for example `hid-fanatecff` for Fanatec or `universal-pidff` for Moza. A Moza R16 has
+  force feedback in Proton's default input mode (FIX-RT-148); don't set `PROTON_ENABLE_HIDRAW` for
+  it, Wine can't read its force feedback that way. Other wheels are untested.
 
 ## Upscaling
 

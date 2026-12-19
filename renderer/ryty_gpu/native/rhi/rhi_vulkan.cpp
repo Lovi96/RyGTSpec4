@@ -1038,6 +1038,9 @@ std::unique_ptr<Buffer> VulkanDevice::CreateBuffer(const BufferDesc& desc) {
     if (desc.usage & BufferUsageDeviceAddress) {
         usage |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
     }
+    if (desc.usage & BufferUsageConditionalRendering) {
+        usage |= vk::BufferUsageFlagBits::eConditionalRenderingEXT; // FIX-SGT-314
+    }
     // PERF-GTS-362: a recycled buffer reuses a kept one of its size class, or is allocated at
     // that size so the next one can.
     const u64 recycle_bytes = desc.recycle && RecycleLimit() != 0 && desc.size >= RecycleSmallest &&

@@ -13,6 +13,7 @@
 #include <string>
 
 #include "common/diagnostics.h"
+#include "common/game_title.h"
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
 #include "common/guest_clock.h"
@@ -316,13 +317,20 @@ FfxApiResource Resource(vk::Image image, vk::Format format, vk::Extent2D size, u
 
 // Generation itself runs from FidelityFX's swapchain; this sets how the picture is encoded.
 ffxReturnCode_t DispatchGeneration(ffxDispatchDescFrameGeneration* params, void* user) {
-    auto* context = static_cast<ffxContext*>(user);
+    auto* state = static_cast<FrameGen::GenerationState*>(user);
+    auto* context = static_cast<ffxContext*>(state->context);
     const bool hdr = params->presentColor.description.format ==
                      FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM;
     params->backbufferTransferFunction =
         hdr ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
     params->minMaxLuminance[0] = 0.0001f;
     params->minMaxLuminance[1] = 1000.0f;
+    // FIX-GT7-273: honor per-frameID discontinuity reset queued during Prepare.
+    if (params->frameID != 0 &&
+        state->reset_frame_ids[params->frameID & 7].load(std::memory_order_acquire) ==
+            params->frameID) {
+        params->reset = true;
+    }
     const vk::CommandBuffer cmd{static_cast<VkCommandBuffer>(params->commandList)};
     const int timing = g_timing.Begin(cmd, params->frameID, true);
     const auto result = g_api.dispatch(context, &params->header);
@@ -449,7 +457,8 @@ bool FrameGen::CreateSwapchain(const Instance& instance, const vk::SwapchainCrea
     ffxCreateContextDescFrameGeneration framegen_desc{};
     framegen_desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
     framegen_desc.header.pNext = &backend.header;
-    framegen_desc.flags = 0;
+    // FIX-GT7-273: GT7 supplies reverse depth (near = 1).
+    framegen_desc.flags = Common::IsGt7() ? FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED : 0;
     framegen_desc.displaySize = {info.imageExtent.width, info.imageExtent.height};
     framegen_desc.maxRenderSize = {info.imageExtent.width, info.imageExtent.height};
     framegen_desc.backBufferFormat = ffxApiGetSurfaceFormatVK(static_cast<VkFormat>(info.imageFormat));
@@ -477,10 +486,81 @@ bool FrameGen::CreateSwapchain(const Instance& instance, const vk::SwapchainCrea
     return true;
 }
 
+bool FrameGen::CreateManual(const Instance& instance,
+                            vk::Extent2D size,
+                            vk::Format output_format) {
+    Destroy();
+
+    if (!Requested() || !Load()) {
+        return false;
+    }
+
+    device = instance.GetDevice();
+    allocator = instance.GetAllocator();
+
+    ffxCreateBackendVKDesc backend{};
+    backend.header.type =
+        FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
+    backend.vkDevice = static_cast<VkDevice>(device);
+    backend.vkPhysicalDevice =
+        static_cast<VkPhysicalDevice>(
+            instance.GetPhysicalDevice());
+    backend.vkDeviceProcAddr =
+        RytyFsr3::DeviceProcAddrShim();
+
+    ffxCreateContextDescFrameGeneration desc{};
+    desc.header.type =
+        FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
+    desc.header.pNext = &backend.header;
+
+    desc.flags = FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE |
+                 (Common::IsGt7() ? FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED : 0u);
+
+    desc.displaySize = {size.width, size.height};
+    desc.maxRenderSize = {size.width, size.height};
+    desc.backBufferFormat = ffxApiGetSurfaceFormatVK(
+        static_cast<VkFormat>(output_format));
+
+    ffxContext context{};
+
+    const auto result =
+        g_api.create_context(&context, &desc.header, nullptr);
+
+    if (result != FFX_API_RETURN_OK || !context) {
+        LOG_ERROR(Render_Vulkan,
+            "HYBRID-FG: manual context creation failed, code {}",
+            result);
+
+        return false;
+    }
+
+    framegen_context = context;
+    manual_mode = true;
+    hdr_output = true;
+    display_size = size;
+    format = output_format;
+    frame_id = 0;
+    last_prepare = {};
+
+    g_timing.Create(instance);
+
+    ffxQueryGetProviderVersion version{};
+    version.header.type =
+        FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+
+    g_api.query(
+        reinterpret_cast<ffxContext*>(&framegen_context),
+        &version.header);
+
+    LOG_INFO(Render_Vulkan,
+        "HYBRID-FG: manual context created, provider {}, {}x{} {}",
+        version.versionName ? version.versionName : "FSR",
+        size.width, size.height, vk::to_string(output_format));
+
+    return true;
+}
+
 void FrameGen::Destroy() {
-    g_shown_frames.store(0, std::memory_order_relaxed);
-    ReportWorking(false);
-    g_generation_window = {};
     if (framegen_context) {
         ffxContext context = framegen_context;
         g_api.destroy_context(&context, nullptr);
@@ -492,6 +572,23 @@ void FrameGen::Destroy() {
         g_api.destroy_context(&context, nullptr);
         swapchain_context = nullptr;
     }
+    for (auto& id : generation_state.reset_frame_ids) {
+        id.store(0, std::memory_order_relaxed);
+    }
+    previous_scene_valid = false;
+    previous_scene_size = {};
+    previous_sequence = 0;
+    manual_mode = false;
+    manual_prepared = false;
+    manual_reset = true;
+    manual_previous_scene = false;
+    manual_previous_scene_size = {};
+    manual_previous_sequence = 0;
+    manual_picture = {};
+    manual_generated_image.Destroy();
+    g_shown_frames.store(0, std::memory_order_relaxed);
+    ReportWorking(false);
+    g_generation_window = {};
     get_images = nullptr;
     g_timing.Destroy();
     acquire = nullptr;
@@ -536,12 +633,35 @@ vk::Result FrameGen::Present(vk::Queue queue, const vk::PresentInfoKHR& info) co
 
 void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk::Extent2D size,
                        bool hdr, const SceneInputs* scene, bool fresh_frame, vk::Rect2D picture) {
+    manual_prepared = false;
+
     if (!framegen_context) {
         return;
     }
     const bool scene_valid = scene && scene->valid && scene->depth && scene->motion &&
         scene->size.width && scene->size.height && scene->size.width <= display_size.width &&
         scene->size.height <= display_size.height;
+
+    if (manual_mode) {
+        const auto current_size = scene_valid ? scene->size : size;
+
+        const bool changed =
+            scene_valid != manual_previous_scene ||
+            current_size != manual_previous_scene_size ||
+            (scene_valid && manual_previous_scene &&
+             scene->sequence != manual_previous_sequence + 1);
+        const bool gt7_cut = Common::IsGt7() && scene_valid &&
+            (!fresh_frame || scene->camera_cut || scene->frame_time_ms > 100.f);
+
+        if (changed || gt7_cut) {
+            manual_reset = true;
+        }
+
+        manual_previous_scene = scene_valid;
+        manual_previous_scene_size = current_size;
+        manual_previous_sequence = scene_valid ? scene->sequence : 0;
+    }
+
     const auto now = std::chrono::steady_clock::now();
     const float delta_ms =
         last_prepare.time_since_epoch().count() == 0
@@ -575,7 +695,7 @@ void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk:
     config.presentCallback = nullptr;
     config.presentCallbackUserContext = nullptr;
     config.frameGenerationCallback = &DispatchGeneration;
-    config.frameGenerationCallbackUserContext = &framegen_context;
+    config.frameGenerationCallbackUserContext = &generation_state;
     // SHADGT_FRAMEGEN_AB=<seconds> (test): generation alternates on and off in one run, with
     // the game's frame rate logged for each.
     static const double ab_period = [] {
@@ -622,7 +742,9 @@ void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk:
         ? Resource(scene->hudless, scene->hudless_format, scene->hudless_size,
                    FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ)
         : FfxApiResource{};
-    config.flags = 0;
+    config.flags = manual_mode
+        ? FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY
+        : 0;
     config.onlyPresentGenerated = false;
     // FIX-SGT-199: only the picture's area (a 16:9 picture on a 16:10 screen has black bars
     // above and below, which generation otherwise filled with an after-image of the motion).
@@ -637,6 +759,7 @@ void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk:
     config.frameID = frame_id;
     auto result = g_api.configure(reinterpret_cast<ffxContext*>(&framegen_context), &config.header);
     if (result != FFX_API_RETURN_OK) {
+        previous_scene_valid = false;
         static bool logged = false;
         if (!logged) {
             logged = true;
@@ -648,6 +771,7 @@ void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk:
     }
 
     if (!config.frameGenerationEnabled) {
+        previous_scene_valid = false;
         ReportWorking(false);
         g_generation_window = {};
         static u32 bypass_logged{};
@@ -656,19 +780,42 @@ void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk:
                 scene_ready, fresh_frame, enabled);
         return; // no auxiliary allocations or FG compute work for disabled frames
     }
+    if (!manual_mode && Common::IsGt7()) {
+        // FIX-GT7-273: reset interpolation history across scene/camera cuts, stalls, or gaps.
+        const bool usable = scene_valid && fresh_frame;
+        const bool discontinuity =
+            usable
+                ? (!previous_scene_valid || previous_sequence + 1 != scene->sequence ||
+                   previous_scene_size != scene->size || scene->camera_cut ||
+                   scene->frame_time_ms > 100.f)
+                : previous_scene_valid;
+        if (discontinuity) {
+            generation_state.reset_frame_ids[frame_id & 7].store(frame_id, std::memory_order_release);
+        }
+        previous_scene_valid = usable;
+        previous_sequence = usable ? scene->sequence : 0;
+        previous_scene_size = usable ? scene->size : vk::Extent2D{};
+    }
     if (!scene_valid && size != aux_size) CreateAuxImages(cmdbuf, size);
 
     ffxDispatchDescFrameGenerationPrepareCameraInfo camera{};
     camera.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;
-    camera.cameraUp[1] = 1.0f;
-    camera.cameraRight[0] = 1.0f;
-    camera.cameraForward[2] = 1.0f;
+    // FIX-GT7-273: attach the driving camera pose matching this scene depth/motion snapshot.
+    const auto pose = (Common::IsGt7() && scene_valid && fresh_frame)
+                          ? scene->camera
+                          : Ryty::Camera::SceneCamera{};
+    std::copy_n(pose.eye.data(), 3, camera.cameraPosition);
+    std::copy_n(pose.up.data(), 3, camera.cameraUp);
+    std::copy_n(pose.right.data(), 3, camera.cameraRight);
+    std::copy_n(pose.forward.data(), 3, camera.cameraForward);
 
     ffxDispatchDescFrameGenerationPrepare prepare{};
     prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE;
     prepare.header.pNext = &camera.header;
     prepare.frameID = frame_id;
-    prepare.flags = 0;
+    prepare.flags = manual_mode
+        ? FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY
+        : 0;
     prepare.commandList = static_cast<VkCommandBuffer>(cmdbuf);
     const vk::Extent2D input_size = scene_valid ? scene->size : size;
     prepare.renderSize = {input_size.width, input_size.height};
@@ -678,9 +825,9 @@ void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk:
                                  scene_valid ? scene->motion_scale_y : 1.f};
     prepare.frameTimeDelta = scene_valid ? scene->frame_time_ms : delta_ms;
     prepare.unused_reset = false;
-    prepare.cameraNear = 0.1f;
-    prepare.cameraFar = 1000.0f;
-    prepare.cameraFovAngleVertical = 1.0f;
+    prepare.cameraNear = Common::IsGt7() ? 1000.0f : 0.1f;
+    prepare.cameraFar = Common::IsGt7() ? 0.01f : 1000.0f;
+    prepare.cameraFovAngleVertical = pose.vertical;
     prepare.viewSpaceToMetersFactor = 1.0f;
     prepare.depth = Resource(scene_valid ? scene->depth : vk::Image{depth}, vk::Format::eR32Sfloat, input_size, FFX_API_RESOURCE_USAGE_READ_ONLY,
                              FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
@@ -692,6 +839,7 @@ void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk:
     if (timing >= 0) g_timing.cpu_armed.store(true, std::memory_order_relaxed);
     result = g_api.dispatch(reinterpret_cast<ffxContext*>(&framegen_context), &prepare.header);
     g_timing.End(cmdbuf, timing);
+
     if (result != FFX_API_RETURN_OK) {
         static bool logged = false;
         if (!logged) {
@@ -726,7 +874,161 @@ void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk:
                 input_size.width, input_size.height, scene->sequence, frame_id,
                 scene->jitter_x, scene->jitter_y, config.frameGenerationEnabled, hudless_valid);
     }
+    if (manual_mode) {
+        manual_prepared = result == FFX_API_RETURN_OK;
+        manual_picture.offset.x = config.generationRect.left;
+        manual_picture.offset.y = config.generationRect.top;
+        manual_picture.extent.width = config.generationRect.width;
+        manual_picture.extent.height = config.generationRect.height;
+
+        if (!manual_prepared) {
+            manual_reset = true;
+        }
+    }
+
     (void)hdr;
+}
+
+bool FrameGen::GenerateManual(vk::CommandBuffer cmdbuf,
+                              vk::Image source) {
+    if (!ManualActive() || !manual_prepared || !source) {
+        manual_reset = true;
+        return false;
+    }
+
+    manual_prepared = false;
+
+    const bool first_image =
+        !static_cast<vk::Image>(manual_generated_image);
+
+    if (first_image) {
+        manual_generated_image =
+            VideoCore::UniqueImage(device, allocator);
+
+        manual_generated_image.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = format,
+            .extent = {
+                display_size.width,
+                display_size.height,
+                1
+            },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .usage = vk::ImageUsageFlagBits::eStorage |
+                     vk::ImageUsageFlagBits::eSampled |
+                     vk::ImageUsageFlagBits::eTransferSrc |
+                     vk::ImageUsageFlagBits::eTransferDst,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+    }
+
+    const vk::Image output = manual_generated_image;
+
+    constexpr vk::ImageSubresourceRange range{
+        .aspectMask = vk::ImageAspectFlagBits::eColor,
+        .levelCount = 1,
+        .layerCount = 1,
+    };
+
+    const auto transition = [&](
+        vk::Image image,
+        vk::ImageLayout old_layout,
+        vk::ImageLayout new_layout,
+        vk::AccessFlags src_access,
+        vk::AccessFlags dst_access) {
+
+        const vk::ImageMemoryBarrier barrier{
+            .srcAccessMask = src_access,
+            .dstAccessMask = dst_access,
+            .oldLayout = old_layout,
+            .newLayout = new_layout,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = range,
+        };
+
+        cmdbuf.pipelineBarrier(
+            vk::PipelineStageFlagBits::eAllCommands,
+            vk::PipelineStageFlagBits::eAllCommands,
+            {}, {}, {}, barrier);
+    };
+
+    transition(source,
+        vk::ImageLayout::eTransferSrcOptimal,
+        vk::ImageLayout::eShaderReadOnlyOptimal,
+        vk::AccessFlagBits::eMemoryWrite |
+        vk::AccessFlagBits::eTransferRead,
+        vk::AccessFlagBits::eShaderRead);
+
+    transition(output,
+        first_image
+            ? vk::ImageLayout::eUndefined
+            : vk::ImageLayout::eTransferSrcOptimal,
+        vk::ImageLayout::eGeneral,
+        first_image
+            ? vk::AccessFlags{}
+            : vk::AccessFlags{vk::AccessFlagBits::eTransferRead},
+        vk::AccessFlagBits::eShaderWrite);
+
+    ffxDispatchDescFrameGeneration desc{};
+    desc.header.type =
+        FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
+
+    desc.commandList =
+        static_cast<VkCommandBuffer>(cmdbuf);
+
+    desc.presentColor = Resource(
+        source, format, display_size,
+        FFX_API_RESOURCE_USAGE_READ_ONLY,
+        FFX_API_RESOURCE_STATE_COMPUTE_READ);
+
+    desc.outputs[0] = Resource(
+        output, format, display_size,
+        FFX_API_RESOURCE_USAGE_UAV,
+        FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    desc.numGeneratedFrames = 1;
+    desc.reset = manual_reset || first_image;
+
+    desc.backbufferTransferFunction =
+        FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ;
+
+    desc.minMaxLuminance[0] = 0.0001f;
+    desc.minMaxLuminance[1] = 1000.0f;
+
+    desc.generationRect = {
+        manual_picture.offset.x,
+        manual_picture.offset.y,
+        static_cast<int32_t>(manual_picture.extent.width),
+        static_cast<int32_t>(manual_picture.extent.height)
+    };
+
+    desc.frameID = frame_id;
+
+    const bool resetting = desc.reset;
+
+    const auto result =
+        DispatchGeneration(&desc, &generation_state);
+
+    transition(source,
+        vk::ImageLayout::eShaderReadOnlyOptimal,
+        vk::ImageLayout::eTransferSrcOptimal,
+        vk::AccessFlagBits::eShaderRead,
+        vk::AccessFlagBits::eTransferRead);
+
+    transition(output,
+        vk::ImageLayout::eGeneral,
+        vk::ImageLayout::eTransferSrcOptimal,
+        vk::AccessFlagBits::eShaderWrite,
+        vk::AccessFlagBits::eTransferRead);
+
+    manual_reset = result != FFX_API_RETURN_OK;
+
+    return !manual_reset && !resetting &&
+           desc.numGeneratedFrames > 0;
 }
 
 void FrameGen::CreateAuxImages(vk::CommandBuffer cmdbuf, vk::Extent2D size) {

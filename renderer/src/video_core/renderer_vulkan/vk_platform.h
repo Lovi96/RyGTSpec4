@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <span>
+
 #include <fmt/format.h>
 
 #include "common/assert.h"
@@ -20,10 +22,28 @@ namespace Vulkan {
 
 constexpr u32 TargetVulkanApiVersion = VK_API_VERSION_1_3;
 
+// FIX-GT7-268
+inline constexpr vk::SurfaceFormatKHR SURFACE_FORMAT_HDR = {
+    .format = vk::Format::eA2B10G10R10UnormPack32,
+    .colorSpace = vk::ColorSpaceKHR::eHdr10St2084EXT,
+};
+
 vk::SurfaceKHR CreateSurface(vk::Instance instance, const Frontend::WindowSDL& emu_window);
+
+bool HybridHdrAllowed();
+bool WindowOutputsHdr10(const Frontend::WindowSDL& window);
 
 vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool enable_validation,
                                   bool enable_crash_diagnostic);
+
+vk::UniqueInstance CreateInstance(const Frontend::WindowSDL& window, bool enable_validation,
+                                  bool enable_crash_diagnostic, s32 physical_device_index,
+                                  std::string_view device_uuid);
+
+vk::PhysicalDevice SelectPhysicalDevice(std::span<const vk::PhysicalDevice> physical_devices,
+                                        s32 physical_device_index, std::string_view device_uuid,
+                                        const vk::detail::DispatchLoaderDynamic& dispatch,
+                                        bool log_uuid_choice);
 
 vk::UniqueDebugUtilsMessengerEXT CreateDebugCallback(vk::Instance instance);
 

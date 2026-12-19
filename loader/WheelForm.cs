@@ -104,7 +104,7 @@ namespace RyGT
             if (!File.Exists(probePath)) probePath = Path.Combine(root, "ryty-wheel-probe.exe");
 
             Text = "RyGT Launcher - Steering wheel";
-            Font = new Font("Segoe UI", 9f);
+            Font = Dark.Ui(9f);
             StartPosition = FormStartPosition.CenterParent;
             ClientSize = new Size(800, 840);
             MinimumSize = new Size(640, 520);
@@ -115,7 +115,7 @@ namespace RyGT
             var outer = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(18, 14, 18, 0) };
             outer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             Controls.Add(outer);
-            outer.Controls.Add(new Label { Text = "Steering wheel", AutoSize = true, Font = new Font("Segoe UI Semibold", 16f), Margin = new Padding(0, 0, 0, 4) });
+            outer.Controls.Add(new Label { Text = "Steering wheel", AutoSize = true, Font = Dark.Semibold(16f), Margin = new Padding(0, 0, 0, 4) });
 
             outer.Controls.Add(new Label
             {
@@ -127,7 +127,7 @@ namespace RyGT
             deviceList = new Label { AutoSize = true, MaximumSize = new Size(720, 0), ForeColor = Dark.DimText, Margin = new Padding(0, 0, 0, 6) };
             outer.Controls.Add(deviceList);
             // What the window receives right now, so it is easy to see that the wheel is being read.
-            rawInput = new Label { AutoSize = true, MaximumSize = new Size(740, 0), ForeColor = Dark.DimText, Margin = new Padding(0, 0, 0, 6), Font = new Font("Consolas", 8.5f) };
+            rawInput = new Label { AutoSize = true, MaximumSize = new Size(740, 0), ForeColor = Dark.DimText, Margin = new Padding(0, 0, 0, 6), Font = Dark.Mono(8.5f) };
             outer.Controls.Add(rawInput);
 
             var table = new TableLayoutPanel { ColumnCount = 5, AutoSize = true, Dock = DockStyle.Top, Margin = new Padding(0) };
@@ -138,7 +138,7 @@ namespace RyGT
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));
             foreach (var heading in new[] { "Control", "Mapped to", "Live", "", "" })
             {
-                table.Controls.Add(new Label { Text = heading.ToUpperInvariant(), AutoSize = true, Font = new Font("Segoe UI Semibold", 8.5f), ForeColor = Dark.Heading, Tag = "heading", Margin = new Padding(0, 0, 0, 4) });
+                table.Controls.Add(new Label { Text = heading.ToUpperInvariant(), AutoSize = true, Font = Dark.Semibold(8.5f), ForeColor = Dark.Heading, Tag = "heading", Margin = new Padding(0, 0, 0, 4) });
             }
             foreach (var row in Rows)
             {
@@ -202,7 +202,7 @@ namespace RyGT
             settings.Controls.Add(t300Hint);
             settings.SetColumnSpan(t300Hint, 2);
             var feel = new Card(Dark.Panel) { AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(16, 10, 16, 12), Margin = new Padding(0, 0, 0, 4) };
-            feel.Controls.Add(new Label { Text = "Force feedback and wheel", AutoSize = true, Font = new Font("Segoe UI Semibold", 11f), Margin = new Padding(0, 0, 0, 4) });
+            feel.Controls.Add(new Label { Text = "Force feedback and wheel", AutoSize = true, Font = Dark.Semibold(11f), Margin = new Padding(0, 0, 0, 4) });
             feel.Controls.Add(settings);
             outer.Controls.Add(feel);
 

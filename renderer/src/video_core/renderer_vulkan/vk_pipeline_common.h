@@ -154,12 +154,27 @@ protected:
         canonical_stages[stage] = info;
         for (auto& slot : draw_stages) {
             slot.infos[stage] = info;
+            slot.shadows[stage] = nullptr; // PERF-SGT-458: found again for the new info
         }
     }
     /// FEAT-SGT-022 step 2: one line each, so two recorders installing never share one.
     struct alignas(64) DrawStages {
         std::array<const Shader::Info*, Shader::MaxStageTypes> infos{};
+        /// PERF-SGT-458: the recorder's own copy of each stage's info (the rasterizer's
+        /// ShadowInfo), kept beside the pointers it installs.
+        std::array<void*, Shader::MaxStageTypes> shadows{};
     };
+
+public:
+    /// PERF-SGT-458: where the calling recorder keeps its copy of a stage's info. Null until
+    /// the recorder's first draw with this pipeline, and again when the stage's info changes
+    /// (SetCanonicalStage). A live pipeline's stage infos are never freed (the pipeline cache's
+    /// retention counts them in use), so the copy stays the right one in between.
+    void*& StageShadow(u32 stage) const {
+        return draw_stages[t_recorder_slot].shadows[stage];
+    }
+
+protected:
     mutable std::array<DrawStages, MaxRecorders> draw_stages{};
     std::array<const Shader::Info*, Shader::MaxStageTypes> canonical_stages{};
     u32 push_set = NoPushSet;

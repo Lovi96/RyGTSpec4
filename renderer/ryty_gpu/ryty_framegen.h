@@ -3,9 +3,12 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <chrono>
 
 #include "common/types.h"
+#include "ryty_gpu/ryty_scene_camera.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/texture_cache/image.h"
 
@@ -25,6 +28,8 @@ struct SceneInputs {
     vk::Extent2D size{};
     float jitter_x{}, jitter_y{}, motion_scale_x{}, motion_scale_y{};
     float frame_time_ms{};
+    Ryty::Camera::SceneCamera camera{};
+    bool camera_cut{};
     u64 sequence{};
     bool valid{};
 };
@@ -40,6 +45,11 @@ struct SceneSnapshot {
     vk::Format hudless_output_format{};
     bool hudless_scene_initialized{}, hudless_output_initialized{};
     bool hudless_scene_valid{};
+
+    VideoCore::UniqueImage hybrid_hudless;
+    vk::UniqueImageView hybrid_hudless_view;
+    vk::Extent2D hybrid_hudless_size{};
+    vk::Format hybrid_hudless_format{};
 };
 
 /// ryGT: AMD FSR 3.1 frame generation (amd_fidelityfx_vk.dll, GPU.framegen_enabled). FidelityFX
@@ -56,6 +66,20 @@ public:
                          vk::SwapchainKHR& swapchain);
     /// Destroys the swapchain and both FidelityFX contexts (the device must be idle).
     void Destroy();
+
+    bool CreateManual(const Instance& instance,
+                      vk::Extent2D size, vk::Format output_format);
+
+    bool GenerateManual(vk::CommandBuffer cmdbuf,
+                        vk::Image source);
+
+    vk::Image GetGeneratedImage() const {
+        return manual_generated_image;
+    }
+
+    bool ManualActive() const {
+        return manual_mode && framegen_context != nullptr;
+    }
 
     bool Active() const {
         return swapchain_context != nullptr;
@@ -75,6 +99,12 @@ public:
                  bool hdr, const SceneInputs* scene = nullptr, bool fresh_frame = true,
                  vk::Rect2D picture = {});
 
+    // FIX-GT7-273: per-frameID reset ring shared with DispatchGeneration without thread_local state.
+    struct GenerationState {
+        void** context{};
+        std::array<std::atomic<u64>, 8> reset_frame_ids{};
+    };
+
 private:
     void CreateAuxImages(vk::CommandBuffer cmdbuf, vk::Extent2D size);
 
@@ -82,6 +112,7 @@ private:
     VmaAllocator allocator{};
     void* swapchain_context{};
     void* framegen_context{};
+    GenerationState generation_state{&framegen_context};
     void* create_swapchain{};
     void* destroy_swapchain{};
     PFN_vkGetSwapchainImagesKHR get_images{};
@@ -93,8 +124,19 @@ private:
     std::chrono::steady_clock::time_point last_log{};
     vk::Extent2D display_size{};
     vk::Format format{};
+    VideoCore::UniqueImage manual_generated_image;
+    bool manual_prepared{};
+    bool manual_reset{true};
+    bool manual_previous_scene{};
+    vk::Extent2D manual_previous_scene_size{};
+    u64 manual_previous_sequence{};
+    vk::Rect2D manual_picture{};
+    bool manual_mode{};
     bool hdr_output{};
     u64 frame_id{};
+    bool previous_scene_valid{};
+    vk::Extent2D previous_scene_size{};
+    u64 previous_sequence{};
     std::chrono::steady_clock::time_point last_prepare{};
     vk::Extent2D aux_size{};
     VideoCore::UniqueImage motion_vectors;

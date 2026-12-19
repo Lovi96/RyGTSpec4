@@ -5,6 +5,8 @@
 #include <fstream>
 #include <thread>
 #include <vector>
+#include <optional>
+#include <span>
 #include <gtest/gtest.h>
 #include "shader_recompiler/lane_read_policy.h"
 #include "video_core/shader_store_file.h"
@@ -55,6 +57,37 @@ TEST(ShaderStorePolicy, FailedPublicationPreservesOldBlobAndAllowsRetry) {
     EXPECT_EQ(contents, "replacement");
     std::filesystem::remove(blob);
     std::filesystem::remove(dir);
+}
+
+TEST(ShaderStorePolicy, UnchangedBlobIsOnlyTouched) {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("ryty-refresh-" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
+    const auto blob = dir / "g_0x0123456789abcdef.key";
+    const std::string bytes = "pipeline key";
+    ASSERT_FALSE(Storage::PublishShaderBlob(blob, [&](std::FILE* file) {
+        return std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+    }));
+    const auto old_time = std::filesystem::file_time_type::clock::now() - std::chrono::hours{24};
+    std::filesystem::last_write_time(blob, old_time);
+
+    EXPECT_TRUE(Storage::RefreshUnchangedBlob(blob, bytes.data(), bytes.size()));
+    EXPECT_GT(std::filesystem::last_write_time(blob), old_time + std::chrono::hours{1});
+    const auto entries = std::distance(std::filesystem::directory_iterator{dir},
+                                       std::filesystem::directory_iterator{});
+    EXPECT_EQ(entries, 1); // no temporary left behind: nothing was written
+
+    const std::string other = "pipeline kez";
+    EXPECT_FALSE(Storage::RefreshUnchangedBlob(blob, other.data(), other.size()));
+    const std::string longer = "pipeline key, longer";
+    EXPECT_FALSE(Storage::RefreshUnchangedBlob(blob, longer.data(), longer.size()));
+    EXPECT_FALSE(Storage::RefreshUnchangedBlob(dir / "missing.key", bytes.data(), bytes.size()));
+
+    std::string contents;
+    std::getline(std::ifstream{blob, std::ios::binary}, contents);
+    EXPECT_EQ(contents, bytes);
+    std::filesystem::remove_all(dir);
 }
 
 TEST(ShaderStorePolicy, ProgramFixScansAreReusedAndComputeScansAreLazy) {
@@ -216,4 +249,78 @@ TEST(ShaderStorePolicy, ConcurrentSamePolicyCreatorsPreserveOriginalAndReuseACom
     std::filesystem::remove(original/"sentinel");
     std::filesystem::remove(original/"store-version.txt");
     std::filesystem::remove(original); std::filesystem::remove(parent);
+}
+
+// FIX-SGT-394: a compatible sibling is found even when an earlier name is missing; no new store.
+TEST(ShaderStorePolicy, CompatibleSiblingAfterAMissingNameIsUsed) {
+    const auto parent=std::filesystem::temp_directory_path() /
+        ("ryty-store-gap-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ASSERT_TRUE(std::filesystem::create_directory(parent));
+    const auto original=parent/"store";
+    auto v2=original; v2+=".v2";
+    auto v6=original; v6+=".v6";
+    ASSERT_TRUE(std::filesystem::create_directory(v2));
+    ASSERT_TRUE(std::filesystem::create_directory(v6));
+    { std::ofstream(v2/"store-version.txt") << "other\n"; }
+    { std::ofstream(v6/"store-version.txt") << "current\n"; }
+    const auto chosen=VideoCore::OpenCompatibleShaderStore(original,"current");
+    ASSERT_TRUE(chosen);
+    EXPECT_EQ(*chosen,v6);
+    EXPECT_FALSE(std::filesystem::exists(original));
+    // A version nobody has: the first free name, the base one.
+    const auto fresh=VideoCore::OpenCompatibleShaderStore(original,"new");
+    ASSERT_TRUE(fresh);
+    EXPECT_EQ(*fresh,original);
+    EXPECT_EQ(VideoCore::OpenCompatibleShaderStore(original,"current"),chosen);
+    std::filesystem::remove_all(parent);
+}
+
+// PERF-SGT-443: the version kept in the store's pack (store-version.txt deleted, or moved in): the
+// store is reopened in place, no new one made beside it. A pack without a version is never taken.
+TEST(ShaderStorePolicy, VersionInThePackReopensTheStore) {
+    const auto parent=std::filesystem::temp_directory_path() /
+        ("ryty-store-pack-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ASSERT_TRUE(std::filesystem::create_directory(parent));
+    const auto original=parent/"store";
+    {
+        auto pack=Storage::BlobPack::Open(original,Storage::BlobPack::Mode::Write);
+        ASSERT_TRUE(pack);
+        const std::string version="current\n";
+        ASSERT_TRUE(pack->Put("store-version.txt",
+            std::span{reinterpret_cast<const std::uint8_t*>(version.data()),version.size()}));
+        const std::vector<std::uint8_t> blob(100,7);
+        ASSERT_TRUE(pack->Put("g_0x0000000000000001.key",blob));
+    }
+    EXPECT_FALSE(std::filesystem::exists(original/"store-version.txt"));
+    EXPECT_EQ(VideoCore::ShaderStoreVersionText(original),std::optional<std::string>{"current\n"});
+    const auto chosen=VideoCore::OpenCompatibleShaderStore(original,"current");
+    ASSERT_TRUE(chosen);
+    EXPECT_EQ(*chosen,original);
+    auto v1=original; v1+=".v1";
+    EXPECT_FALSE(std::filesystem::exists(v1));
+    // Held by a writer (the game running): still read.
+    {
+        auto held=Storage::BlobPack::Open(original,Storage::BlobPack::Mode::Write);
+        ASSERT_TRUE(held && held->Writable());
+        EXPECT_EQ(VideoCore::OpenCompatibleShaderStore(original,"current"),chosen);
+    }
+    // A pack with no version: left alone, a store of its own made beside it.
+    const auto bare=parent/"bare";
+    {
+        auto pack=Storage::BlobPack::Open(bare,Storage::BlobPack::Mode::Write);
+        ASSERT_TRUE(pack);
+        ASSERT_TRUE(pack->Put("g_0x0000000000000002.key",std::vector<std::uint8_t>(10,1)));
+    }
+    EXPECT_FALSE(VideoCore::ShaderStoreVersionText(bare));
+    const auto beside=VideoCore::OpenCompatibleShaderStore(bare,"current");
+    ASSERT_TRUE(beside);
+    auto bare_v1=bare; bare_v1+=".v1";
+    EXPECT_EQ(*beside,bare_v1);
+    // A removed version is gone.
+    {
+        auto pack=Storage::BlobPack::Open(original,Storage::BlobPack::Mode::Write);
+        ASSERT_TRUE(pack && pack->Remove("store-version.txt"));
+    }
+    EXPECT_FALSE(VideoCore::ShaderStoreVersionText(original));
+    std::filesystem::remove_all(parent);
 }

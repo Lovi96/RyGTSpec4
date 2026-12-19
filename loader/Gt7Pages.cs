@@ -40,7 +40,7 @@ namespace RyGT
             // which the Download button fetches from NVIDIA's GitHub; DlssDownload.cs), or a
             // self-built ryGT_dlss.dll when Streamline's DLSS plugin is absent. Settings:
             // GPU.fsr_enabled, fsr3_enabled, dlss_enabled, rcas_enabled and upscale_quality (the game
-            // gets the last as RYGT_UPSCALE_QUALITY).
+            // gets the last as SHADGT_UPSCALE_QUALITY).
             bool fsr3Installed = File.Exists(Path.Combine(root, "amd_fidelityfx_vk.dll"));
             string dlssDir = Path.Combine(root, "dlss");
             Func<string, DarkComboBox, Label, FlowLayoutPanel> comboRow = (text, combo, note) =>
@@ -67,6 +67,12 @@ namespace RyGT
             dlssAdvice.ForeColor = Dark.AccentText;
             dlssAdvice.Visible = false;
             upscaling.Controls.Add(dlssAdvice);
+            // FIX-RT-168: an accent line while AMD FSR is the method, until the FSR crashes are fixed.
+            var fsrAdvice = noteLabel();
+            fsrAdvice.ForeColor = Dark.AccentText;
+            fsrAdvice.Text = FsrCrashAdvice;
+            fsrAdvice.Visible = false;
+            upscaling.Controls.Add(fsrAdvice);
             // FEAT-GT7-180: shown when a configuration saved before has both NVIDIA DLSS and the PS4 Pro
             // 3200 x 1800 picture on (see the PS4 Pro mode section).
             var methodProWarning = noteLabel();
@@ -123,7 +129,7 @@ namespace RyGT
 
             // Frame generation: one at a time, AMD's (any GPU, about 2x) or NVIDIA's (RTX 40 and
             // newer, Windows' hardware-accelerated GPU scheduling on; 2x-6x, the multiplier is
-            // GPU.dlssg_frames, which the game gets as RYGT_DLSSG_FRAMES). Settings:
+            // GPU.dlssg_frames, which the renderer gets as SHADGT_DLSSG_FRAMES). Settings:
             // GPU.framegen_enabled, dlssg_enabled.
             var fg = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 210, FlatStyle = FlatStyle.Flat };
             fg.Items.AddRange(new object[] { "Off", "AMD FSR 3.1 (any GPU)", "NVIDIA DLSS (RTX 40+)" });
@@ -182,6 +188,7 @@ namespace RyGT
                                          : "RTX cards only. Download the NVIDIA files below first.";
                 dlssAdvice.Text = m == 3 ? DlssAdvice : "";
                 dlssAdvice.Visible = m == 3;
+                fsrAdvice.Visible = m == 1 || m == 2;
                 bool scaler = m == 2 || m == 3;
                 quality.Enabled = scaler;
                 int q = Math.Max(0, quality.SelectedIndex);
@@ -193,7 +200,7 @@ namespace RyGT
                     qualityNote.Text = q == 1 ? "FSR 3.1 anti-aliases the scene at the full render resolution."
                                               : DlssModeGuide(q).Replace("DLAA", "FSR 3.1 native anti-aliasing");
                 else if (q == 0)
-                    qualityNote.Text = "Auto targets the window size (1920 × 1080 → 3840 × 2160 in a 4K window).";
+                    qualityNote.Text = "Auto targets the window size (1920 × 1080 " + Dark.Arrow + " 3840 × 2160 in a 4K window).";
                 else
                 {
                     int w = (int)Math.Round(1920 * qualityScales[q]), h = (int)Math.Round(1080 * qualityScales[q]);
@@ -232,12 +239,15 @@ namespace RyGT
                                       "A little softer, less shimmer. It comes on top of Texture sharpness.";
                 fgNote.Text = fg.SelectedIndex == 0 ? "Off: the game's own frame rate."
                             : fg.SelectedIndex == 1 ? (fsr3Installed ? "About 2x the frames on any GPU." : "Needs amd_fidelityfx_vk.dll next to Gran Turismo 7.exe.")
-                            : dlssgOk ? "Generated frames between game frames. RTX 40 or newer."
+                            : dlssgOk ? "Generated frames between game frames. RTX 40 or newer; RTX 20/30 with MFG-Unlocker 1.7.3 placed in the dlss folder."
                                       : "RTX 40 or newer. Download the NVIDIA files above first.";
                 // The launcher turns the label + list rows into SettingRows (Rowify), so the row on
                 // screen is the list's parent, not multRow.
                 (mult.Parent ?? multRow).Visible = fg.SelectedIndex == 2;
-                fgAdvice.Visible = fg.SelectedIndex == 2;
+                // FIX-RT-168: AMD FSR frame generation gets the FSR crash advice.
+                fgAdvice.Text = fg.SelectedIndex == 1 ? FsrCrashAdvice
+                              : "Not recommended for now: in our tests the game ran smoother without NVIDIA DLSS frame generation.";
+                fgAdvice.Visible = fg.SelectedIndex == 1 || fg.SelectedIndex == 2;
                 var missing = new List<string>();
                 if (!has("nvngx_dlss.dll")) missing.Add("nvngx_dlss.dll");
                 if (!has("sl.interposer.dll") || !has("sl.common.dll")) missing.Add("Streamline");
@@ -766,13 +776,14 @@ namespace RyGT
             var layout = new GameLayout(baseDir, updateDir, root);
             settings.Save();
             Log("Gran Turismo 7 (CUSA24769), update " + (layout.Update ?? "unknown") + " (APP_VER " + layout.Version + ")");
-            // FIX-RT-034: RyGT runs update 1.71 only; another update fails to start or crashes
-            // (code is patched at 1.71's addresses), so Set up stops here.
-            if (layout.Update == null)
-                Log("Warning: the game's param.sfo does not say which update it is. RyGT needs GT7 update 1.71; any other update will not run.");
-            else if (layout.Update != GameLayout.RequiredUpdate)
-                throw new Exception("RyGT needs GT7 update 1.71, but the selected game is update " + layout.Update.TrimStart('0') +
-                                    ". Pick a 1.71 update folder too, or a dump merged with update 1.71.");
+            // FEAT-GT7-275, FIX-GT7-276: select the eboot profile by update. Online play is a launch setting.
+            bool update173 = Gt7Update173.Candidate(layout.Update);
+            if (update173)
+                MozaModule.Check(root);
+            else if (layout.Update == null)
+                Log("Warning: unknown GT7 version. Only the standard 1.71 conversion can run without version metadata.");
+            else if (layout.Update != GameLayout.RequiredUpdate && layout.Update != "1.71")
+                throw new InvalidDataException("Unsupported GT7 update " + layout.Update + ". Select 1.71 or a verified 1.73 dump.");
             foreach (string name in new[] { "libSceVideoOut.prx", "libSceMbus.prx", "libSceTextToSpeech.prx" })
                 if (!File.Exists(Path.Combine(root, "libs", name)))
                     throw new Exception("The RyGT runtime is incomplete: libs\\" + name + " is missing. Extract the full release archive first.");
@@ -796,7 +807,16 @@ namespace RyGT
             // The bundled community Offline mode patch (only that group of the file is used).
             string offlinePath = OfflinePatchPath;
             OfflinePatch offline = null;
-            if (File.Exists(offlinePath))
+            OfflinePatch profile173 = null;
+            if (update173)
+            {
+                if (!File.Exists(Profile173Path))
+                    throw new InvalidDataException("GT7 1.73 needs its own local offline profile in patches\\" + Gt7Update173.PatchName + ".");
+                if (new FileInfo(Profile173Path).Length > 1024 * 1024)
+                    throw new InvalidDataException("GT7 1.73 offline profile is too large.");
+                profile173 = OfflinePatch.Load(Profile173Path);
+            }
+            else if (File.Exists(offlinePath))
             {
                 offline = OfflinePatch.Load(offlinePath);
                 Log("Found the " + OfflinePatch.GroupName + " patch " + offline.Version + " (" + offline.Writes.Count + " lines) in patches\\" + GameLayout.TitleId + ".xml.");
@@ -808,19 +828,21 @@ namespace RyGT
             string workModules = Path.Combine(work, "sce_module");
             if (Directory.Exists(workModules)) Directory.Delete(workModules, true);
             Directory.CreateDirectory(workModules);
-            Unwrap(layout.Get("eboot.bin"), Path.Combine(work, "eboot.elf"), offline);
+            if (update173)
+                File.WriteAllBytes(Path.Combine(work, "eboot.elf"), Gt7Update173.Load(layout.Get("eboot.bin"), profile173));
+            else Unwrap(layout.Get("eboot.bin"), Path.Combine(work, "eboot.elf"), offline);
             foreach (var name in new[] { "libc.prx", "libSceFios2.prx" })
             {
                 string source = layout.Get("sce_module\\" + name);
                 if (source == null) throw new DumpFileException("sce_module\\" + name, "The game's sce_module\\" + name + " is missing.");
-                Unwrap(source, Path.Combine(workModules, name));
+                Unwrap(source, Path.Combine(workModules, name), null, update173);
             }
             foreach (var name in new[] { "libSceSecure.prx", "logiWheel.prx" })
             {
                 string source = layout.Get(name);
-                if (source != null) Unwrap(source, Path.Combine(workModules, name));
+                if (source != null) Unwrap(source, Path.Combine(workModules, name), null, update173);
             }
-            foreach (var pair in firmware) Unwrap(pair.Value, Path.Combine(workModules, pair.Key + ".prx"));
+            foreach (var pair in firmware) Unwrap(pair.Value, Path.Combine(workModules, pair.Key + ".prx"), null, update173);
 
             // 2. Convert.
             SetStatus("Converting the game for Windows (this takes a while)...");
@@ -850,6 +872,12 @@ namespace RyGT
                 Directory.CreateDirectory(Path.Combine(info.OwnFolder(root, "data"), "gt7offline"));
                 Log("Applied the " + OfflinePatch.GroupName + " patch to " + info.ExeName + (removed > 0 ? " (" + removed + " overlapping relocations disabled)." : "."));
             }
+            if (update173)
+            {
+                Gt7Update173.VerifyOutput(File.ReadAllBytes(convertedExe), File.ReadAllBytes(Path.Combine(work, "eboot.elf")), profile173);
+                Directory.CreateDirectory(Path.Combine(info.OwnFolder(root, "data"), "gt7offline"));
+                Log("Verified the GT7 1.73 Offline mode patch on the converted executable.");
+            }
             GameExe.PrepareGt7(convertedExe, layout.Get("sce_sys\\icon0.png"));
             Log("Prepared " + info.ExeName + " with the game's icon.");
 
@@ -857,6 +885,7 @@ namespace RyGT
             //    base game folder (FEAT-GTS-251; see core/libs/prx/libc/include/AppOverlay.hpp).
             SetStatus("Linking the game files...");
             // The new GT7.exe loads app0\CUSA24769\sce_module: the folder's older app0 moves there first.
+            if (update173 || Installed173()) File.WriteAllText(OfflineStampPath, "setup-incomplete");
             if (perGame) foreach (string note in App0Layout.Migrate(root, info, true)) Log(note);
             if (RuntimeReadsGameFolders()) UseGt7GameFolders(layout, convertedModules, app0Target);
             else
@@ -888,11 +917,18 @@ namespace RyGT
             UsePortableShaderCache();
             // Which Offline mode patch file GT7.exe was built with, so that Play notices a file added,
             // changed or removed later (adding it alone changes nothing until GT7.exe is rebuilt).
-            File.WriteAllText(OfflineStampPath, OfflinePatchState());
+            File.WriteAllText(OfflineStampPath, update173 ? Gt7Update173.Stamp : OfflinePatchState());
 
             Log("Set up finished.");
         }
 
+
+        string Profile173Path { get { return Path.Combine(root, "patches", Gt7Update173.PatchName); } }
+
+        bool Installed173()
+        {
+            return File.Exists(OfflineStampPath) && File.ReadAllText(OfflineStampPath).Trim() == Gt7Update173.Stamp;
+        }
 
         string OfflinePatchPath { get { return Path.Combine(root, "patches", GameLayout.TitleId + ".xml"); } }
 
@@ -911,6 +947,7 @@ namespace RyGT
         // the dealership catalog folder exists.
         bool OfflinePatchChanged()
         {
+            if (Gt7Update173.Selected(settings.Game, settings.Update)) return !Installed173();
             string state = OfflinePatchState();
             if (File.Exists(OfflineStampPath)) return File.ReadAllText(OfflineStampPath).Trim() != state;
             bool applied = Directory.Exists(Path.Combine(GameInfo.GT7.OwnFolder(root, "data"), "gt7offline"));
@@ -951,7 +988,8 @@ namespace RyGT
             int linked = 0;
             foreach (var pair in layout.Files)
             {
-                if (pair.Key.Equals("eboot.bin", StringComparison.OrdinalIgnoreCase) ||
+                if ((Gt7Update173.Candidate(layout.Update) && pair.Key.Equals(MozaModule.Name, StringComparison.OrdinalIgnoreCase)) ||
+                    pair.Key.Equals("eboot.bin", StringComparison.OrdinalIgnoreCase) ||
                     pair.Key.StartsWith("sce_module\\", StringComparison.OrdinalIgnoreCase)) continue;
                 string target = Path.Combine(stage, pair.Key);
                 Directory.CreateDirectory(Path.GetDirectoryName(target));
@@ -964,7 +1002,8 @@ namespace RyGT
             if (Wine.Detected) Wine.Link(unixLinks);
             foreach (var pair in layout.Files)
             {
-                if (pair.Key.Equals("eboot.bin", StringComparison.OrdinalIgnoreCase) ||
+                if ((Gt7Update173.Candidate(layout.Update) && pair.Key.Equals(MozaModule.Name, StringComparison.OrdinalIgnoreCase)) ||
+                    pair.Key.Equals("eboot.bin", StringComparison.OrdinalIgnoreCase) ||
                     pair.Key.StartsWith("sce_module\\", StringComparison.OrdinalIgnoreCase)) continue;
                 string problem = ReadProblem(Path.Combine(stage, pair.Key), new FileInfo(pair.Value).Length);
                 if (problem != null) throw new Exception("Linked " + pair.Key + " " + problem + ".");
@@ -972,6 +1011,7 @@ namespace RyGT
             // The converter writes its modules under app0. Copy those small converted files,
             // never the source PRX files, into the new data tree before swapping directories.
             CopyDirectory(convertedModules, Path.Combine(stage, "sce_module"));
+            if (Gt7Update173.Candidate(layout.Update)) MozaModule.Stage(root, stage);
             string previous = PreviousApp0(app0);
             if (Directory.Exists(app0)) Directory.Move(app0, previous);
             Directory.CreateDirectory(Path.GetDirectoryName(app0));
@@ -1052,6 +1092,7 @@ namespace RyGT
             // The converter writes its modules under app0. Copy those small converted files,
             // never the source PRX files, into the new app0 before swapping directories.
             CopyDirectory(convertedModules, Path.Combine(stage, "sce_module"));
+            if (Gt7Update173.Candidate(layout.Update)) MozaModule.Stage(root, stage);
             string previous = PreviousApp0(app0);
             if (Directory.Exists(app0)) Directory.Move(app0, previous);
             Directory.CreateDirectory(Path.GetDirectoryName(app0));
@@ -1191,10 +1232,12 @@ namespace RyGT
                         // patches\CUSA24769.xml was added, changed or removed after Set up: GT7.exe is
                         // rebuilt with it first (the dealerships said "Failed to get sales list" otherwise).
                         SetStatus("The Offline mode patch file changed since Set up; running Set up again...");
-                        Log("patches\\" + GameLayout.TitleId + ".xml changed since Set up; running Set up again.");
+                        Log("The GT7 update or offline profile changed. Running Set up again.");
                         setupLogPath = LogFiles.Prepare(root, "setup.log", info.TitleId);
                         RunSetupGt7();
                     }
+                    if (Installed173())
+                        MozaModule.Stage(root, App0Layout.Top(root, GameInfo.GT7.TitleId));
                     if (OldShaderCacheExists()) SetStatus("Moving your shaders to the shaders folder (once)...");
                     UsePortableShaderCache();
                     ConfigureGT7();
@@ -1280,10 +1323,11 @@ namespace RyGT
                         start.EnvironmentVariables["RYGT_MANIFEST_RECORD"] = "1";
                         start.EnvironmentVariables["RYGT_MANIFEST_PRETRANSLATE"] = "1";
                     }
-                    // DLSS frame multiplier from the Graphics page (generated frames, 1-5).
-                    start.EnvironmentVariables["RYGT_DLSSG_FRAMES"] = DlssgFrames(root).ToString();
-                    // Upscaling quality from the Graphics page (the size DLSS and FSR 3.1 scale to).
-                    start.EnvironmentVariables["RYGT_UPSCALE_QUALITY"] = GpuSetting(root, "upscale_quality") as string ?? "auto";
+                    // FIX-GT7-269
+                    if (!start.EnvironmentVariables.ContainsKey("SHADGT_DLSSG_FRAMES"))
+                        start.EnvironmentVariables["SHADGT_DLSSG_FRAMES"] = DlssgFrames(root).ToString();
+                    if (!start.EnvironmentVariables.ContainsKey("SHADGT_UPSCALE_QUALITY"))
+                        start.EnvironmentVariables["SHADGT_UPSCALE_QUALITY"] = GpuSetting(root, "upscale_quality") as string ?? "auto";
                     // Texture sharpness from the Graphics page (detail levels added to every sampler's bias).
                     start.EnvironmentVariables["RYGT_TEXTURE_LOD_BIAS"] = GpuSetting(root, "texture_lod_bias") as string ?? "0";
                     // FEAT-RT-032: the game language from the Display page (a PS4 language id). Never

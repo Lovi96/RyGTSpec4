@@ -82,7 +82,7 @@ namespace RyGT
             AutoSize = true;
             AutoSizeMode = AutoSizeMode.GrowAndShrink;
             Padding = new Padding(16, 16, 16, 12);
-            Font = new Font("Segoe UI", 9f);
+            Font = Dark.Ui(9f);
 
             var layout = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, BackColor = Color.Transparent,
                                                 Location = new Point(Padding.Left, Padding.Top) };

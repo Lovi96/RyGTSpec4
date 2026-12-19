@@ -1001,20 +1001,24 @@ bool IsControlFlowTerminator(const ZydisDecodedInstruction& instruction) {
            instruction.mnemonic == ZYDIS_MNEMONIC_UD2;
 }
 
-uintptr_t GetRelativeTarget(const DecodedCodeInstruction& decoded) {
-    for (u8 index = 0; index < decoded.instruction.operand_count_visible; ++index) {
-        const auto& operand = decoded.operands[index];
+uintptr_t GetRelativeTarget(const ZydisDecodedInstruction& instruction,
+                            const ZydisDecodedOperand* operands, uintptr_t address) {
+    for (u8 index = 0; index < instruction.operand_count_visible; ++index) {
+        const auto& operand = operands[index];
         if (operand.type != ZYDIS_OPERAND_TYPE_IMMEDIATE || !operand.imm.is_relative) {
             continue;
         }
 
         ZyanU64 target{};
-        if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&decoded.instruction, &operand, decoded.address,
-                                                  &target))) {
+        if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&instruction, &operand, address, &target))) {
             return target;
         }
     }
     return 0;
+}
+
+uintptr_t GetRelativeTarget(const DecodedCodeInstruction& decoded) {
+    return GetRelativeTarget(decoded.instruction, decoded.operands.data(), decoded.address);
 }
 
 DecodedCodeInstruction DecodeCodeInstruction(uintptr_t address, uintptr_t end) {
@@ -1411,6 +1415,68 @@ DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
     return function;
 }
 
+#ifdef RYTY_GPU
+// PERF-SGT-312: whether the instruction's encoding allows a red-zone operand (what
+// DecodeCodeInstruction calls has_red_zone_operand): a memory operand based on the stack pointer
+// needs a SIB byte with base 100 (r12 too, with REX.B) and a negative displacement.
+bool MayAddressRedZone(const ZydisDecodedInstruction& instruction) {
+    return (instruction.attributes & ZYDIS_ATTRIB_HAS_SIB) != 0 && instruction.raw.sib.base == 4 &&
+           (instruction.raw.modrm.mod == 1 || instruction.raw.modrm.mod == 2) &&
+           instruction.raw.disp.value < 0;
+}
+
+/// PERF-SGT-312: false if DecodeFunction would find no red-zone operand in the function. This
+/// walks the same instructions (same branches, same ends) but decodes only the branches'
+/// operands and keeps nothing, so it costs a fraction of DecodeFunction, which stores every
+/// instruction with its operands. An indirect jump returns true: DecodeFunction may reach more
+/// code through its jump table. visited and blocks are scratch storage reused between calls.
+bool MayUseRedZone(uintptr_t function_start, uintptr_t function_end, std::vector<bool>& visited,
+                   std::vector<uintptr_t>& blocks) {
+    auto& decoder = *Common::Decoder::Instance();
+    visited.assign(function_end - function_start, false);
+    blocks.assign(1, function_start);
+    while (!blocks.empty()) {
+        uintptr_t address = blocks.back();
+        blocks.pop_back();
+
+        while (address >= function_start && address < function_end &&
+               !visited[address - function_start]) {
+            visited[address - function_start] = true;
+            ZydisDecoderContext context;
+            ZydisDecodedInstruction instruction;
+            if (!ZYAN_SUCCESS(decoder.decodeInstruction(context, instruction,
+                                                        reinterpret_cast<const void*>(address),
+                                                        function_end - address))) {
+                break;
+            }
+            if (MayAddressRedZone(instruction)) {
+                return true;
+            }
+
+            const auto category = instruction.meta.category;
+            if (category == ZYDIS_CATEGORY_COND_BR || category == ZYDIS_CATEGORY_UNCOND_BR) {
+                std::array<ZydisDecodedOperand, ZYDIS_MAX_OPERAND_COUNT> operands;
+                if (!ZYAN_SUCCESS(decoder.decodeOperands(context, instruction, operands.data()))) {
+                    return true;
+                }
+                const uintptr_t target = GetRelativeTarget(instruction, operands.data(), address);
+                if (category == ZYDIS_CATEGORY_UNCOND_BR && target == 0) {
+                    return true;
+                }
+                if (target >= function_start && target < function_end) {
+                    blocks.push_back(target);
+                }
+            }
+            if (IsControlFlowTerminator(instruction)) {
+                break;
+            }
+            address += instruction.length;
+        }
+    }
+    return false;
+}
+#endif
+
 RedZoneMask TranslateRedZoneMask(const RedZoneMask& mask, s64 stack_pointer_delta) {
     RedZoneMask translated;
     for (size_t bit = 0; bit < GuestRedZoneSize; ++bit) {
@@ -1630,6 +1696,10 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
     starts.erase(unique_end, starts.end());
 
     std::unique_lock lock{module->mutex};
+#ifdef RYTY_GPU
+    std::vector<bool> visited;
+    std::vector<uintptr_t> blocks;
+#endif
     for (size_t function_index = 0; function_index < starts.size(); ++function_index) {
         const uintptr_t function_start = starts[function_index];
         const uintptr_t function_end =
@@ -1637,6 +1707,16 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
         if (function_end <= function_start) {
             continue;
         }
+#ifdef RYTY_GPU
+        // PERF-SGT-312: only red-zone protection applies here, and most functions have no
+        // red-zone operand (154,123 of GT7's 154,586): they are left alone without decoding them
+        // fully. Decoding and storing every instruction of GT7 took 3 s at each start.
+        if (red_zone_protection && covered_ranges == nullptr &&
+            !MayUseRedZone(function_start, function_end, visited, blocks)) {
+            ++result.function_count;
+            continue;
+        }
+#endif
 
         ++result.function_count;
         auto function = DecodeFunction(function_start, function_end, segment_addr, segment_end);

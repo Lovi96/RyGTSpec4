@@ -23,4 +23,12 @@ constexpr bool MenuCompileMustWait(unsigned mode, bool in_race, bool capture_hoo
     if (!project_hooks) return mode != 2 && !in_race;
     return !in_race && (mode != 2 || !capture_hooks);
 }
+
+// Whether a depth-only draw (shadow maps, depth passes) waits for its new pipeline instead of
+// being skipped while the pipeline builds. Keep going (mode 2) skips it like any other draw: in a
+// race since FIX-GTS-484, out of races since FIX-SGT-331. The other modes wait. race_wait and
+// menu_wait are the player's switches for the earlier behaviour, each for its own side.
+constexpr bool DepthOnlyDrawWaits(unsigned mode, bool in_race, bool race_wait, bool menu_wait) {
+    return mode != 2 || (in_race ? race_wait : menu_wait);
+}
 } // namespace Native

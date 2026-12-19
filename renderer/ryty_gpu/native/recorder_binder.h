@@ -136,6 +136,7 @@ private:
 
     void Loop(std::stop_token stop) {
         Common::SetCurrentThreadName("shadGT:Binder");
+        Common::ClaimRendererCore(Common::RendererCore::Binder); // PERF-SGT-301
         std::uint64_t next = 1;
         while (!stop.stop_requested()) {
             if (published.load(std::memory_order_acquire) < next) {

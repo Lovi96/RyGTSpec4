@@ -4,6 +4,7 @@
 // the window), that constant becomes the window's shape so the camera sees more to the sides
 // instead of the picture being stretched. The bytes are checked first: any other game or version
 // is left alone. The converted executable keeps the title's layout at ELF address + 0x10000.
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +22,7 @@
 
 #include "GameSerial.hpp"
 #include "prx/libScePad/include/PadState.hpp"
+#include "prx/libScePad/include/RaceViewScale.hpp"
 
 namespace {
 
@@ -102,60 +104,106 @@ float DisplayAspect() {
 // y *= x / (16/9) keeps m00 at its 16:9 value and grows the view by the same factor in height
 // (Vert+): the width seen is the 16:9 one, with more above and below. Views 16:9 or wider get
 // factor 1. The two stores are moved into a stub that does this; xmm2 is free after them.
-constexpr std::uint64_t TallerViewSite = 0x1edf2b8;
-constexpr std::uint8_t TallerViewCode[16] = {
+//
+// FEAT-GT7-258: the same stub then multiplies y by the player's field of view factor
+// (RaceViewScale.hpp), read every frame from a float PadSetRaceViewFov writes, so the renderer's
+// camera overlay (F4) changes the race view while the game runs. A factor of 1 leaves y as it is.
+constexpr std::uint64_t RaceViewSite = 0x1edf2b8;
+constexpr std::uint8_t RaceViewCode[16] = {
     0xc5, 0xfa, 0x11, 0x85, 0x30, 0xf0, 0xff, 0xff,  // vmovss [rbp-0xfd0], xmm0  (x)
     0xc5, 0xfa, 0x11, 0x95, 0x34, 0xf0, 0xff, 0xff,  // vmovss [rbp-0xfcc], xmm2  (y)
 };
+// The stub's page of code and constants, then a page it only reads the factor from.
+constexpr std::size_t StubPage = 0x1000;
 
-void InstallTallerView(std::uint8_t* base) {
-    std::uint8_t* code = base + 0x10000 + TallerViewSite;
+std::atomic<float> g_fovFactor{1.0f};      // what the overlay last asked for
+std::atomic<float*> g_fovSlot{nullptr};    // where the installed stub reads it
+std::atomic<int> g_fovState{static_cast<int>(Pad::RaceViewFov::Waiting)};
+
+// The game's render thread reads the factor while the overlay's thread writes it.
+void StoreFactor(float* slot, float factor) {
+    LONG bits = 0;
+    std::memcpy(&bits, &factor, sizeof(bits));
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(slot), bits);
+}
+
+// RYGT_GT7_FOV=0 leaves the race view's field of view to the game.
+bool FovSwitchOn() {
+    const char* env = std::getenv("RYGT_GT7_FOV");
+    return env == nullptr || env[0] != '0';
+}
+
+bool InstallRaceViewScale(std::uint8_t* base, bool taller, bool fov) {
+    std::uint8_t* code = base + 0x10000 + RaceViewSite;
     MEMORY_BASIC_INFORMATION info;
     if (VirtualQuery(code, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT ||
-        std::memcmp(code, TallerViewCode, sizeof(TallerViewCode)) != 0) {
-        std::fprintf(stderr, "[patch] FEAT-GT7-202 GT7 taller view: code not found, left alone\n");
+        std::memcmp(code, RaceViewCode, sizeof(RaceViewCode)) != 0) {
+        std::fprintf(stderr, "[patch] FEAT-GT7-202/258 GT7 race view: code not found, left alone\n");
         std::fflush(stderr);
-        return;
+        return false;
     }
     auto* stub = static_cast<std::uint8_t*>(
-        VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-    if (stub == nullptr) return;
+        VirtualAlloc(nullptr, 2 * StubPage, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (stub == nullptr) return false;
     // x of 0 means "no aspect" to the adjuster (it then scales by y alone), so x at or below 0.25,
-    // or NaN, keeps y as it is. The next original instruction is a vucomiss, so flags are free.
+    // or NaN, skips the taller view's factor. The next original instruction is a vucomiss, so
+    // flags are free.
     const std::uint8_t body[] = {
         0xc5, 0xfa, 0x11, 0x85, 0x30, 0xf0, 0xff, 0xff,  // 00 vmovss [rbp-0xfd0], xmm0
         0xc5, 0xfa, 0x11, 0x95, 0x34, 0xf0, 0xff, 0xff,  // 08 vmovss [rbp-0xfcc], xmm2
         0xc5, 0xf8, 0x2e, 0x05, 0x40, 0x00, 0x00, 0x00,  // 10 vucomiss xmm0, [0x58] (0.25)
-        0x76, 0x20,                                      // 18 jbe 0x3a (x <= 0.25 or NaN)
+        0x76, 0x18,                                      // 18 jbe 0x32 (x <= 0.25 or NaN)
         0xc5, 0xfa, 0x59, 0x15, 0x2e, 0x00, 0x00, 0x00,  // 1a vmulss xmm2, xmm0, [0x50] (9/16)
         0xc5, 0xea, 0x5d, 0x15, 0x2a, 0x00, 0x00, 0x00,  // 22 vminss xmm2, xmm2, [0x54] (1)
         0xc5, 0xea, 0x59, 0x95, 0x34, 0xf0, 0xff, 0xff,  // 2a vmulss xmm2, xmm2, [rbp-0xfcc]
-        0xc5, 0xfa, 0x11, 0x95, 0x34, 0xf0, 0xff, 0xff,  // 32 vmovss [rbp-0xfcc], xmm2
-        0xff, 0x25, 0x00, 0x00, 0x00, 0x00,              // 3a jmp [rip] -> back after the stores
+        0xc5, 0xea, 0x59, 0x15, 0xc6, 0x0f, 0x00, 0x00,  // 32 vmulss xmm2, xmm2, [0x1000] (factor)
+        0xc5, 0xfa, 0x11, 0x95, 0x34, 0xf0, 0xff, 0xff,  // 3a vmovss [rbp-0xfcc], xmm2
+        0xff, 0x25, 0x00, 0x00, 0x00, 0x00,              // 42 jmp [rip] -> back after the stores
     };
     static_assert(sizeof(body) + 8 <= 0x50, "stub code runs into its constants");
+    static_assert(0x3a + 0xfc6 == StubPage, "the factor is the first float of the second page");
     std::memcpy(stub, body, sizeof(body));
-    const std::uint64_t back = reinterpret_cast<std::uint64_t>(code + sizeof(TallerViewCode));
+    const std::uint64_t back = reinterpret_cast<std::uint64_t>(code + sizeof(RaceViewCode));
     std::memcpy(stub + sizeof(body), &back, 8);
-    const float constants[3] = {9.0f / 16.0f, 1.0f, 0.25f};
+    // Without the taller view its factor is min(1, x * large) = 1 for every aspect.
+    const float constants[3] = {taller ? 9.0f / 16.0f : 1.0e6f, 1.0f, 0.25f};
     std::memcpy(stub + 0x50, constants, sizeof(constants));
+    auto* slot = reinterpret_cast<float*>(stub + StubPage);
+    *slot = 1.0f;
     DWORD old = 0;
-    if (!VirtualProtect(stub, 0x1000, PAGE_EXECUTE_READ, &old)) return;
-    FlushInstructionCache(GetCurrentProcess(), stub, 0x1000);
+    if (!VirtualProtect(stub, StubPage, PAGE_EXECUTE_READ, &old)) return false;
+    FlushInstructionCache(GetCurrentProcess(), stub, StubPage);
 
     std::uint8_t jump[16] = {0xff, 0x25, 0x00, 0x00, 0x00, 0x00};  // jmp [rip] -> stub, 2 nops
     const std::uint64_t target = reinterpret_cast<std::uint64_t>(stub);
     std::memcpy(jump + 6, &target, 8);
     jump[14] = 0x90;
     jump[15] = 0x90;
-    if (!VirtualProtect(code, sizeof(jump), PAGE_EXECUTE_READWRITE, &old)) return;
+    if (!VirtualProtect(code, sizeof(jump), PAGE_EXECUTE_READWRITE, &old)) return false;
     std::memcpy(code, jump, sizeof(jump));
     VirtualProtect(code, sizeof(jump), old, &old);
     FlushInstructionCache(GetCurrentProcess(), code, sizeof(jump));
-    std::fprintf(stderr, "[patch] FEAT-GT7-202 GT7 taller view: race view keeps the 16:9 width\n");
+    if (fov) {
+        // The slot first, then the value: PadSetRaceViewFov stores its value before it looks for
+        // the slot, so one of the two writes the latest factor.
+        g_fovSlot.store(slot);
+        StoreFactor(slot, g_fovFactor.load());
+    }
+    std::fprintf(stderr, "[patch] FEAT-GT7-202/258 GT7 race view: taller view %s, field of view by F4 %s\n",
+        taller ? "on (keeps the 16:9 width)" : "off", fov ? "on" : "off (RYGT_GT7_FOV=0)");
     std::fflush(stderr);
+    return true;
 }
 
+}
+
+// FEAT-GT7-258: the race view's field of view in percent of the game's own (RaceViewScale.hpp),
+// from the renderer's camera overlay. Kept until GT7 sets up its pad when called before that.
+extern "C" int PadSetRaceViewFov_nid_postfix(float percent) {
+    const float factor = Pad::RaceViewFactor(percent);
+    g_fovFactor.store(factor);
+    if (float* slot = g_fovSlot.load()) StoreFactor(slot, factor);
+    return g_fovState.load();
 }
 
 namespace Pad {
@@ -164,29 +212,32 @@ void InstallWideCamera() {
     static bool done = false;
     if (done) return;
     done = true;
-    const float aspect = DisplayAspect();
-    if (aspect <= 0.0f) return;
     auto* base = reinterpret_cast<std::uint8_t*>(GetModuleHandleA(nullptr));
-    if (base == nullptr) return;
+    const float aspect = base != nullptr ? DisplayAspect() : 0.0f;
     int patched = 0;
-    for (const AspectStore& store : AspectStores) {
-        std::uint8_t* code = base + 0x10000 + store.address;
-        MEMORY_BASIC_INFORMATION info;
-        if (VirtualQuery(code, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT ||
-            std::memcmp(code, store.code, store.size) != 0) {
-            continue;  // not GT7 1.00 (GT Sport's camera is the renderer's GTS-009)
+    if (aspect > 0.0f) {
+        for (const AspectStore& store : AspectStores) {
+            std::uint8_t* code = base + 0x10000 + store.address;
+            MEMORY_BASIC_INFORMATION info;
+            if (VirtualQuery(code, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT ||
+                std::memcmp(code, store.code, store.size) != 0) {
+                continue;  // not GT7 1.00 (GT Sport's camera is the renderer's GTS-009)
+            }
+            DWORD old = 0;
+            if (!VirtualProtect(code + store.immediate, 4, PAGE_EXECUTE_READWRITE, &old)) continue;
+            std::memcpy(code + store.immediate, &aspect, 4);
+            VirtualProtect(code + store.immediate, 4, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), code, store.size);
+            ++patched;
         }
-        DWORD old = 0;
-        if (!VirtualProtect(code + store.immediate, 4, PAGE_EXECUTE_READWRITE, &old)) continue;
-        std::memcpy(code + store.immediate, &aspect, 4);
-        VirtualProtect(code + store.immediate, 4, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), code, store.size);
-        ++patched;
+        std::fprintf(stderr, "[patch] GT7 ultrawide: aspect %.3f at %d of %d places\n", aspect, patched,
+            static_cast<int>(sizeof(AspectStores) / sizeof(AspectStores[0])));
+        std::fflush(stderr);
     }
-    std::fprintf(stderr, "[patch] GT7 ultrawide: aspect %.3f at %d of %d places\n", aspect, patched,
-        static_cast<int>(sizeof(AspectStores) / sizeof(AspectStores[0])));
-    std::fflush(stderr);
-    if (patched > 0 && aspect < 16.0f / 9.0f) InstallTallerView(base);
+    const bool taller = patched > 0 && aspect < 16.0f / 9.0f;
+    const bool fov = base != nullptr && GameSerial::RunningGt7() && FovSwitchOn();
+    const bool installed = (taller || fov) && InstallRaceViewScale(base, taller, fov);
+    g_fovState.store(static_cast<int>(installed && fov ? RaceViewFov::Active : RaceViewFov::Unavailable));
 }
 
 }

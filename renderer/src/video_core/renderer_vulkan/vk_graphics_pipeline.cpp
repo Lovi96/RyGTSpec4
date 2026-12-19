@@ -529,7 +529,7 @@ GraphicsPipeline::GraphicsPipeline(
     vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
     const Shader::Gcn::FetchShaderData* fetch_shader_, std::span<const vk::ShaderModule> modules,
-    SerializationSupport& sdata, bool preloading)
+    SerializationSupport& sdata, bool preloading, bool try_whole_binary)
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_} {
     if (infos[u32(Shader::SwStage::TessellationControl)]) {
         const auto& tcs = runtime_infos[u32(Shader::SwStage::TessellationControl)].sw.tcs;
@@ -1301,7 +1301,9 @@ GraphicsPipeline::GraphicsPipeline(
         .layout = *pipeline_layout,
     };
 
-    const auto create_start = std::chrono::steady_clock::now();
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
+    const auto create_start = std::chrono::steady_clock::now(); // the build lines' times
+#endif
     // Stored ordinary pipelines use the same shared stage libraries and fast link as draws.
     // Whole-pipeline prewarm recompiles both stages for every target/blend permutation and
     // does not populate the stage-library cache used when new runtime permutations appear.
@@ -1317,6 +1319,21 @@ GraphicsPipeline::GraphicsPipeline(
     // AMD-322 / SHD-001: whether libraries keep link-time data for a second, optimized link.
     const bool lto_relink = compile_policy.background_optimization;
     if (compile_policy.libraries) {
+        // PERF-SGT-471: whole prewarm left no stage libraries for a released pipeline. Restore
+        // its binary if possible. A miss or driver refusal still takes the usual fast-link path.
+        if (try_whole_binary && amd_policy) {
+            HeavyBuildGate gate{tessellated};
+            pipeline = PipelineBinaryStore::TryLoadWholeGraphics(instance, device, pipeline_info);
+            if (pipeline) {
+                SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+#ifdef SHADGT_DIAGNOSTICS
+                const auto elapsed = std::chrono::steady_clock::now() - create_start;
+                LOG_INFO(Render_Vulkan, "PERF-SGT-471: {} restored from whole binary in {:.1f} ms",
+                         debug_str, std::chrono::duration<double, std::milli>(elapsed).count());
+#endif
+                return;
+            }
+        }
         // PERF-017: a pipeline first needed during play is built from four separately compiled
         // libraries and linked without cross-stage optimization, which the driver does in a
         // fraction of a full compile. A worker then links the same libraries with link-time
@@ -1619,7 +1636,9 @@ GraphicsPipeline::GraphicsPipeline(
         library_handles[2] = fragment_library;
         library_link->owned_libraries[0] = vk::UniquePipeline{library_handles[0], device};
         library_link->owned_libraries[1] = vk::UniquePipeline{library_handles[3], device};
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         const auto libraries_done = std::chrono::steady_clock::now();
+#endif
         if (g_pipeline_libraries_only) {
             // FEAT-GTS-470: the stage libraries are in the driver cache now; the link, AMD's
             // costly part, is left to the draw that needs this pipeline, if one ever does.
@@ -1643,10 +1662,11 @@ GraphicsPipeline::GraphicsPipeline(
                    vk::to_string(link_result));
         pipeline = std::move(linked);
         SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         const double library_ms =
             std::chrono::duration<double, std::milli>(libraries_done - create_start).count();
         if (!preloading || library_ms >= 20.0) {
-#if defined(SHADGT_DIAGNOSTICS) && defined(_WIN32)
+#ifdef _WIN32
             LOG_WARNING(
                 Render_Vulkan,
                 "Graphics pipeline {}: libraries {:.1f} ms (pre-raster {}, fragment {}), fast "
@@ -1674,6 +1694,7 @@ GraphicsPipeline::GraphicsPipeline(
                 library_cache.shared_waits.load());
 #endif
         }
+#endif
 
         if (!compile_policy.background_optimization) {
             return; // SHD-001: the fast-linked pipeline is the one drawn with
@@ -1762,6 +1783,7 @@ GraphicsPipeline::GraphicsPipeline(
         return device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
     }); // FIX-GT7-101
     whole_watch.reset();
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     // PERF-DIAG-013: driver compile time of graphics pipelines created at runtime.
     if (!preloading) {
         LOG_WARNING(Render_Vulkan, "Graphics pipeline {}: driver create {:.1f} ms", debug_str,
@@ -1769,6 +1791,7 @@ GraphicsPipeline::GraphicsPipeline(
                                                               create_start)
                         .count());
     }
+#endif
     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);

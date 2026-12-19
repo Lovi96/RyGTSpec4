@@ -188,6 +188,7 @@
       "label": "GT Sport Screen Shape",
       "group": "GT Sport: Display",
       "in": "gts",
+      "help": "The camera is set in the game: press F4 while playing for the field of view, height and distance of each view, the chase view's right-stick orbit and presets per car.",
       "choices": [
         {"label": "16:9 (game default)", "set": {"GPU/screen_aspect": "\"16:9\""}},
         {"label": "Match the window or display", "set": {"GPU/screen_aspect": "\"auto\""}},
@@ -912,6 +913,7 @@
       "label": "GT7 Screen Shape",
       "group": "GT7: Display",
       "in": "gt7",
+      "help": "The camera is set in the game: press F4 while playing for the field of view, height and distance of the driving views and the race view's field of view.",
       "choices": [
         {"label": "16:9 (game default)", "set": {"GPU/screen_aspect": "\"16:9\""}},
         {"label": "Match the window or display", "set": {"GPU/screen_aspect": "\"auto\""}},

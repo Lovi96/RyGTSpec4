@@ -376,16 +376,28 @@ namespace RyGT.Server
         /// player's tokens and Vegas user; GT7 reads the tokens' claims but not their signatures.
         object SignIn(Dictionary<string, object> body)
         {
-            string onlineId = Field(Field(Field(body, "runtime_info"), "user_info"), "np_online_id") as string;
+            object userInfo = Field(Field(body, "runtime_info"), "user_info");
+            string onlineId = Field(userInfo, "np_online_id") as string;
             if (string.IsNullOrEmpty(onlineId)) return null;
+            string country = SignInCountry(userInfo);
             Dictionary<string, object> user;
             lock (usersLock)
             {
-                if (!users.TryGetValue(onlineId, out user))
+                if (users.TryGetValue(onlineId, out user))
+                {
+                    // FEAT-RT-154: the flag follows the country the player's game reports (the launcher's
+                    // Country / region), at every sign-in.
+                    if (country != null && !country.Equals(Field(user, "country_code") as string, StringComparison.Ordinal))
+                    {
+                        user["country_code"] = country;
+                        File.WriteAllText(Path.Combine(directory, "users.json"), json.Serialize(users));
+                    }
+                }
+                else
                 {
                     user = new Dictionary<string, object> {
                         { "user_id", Guid.NewGuid().ToString("N") }, { "np_account_id", AccountId(onlineId) },
-                        { "np_online_id", onlineId }, { "nick_name", onlineId }, { "country_code", "us" },
+                        { "np_online_id", onlineId }, { "nick_name", onlineId }, { "country_code", country ?? "us" },
                         { "driver_rating", 1 }, { "dr_point", 1000 }, { "sportsmanship_rating", 4 }, { "sr_point", 50000 },
                         { "manufacturer_id", 0 }, { "is_star_player", false }, { "is_valid_user", true } };
                     users[onlineId] = user;
@@ -408,6 +420,23 @@ namespace RyGT.Server
                     { "refresh_token_expires_in", RefreshLifetime },
                     { "token_type", "bearer" } } },
                 { "user", user } };
+        }
+
+        /// FEAT-RT-154: the country in sign_in's user_info (lowercase ISO 3166-1 alpha-2), or null. Which key GT7
+        /// uses is not known yet, so any key with "country" in its name is taken; the keys are logged.
+        string SignInCountry(object userInfo)
+        {
+            var info = userInfo as Dictionary<string, object>;
+            if (info == null) return null;
+            log("GT7: sign_in user_info keys: " + string.Join(", ", info.Keys.ToArray()));
+            foreach (var entry in info)
+            {
+                string value = entry.Value as string;
+                if (entry.Key.IndexOf("country", StringComparison.OrdinalIgnoreCase) >= 0 && value != null && value.Length == 2 &&
+                    char.IsLetter(value[0]) && char.IsLetter(value[1]))
+                    return value.ToLowerInvariant();
+            }
+            return null;
         }
 
         /// user/get_user_profile: the player's user fields and the profile's own required fields.

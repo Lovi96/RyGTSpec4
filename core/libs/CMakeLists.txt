@@ -181,6 +181,10 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME host_thread_local COMMAND host_thread_local_tests)
     set_tests_properties(host_thread_local PROPERTIES TIMEOUT 15)
+    # FIX-RT-149: a file read the host cut short is completed.
+    add_test_executable(guest_read_completion_tests tests/GuestReadCompletion.cpp)
+    target_include_directories(guest_read_completion_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME guest_read_completion COMMAND guest_read_completion_tests)
     if(WIN32)
         # FIX-RT-081: handle-free mutexes (exclusion, recursion, timeouts, no handles left behind).
         add_test_executable(address_mutex_tests tests/AddressMutex.cpp

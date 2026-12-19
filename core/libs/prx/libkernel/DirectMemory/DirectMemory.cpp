@@ -1,4 +1,5 @@
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
+#include "prx/libkernel/DirectMemory/DmabufBacking.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -264,11 +265,17 @@ void Trace(const char* format, ...) {
 
 class PhysicalBacking {
 public:
-    explicit PhysicalBacking(std::size_t bytes, int memoryType) : memoryType(memoryType) {
+    explicit PhysicalBacking(std::size_t bytes, int memoryType, std::uint64_t phys = 0) : memoryType(memoryType) {
 #ifdef _WIN32
         const auto size = static_cast<std::uint64_t>(bytes);
-        section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, static_cast<DWORD>(size >> 32), static_cast<DWORD>(size), nullptr);
-        if (!section) throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "create direct memory backing");
+        if (DmabufBacking::AllocateAt(phys, bytes, dmabuf) || DmabufBacking::Allocate(bytes, dmabuf)) {
+            section = dmabuf.section;
+        } else {
+            section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, static_cast<DWORD>(size >> 32), static_cast<DWORD>(size), nullptr);
+            if (!section) throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "create direct memory backing");
+        }
+        // PERF-RT-160: libc's maps of it share one copy of the handle until the destructor.
+        GuestArena::GuestArenaRememberSection_nid_postfix(section);
 #else
         file = memfd_create("direct memory", MFD_CLOEXEC);
         if (file < 0) throw std::system_error(errno, std::generic_category(), "create direct memory backing");
@@ -284,6 +291,9 @@ public:
 
     ~PhysicalBacking() {
 #ifdef _WIN32
+        // PERF-RT-160: a pool's section stays open (and remembered) for the other blocks in it.
+        if (!dmabuf.pooled) GuestArena::GuestArenaForgetSection_nid_postfix(section);
+        if (dmabuf.section) { DmabufBacking::Free(dmabuf); return; }
         CloseHandle(section);
 #else
         ::close(file);
@@ -296,16 +306,21 @@ public:
     void Map(std::uintptr_t address, std::size_t bytes, std::uint64_t offset, int protection) const {
         DependencyScope dependency(95, bytes);
 #ifdef _WIN32
-        GuestArena::GuestArenaMap_nid_postfix(reinterpret_cast<void*>(address), bytes, section, offset, WinProtFromPosix(protection));
+        GuestArena::GuestArenaMap_nid_postfix(reinterpret_cast<void*>(address), bytes, section, offset + dmabuf.poolOffset, WinProtFromPosix(protection));
 #else
         if (::mmap(reinterpret_cast<void*>(address), bytes, protection, MAP_SHARED | MAP_FIXED, file, static_cast<off_t>(offset)) == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "map direct memory backing");
 #endif
     }
 
+#ifdef _WIN32
+    const DmabufBacking::Allocation& Dmabuf() const { return dmabuf; }
+#endif
+
 private:
     int memoryType;
 #ifdef _WIN32
     HANDLE section = nullptr;
+    DmabufBacking::Allocation dmabuf;
 #else
     int file = -1;
 #endif
@@ -328,7 +343,35 @@ struct DirectMapping {
 
 std::map<std::uintptr_t, DirectMapping> g_directMappings;
 
+#ifdef _WIN32
+struct DmabufIndexEntry {
+    std::uintptr_t end;
+    std::uint64_t offset;
+    std::shared_ptr<PhysicalBacking> backing;
+};
+std::mutex g_dmabufIndexLock;
+std::map<std::uintptr_t, DmabufIndexEntry> g_dmabufIndex;
+
+void DmabufIndexAdd(std::uintptr_t address, std::size_t len, std::uint64_t phys);
+void DmabufIndexErase(std::uintptr_t start, std::uintptr_t end) {
+    if (!DmabufBacking::Enabled()) return;
+    std::lock_guard lock(g_dmabufIndexLock);
+    auto it = g_dmabufIndex.lower_bound(start);
+    if (it != g_dmabufIndex.begin() && std::prev(it)->second.end > start) --it;
+    while (it != g_dmabufIndex.end() && it->first < end) {
+        const auto base = it->first;
+        const auto entry = it->second;
+        it = g_dmabufIndex.erase(it);
+        if (base < start) g_dmabufIndex.emplace(base, DmabufIndexEntry{start, entry.offset, entry.backing});
+        if (entry.end > end) it = g_dmabufIndex.emplace(end, DmabufIndexEntry{entry.end, entry.offset + (end - base), entry.backing}).first;
+    }
+}
+#endif
+
 void EraseMappings(std::uintptr_t start, std::uintptr_t end) {
+#ifdef _WIN32
+    DmabufIndexErase(start, end);
+#endif
     auto it = g_directMappings.lower_bound(start);
     if (it != g_directMappings.begin() && std::prev(it)->second.end > start) --it;
     while (it != g_directMappings.end() && it->first < end) {
@@ -383,6 +426,9 @@ void AddMapping(std::uintptr_t address, std::size_t len, std::uint64_t phys, int
         }
         page.backing->Map(address + offset, bytes, page.offset, nativeProt);
         g_directMappings.emplace(address + offset, DirectMapping{address + offset + bytes, phys + offset, page.backing->MemoryType(), page.backing});
+#ifdef _WIN32
+        DmabufIndexAdd(address + offset, bytes, phys + offset);
+#endif
         offset += bytes;
     }
 #if defined(__linux__)
@@ -756,6 +802,9 @@ void AddRunMappings(std::uintptr_t address, const DirectMapPart* parts, std::siz
                 const auto partPhys = static_cast<std::uint64_t>(parts[k].phys);
                 const auto& page = g_physPages.at(partPhys);
                 g_directMappings.emplace(partAddress, DirectMapping{partAddress + parts[k].length, partPhys, page.backing->MemoryType(), page.backing});
+#ifdef _WIN32
+                DmabufIndexAdd(partAddress, parts[k].length, partPhys);
+#endif
                 partAddress += parts[k].length;
             }
         }
@@ -1042,7 +1091,11 @@ long long SteadyNs() {
 void CarryOutPending(PendingUnmap& entry) {
     {
         // Adjacent pieces as one range (see DoMunmap).
-        std::lock_guard lock(g_directLock);
+        // PERF-RT-159: without g_directLock. The direct mappings went with the guest-visible unmap,
+        // libc's views and the arena have locks of their own, and a map or protection over a pending
+        // range waits on g_unmapWork (FlushPendingUnmaps). Held for the whole entry, it stopped GT7's
+        // streaming maps (DoMapDirectRun takes it twice per run) up to 9 ms at a time: 39 ms of a
+        // 153 ms race stutter.
         std::uintptr_t begin = 0;
         std::uintptr_t end = 0;
         for (const auto& [piece, bytes] : entry.pieces) {
@@ -1254,7 +1307,7 @@ void CreateDirectMemoryBacking(int64_t start, size_t len, int memoryType) {
     for (std::size_t offset = 0; offset < len; offset += PS5_PAGE_SIZE) {
         if (g_physPages.contains(first + offset)) throw std::runtime_error("physical allocation overlaps live direct memory");
     }
-    const auto backing = std::make_shared<PhysicalBacking>(len, memoryType);
+    const auto backing = std::make_shared<PhysicalBacking>(len, memoryType, first);
     std::map<std::uint64_t, PhysicalPage> pages;
     for (std::size_t offset = 0; offset < len; offset += PS5_PAGE_SIZE) pages.emplace(first + offset, PhysicalPage{backing, offset});
     g_physPages.merge(pages);
@@ -1320,3 +1373,91 @@ bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uint
     *memoryType = it->second.memoryType;
     return true;
 }
+
+#ifdef _WIN32
+extern "C" int RygtDmabufEnabled_nid_no_patch_cut() { return DmabufBacking::Enabled() ? 1 : 0; }
+
+extern "C" int RygtDmabufDevice_nid_no_patch_cut(std::uint8_t* uuid, char* name, std::uint64_t nameBytes) {
+    std::uint8_t id[16]{};
+    const char* deviceName = nullptr;
+    if (!uuid || !name || nameBytes == 0 || !DmabufBacking::Device(id, deviceName)) return 0;
+    std::memcpy(uuid, id, sizeof(id));
+    std::snprintf(name, static_cast<std::size_t>(nameBytes), "%s", deviceName);
+    return 1;
+}
+
+namespace {
+void DmabufIndexAdd(std::uintptr_t address, std::size_t len, std::uint64_t phys) {
+    if (!DmabufBacking::Enabled()) return;
+    std::lock_guard lock(g_dmabufIndexLock);
+    for (std::size_t offset = 0; offset < len;) {
+        const auto page = g_physPages.find(phys + offset);
+        if (page == g_physPages.end() || !page->second.backing) return;
+        std::size_t bytes = PS5_PAGE_SIZE;
+        while (offset + bytes < len) {
+            const auto next = g_physPages.find(phys + offset + bytes);
+            if (next == g_physPages.end() || next->second.backing != page->second.backing ||
+                next->second.offset != page->second.offset + bytes) break;
+            bytes += PS5_PAGE_SIZE;
+        }
+        bytes = std::min(bytes, len - offset);
+        const auto& backing = page->second.backing;
+        if (backing->Dmabuf().section) {
+            g_dmabufIndex.insert_or_assign(address + offset, DmabufIndexEntry{address + offset + bytes, page->second.offset + backing->Dmabuf().poolOffset, backing});
+        }
+        offset += bytes;
+    }
+}
+}
+
+namespace {
+int DmabufRun(std::uintptr_t address, std::uint64_t size, std::shared_ptr<PhysicalBacking>& backing, std::uint64_t& firstOffset, std::uint64_t& run) {
+    const std::uintptr_t end = address + size;
+    backing.reset();
+    std::uintptr_t cursor = address;
+    while (cursor < end) {
+        const auto next = g_dmabufIndex.upper_bound(cursor);
+        if (next == g_dmabufIndex.begin()) break;
+        const auto it = std::prev(next);
+        if (cursor >= it->second.end) break;
+        const std::uint64_t offset = it->second.offset + (cursor - it->first);
+        if (!backing) {
+            backing = it->second.backing;
+            firstOffset = offset;
+        } else if (it->second.backing->Dmabuf().id != backing->Dmabuf().id || offset != firstOffset + (cursor - address)) {
+            break;
+        }
+        cursor = std::min<std::uintptr_t>(end, it->second.end);
+    }
+    if (!backing) return -1;
+    run = cursor - address;
+    return 1;
+}
+}
+
+extern "C" int RygtDmabufRun_nid_no_patch_cut(std::uintptr_t address, std::uint64_t size, int* fd, std::uint64_t* offset, std::uint64_t* backingSize, std::uint64_t* backingId, std::uint64_t* runBytes) {
+    if (size == 0 || !DmabufBacking::Enabled()) return 0;
+    try {
+        std::shared_ptr<PhysicalBacking> backing;
+        std::uint64_t first = 0, run = 0;
+        {
+            std::lock_guard lock(g_dmabufIndexLock);
+            if (const int r = DmabufRun(address, size, backing, first, run); r != 1) return r;
+        }
+        const auto& allocation = backing->Dmabuf();
+        if (fd) {
+            const int exported = DmabufBacking::ExportFd(allocation);
+            if (exported < 0) return -5;
+            *fd = exported;
+        }
+        *offset = first;
+        *backingSize = allocation.size;
+        *backingId = allocation.id;
+        *runBytes = run;
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+#endif

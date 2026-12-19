@@ -554,8 +554,9 @@ private:
         u64 rewinds; // FIX-061
     } pipe_read_ahead_stats{};
     /// Queues the state of the graphics draw being decoded when its pipeline registers
-    /// changed, and reads ahead while new pipelines keep appearing.
-    void OfferDrawState(u64 sequence
+    /// changed, and reads ahead while new pipelines keep appearing. PERF-SGT-299: `built`, the
+    /// draw's pipeline was selected ahead and is built: its state is not queued.
+    void OfferDrawState(u64 sequence, bool built
 #ifndef NDEBUG
         , ReadAheadPair::Metadata metadata = {}
 #endif

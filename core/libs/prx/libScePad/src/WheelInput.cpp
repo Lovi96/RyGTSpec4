@@ -16,6 +16,8 @@ constexpr std::uint16_t VendorFanatec = 0x0EB7;
 constexpr std::uint16_t VendorMoza = 0x346E;
 constexpr std::uint16_t VendorSimagic = 0x3670;  // Simagic EVO bases
 constexpr std::uint16_t VendorThrustmaster = 0x044F;
+constexpr std::uint16_t VendorPxn = 0x36E6;  // FIX-RT-167
+constexpr std::array PxnWheels{std::uint16_t{0x400D}};  // FIX-RT-167
 // Simagic's Alpha EVO bases (3670:0500-0502; 0500 is the Alpha EVO Sport). SDL's own wheel list
 // only has the older Simagic bases (0483:0522). Not the whole vendor: 0x3670 also covers Simagic's
 // pedals and shifters.
@@ -130,6 +132,10 @@ WheelInput::WheelInput(const Pad::InputConfig& config)
 }
 
 WheelInput::~WheelInput() {
+    CloseAll();
+}
+
+void WheelInput::CloseAll() {
     while (!devices.empty()) close(devices.back()->instanceId);
 }
 
@@ -139,6 +145,7 @@ bool WheelInput::IsWheel(int deviceIndex) {
     const std::uint16_t product = SDL_JoystickGetDeviceProduct(deviceIndex);
     return vendor == VendorMoza || vendor == VendorFanatec || isLogitechWheel(vendor, product) ||
            (vendor == VendorSimagic && contains(SimagicEvoWheels, product)) ||
+           (vendor == VendorPxn && contains(PxnWheels, product)) ||  // FIX-RT-167
            isThrustmasterWheel(vendor, SDL_JoystickGetDeviceType(deviceIndex));
 }
 
@@ -701,8 +708,20 @@ SDL_HapticEffect conditionEffect(Uint16 type, bool direction, int coefficient, i
 // Plays the title's forces on the wheel, changing an effect only when its value moved.
 void WheelInput::playForces(Device& device, const WheelForces& wanted, int steering) {
     if (device.springEffect >= 0) {
-        // The title drives the wheel now; its own springs replace the startup one.
-        SDL_HapticDestroyEffect(device.haptic, device.springEffect);
+        // The title drives the wheel now; its own springs replace the startup one. FIX-RT-158: the
+        // startup spring becomes the title's spring instead of being destroyed. Under Wine (SDL
+        // input backend) the constant force created next took the spring's freed slot and never
+        // played, and starting it restarted the startup spring; SDL can't change an effect's type.
+        // The update below always sets the title's values, scaled by the gain as a new spring would
+        // be: no wanted limit is -1.
+        if (device.gameSpringEffect < 0) {
+            device.gameSpringEffect = device.springEffect;
+            device.played.spring = 0x7FFF * springStrength / 100;
+            device.played.springCenter = 0;
+            device.played.springLimit = -1;
+        } else {
+            SDL_HapticDestroyEffect(device.haptic, device.springEffect);
+        }
         device.springEffect = -1;
         PAD_WHEEL_LOG("Pad: wheel force feedback taken over by the %s", "game");
     }

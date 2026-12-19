@@ -4,6 +4,9 @@
 #pragma once
 
 #include <mutex>
+#include <memory>
+#include <optional>
+#include <span>
 #include <vector>
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -20,6 +23,11 @@ namespace Vulkan {
 
 class Instance;
 class Scheduler;
+class HybridHdrBackend;
+class HybridDlssGBackend;
+#ifdef RYTY_GPU
+bool IsHybridDlssGActive();
+#endif
 
 /// FIX-SGT-292: marks a driver call the present watchdog watches while it runs: one that does not
 /// return for 5 s makes the watchdog check the device, and a lost device ends the game. gpu_work:
@@ -61,6 +69,7 @@ public:
 
     /// Presents the current image and move to the next one
     bool Present(u64 anti_lag_frame = 0);
+    bool WaitForHybridPresent();
 
     vk::SurfaceKHR GetSurface() const {
         return surface;
@@ -110,6 +119,14 @@ public:
         return present_ready[image_index];
     }
 
+    bool IsHybridHDR() const {
+#ifdef _WIN32
+        return hybrid_hdr != nullptr;
+#else
+        return false;
+#endif
+    }
+
     bool HasHDR() const {
         return supports_hdr;
     }
@@ -121,27 +138,38 @@ public:
     }
 
     /// ryGT: frame generation's per-frame preparation, recorded before the present submit.
-    void PrepareFrameGeneration(vk::CommandBuffer cmdbuf
 #ifdef RYTY_GPU
-        , const RytyFrameGen::SceneInputs* scene = nullptr, bool fresh_frame = true,
-        vk::Rect2D picture = {}
+    void PrepareFrameGeneration(vk::CommandBuffer cmdbuf,
+                                const RytyFrameGen::SceneInputs* scene = nullptr,
+                                bool fresh_frame = true, vk::Rect2D picture = {});
+#else
+    void PrepareFrameGeneration(vk::CommandBuffer) {}
 #endif
-    ) {
-#ifdef RYTY_GPU
-        framegen.Prepare(cmdbuf, swapchain, extent, needs_hdr, scene, fresh_frame, picture);
-        RytyDlssG::Prepare(instance.GetDevice(), instance.GetAllocator(), cmdbuf, extent, scene);
-#endif
-    }
 
 private:
+#ifdef RYTY_GPU
+    bool hybrid_generated_ready{};
+    bool hybrid_dlssg_failed{};
+    std::optional<RytyFrameGen::SceneInputs> hybrid_dlssg_scene;
+
+#endif
+
     /// Selects the best available swapchain image format
     void FindPresentFormat();
+    void SelectPresentFormat(std::span<const vk::SurfaceFormatKHR> formats);
 
     /// Selects the best available present mode
     void FindPresentMode();
 
     /// FIX-218: replaces a lost surface and queries its formats and present modes again.
     void RecreateSurface();
+
+    /// FIX-SGT-296: picks a new format when the surface no longer lists the current one (or
+    /// always, with force).
+    bool RefreshSurfaceFormat(bool force);
+
+    /// FIX-SGT-296: logs a refused swapchain's create info beside the surface's capabilities.
+    void LogCreateFailure(const vk::SwapchainCreateInfoKHR& info);
 
     /// Sets the surface properties according to device capabilities
     void SetSurfaceProperties();
@@ -156,6 +184,13 @@ private:
     void RefreshSemaphores();
 
 private:
+#ifdef _WIN32
+#ifdef RYTY_GPU
+    std::unique_ptr<HybridDlssGBackend> dlssg_session;
+#endif
+    std::unique_ptr<HybridHdrBackend> hybrid_hdr;
+#endif
+
     const Instance& instance;
     const Frontend::WindowSDL& window;
     vk::SwapchainKHR swapchain{};

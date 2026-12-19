@@ -2765,7 +2765,8 @@ bool ImageRegistry::BeginDownloads(DownloadBatch& batch, u64 bytes, u64 alignmen
     return batch.scratch != nullptr;
 }
 
-void ImageRegistry::FinishDownloads(Rhi::CommandList& list, DownloadBatch& batch) {
+void ImageRegistry::FinishDownloads(Rhi::CommandList& list, DownloadBatch& batch,
+                                    bool closing_barrier) {
     if (batch.tilings.empty()) {
         if (batch.copied) {
             list.Barrier(Rhi::ScopeTransfer, Rhi::ScopeTransfer);
@@ -2796,7 +2797,7 @@ void ImageRegistry::FinishDownloads(Rhi::CommandList& list, DownloadBatch& batch
         list.CopyBuffer(batch.scratch.get(), tiling.tiled_offset, tiling.out, tiling.out_offset,
                         tiling.size);
     }
-    list.Barrier(Rhi::ScopeTransfer, Rhi::ScopeTransfer | Rhi::ScopeHost);
+    if (closing_barrier) list.Barrier(Rhi::ScopeTransfer, Rhi::ScopeTransfer | Rhi::ScopeHost);
     batch.tilings.clear(); // the device frees the temporary buffers after the GPU used them
     batch.copied = false;
 }

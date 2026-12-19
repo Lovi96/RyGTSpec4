@@ -13,11 +13,13 @@
 
 #pragma once
 #include "video_core/renderer_vulkan/native_mode.h"
+#include "video_core/renderer_vulkan/occlusion_predication.h"
 #include "video_core/renderer_vulkan/pipeline_owner.h"
 #include "common/fast_hash.h"
 #include "common/mapping_writeback_gate.h"
 #include <tsl/robin_map.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -47,6 +49,7 @@
 #include "video_core/renderer_vulkan/binding_command_memo.h"
 #include "ryty_gpu/native/same_texel.h"
 #include "ryty_gpu/native/retired_snapshot_pool.h"
+#include "ryty_gpu/native/poll_stride.h"
 #include "ryty_gpu/native/writeback_plan.h"
 #include "ryty_gpu/ryty_upscale.h"
 #include "video_core/renderer_vulkan/pipeline_binding_state.h"
@@ -100,6 +103,14 @@ class PipelineLayout;
 
 namespace Vulkan {
 class OneOffObserver;
+
+#ifdef SHADGT_DIAGNOSTICS
+// DIAG-208 (SHADGT_DIAG_SEQ): checked by SeqTraced before the range is read (PERF-SGT-368).
+inline constinit Common::DiagSwitch g_seq_trace{[] {
+    const char* env = Common::DiagEnv("SHADGT_DIAG_SEQ");
+    return env && *env;
+}};
+#endif
 
 template <class Buffer> class AsyncMirrorBuffer;
 
@@ -235,6 +246,16 @@ public:
                         std::span<const Shader::Info* const> stages, bool is_indexed,
                         u32 index_offset);
 
+    /// FIX-SGT-357: the default when SHADGT_OCCLUSION_PREDICATION is not set (false on AMD).
+    static void SetOcclusionPredicationDefault(bool on);
+    /// FIX-SGT-314 (SHADGT_OCCLUSION_PREDICATION, on by default, off on AMD): whether the guest's
+    /// occlusion queries are counted and its predication on them obeyed (see OcclusionQueryBook).
+    static bool OcclusionPredicationOn();
+    /// FIX-SGT-314: on the recorder, in order with the draws: a ZPASS_DONE event at `address`.
+    void OnZpassDone(VAddr address);
+    /// FIX-SGT-314: on the recorder, in order with the draws: SET_PREDICATION.
+    void SetPredication(const GuestPredication& predication);
+
 private:
     enum class ViewUse : u8 { Sampled, Storage, Attachment, CubeSampled };
 
@@ -330,6 +351,39 @@ private:
 
     struct LdsReader; ///< PERF-GT7-060
 
+    // PERF-SGT-466
+    template <size_t Slot>
+    struct ImageUses {
+        std::vector<const Native::ImageEntry*> entries;
+        u64 epoch = 1;
+
+        bool Contains(const Native::ImageEntry* entry, bool hud) const {
+            if (!entry) {
+                return false;
+            }
+            if (!hud && epoch != 0) {
+                return entry->stream_epochs[Slot] == epoch;
+            }
+            return std::ranges::find(entries, entry) != entries.end();
+        }
+        bool Add(const Native::ImageEntry* entry, bool hud) {
+            if (!entry || Contains(entry, hud)) {
+                return false;
+            }
+            entries.push_back(entry);
+            if (!hud && epoch != 0) {
+                entry->stream_epochs[Slot] = epoch;
+            }
+            return true;
+        }
+        void Clear() {
+            entries.clear();
+            if (epoch != 0) {
+                ++epoch;
+            }
+        }
+    };
+
     /// The command list being recorded and its state.
     struct Stream {
         std::unique_ptr<Native::Rhi::CommandList> wrapped_list;
@@ -361,7 +415,7 @@ private:
         vk::Buffer index_buffer{};
         u64 index_offset = 0;
         vk::IndexType index_type = vk::IndexType::eUint32;
-        std::vector<const Native::ImageEntry*> written; ///< since the last barrier
+        ImageUses<0> written; ///< since the last barrier
         /// PERF-GT7-043: `foreign` says something else than a dispatch wrote them.
         struct WrittenFlag {
             bool value = false;
@@ -399,10 +453,19 @@ private:
         /// stored without a key (FIX-GT7-081).
         Native::SameTexelRun run_texels;
         u64 resource_recording_serial = 0;
+        /// PERF-SGT-447: where the command ring stood right after this list's last full barrier
+        /// (~0: none yet in this list). Nothing recorded since: the next one has nothing to order.
+        u64 full_barrier_mark = ~u64{0};
+        const void* full_barrier_ring = nullptr; ///< the ring that mark is in
+        /// PERF-SGT-448: the last feedback draw's pictures are still in the feedback-loop layout;
+        /// fb_restore puts them back in GENERAL (recorded before the ring's next command, unless
+        /// the next feedback draw on the same pictures takes them as they are).
+        bool fb_held = false;
+        boost::container::static_vector<vk::ImageMemoryBarrier2, 9> fb_restore;
         /// NAT-140: attachments drawn since the last pass or global barrier, and pictures
         /// sampled since the last global barrier: what a new pass has to wait for.
-        std::vector<const Native::ImageEntry*> attach_dirty;
-        std::vector<const Native::ImageEntry*> read;
+        ImageUses<2> attach_dirty;
+        ImageUses<1> read;
         std::vector<Chunk> chunks;
         u64 chunk_used = 0;
         u64 upload_incarnation = 1;
@@ -437,6 +500,9 @@ private:
         /// whose reader pass waits for the run's one barrier (FlushLdsReaders), and their scratch.
         std::vector<LdsReader> lds_readers;
         u64 lds_bytes = 0;
+        /// FIX-SGT-314: a HUD list (GT7-UW, DLSS-GT7-001): no occlusion query nor predication
+        /// in it, as it runs apart from the scene's list. Set as it is swapped in.
+        bool hud = false;
     };
 
     struct ViewRecord {
@@ -592,12 +658,19 @@ private:
     void BeginRendering(const RenderState& state);
     /// DIAG-GTS-451: Diagnostics builds count full barriers by the line that asked for them.
     void GlobalBarrier(std::source_location where = std::source_location::current());
+    /// PERF-SGT-447: a full barrier and these image barriers in one command.
+    void GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> images,
+                           std::source_location where = std::source_location::current());
+    /// PERF-SGT-448: records a held feedback draw's change back to GENERAL (the ring's hook).
+    static void FlushFeedbackHold(void* stream);
+    /// PERF-SGT-448: the same, from the recorder (a list's end, eviction).
+    static void ReleaseFeedbackHold(Stream& s);
     /// NAT-140: attachment writes before it finish before attachment access after it (a pass
     /// drawing into what an earlier pass drew), without waiting for anything else.
     void PassBarrier(std::source_location where = std::source_location::current());
-    /// PERF-109: `bound` are the pictures the work about to be recorded uses.
-    void PrepareImages(std::span<const Native::ImageEntry* const> bound = {});
-    void PrepareImages(const DrawBindings& b);
+    // PERF-109, PERF-SGT-467
+    void PrepareImages(std::span<const Native::ImageEntry* const> sampled = {},
+                       std::span<const Native::ImageEntry* const> stored = {});
     const Native::ImageEntry* CropDisplay(const Native::ImageEntry& entry, vk::Extent2D visible);
     void CopyDisplayCrop(const Native::ImageEntry& source, Native::ImageEntry& crop,
                          vk::Extent2D visible);
@@ -877,6 +950,7 @@ private:
     bool one_off_texture_level = false;
     /// FIX-SGT-049: the editor needs the first colour draw into this new or freshly filled photo target.
     bool one_off_photo_output = false;
+    bool one_off_never_drawn = false; // FIX-SGT-307
     /// FIX-GT7-153: the last DrawMustNotSkip's depth target is a circuit's shadow map (see
     /// kept_shadow_map.h): its draw waits, without a deadline when `first` (the map not drawn
     /// within the last frames) or out of play.
@@ -1149,7 +1223,7 @@ private:
     std::optional<std::pair<vk::Buffer, u64>> SnapshotRange(VAddr address, u64 size);
     void DropGathers(VAddr address, u64 size); // PERF-GTS-365, FIX-SGT-282
     std::optional<std::pair<vk::Buffer, u64>> GuestBufferLookup(VAddr address, u64 size, bool write,
-                                                                bool mirror);
+                                                                bool mirror, bool copy_small);
     /// OPT-002: what a T# resolved to the last time (picture and views), by the T# and how the
     /// shader reads it, valid while the registry made or dropped no picture and no memory was
     /// unmapped since.
@@ -1179,8 +1253,11 @@ private:
     /// A guest range as a buffer the GPU can bind: imported guest memory read and written in
     /// place, else (reads only) a copy in upload memory.
     /// `mirror`: read-only data worth a copy in video memory (NAT-150: vertices, indices).
+    /// copy_small (PERF-SGT-462): a read that is not in a region is copied into the list's
+    /// upload memory.
     std::optional<std::pair<vk::Buffer, u64>> GuestBuffer(VAddr address, u64 size, bool write,
-                                                          bool mirror = false);
+                                                          bool mirror = false,
+                                                          bool copy_small = false);
 
     /// OPT-013: the targets the previous draw resolved, by the registers that name them, while
     /// the registry made or dropped no picture and no memory was unmapped. Clears, rewrites,
@@ -1301,6 +1378,9 @@ private:
         u64 pipeline_epoch = 0; ///< the list's pipeline bind epoch
         bool invalidate = false; ///< a shader-object bind forgot the list's binds (FIX-GTS-420)
         bool on_binder = false;
+#if !defined(NDEBUG)
+        bool timed = false; ///< PERF-SGT-335: the recorder times this draw (one in 16)
+#endif
         Shader::PushData push{};
     };
     BindInputs TakeBindInputs(Stream& s, const DrawBindings& b);
@@ -1387,7 +1467,18 @@ private:
     void WatchBind(const Native::ImageEntry& entry, const AmdGpu::Image& tsharp, bool storage,
                    bool memo, u64 program);
     /// DIAG-208 (diagnosis): whether the work on this picture is logged in this frame.
-    bool SeqTraced(const Native::ImageEntry* entry) const;
+    /// PERF-SGT-368: while SHADGT_DIAG_SEQ is unset, a load and a branch where it is asked (a
+    /// call and a thread-safe static before: 0.7 % of the recorder thread in a GT7 replay, asked
+    /// for each colour target of each draw).
+    bool SeqTraced(const Native::ImageEntry* entry) const {
+#ifdef SHADGT_DIAGNOSTICS
+        return g_seq_trace.On() && SeqTracedIn(entry);
+#else
+        return false; // SeqTracedIn's range is empty: Common::DiagEnv reads no switch in Release
+#endif
+    }
+    /// DIAG-208: the picture is in SHADGT_DIAG_SEQ's range, in a logged frame.
+    bool SeqTracedIn(const Native::ImageEntry* entry) const;
     void SeqBind(const Native::ImageEntry& entry, const AmdGpu::Image& tsharp, bool storage,
                  u64 program);
     struct Probe {
@@ -1964,6 +2055,22 @@ private:
     std::unique_ptr<Native::ImageRegistry> registry;
     std::unique_ptr<Native::Rhi::Buffer> gds;
     std::unique_ptr<Native::Rhi::Buffer> lds;
+    /// FIX-SGT-314: the guest's occlusion queries, one Vulkan query and one 32-bit predicate
+    /// word per slot of the book; `predicate` is the slot the next draws are predicated on.
+    struct OcclusionPredication {
+        static constexpr u32 Slots = 1024;
+        OcclusionQueryBook book{Slots};
+        vk::QueryPool pool{};
+        std::unique_ptr<Native::Rhi::Buffer> words;
+        std::vector<OcclusionQueryBook::Flush> flushes;
+        u32 predicate = OcclusionQueryBook::NoSlot;
+        bool inverted = false; ///< draws if nothing passed (GNM's action 0)
+    };
+    std::unique_ptr<OcclusionPredication> occlusion; ///< null: off or not supported
+    void FlushOcclusion();
+    /// FIX-SGT-314: around one issue of a draw: its Vulkan occlusion query when a guest query
+    /// counts it, and conditional rendering when it is predicated.
+    class OcclusionScope;
     std::unique_ptr<Native::Rhi::Image> composition_scratch;
     bool composition_scratch_initialized = false;
 
@@ -1980,6 +2087,15 @@ private:
     /// DLSS-GT7-001: the open batch of HUD draws runs (main list first, then the HUD lists).
     void CloseHudBatch();
     static bool HudBatchOn();
+    // PERF-SGT-468
+    struct alignas(64) BufferBindMemo {
+        u64 base = 0, key = 0, epoch = 0, cut = 0;
+        vk::DescriptorBufferInfo info{};
+        u32 adjust = 0;
+        u32 frame_try = 0; // frame's low 31 bits; top bit: the full path tried a mirror
+    };
+    static constexpr u32 BindMemoSets = 256; // two ways each, 32 KB
+
     /// FEAT-SGT-022 step 1: what a recorder thread keeps for itself. The two recorder threads of
     /// the dual recorder each get one; until then there is one, so Ctx() is a plain member read.
     /// Lists and their memos (the streams), the snapshot upload memo, the per-draw bindings
@@ -2002,6 +2118,7 @@ private:
         std::array<DrawBindings, BindingSlots> binding_slots;
         std::array<u64, BindingSlots> binding_jobs{}; ///< each slot's last binder job
         u32 binding_next = 0;
+        std::unique_ptr<BufferBindMemo[]> bind_memos;
         std::array<BufferMemo, 16384> buffer_memos{}; ///< OPT-006: 2048 thrashed
         /// PERF-SGT-120: the frame before's GuestBuffer results in call order, this frame's so
         /// far, the next one expected, and a range's hash -> its place in order_last (~0u: none).
@@ -2367,6 +2484,7 @@ private:
 #else
     std::chrono::steady_clock::time_point last_report{};
 #endif
+    Native::PollStride report_poll{Native::ClockPollDraws()}; ///< PERF-SGT-337: Report's clock
     bool copy_literal_samplers = false;
 };
 

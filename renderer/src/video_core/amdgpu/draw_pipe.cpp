@@ -50,15 +50,6 @@ void Charge(std::chrono::steady_clock::time_point now) {
 }
 } // namespace
 
-bool On() {
-    static const bool on = [] {
-        const char* ab = Common::DiagEnv("SHADGT_NATIVE_AB");
-        const char* parts = Common::DiagEnv("SHADGT_DIAG_RECORDER_PARTS");
-        return (ab && ab[0] == '1') || (parts && parts[0] == '1');
-    }();
-    return on;
-}
-
 Running::Running() noexcept : active{On() && !t_running} {
     if (active) {
         t_running = true;
@@ -74,7 +65,8 @@ Running::~Running() {
     }
 }
 
-Scope::Scope(Part part) noexcept : active{t_running} {
+void Scope::Enter(Part part) noexcept {
+    active = t_running;
     if (active) {
         Charge(std::chrono::steady_clock::now());
         previous = t_part;
@@ -82,11 +74,9 @@ Scope::Scope(Part part) noexcept : active{t_running} {
     }
 }
 
-Scope::~Scope() {
-    if (active) {
-        Charge(std::chrono::steady_clock::now());
-        t_part = previous;
-    }
+void Scope::Leave() noexcept {
+    Charge(std::chrono::steady_clock::now());
+    t_part = previous;
 }
 
 std::array<u64, PartCount> Take() {
@@ -545,6 +535,7 @@ void DrawPipe::Run(std::stop_token stop) {
         thread_init();
     }
     Common::PreferPerformanceCores(); // PERF-088
+    Common::ClaimRendererCore(Common::RendererCore::Recorder); // PERF-SGT-301
     recorder_id.store(std::this_thread::get_id(), std::memory_order_release);
     // PERF-088: on which kind of core the recorder ran its jobs, every 10 s.
     std::array<u64, 2> core_jobs{};
