@@ -20,11 +20,16 @@ void FocusStart(VmaAllocator allocator, VkDevice device, u32 side, bool (*word)(
 void FocusNoteImage(VkImage image, const VkImageCreateInfo& info); ///< each native image made
 void FocusNotePipeline(VkPipeline pipeline, const std::string& name); ///< its shaders' names
 void FocusFlip();                                                  ///< at each flip
+/// This fragment shader's descriptors have to be pushed: the second run exchanges some.
+bool FocusPushes(u64 fragment_hash);
 #else
 inline void FocusStart(VmaAllocator, VkDevice, u32, bool (*)(const char*)) {}
 inline void FocusNoteImage(VkImage, const VkImageCreateInfo&) {}
 inline void FocusNotePipeline(VkPipeline, const std::string&) {}
 inline void FocusFlip() {}
+inline bool FocusPushes(u64) {
+    return false;
+}
 #endif
 
 } // namespace Vulkan::RytyVr

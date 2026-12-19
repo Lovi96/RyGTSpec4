@@ -5,9 +5,12 @@
 // Every Vulkan command goes through one table of functions. This takes the places of those a pass uses,
 // keeps each eye-size, two-layer pass's commands with the state they began with, and runs them again
 // after the pass with the middle of the view enlarged, into pictures of their own ("twins"). Textures
-// are still the wide view's, so what reads the finished picture is wrong in the twin; its cost is not.
-// Words in SHADGT_VR_TEST's file: "twin", "twincs" (image-size dispatches run twice too), "twinlog",
-// "twinshot" (writes the pictures of one frame's large passes beside the file).
+// stay the wide view's: what reads the picture so far by its place in the view is right, only coarse.
+// The three full-screen steps the picture goes through (fog, smoothing over time, final colour) read the
+// twins instead, with a few of their constants changed ("steps"). That needs twins of the wide view's size.
+// Words in SHADGT_VR_TEST's file: "twin", "steps", "twincs" (image-size dispatches run twice too),
+// "twinlog", "twinshot" (writes the pictures of one frame's large passes beside the file; with "steps"
+// those of the steps and after).
 
 #if defined(RYGT_OPENXR) && defined(RYGT_VR_DEV)
 
@@ -17,12 +20,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -42,13 +47,37 @@ VkDevice g_device{};
 u32 g_side{};  // the wide view's
 u32 g_sharp{}; // the twins'
 float g_zoom{};
-std::atomic<bool> g_on{}, g_compute{}, g_log{};
+std::atomic<bool> g_on{}, g_compute{}, g_log{}, g_steps_on{};
+
+/// Full-screen steps the finished picture goes through, each with its own way to read the twins.
+enum class Step : u8 { None, Fog, Smooth, Final };
+constexpr std::array<std::pair<std::string_view, Step>, 3> kSteps{{{"fs_0x00000000fe46fd51", Step::Fog},
+                                                                    {"fs_0x000000005ab75ff4", Step::Smooth},
+                                                                    {"fs_0x00000000df75f23b", Step::Final}}};
+/// A descriptor push with what it points to.
+struct Kept {
+    VkPipelineLayout layout{};
+    std::vector<VkWriteDescriptorSet> writes;
+    std::vector<std::vector<VkDescriptorImageInfo>> images;
+    std::vector<std::vector<VkDescriptorBufferInfo>> buffers;
+    std::vector<std::vector<VkBufferView>> texels;
+};
+/// One draw of a step: what it was recorded with, and what its second run takes instead.
+struct StepDraw {
+    Step step{};
+    std::shared_ptr<const Kept> wide;
+    u32 constants_at = 0; ///< bytes into its first buffer
+    std::vector<VkViewport> viewports;
+    std::vector<VkRect2D> scissors;
+    std::shared_ptr<Kept> sharp; ///< null: not ready, drawn as any other
+};
 
 struct Pass {
     VkRenderingInfo info{};
     std::vector<VkRenderingAttachmentInfo> colors;
     VkRenderingAttachmentInfo depth{}, stencil{};
     std::vector<Shared> commands;
+    std::vector<std::shared_ptr<StepDraw>> steps;
     u32 draws = 0;
     bool active = false;
 };
@@ -59,6 +88,9 @@ struct List {
     Pass pass;
     std::vector<VkViewport> viewports; ///< the wide view's, last set
     std::vector<VkRect2D> scissors;
+    Step step{};
+    std::shared_ptr<const Kept> pushed; ///< the last push to set 0
+    std::array<u8, 256> constants{};
 };
 std::shared_mutex g_lists_mutex;
 std::unordered_map<VkCommandBuffer, std::unique_ptr<List>> g_lists;
@@ -83,6 +115,8 @@ List& ListOf(VkCommandBuffer cmd) {
     return *list;
 }
 
+Command StepCommand(std::shared_ptr<StepDraw> draw, Command&& command);
+
 void State(VkCommandBuffer cmd, u32 kind, u64 part, Command&& command) {
     List& list = ListOf(cmd);
     if (!list.tracked) return;
@@ -94,6 +128,16 @@ void Draw(VkCommandBuffer cmd, Command&& command) {
     List& list = ListOf(cmd);
     if (!list.pass.active) return;
     ++list.pass.draws;
+    if (list.step != Step::None && list.pushed && g_steps_on.load(std::memory_order_relaxed)) {
+        auto draw = std::make_shared<StepDraw>();
+        draw->step = list.step;
+        draw->wide = list.pushed;
+        draw->constants_at = list.constants[16];
+        draw->viewports = list.viewports;
+        draw->scissors = list.scissors;
+        list.pass.steps.push_back(draw);
+        command = StepCommand(std::move(draw), std::move(command));
+    }
     list.pass.commands.push_back(std::make_shared<const Command>(std::move(command)));
 }
 bool Tracked(VkCommandBuffer cmd) {
@@ -130,6 +174,7 @@ std::mutex g_trace_mutex;
 std::unordered_map<VkImage, Known> g_known;
 std::unordered_map<VkImageView, std::pair<VkImage, VkImageViewType>> g_known_views;
 std::unordered_map<VkPipeline, std::string> g_names;
+std::unordered_map<VkPipeline, Step> g_step_of;
 std::unordered_map<VkDescriptorSet, std::map<u32, std::pair<VkImageView, VkDescriptorType>>> g_set_views;
 struct Reads {
     std::string pipeline;
@@ -366,6 +411,9 @@ VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBuffe
     list.scissors.clear();
     list.pass.active = false;
     list.pass.commands.clear();
+    list.pass.steps.clear();
+    list.step = Step::None;
+    list.pushed.reset();
     return Real.vkBeginCommandBuffer(cmd, info);
 }
 void VKAPI_CALL SetViewports(VkCommandBuffer cmd, u32 count, const VkViewport* v) {
@@ -395,6 +443,10 @@ void VKAPI_CALL BindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkP
         const auto name = g_names.find(pipeline);
         g_traces[cmd].bound[point == VK_PIPELINE_BIND_POINT_COMPUTE].pipeline =
             name == g_names.end() ? "host" : name->second;
+        if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+            const auto step = g_step_of.find(pipeline);
+            ListOf(cmd).step = step == g_step_of.end() ? Step::None : step->second;
+        }
     }
     if (point != VK_PIPELINE_BIND_POINT_GRAPHICS || !Tracked(cmd)) return;
     State(cmd, 3, 0, [=](VkCommandBuffer to) { Real.vkCmdBindPipeline(to, point, pipeline); });
@@ -414,6 +466,180 @@ void VKAPI_CALL BindSets(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipel
               Real.vkCmdBindDescriptorSets(to, point, layout, first, count, s.data(), offsets, o.data());
           });
 }
+/// The writes point to copies of their own.
+void PointToOwn(Kept& kept) {
+    std::vector<std::vector<VkDescriptorImageInfo>> images;
+    std::vector<std::vector<VkDescriptorBufferInfo>> buffers;
+    std::vector<std::vector<VkBufferView>> texels;
+    for (auto& write : kept.writes) {
+        switch (write.descriptorType) {
+        case VK_DESCRIPTOR_TYPE_SAMPLER:
+        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+            write.pImageInfo = images.emplace_back(Copy(write.pImageInfo, write.descriptorCount)).data();
+            break;
+        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+        case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+            write.pTexelBufferView = texels.emplace_back(Copy(write.pTexelBufferView, write.descriptorCount)).data();
+            break;
+        default:
+            write.pBufferInfo = buffers.emplace_back(Copy(write.pBufferInfo, write.descriptorCount)).data();
+            break;
+        }
+    }
+    kept.images = std::move(images); // (moving keeps what the inner vectors point to)
+    kept.buffers = std::move(buffers);
+    kept.texels = std::move(texels);
+}
+
+// --- The steps' second run --------------------------------------------------------------------------
+// Each draw's constants are copied twice into a slot: as they are, for the processor to read some frames
+// later, and to draw with, after the few that tell where in the view it is were changed.
+constexpr u32 kConstantBytes = 1024, kSlots = 64, kSlotsLater = 24;
+struct Constants {
+    VkBuffer buffer{};
+    VmaAllocation memory{};
+    u8* data{};
+    u32 used = 0;
+    std::array<std::pair<Step, u32>, kSlots> held{}; ///< whose, and where they begin
+    std::array<std::vector<float>, 4> seen;          ///< by step
+};
+std::mutex g_constants_mutex;
+Constants g_constants;
+
+/// {index, value} of the constants to change, from those seen.
+std::vector<std::pair<u32, float>> Changes(Step step, const std::vector<float>& c) {
+    const float side = static_cast<float>(g_side);
+    switch (step) {
+    case Step::Fog: // pixel = place * [34, 35] + [32, 33]
+        return {{32, c[32] * g_zoom + side * 0.5f * (1.0f - g_zoom)},
+                {33, c[33] * g_zoom + side * 0.5f * (1.0f - g_zoom)},
+                {34, c[34] * g_zoom},
+                {35, c[35] * g_zoom}};
+    case Step::Smooth: // pixels the motion and the shake of the view are multiplied with
+        return {{14, c[14] * g_zoom}, {15, c[15] * g_zoom}};
+    case Step::Final: { // places in the glow and in the overlay: place * [+2, +3] + [+0, +1]
+        std::vector<std::pair<u32, float>> out;
+        for (const u32 at : {72u, 73u, 40u, 41u}) {
+            out.push_back({at, c[at] + c[at + 2] * 0.5f * (1.0f - 1.0f / g_zoom)});
+            out.push_back({at + 2, c[at + 2] / g_zoom});
+        }
+        return out;
+    }
+    default:
+        return {};
+    }
+}
+
+/// Before the second run begins: the twins to read and the changed constants.
+void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
+    const VkDescriptorBufferInfo* from = nullptr;
+    for (const auto& write : draw.wide->writes) {
+        if (write.dstBinding == 0 && write.pBufferInfo) from = write.pBufferInfo;
+    }
+    if (!from) return;
+    std::scoped_lock lock{g_constants_mutex};
+    Constants& k = g_constants;
+    if (!k.buffer) {
+        const VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                      .size = u64{kSlots} * 2 * kConstantBytes,
+                                      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
+        const VmaAllocationCreateInfo host{
+            .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+            .usage = VMA_MEMORY_USAGE_AUTO};
+        VmaAllocationInfo made{};
+        if (vmaCreateBuffer(g_allocator, &info, &host, &k.buffer, &k.memory, &made) != VK_SUCCESS) {
+            k.buffer = {};
+            return;
+        }
+        k.data = static_cast<u8*>(made.pMappedData);
+        std::memset(k.data, 0, info.size);
+    }
+    const u32 slot = k.used++ % kSlots;
+    if (k.used > kSlotsLater) { // the GPU is done with those of several frames ago
+        const u32 old = (k.used - 1 - kSlotsLater) % kSlots;
+        const auto [step, at] = k.held[old];
+        vmaInvalidateAllocation(g_allocator, k.memory, u64{old} * 2 * kConstantBytes, 2 * kConstantBytes);
+        std::vector<float> values(96);
+        std::memcpy(values.data(), k.data + (u64{old} * 2 + 1) * kConstantBytes + at, values.size() * 4);
+        auto& seen = k.seen[static_cast<size_t>(step)];
+        if (seen.empty()) {
+            std::string text;
+            for (size_t i = 0; i < values.size(); ++i) {
+                char one[32];
+                std::snprintf(one, sizeof(one), " %zu:%g", i, values[i]);
+                text += one;
+            }
+            std::fprintf(stderr, "[vr] constants of step %u:%s\n", static_cast<u32>(step), text.c_str());
+        }
+        seen = std::move(values);
+    }
+    k.held[slot] = {draw.step, draw.constants_at};
+    const u64 size = std::min<u64>(from->range, kConstantBytes) & ~u64{3};
+    const u64 to_draw = u64{slot} * 2 * kConstantBytes;
+    const std::array<VkBufferCopy, 2> copies{{{from->offset, to_draw, size},
+                                              {from->offset, to_draw + kConstantBytes, size}}};
+    Barrier(cmd, nullptr);
+    Real.vkCmdCopyBuffer(cmd, from->buffer, k.buffer, 2, copies.data());
+    const auto& seen = k.seen[static_cast<size_t>(draw.step)];
+    if (seen.empty()) return;
+    Barrier(cmd, nullptr);
+    for (const auto& [index, value] : Changes(draw.step, seen)) {
+        Real.vkCmdUpdateBuffer(cmd, k.buffer, to_draw + draw.constants_at + u64{index} * 4, 4, &value);
+    }
+    auto sharp = std::make_shared<Kept>();
+    sharp->layout = draw.wide->layout;
+    sharp->writes = draw.wide->writes;
+    PointToOwn(*sharp);
+    for (auto& write : sharp->writes) {
+        if (write.dstBinding == 0 && write.pBufferInfo) {
+            *const_cast<VkDescriptorBufferInfo*>(write.pBufferInfo) = {k.buffer, to_draw, size};
+        } else if (ImageType(write.descriptorType)) {
+            auto* const images = const_cast<VkDescriptorImageInfo*>(write.pImageInfo);
+            for (u32 i = 0; i < write.descriptorCount; ++i) {
+                if (const VkImageView twin = TwinOf(cmd, images[i].imageView)) {
+                    images[i].imageView = twin;
+                    images[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                }
+            }
+        }
+    }
+    Barrier(cmd, nullptr);
+    draw.sharp = std::move(sharp);
+}
+
+void Viewports(VkCommandBuffer cmd, std::vector<VkViewport> viewports, std::vector<VkRect2D> scissors, bool moved) {
+    if (moved) {
+        for (auto& one : viewports) one = Moved(one);
+        for (auto& one : scissors) one = Moved(one);
+    }
+    if (!viewports.empty()) Real.vkCmdSetViewportWithCount(cmd, static_cast<u32>(viewports.size()), viewports.data());
+    if (!scissors.empty()) Real.vkCmdSetScissorWithCount(cmd, static_cast<u32>(scissors.size()), scissors.data());
+}
+
+Command StepCommand(std::shared_ptr<StepDraw> draw, Command&& command) {
+    return [draw = std::move(draw), command = std::move(command)](VkCommandBuffer to) {
+        if (!draw->sharp) {
+            command(to);
+            return;
+        }
+        const auto push = [&](const Kept& kept) {
+            Real.vkCmdPushDescriptorSetKHR(to, VK_PIPELINE_BIND_POINT_GRAPHICS, kept.layout, 0,
+                                           static_cast<u32>(kept.writes.size()), kept.writes.data());
+        };
+        // The fog needs each pixel's direction, so it stays enlarged; the others only read by place.
+        const bool plain = draw->step != Step::Fog;
+        if (plain) Viewports(to, draw->viewports, draw->scissors, false);
+        push(*draw->sharp);
+        command(to);
+        push(*draw->wide);
+        if (plain) Viewports(to, draw->viewports, draw->scissors, true);
+    };
+}
+
 void VKAPI_CALL PushSet(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipelineLayout layout, u32 set,
                         u32 count, const VkWriteDescriptorSet* writes) {
     Real.vkCmdPushDescriptorSetKHR(cmd, point, layout, set, count, writes);
@@ -430,34 +656,11 @@ void VKAPI_CALL PushSet(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeli
         }
     }
     if (point != VK_PIPELINE_BIND_POINT_GRAPHICS || count == 0 || !Tracked(cmd)) return;
-    struct Kept {
-        std::vector<VkWriteDescriptorSet> writes;
-        std::vector<std::vector<VkDescriptorImageInfo>> images;
-        std::vector<std::vector<VkDescriptorBufferInfo>> buffers;
-        std::vector<std::vector<VkBufferView>> texels;
-    };
     auto kept = std::make_shared<Kept>();
+    kept->layout = layout;
     kept->writes = Copy(writes, count);
-    for (auto& write : kept->writes) {
-        switch (write.descriptorType) {
-        case VK_DESCRIPTOR_TYPE_SAMPLER:
-        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-            write.pImageInfo = kept->images.emplace_back(Copy(write.pImageInfo, write.descriptorCount)).data();
-            break;
-        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-        case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-            write.pTexelBufferView =
-                kept->texels.emplace_back(Copy(write.pTexelBufferView, write.descriptorCount)).data();
-            break;
-        default:
-            write.pBufferInfo =
-                kept->buffers.emplace_back(Copy(write.pBufferInfo, write.descriptorCount)).data();
-            break;
-        }
-    }
+    PointToOwn(*kept);
+    if (set == 0) ListOf(cmd).pushed = kept;
     State(cmd, 5, u64{set} << 32 | writes[0].dstBinding, [=](VkCommandBuffer to) {
         Real.vkCmdPushDescriptorSetKHR(to, point, layout, set, count, kept->writes.data());
     });
@@ -465,6 +668,9 @@ void VKAPI_CALL PushSet(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeli
 void VKAPI_CALL PushConstants(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stages,
                               u32 offset, u32 size, const void* data) {
     Real.vkCmdPushConstants(cmd, layout, stages, offset, size, data);
+    if (Tracked(cmd) && (stages & VK_SHADER_STAGE_FRAGMENT_BIT) && offset + size <= 256) {
+        std::memcpy(ListOf(cmd).constants.data() + offset, data, size);
+    }
     if ((stages & VK_SHADER_STAGE_ALL_GRAPHICS) == 0 || !Tracked(cmd)) return;
     State(cmd, 6, u64{offset} << 32 | size,
           [=, kept = Copy(static_cast<const u8*>(data), size)](VkCommandBuffer to) {
@@ -563,7 +769,7 @@ void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info)
     }
     List& list = ListOf(cmd);
     Pass& pass = list.pass;
-    pass.active = info->layerCount == 2 && info->renderArea.extent.width == g_side &&
+    pass.active = (info->layerCount == 2 || (info->layerCount == 1 && g_steps_on)) && info->renderArea.extent.width == g_side &&
                   info->renderArea.extent.height == g_side;
     if (!pass.active) return;
     pass.info = *info;
@@ -572,6 +778,7 @@ void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info)
     pass.stencil = info->pStencilAttachment ? *info->pStencilAttachment : VkRenderingAttachmentInfo{};
     pass.draws = 0;
     pass.commands.clear();
+    pass.steps.clear();
     std::vector<std::pair<u64, Shared>> state;
     state.reserve(list.state.size());
     for (const auto& [key, value] : list.state) state.push_back(value);
@@ -605,6 +812,7 @@ void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
         if (missed++ < 10) std::fprintf(stderr, "[vr] a pass of %u draws has a target without a twin\n", pass.draws);
         return;
     }
+    for (const auto& step : pass.steps) Prepare(cmd, *step);
     VkRenderingInfo info = pass.info;
     info.pNext = nullptr; // full detail
     info.renderArea = {{0, 0}, {g_sharp, g_sharp}};
@@ -624,7 +832,11 @@ void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
     const u32 number = ++g_pass_number;
     ++done;
     std::scoped_lock lock{g_shots_mutex};
-    if (g_shot_left > 0 && twin) {
+    const auto format_of = [&] {
+        std::scoped_lock images{g_images_mutex};
+        return g_views.at(first).info.format;
+    };
+    if (g_shot_left > 0 && twin && (!g_steps_on || !pass.steps.empty() || format_of() == VK_FORMAT_A2B10G10R10_UNORM_PACK32)) {
         VkImage original{};
         VkFormat format{};
         {
@@ -784,6 +996,14 @@ void FocusNoteImage(VkImage image, const VkImageCreateInfo& info) {
 void FocusNotePipeline(VkPipeline pipeline, const std::string& name) {
     std::scoped_lock lock{g_trace_mutex};
     g_names[pipeline] = name;
+    for (const auto& [shader, step] : kSteps) {
+        if (name.find(shader) != std::string::npos) g_step_of[pipeline] = step;
+    }
+}
+
+bool FocusPushes(u64 fragment_hash) {
+    static const bool on = std::getenv("SHADGT_VR_FOCUS_TEST") != nullptr;
+    return on && (fragment_hash == 0xfe46fd51 || fragment_hash == 0x5ab75ff4 || fragment_hash == 0xdf75f23b);
 }
 
 void FocusFlip() {
@@ -794,6 +1014,7 @@ void FocusFlip() {
     logged = log;
     g_on = g_word("twin");
     g_compute = g_word("twincs");
+    g_steps_on = g_sharp == g_side && g_word("steps");
     std::scoped_lock lock{g_shots_mutex};
     static bool shot = false;
     const bool wanted = g_word("twinshot");

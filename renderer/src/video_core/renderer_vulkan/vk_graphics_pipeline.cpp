@@ -2508,6 +2508,10 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
         });
     }
 #endif
+    // FEAT-GT7-300: the second, sharp view exchanges the descriptors of a few shaders.
+    if (const auto* const fragment = canonical_stages[u32(Shader::SwStage::Fragment)]) {
+        cached_fragment = cached_fragment && !RytyVr::FocusPushes(fragment->pgm_hash);
+    }
     push_set = NoPushSet;
     // DIAG-GTS-426: SHADGT_PUSH_DESCRIPTORS=0 gives graphics pipelines no push set (every stage
     // binds allocated sets), to test the push path and to get validation past its push crash.
