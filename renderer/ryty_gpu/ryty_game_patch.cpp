@@ -5559,13 +5559,14 @@ void Install(u8* base) {
 }
 } // namespace Gt7ShadowRange
 
-// FEAT-SGT-477: GT7's real-time shadow cascades at 2048 or 4096 texels instead of 1024. The
+// FEAT-SGT-477: GT7's real-time shadow cascades at 2048, 4096 or 8192 texels instead of 1024
+// (8192: about 1 GB in all, experimental; 4096 tested in races). The
 // render-target setup (1.71 eboot 0x27baee3, 1.73 0x2518eb3) describes the cascade array as
 // 1024x1024, four layers (movabs rax, 0x40000000400); the shadow pass and the shaders take the
 // size from that target. Its pool (base mode mov eax, Pro mode mov ecx, set before the targets are
 // made) grows by the extra bytes. Runs after the launcher's SHADGT_PATCH, which may have resized
 // the same pools for the scene, and adds to whatever value is there.
-// SHADGT_GT7_SHADOW_MAP_SIZE=2048|4096 (the Graphics page's "Shadow resolution"); unset: 1024.
+// SHADGT_GT7_SHADOW_MAP_SIZE=2048|4096|8192 (the Graphics page's "Shadow resolution"); unset: 1024.
 namespace Gt7ShadowMapSize {
 struct Sites {
     u32 target; // movabs rax, 0x40000000400
@@ -5581,8 +5582,8 @@ void Install(u8* base) {
     if (!env || !*env) return;
     const u32 size = static_cast<u32>(std::strtoul(env, nullptr, 10));
     if (size == 1024) return;
-    if (size != 2048 && size != 4096) {
-        std::fprintf(stderr, "[patch] GT7 shadow map size: '%s' is not 2048 or 4096, not applied\n", env);
+    if (size != 2048 && size != 4096 && size != 8192) {
+        std::fprintf(stderr, "[patch] GT7 shadow map size: '%s' is not 2048, 4096 or 8192, not applied\n", env);
         return;
     }
     const std::vector<u8> original{0x48, 0xb8, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00};

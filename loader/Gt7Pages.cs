@@ -453,14 +453,23 @@ namespace RyGT
                 catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
             };
             // FEAT-SGT-477: shadow resolution (GPU.shadow_map_size, the game gets it as
-            // SHADGT_GT7_SHADOW_MAP_SIZE): the real-time shadow cascades at 2048 or 4096 texels.
-            var shadowSizes = new[] { "1024", "2048", "4096" };
+            // SHADGT_GT7_SHADOW_MAP_SIZE): the real-time shadow cascades at 2048, 4096 or 8192 texels.
+            // Extreme (8192) takes about 1 GB of video memory for the shadows alone: an accent line says so.
+            var shadowSizes = new[] { "1024", "2048", "4096", "8192" };
             var shadowSize = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230, FlatStyle = FlatStyle.Flat };
-            shadowSize.Items.AddRange(new object[] { "Game default (1024)", "High (2048)", "Ultra (4096)" });
+            shadowSize.Items.AddRange(new object[] { "Game default (1024)", "High (2048)", "Ultra (4096)", "Extreme (8192)" });
             graphics.Controls.Add(new SettingRow("Shadow resolution", shadowSize));
+            var shadowSizeWarning = noteLabel();
+            shadowSizeWarning.ForeColor = Dark.AccentText;
+            shadowSizeWarning.Text = "Very experimental: Extreme shadows use about 1 GB of extra video memory and cost a lot of " +
+                                     "frame rate. The game was never made for shadow maps this big, so it may crash or fail " +
+                                     "to load a race. If it does, pick Ultra.";
+            graphics.Controls.Add(shadowSizeWarning);
             shadowSize.SelectedIndex = Math.Max(0, Array.IndexOf(shadowSizes, ReadStringSetting("GPU", "shadow_map_size", "1024")));
+            shadowSizeWarning.Visible = shadowSize.SelectedIndex == 3;
             shadowSize.SelectedIndexChanged += delegate
             {
+                shadowSizeWarning.Visible = shadowSize.SelectedIndex == 3;
                 try { WriteSetting("GPU", "shadow_map_size", shadowSizes[shadowSize.SelectedIndex]); }
                 catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
             };
@@ -1369,7 +1378,7 @@ namespace RyGT
                         start.EnvironmentVariables["SHADGT_GT7_SHADOW_RANGE"] = shadowRange;
                     // FEAT-SGT-477: shadow resolution from the Graphics page; the game default sets nothing.
                     string shadowMapSize = GpuSetting(root, "shadow_map_size") as string;
-                    if (shadowMapSize == "2048" || shadowMapSize == "4096")
+                    if (shadowMapSize == "2048" || shadowMapSize == "4096" || shadowMapSize == "8192")
                         start.EnvironmentVariables["SHADGT_GT7_SHADOW_MAP_SIZE"] = shadowMapSize;
                     // FEAT-RT-032: the game language from the Display page (a PS4 language id). Never
                     // chosen: nothing is set, so an RTY_SYSTEM_LANGUAGE set by hand still applies.
