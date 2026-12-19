@@ -62,6 +62,17 @@ struct Kept {
     std::vector<std::vector<VkDescriptorBufferInfo>> buffers;
     std::vector<std::vector<VkBufferView>> texels;
 };
+struct VertexBinding {
+    VkBuffer buffer{};
+    VkDeviceSize offset = 0;
+    u32 stride = 0;
+};
+/// What a draw takes its vertices from.
+struct Vertices {
+    std::array<VertexBinding, 2> bindings{};
+    std::vector<VkVertexInputAttributeDescription2EXT> attributes;
+    u32 base = 0, instances = 0, first_instance = 0; ///< no instances: not a draw that can be replaced
+};
 /// One draw of a step: what it was recorded with, and what its second run takes instead.
 struct StepDraw {
     Step step{};
@@ -69,7 +80,9 @@ struct StepDraw {
     u32 constants_at = 0; ///< bytes into its first buffer
     std::vector<VkViewport> viewports;
     std::vector<VkRect2D> scissors;
+    Vertices vertices;
     std::shared_ptr<Kept> sharp; ///< null: not ready, drawn as any other
+    VkDeviceSize triangle = 0;   ///< where its own three vertices are, if it has some
 };
 
 struct Pass {
@@ -91,6 +104,7 @@ struct List {
     Step step{};
     std::shared_ptr<const Kept> pushed; ///< the last push to set 0
     std::array<u8, 256> constants{};
+    Vertices vertices;
 };
 std::shared_mutex g_lists_mutex;
 std::unordered_map<VkCommandBuffer, std::unique_ptr<List>> g_lists;
@@ -124,7 +138,7 @@ void State(VkCommandBuffer cmd, u32 kind, u64 part, Command&& command) {
     if (list.pass.active) list.pass.commands.push_back(shared);
     list.state[{kind, part}] = {++list.sequence, std::move(shared)};
 }
-void Draw(VkCommandBuffer cmd, Command&& command) {
+void Draw(VkCommandBuffer cmd, u32 base, u32 instances, u32 first_instance, Command&& command) {
     List& list = ListOf(cmd);
     if (!list.pass.active) return;
     ++list.pass.draws;
@@ -135,6 +149,10 @@ void Draw(VkCommandBuffer cmd, Command&& command) {
         draw->constants_at = list.constants[16];
         draw->viewports = list.viewports;
         draw->scissors = list.scissors;
+        draw->vertices = list.vertices;
+        draw->vertices.base = base;
+        draw->vertices.instances = instances;
+        draw->vertices.first_instance = first_instance;
         list.pass.steps.push_back(draw);
         command = StepCommand(std::move(draw), std::move(command));
     }
@@ -414,6 +432,7 @@ VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBuffe
     list.pass.steps.clear();
     list.step = Step::None;
     list.pushed.reset();
+    list.vertices = {};
     return Real.vkBeginCommandBuffer(cmd, info);
 }
 void VKAPI_CALL SetViewports(VkCommandBuffer cmd, u32 count, const VkViewport* v) {
@@ -496,8 +515,9 @@ void PointToOwn(Kept& kept) {
 
 // --- The steps' second run --------------------------------------------------------------------------
 // Each draw's constants are copied twice into a slot: as they are, for the processor to read some frames
-// later, and to draw with, after the few that tell where in the view it is were changed.
-constexpr u32 kConstantBytes = 1024, kSlots = 64, kSlotsLater = 24;
+// later, and to draw with, after the few that tell where in the view it is were changed. Then its first
+// vertices, read later too, and three of its own (Triangle).
+constexpr u32 kConstantBytes = 1024, kSlotBytes = 4 * kConstantBytes, kSlots = 64, kSlotsLater = 24;
 struct Constants {
     VkBuffer buffer{};
     VmaAllocation memory{};
@@ -505,6 +525,7 @@ struct Constants {
     u32 used = 0;
     std::array<std::pair<Step, u32>, kSlots> held{}; ///< whose, and where they begin
     std::array<std::vector<float>, 4> seen;          ///< by step
+    std::array<std::vector<float>, 4> vertices;      ///< by step: both bindings' first bytes
 };
 std::mutex g_constants_mutex;
 Constants g_constants;
@@ -533,6 +554,54 @@ std::vector<std::pair<u32, float>> Changes(Step step, const std::vector<float>& 
     }
 }
 
+/// The smoothing and the final colour leave out the wide view's corners, which no lens shows. The sharp
+/// view has no such corners: three vertices far out on the same plane, so that every place in the picture
+/// gets the values it would have. False if the draw's vertices are not all floats.
+bool Triangle(const Vertices& from, const std::vector<float>& seen, float* out) {
+    constexpr u32 kFloats = kConstantBytes / 8; // of each binding
+    if (from.instances == 0 || from.attributes.empty()) return false;
+    const VkVertexInputAttributeDescription2EXT* place = nullptr;
+    u32 count = 64;
+    for (const auto& attribute : from.attributes) {
+        const bool floats = attribute.format == VK_FORMAT_R32_SFLOAT || attribute.format == VK_FORMAT_R32G32_SFLOAT ||
+                            attribute.format == VK_FORMAT_R32G32B32_SFLOAT ||
+                            attribute.format == VK_FORMAT_R32G32B32A32_SFLOAT;
+        if (!floats || attribute.binding > 1 || from.bindings[attribute.binding].stride < 8) return false;
+        count = std::min(count, kFloats * 4 / from.bindings[attribute.binding].stride);
+        if (attribute.location == 0) place = &attribute;
+    }
+    if (!place) return false;
+    const auto at = [&](u32 vertex, u32 axis) {
+        return seen[place->binding * kFloats + vertex * from.bindings[place->binding].stride / 4 + place->offset / 4 +
+                    axis];
+    };
+    std::array<u32, 3> best{};
+    float most = 0.0f;
+    for (u32 a = 0; a < count; ++a) {
+        for (u32 b = a + 1; b < count; ++b) {
+            for (u32 c = b + 1; c < count; ++c) {
+                const float area = std::abs((at(b, 0) - at(a, 0)) * (at(c, 1) - at(a, 1)) -
+                                            (at(b, 1) - at(a, 1)) * (at(c, 0) - at(a, 0)));
+                if (std::abs(at(c, 0)) + std::abs(at(c, 1)) + std::abs(at(b, 0)) + std::abs(at(b, 1)) < 1e5f &&
+                    area > most) {
+                    most = area, best = {a, b, c};
+                }
+            }
+        }
+        if (a >= 3 && most > 0.0f) break; // (what follows may belong to something else)
+    }
+    if (most <= 0.0f) return false;
+    for (u32 binding = 0; binding < 2; ++binding) {
+        const u32 floats = from.bindings[binding].stride / 4;
+        for (u32 i = 0; i < floats; ++i) {
+            const auto value = [&](u32 n) { return seen[binding * kFloats + best[n] * floats + i]; };
+            const float middle = (value(0) + value(1) + value(2)) / 3.0f;
+            for (u32 n = 0; n < 3; ++n) out[binding * kFloats + n * floats + i] = middle + 24.0f * (value(n) - middle);
+        }
+    }
+    return true;
+}
+
 /// Before the second run begins: the twins to read and the changed constants.
 void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
     const VkDescriptorBufferInfo* from = nullptr;
@@ -544,9 +613,10 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
     Constants& k = g_constants;
     if (!k.buffer) {
         const VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                                      .size = u64{kSlots} * 2 * kConstantBytes,
+                                      .size = u64{kSlots} * kSlotBytes,
                                       .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
+                                               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                                               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
         const VmaAllocationCreateInfo host{
             .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
             .usage = VMA_MEMORY_USAGE_AUTO};
@@ -562,9 +632,9 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
     if (k.used > kSlotsLater) { // the GPU is done with those of several frames ago
         const u32 old = (k.used - 1 - kSlotsLater) % kSlots;
         const auto [step, at] = k.held[old];
-        vmaInvalidateAllocation(g_allocator, k.memory, u64{old} * 2 * kConstantBytes, 2 * kConstantBytes);
+        vmaInvalidateAllocation(g_allocator, k.memory, u64{old} * kSlotBytes, kSlotBytes);
         std::vector<float> values(96);
-        std::memcpy(values.data(), k.data + (u64{old} * 2 + 1) * kConstantBytes + at, values.size() * 4);
+        std::memcpy(values.data(), k.data + u64{old} * kSlotBytes + kConstantBytes + at, values.size() * 4);
         auto& seen = k.seen[static_cast<size_t>(step)];
         if (seen.empty()) {
             std::string text;
@@ -576,14 +646,39 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
             std::fprintf(stderr, "[vr] constants of step %u:%s\n", static_cast<u32>(step), text.c_str());
         }
         seen = std::move(values);
+        auto& vertices = k.vertices[static_cast<size_t>(step)];
+        const bool first = vertices.empty();
+        vertices.resize(kConstantBytes / 4);
+        std::memcpy(vertices.data(), k.data + u64{old} * kSlotBytes + 2 * kConstantBytes, kConstantBytes);
+        if (first) {
+            std::string text;
+            for (const u32 i : {0u, 128u}) {
+                for (u32 n = 0; n < 24; ++n) text += " " + std::to_string(vertices[i + n]);
+                text += " |";
+            }
+            for (const auto& a : draw.vertices.attributes) {
+                text += " (" + std::to_string(a.location) + ": " + std::to_string(a.binding) + "+" +
+                        std::to_string(a.offset) + " f" + std::to_string(a.format) + ")";
+            }
+            std::fprintf(stderr, "[vr] vertices of step %u, strides %u %u, seen in a draw of step %u:%s\n",
+                         static_cast<u32>(step), draw.vertices.bindings[0].stride, draw.vertices.bindings[1].stride,
+                         static_cast<u32>(draw.step), text.c_str());
+        }
     }
     k.held[slot] = {draw.step, draw.constants_at};
     const u64 size = std::min<u64>(from->range, kConstantBytes) & ~u64{3};
-    const u64 to_draw = u64{slot} * 2 * kConstantBytes;
+    const u64 to_draw = u64{slot} * kSlotBytes;
     const std::array<VkBufferCopy, 2> copies{{{from->offset, to_draw, size},
                                               {from->offset, to_draw + kConstantBytes, size}}};
     Barrier(cmd, nullptr);
     Real.vkCmdCopyBuffer(cmd, from->buffer, k.buffer, 2, copies.data());
+    for (u32 i = 0; i < 2; ++i) {
+        const VertexBinding& binding = draw.vertices.bindings[i];
+        if (!binding.buffer || draw.step == Step::Fog) continue;
+        const VkBufferCopy copy{binding.offset + u64{draw.vertices.base} * binding.stride,
+                                to_draw + 2 * kConstantBytes + i * kConstantBytes / 2, 8 * u64{binding.stride}};
+        if (copy.size <= kConstantBytes / 2) Real.vkCmdCopyBuffer(cmd, binding.buffer, k.buffer, 1, &copy);
+    }
     const auto& seen = k.seen[static_cast<size_t>(draw.step)];
     if (seen.empty()) return;
     Barrier(cmd, nullptr);
@@ -606,6 +701,12 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
                 }
             }
         }
+    }
+    if (draw.step != Step::Fog &&
+        Triangle(draw.vertices, k.vertices[static_cast<size_t>(draw.step)],
+                 reinterpret_cast<float*>(k.data + to_draw + 3 * kConstantBytes))) {
+        vmaFlushAllocation(g_allocator, k.memory, to_draw + 3 * kConstantBytes, kConstantBytes);
+        draw.triangle = to_draw + 3 * kConstantBytes;
     }
     Barrier(cmd, nullptr);
     draw.sharp = std::move(sharp);
@@ -634,7 +735,19 @@ Command StepCommand(std::shared_ptr<StepDraw> draw, Command&& command) {
         const bool plain = draw->step != Step::Fog;
         if (plain) Viewports(to, draw->viewports, draw->scissors, false);
         push(*draw->sharp);
-        command(to);
+        if (draw->triangle) {
+            const std::array<VkBuffer, 2> own{g_constants.buffer, g_constants.buffer};
+            const std::array<VkDeviceSize, 2> at{draw->triangle, draw->triangle + kConstantBytes / 2};
+            const auto& wide = draw->vertices.bindings;
+            const u32 count = wide[1].buffer ? 2 : 1;
+            Real.vkCmdBindVertexBuffers(to, 0, count, own.data(), at.data());
+            Real.vkCmdDraw(to, 3, draw->vertices.instances, 0, draw->vertices.first_instance);
+            const std::array<VkBuffer, 2> buffers{wide[0].buffer, wide[1].buffer};
+            const std::array<VkDeviceSize, 2> offsets{wide[0].offset, wide[1].offset};
+            Real.vkCmdBindVertexBuffers(to, 0, count, buffers.data(), offsets.data());
+        } else {
+            command(to);
+        }
         push(*draw->wide);
         if (plain) Viewports(to, draw->viewports, draw->scissors, true);
     };
@@ -681,6 +794,10 @@ void VKAPI_CALL VertexBuffers(VkCommandBuffer cmd, u32 first, u32 count, const V
                               const VkDeviceSize* offsets) {
     Real.vkCmdBindVertexBuffers(cmd, first, count, buffers, offsets);
     if (!Tracked(cmd)) return;
+    for (u32 i = 0; i < count && first + i < 2; ++i) {
+        auto& at = ListOf(cmd).vertices.bindings[first + i];
+        at.buffer = buffers[i], at.offset = offsets[i];
+    }
     State(cmd, 7, u64{first} << 32 | count,
           [=, b = Copy(buffers, count), o = Copy(offsets, count)](VkCommandBuffer to) {
               Real.vkCmdBindVertexBuffers(to, first, count, b.data(), o.data());
@@ -691,6 +808,11 @@ void VKAPI_CALL VertexBuffers2(VkCommandBuffer cmd, u32 first, u32 count, const 
                                const VkDeviceSize* strides) {
     Real.vkCmdBindVertexBuffers2(cmd, first, count, buffers, offsets, sizes, strides);
     if (!Tracked(cmd)) return;
+    for (u32 i = 0; i < count && first + i < 2; ++i) {
+        auto& at = ListOf(cmd).vertices.bindings[first + i];
+        at.buffer = buffers[i], at.offset = offsets[i];
+        if (strides) at.stride = static_cast<u32>(strides[i]);
+    }
     State(cmd, 8, u64{first} << 32 | count,
           [=, b = Copy(buffers, count), o = Copy(offsets, count), s = Copy(sizes, count),
            t = Copy(strides, count)](VkCommandBuffer to) {
@@ -703,6 +825,10 @@ void VKAPI_CALL VertexInput(VkCommandBuffer cmd, u32 bindings,
                             const VkVertexInputAttributeDescription2EXT* attribute) {
     Real.vkCmdSetVertexInputEXT(cmd, bindings, binding, attributes, attribute);
     if (!Tracked(cmd)) return;
+    ListOf(cmd).vertices.attributes = Copy(attribute, attributes);
+    for (u32 i = 0; i < bindings; ++i) {
+        if (binding[i].binding < 2) ListOf(cmd).vertices.bindings[binding[i].binding].stride = binding[i].stride;
+    }
     State(cmd, 9, 0, [b = Copy(binding, bindings), a = Copy(attribute, attributes)](VkCommandBuffer to) {
         Real.vkCmdSetVertexInputEXT(to, static_cast<u32>(b.size()), b.data(), static_cast<u32>(a.size()),
                                     a.data());
@@ -744,7 +870,17 @@ struct DrawHook<Member> {
     static void VKAPI_CALL Call(VkCommandBuffer cmd, Args... args) {
         (Real.*Member)(cmd, args...);
         if (Tracked(cmd)) TraceDraw(cmd);
-        if (Tracked(cmd)) Draw(cmd, [=](VkCommandBuffer to) { (Real.*Member)(to, args...); });
+        if (!Tracked(cmd)) return;
+        u32 base = 0, instances = 0, first_instance = 0;
+        const std::tuple<Args...> all{args...};
+        if constexpr (std::is_same_v<decltype(Member), decltype(&Table::vkCmdDraw)>) {
+            if constexpr (sizeof...(Args) == 4) {
+                instances = std::get<1>(all), base = std::get<2>(all), first_instance = std::get<3>(all);
+            }
+        } else if constexpr (std::is_same_v<decltype(Member), decltype(&Table::vkCmdDrawIndexed)>) {
+            instances = std::get<1>(all), base = static_cast<u32>(std::get<3>(all)), first_instance = std::get<4>(all);
+        }
+        Draw(cmd, base, instances, first_instance, [=](VkCommandBuffer to) { (Real.*Member)(to, args...); });
     }
 };
 template <auto Member>
