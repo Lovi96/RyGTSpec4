@@ -3,7 +3,7 @@
 name: Shadow distance test build
 on:
   push:
-    branches: [claude/project-thread-cnqcmd]
+    branches: [claude/gt7-shadow-distance]
   workflow_dispatch:
 permissions:
   contents: read
