@@ -277,7 +277,7 @@ namespace RyGT
         internal const string PatchName = "CUSA24769-01.73.xml";
         const string Original = "C9A594AEA8799E6925100B2C60DC6B33886A8C622F2FF594E73B1426E973AA20";
         const string Extended = "F72A350FBF5BEB1E4682440271AA13A9ABC541C23312021B2F6FE9C95B833AD0";
-        const string Prepared = "6AFF8D9961B27EAD41C30B35BFFF044236FB1394102FE1CCE13DBC62B0B3B781";
+        const string Prepared = "50D1F9446FF9CC68E68B87073E835424F1049370B88DEEDC94349DB59AAF6883";
         internal const string Stamp = "GT7-01.73-" + Prepared;
         const int Code = 0x4000, Split = 0x5238000, Page = 0x4000, CodeSize = 0x5237540;
 

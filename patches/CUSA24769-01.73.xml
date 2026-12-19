@@ -36,7 +36,6 @@
             <Line Type="bytes" Address="0x031ea440" Value="e9db6b440290" />
             <Line Type="bytes" Address="0x031fd256" Value="56634302" />
             <Line Type="bytes" Address="0x03d3a659" Value="be010000006690" />
-            <Line Type="bytes" Address="0x03d3ac09" Value="9090" />
             <Line Type="bytes" Address="0x03d3de40" Value="5b338f01" />
             <Line Type="bytes" Address="0x03d3df8e" Value="0d328f01" />
             <Line Type="bytes" Address="0x03d3e1e0" Value="31c0c390" />
