@@ -746,6 +746,7 @@ VulkanImage::~VulkanImage() {
         VmaAllocationInfo allocation_info{};
         vmaGetAllocationInfo(alloc, allocation, &allocation_info);
 #endif
+        Vulkan::RytyVr::FocusDropImage(static_cast<VkImage>(image));
         vmaDestroyImage(alloc, static_cast<VkImage>(image), allocation);
 #ifndef NDEBUG
 
@@ -1514,9 +1515,7 @@ std::unique_ptr<Image> VulkanDevice::CreateImageFrom(const VkImageCreateInfo& im
                        allocation_start, desc.name);
 #endif
     InitImageLayout(image, AspectOf(static_cast<vk::Format>(image_ci.format)));
-#ifdef RYGT_VR_DEV
     Vulkan::RytyVr::FocusNoteImage(image, image_ci);
-#endif
     return std::make_unique<VulkanImage>(*this, desc, image, allocation);
 }
 

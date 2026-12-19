@@ -181,7 +181,31 @@ view object. The scene sets it; the panels (`0x36dbd30`) and the marks on cars (
 now set it: `xor eax, eax` at `0x36dbed0` and `0x3709e6e` became `mov al, 1`. `0x252a410` also clears it; what
 that is for is not known, and it was left alone.
 
-## Four views (design; cost measured)
+## The sharp view (`SHADGT_VR_FOCUS=1`)
+
+`ryty_vr_focus.cpp`. A part of each eye's picture, 2048 pixels for 42 degrees, the density the headset asks
+for, is drawn a second time and laid over the wide picture as a second projection layer with a soft edge. It
+follows the gaze; without eye tracking it stays in the middle. Its side is the wide one's
+(`SHADGT_VR_EYE_PIXELS`, 2048 if not given), so that the sizes the game keeps in constants hold in both.
+
+- Each eye-size pass's commands are kept and run again with the viewport enlarged, into "twins" of its targets.
+  What reads the picture so far by an interpolated place keeps the wide picture: right place, only coarse.
+- Three full-screen steps read the twins, with constants changed (a copy of the buffer, a few floats written):
+  fog `fe46fd51` (32 to 35: pixel of a place), smoothing over time `5ab75ff4` (14, 15: pixels the motion is
+  multiplied with; 24, 25: where the history lies, moved when the view moves), final colour `df75f23b`
+  (72 to 75 and 40 to 43: places in the glow and the overlay). Values are read back some frames later.
+- The last two are drawn with three vertices of their own: the game's mesh leaves out the corners.
+- The interface's seven shaders look the depth up by pixel and get the twin's.
+- Both eyes share one viewport, so straight ahead must be at the same place in both pictures. The game is
+  given equal angles to both sides (XR-4: 57 and 57 degrees instead of 57 and 45), a fifth fewer pixels a degree.
+- The aim changes in the command stream (`CmdBuf::Invoke`): commands are replayed on another thread.
+
+Checked 2026-12-19, RTX 5090, by pictures from the headset's layers, looking ahead, to the side, with a moving
+pretended gaze; race, Retry, Exit and 3 more Retries in a normal build, twins steady at 360 MiB. Standing at
+Northern Isle at 2048: 13.4 ms of GPU time and 55 to 60 pictures a second without it, 17.8 ms and 44 to 47
+with it; driving off at the start 34 to 38. Drawing the covered part of the wide view coarsely gained nothing.
+
+## Four views (the design before it)
 
 Wide 2048x2048 plus a focus view of about 2200x2200 at the headset's density per eye: 9 million pixels an
 eye, against 16.8 at 4096 and 41.7 at what the headset asks for. From the table (0.5 ms per million pixels
@@ -198,7 +222,7 @@ an eye) about 17 ms of GPU time, up to 24 if all geometry and compute work doubl
   recorder's work, which is the limit already.
 - Output: OpenXR's quad views (`XR_VARJO_quad_views`), gaze from the runtime; to be checked on the headset.
 
-### Cost test (`ryty_vr_focus.cpp`, built only with `RYGT_VR_DEV`)
+### Cost test (before the full-screen steps were done)
 
 It takes over Vulkan's command functions, keeps each eye-size two-layer pass's commands and runs them again
 after the pass into pictures of their own, with the viewport and scissor enlarged about the middle (the same
@@ -231,7 +255,8 @@ for the binding and the fixed 12 ms, for a margin above 45.
 - The inner mirror and the right door mirror show a plain dark picture in the left eye, the right one in the
   right eye. Seen 2026-12-19, cause not looked for.
 - The game's window shows the two eyes squeezed and cropped while stereo is on.
-- Foveated rendering with a real gaze: tested with a fixed one and with the middle only.
+- Foveated rendering and the sharp view with a real gaze: tested with a pretended one and the middle only.
+- The sharp view at night, in rain, in other cars and on other tracks.
 - HDR output on the flat screen, frame generation, and what DLSS does to two views.
 
 ## Black when the head is far from the driver's place

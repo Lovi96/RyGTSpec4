@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 RyGT Team
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// FEAT-GT7-300: the cost test of a second, sharp view (ryty_vr_focus.cpp). Nothing outside test builds.
+// FEAT-GT7-300: a second, sharp view of the part of the picture the eyes look at (ryty_vr_focus.cpp).
 
 #pragma once
 
@@ -22,21 +22,27 @@ struct FocusShown {
     float x = 0.5f, y = 0.5f, zoom_x = 1.0f, zoom_y = 1.0f;
 };
 
-#if defined(RYGT_OPENXR) && defined(RYGT_VR_DEV)
+#ifdef RYGT_OPENXR
 /// Whether there is a sharp view to show at all.
 bool FocusReady();
 /// Both in the order of the commands (CmdBuf::Invoke). Ends a frame; for the next one: the middle of the sharp view in the wide one, and how much it enlarges.
 void FocusAim(float x, float y, float zoom_x, float zoom_y);
 /// Before that: the sharp picture of the frame's eye picture; false if it was not drawn.
 bool FocusPicture(VkCommandBuffer cmd, VkImage wide, FocusShown& shown);
-/// Takes over the command functions (SHADGT_VR_FOCUS_TEST set); once, after the device is made.
+/// Whether it was asked for: SHADGT_VR_FOCUS=1.
+bool FocusWanted();
+/// Takes over the command functions if so; once, after the device is made.
 void FocusStart(VmaAllocator allocator, VkDevice device, u32 side, bool (*word)(const char*));
 void FocusNoteImage(VkImage image, const VkImageCreateInfo& info); ///< each native image made
+void FocusDropImage(VkImage image); ///< before it is destroyed, the GPU being done with it
 void FocusNotePipeline(VkPipeline pipeline, const std::string& name); ///< its shaders' names
-void FocusFlip();                                                  ///< at each flip
+void FocusFlip(bool eyes); ///< at each flip; whether the game draws the eyes' pictures
 /// This fragment shader's descriptors have to be pushed: the second run exchanges some.
 bool FocusPushes(u64 fragment_hash);
 #else
+inline bool FocusWanted() {
+    return false;
+}
 inline bool FocusReady() {
     return false;
 }
@@ -46,8 +52,9 @@ inline bool FocusPicture(VkCommandBuffer, VkImage, FocusShown&) {
 }
 inline void FocusStart(VmaAllocator, VkDevice, u32, bool (*)(const char*)) {}
 inline void FocusNoteImage(VkImage, const VkImageCreateInfo&) {}
-inline void FocusNotePipeline(VkPipeline, const std::string&) {}
-inline void FocusFlip() {}
+inline void FocusDropImage(VkImage image); ///< before it is destroyed, the GPU being done with it
+void FocusNotePipeline(VkPipeline, const std::string&) {}
+inline void FocusFlip(bool) {}
 inline bool FocusPushes(u64) {
     return false;
 }

@@ -1552,6 +1552,9 @@ u32 EyePixels() {
     static const u32 pixels = [] {
         const char* const env = std::getenv("SHADGT_VR_EYE_PIXELS");
         const int wanted = env ? std::atoi(env) : 0;
+        if (wanted <= 0 && FocusWanted()) {
+            return 2048u; // the sharp view needs a square one
+        }
         return wanted <= 0 ? 0u : static_cast<u32>(std::clamp(wanted, 960, 4096)) & ~15u;
     }();
     return pixels;
@@ -1941,9 +1944,7 @@ bool WantsQueue() {
 
 void Start(const Instance& instance, u32 queue_family, u32 queue_index) {
     g_vulkan = &instance;
-#ifdef RYGT_VR_DEV
     FocusStart(instance.GetAllocator(), instance.GetDevice(), EyePixels(), &Dev);
-#endif
     // The game ends with TerminateProcess: the thread runs until then.
     std::thread{[queue_family, queue_index] { Headset{queue_family, queue_index}.Run(); }}.detach();
 }
@@ -1970,7 +1971,7 @@ void FrameEndOnGpu() {
 
 void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display, u32 width,
                  u32 height, vk::Format format, vk::Format view_format) {
-    FocusFlip();
+    FocusFlip(g_game && g_game[kVrOn] && !g_game[kVrFlat] && g_running.load(std::memory_order_relaxed));
 #ifdef RYGT_VR_DEV
     RyVr::g_compute_not_held = Dev("nohold");
     if (Dev("timesall") && !RyVr::g_times_file.load()) {

@@ -40,6 +40,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_VR|flag|VR|off|1 = on (needs a build with OpenXR)|Shows GT7 in a PC headset through OpenXR: races in stereo with head tracking, the menus on a flat screen. Experimental.",
     "RYGTSW1|SHADGT_VR_EYE_PIXELS|int|VR|the game's 1344x1512|960-4096|Width and height of each eye's picture in a headset. Higher is sharper and costs graphics time and memory.",
     "RYGTSW1|SHADGT_VR_FOVEATION|bool|VR|1||Foveated rendering in a headset: full detail where the eyes look, less around it. 0 draws everything in full detail.",
+    "RYGTSW1|SHADGT_VR_FOCUS|flag|VR|off|1 = on|Draws the part you look at a second time, at the headset's own sharpness (follows the eyes if the headset tracks them). Eyes get SHADGT_VR_EYE_PIXELS, or 2048.",
     "RYGTSW1|SHADGT_VR_RATE|int|VR|90|61-120 Hz; 60 or less = the normal 60 Hz|How often a second a race moves on in a headset. Set it to the headset's refresh rate.",
     // Shader objects & caches
     "RYGTSW1|SHADGT_STORE_NAME_INDEX|flag|Shader objects & caches|on|0 = off|Lists the shader store's file names once at start instead of asking the disk for each missing one (slow under Wine/Proton).",
