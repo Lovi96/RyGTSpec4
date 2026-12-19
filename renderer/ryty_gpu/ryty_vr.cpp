@@ -201,7 +201,7 @@ u64 PS4_SYSV_ABI PoseHook(GamePoses* out, s32 index, u64 time) {
     std::scoped_lock lock{g_views_mutex};
     g_drawn_with[index] = g_views;
     const Views& views = g_views;
-    if (!views.valid) {
+    if (!views.valid || Dev("nopose")) {
         return result; // the game's own fixed pose
     }
     const auto put = [](GamePose& to, const XrPosef& from) {
@@ -214,6 +214,16 @@ u64 PS4_SYSV_ABI PoseHook(GamePoses* out, s32 index, u64 time) {
     put(out->right, views.eye[1]);
     out->position_tracked = 1;
     out->tracked = 1;
+#ifdef RYGT_VR_DEV
+    if (Dev("norot")) {
+        for (GamePose* pose : {&out->device, &out->left, &out->right, &out->head}) {
+            pose->rotation[0] = pose->rotation[1] = pose->rotation[2] = 0.0f, pose->rotation[3] = 1.0f;
+        }
+    }
+    if (Dev("nofov")) {
+        return 1;
+    }
+#endif
     // The frame loop set its fixed field of view just before this call and reads it after.
     float tangents[2][4];
     for (u32 eye = 0; eye < 2; ++eye) {
@@ -692,6 +702,55 @@ private:
         frames = taken = 0;
     }
 
+#ifdef RYGT_VR_DEV
+    /// A head that moves without one, by words: "yaw=", "pitch=" in degrees, "x=", "y=", "z=" in cm,
+    /// held; "swing" goes to and fro between that and its opposite.
+    static void PretendMotion(Views& views) {
+        static std::array<float, 5> by{};
+        static std::chrono::steady_clock::time_point read{};
+        const auto now = std::chrono::steady_clock::now();
+        if (now - read > std::chrono::milliseconds(200)) {
+            read = now;
+            by = {};
+            if (const char* path = std::getenv("SHADGT_VR_TEST")) {
+                if (std::FILE* file = std::fopen(path, "r")) {
+                    char word[64];
+                    while (std::fscanf(file, "%63s", word) == 1) {
+                        constexpr std::array names{"yaw=", "pitch=", "x=", "y=", "z="};
+                        for (size_t n = 0; n < names.size(); ++n) {
+                            if (std::strncmp(word, names[n], std::strlen(names[n])) == 0) {
+                                by[n] = float(std::atof(word + std::strlen(names[n])));
+                            }
+                        }
+                    }
+                    std::fclose(file);
+                }
+            }
+        }
+        if (by == std::array<float, 5>{}) {
+            return;
+        }
+        const double t = std::chrono::duration<double>(now.time_since_epoch()).count();
+        const float wave = Dev("swing") ? float(std::sin(t * 1.5)) : 1.0f;
+        const float yaw = by[0] * wave / 57.29578f * 0.5f, pitch = by[1] * wave / 57.29578f * 0.5f;
+        const XrVector3f move{by[2] * wave * 0.01f, by[3] * wave * 0.01f, by[4] * wave * 0.01f};
+        const float cy = std::cos(yaw), sy = std::sin(yaw), cp = std::cos(pitch), sp = std::sin(pitch);
+        const XrQuaternionf turn{cy * sp, sy * cp, -sy * sp, cy * cp};
+        const auto apply = [&](XrPosef& pose) {
+            const XrVector3f at = Turn(turn, pose.position);
+            const XrQuaternionf a = turn, b = pose.orientation;
+            pose.position = {at.x + move.x, at.y + move.y, at.z + move.z};
+            pose.orientation = {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                                a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                                a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+                                a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+        };
+        apply(views.head);
+        apply(views.eye[0]);
+        apply(views.eye[1]);
+    }
+#endif
+
     void Locate(XrTime time, XrTime now) {
         Views views;
         XrViewLocateInfo info{XR_TYPE_VIEW_LOCATE_INFO};
@@ -719,6 +778,9 @@ private:
             views.fov[eye] = located[eye].fov;
         }
         views.head = head_at.pose;
+#ifdef RYGT_VR_DEV
+        PretendMotion(views);
+#endif
         LocateGaze(views, now);
         if (!told_views) {
             told_views = true;

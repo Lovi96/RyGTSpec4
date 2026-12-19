@@ -205,3 +205,21 @@ for the binding and the fixed 12 ms, for a margin above 45.
 - The game's window shows the two eyes squeezed and cropped while stereo is on.
 - Foveated rendering with a real gaze: tested with a fixed one and with the middle only.
 - HDR output on the flat screen, frame generation, and what DLSS does to two views.
+
+## Black when the head is far from the driver's place
+
+The game fades the scene to black (the interface stays) when the head's *position* leaves a small box
+around the driver's place, and back in when it returns. Measured 2026-12-19 with a held pretended pose (words
+`x=`, `y=`, `z=` in cm, `yaw=`, `pitch=` in degrees, `swing`, with `shots`), brightness of the left eye, 42 at
+rest: 10 cm right, up or back 40, 31, 40; 20 cm right, down or back 0; 20 cm left 35, forward 48, up 23;
+50 cm up 0. Turning 40 degrees or nodding 15 never did it. Not a renderer fault: the same without
+foveation. Home makes the place the head is at the middle again. The code that does it was not found; the
+helmet test `0x2498ad0` and the sound listener `0x1eeb840` use the pose too, but are not it.
+
+## What limits the frame rate
+
+2026-12-19, standing in a race: 56 to 60 pictures a second at 1344 an eye, 44 to 48 with a 2048 sharp view;
+45 is what the 90 Hz headset needs at half rate. The GPU draws about 150 W of 575. The game builds a frame in
+17 to 20 ms, most of it waiting on a chain of about 32 dependent compute submits, each behind graphics work.
+Tried without gain: a second GPU queue for the compute work that uses no pictures (local branch
+`exp/async-compute`), recording on more threads. Crashed: fences told early, frame end told early.
