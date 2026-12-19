@@ -273,6 +273,9 @@ XrInstance g_instance = XR_NULL_HANDLE;
 XrSystemId g_system = XR_NULL_SYSTEM_ID;
 std::vector<std::string> g_instance_extensions, g_device_extensions; // the renderer keeps pointers
 bool g_device_ok = false;
+/// The headset takes a wide and a sharp picture for each eye in one layer. Laid over the wide one as a layer
+/// of its own, the sharp picture makes Varjo's compositor black out everything around it.
+bool g_four_views = false;
 bool g_gaze_extension = false; // the runtime can tell where the eyes look
 
 bool Ok(XrResult result, const char* what) {
@@ -325,10 +328,16 @@ bool CreateInstance() {
         xrEnumerateInstanceExtensionProperties(nullptr, 0, &offered, nullptr);
         std::vector<XrExtensionProperties> offers(offered, {XR_TYPE_EXTENSION_PROPERTIES});
         xrEnumerateInstanceExtensionProperties(nullptr, offered, &offered, offers.data());
-        if (Foveation() && std::ranges::any_of(offers, [](const XrExtensionProperties& offer) {
-                return std::string_view{offer.extensionName} ==
-                       XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME;
-            })) {
+        const auto has = [&](std::string_view name) {
+            return std::ranges::any_of(offers, [&](const XrExtensionProperties& offer) {
+                return name == offer.extensionName;
+            });
+        };
+        if (FocusWanted() && has(XR_VARJO_QUAD_VIEWS_EXTENSION_NAME)) {
+            extensions.push_back(XR_VARJO_QUAD_VIEWS_EXTENSION_NAME);
+            g_four_views = true;
+        }
+        if (Foveation() && has(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME)) {
             extensions.push_back(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
             g_gaze_extension = true;
         }
@@ -355,6 +364,14 @@ bool CreateInstance() {
         XrSystemProperties about{XR_TYPE_SYSTEM_PROPERTIES, g_gaze_extension ? &gaze : nullptr};
         xrGetSystemProperties(g_instance, g_system, &about);
         g_gaze_extension = g_gaze_extension && gaze.supportsEyeGazeInteraction;
+        if (g_four_views) {
+            u32 count = 0;
+            xrEnumerateViewConfigurations(g_instance, g_system, 0, &count, nullptr);
+            std::vector<XrViewConfigurationType> types(count);
+            xrEnumerateViewConfigurations(g_instance, g_system, count, &count, types.data());
+            g_four_views = std::ranges::find(types, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_QUAD_VARJO) != types.end();
+            Log(g_four_views ? "the headset takes four views" : "the headset takes two views only");
+        }
         Log("headset \"%s\" through %s", about.systemName, properties.runtimeName);
         return true;
     }();
@@ -648,7 +665,9 @@ private:
                 }
                 if (change.state == XR_SESSION_STATE_READY) {
                     XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO};
-                    begin.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+                    begin.primaryViewConfigurationType =
+                        g_four_views ? XR_VIEW_CONFIGURATION_TYPE_PRIMARY_QUAD_VARJO
+                                     : XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                     g_running = Ok(xrBeginSession(session, &begin), "xrBeginSession");
                 } else if (change.state == XR_SESSION_STATE_STOPPING) {
                     g_running = false;
@@ -769,11 +788,14 @@ private:
     void Locate(XrTime time, XrTime now) {
         Views views;
         XrViewLocateInfo info{XR_TYPE_VIEW_LOCATE_INFO};
-        info.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+        const u32 views_wanted = g_four_views ? 4 : 2; // the wide ones come first
+        info.viewConfigurationType = g_four_views ? XR_VIEW_CONFIGURATION_TYPE_PRIMARY_QUAD_VARJO
+                                                  : XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
         info.displayTime = time;
         info.space = space;
         XrViewState state{XR_TYPE_VIEW_STATE};
-        std::array<XrView, 2> located{XrView{XR_TYPE_VIEW}, XrView{XR_TYPE_VIEW}};
+        std::array<XrView, 4> located;
+        located.fill({XR_TYPE_VIEW});
         u32 count = 0;
         XrSpaceLocation head_at{XR_TYPE_SPACE_LOCATION};
         constexpr XrViewStateFlags need =
@@ -781,8 +803,8 @@ private:
         constexpr XrSpaceLocationFlags need_head =
             XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
         views.valid =
-            XR_SUCCEEDED(xrLocateViews(session, &info, &state, 2, &count, located.data())) &&
-            count == 2 && (state.viewStateFlags & need) == need &&
+            XR_SUCCEEDED(xrLocateViews(session, &info, &state, views_wanted, &count, located.data())) &&
+            count == views_wanted && (state.viewStateFlags & need) == need &&
             XR_SUCCEEDED(xrLocateSpace(head, space, time, &head_at)) &&
             (head_at.locationFlags & need_head) == need_head;
         if (!views.valid) {
@@ -1066,7 +1088,7 @@ private:
         Locate(state.predictedDisplayTime + kAhead, state.predictedDisplayTime);
         TakePicture();
 
-        std::array<XrCompositionLayerProjectionView, 2> eyes{};
+        std::array<XrCompositionLayerProjectionView, 4> eyes{}; // the last two: the sharp part, if it goes along
         XrCompositionLayerProjection stereo{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         std::array<XrCompositionLayerProjectionView, 2> sharp_eyes{};
         XrCompositionLayerProjection sharp{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
@@ -1086,6 +1108,12 @@ private:
             stereo.viewCount = 2;
             stereo.views = eyes.data();
             layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&stereo);
+            if (g_four_views) {
+                // There have to be four. Without a sharp picture the wide one does for both.
+                eyes[2] = eyes[0];
+                eyes[3] = eyes[1];
+                stereo.viewCount = 4;
+            }
             if (sharp_shown.side != 0 && !Dev("nosharp")) {
                 // The middle part of the same view again, over it.
                 for (u32 eye = 0; eye < 2; ++eye) {
@@ -1102,12 +1130,18 @@ private:
                     sharp_eyes[eye].subImage.swapchain = sharp_chain.handle;
                     sharp_eyes[eye].subImage.imageRect.extent = {s32(sharp_chain.width), s32(sharp_chain.height)};
                 }
+                if (g_four_views) {
+                    eyes[2] = sharp_eyes[0];
+                    eyes[3] = sharp_eyes[1];
+                }
                 sharp.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
                                    XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
                 sharp.space = space;
                 sharp.viewCount = 2;
                 sharp.views = sharp_eyes.data();
-                layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&sharp);
+                if (!g_four_views) {
+                    layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&sharp);
+                }
             }
         } else if (state.shouldRender && !show_eyes && flat_chain.filled) {
             flat.space = space;
