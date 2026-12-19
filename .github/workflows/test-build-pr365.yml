@@ -3,7 +3,7 @@
 name: PR 365 test build
 on:
   push:
-    branches: [claude/project-thread-7pzewj, main]
+    branches: [claude/project-thread-7pzewj]
   workflow_dispatch:
 permissions:
   contents: read

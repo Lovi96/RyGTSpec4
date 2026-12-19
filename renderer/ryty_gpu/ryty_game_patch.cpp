@@ -3134,9 +3134,14 @@ void PS4_SYSV_ABI TelemetryUpdateHookGt7(void* service, void* context) {
     }
 }
 void InstallTriggerTelemetryGt7(u8* base) {
-    // Converter RVAs: the virtual slot, the update function, and its packet-magic store.
-    auto* slot = reinterpret_cast<TelemetryUpdateFn*>(base + 0x53efcb0);
-    auto original = reinterpret_cast<TelemetryUpdateFn>(base + 0x1d10f10);
+    // Converter RVAs: the virtual slot and the update function; its packet-magic store is at
+    // +0x43. FIX-GT7-208: v1.73 moved both, so the hook (and with it the DualSense telemetry
+    // haptics, adaptive triggers and in-race DLSS frame generation) never installed there.
+    struct Site {
+        u64 slot, update;
+    };
+    static constexpr Site kSites[] = {{0x53efcb0, 0x1d10f10},  // v1.71
+                                      {0x57ebb60, 0x1b2bd00}}; // v1.73
     const u8 magic[] = {0xc7, 0x87, 0xdc, 0x01, 0, 0, 0x30, 0x53, 0x37, 0x47};
     // FIX-GT7-030: this runs for every title: another executable may have no readable page there.
     const auto readable = [](const u8* address, size_t size) {
@@ -3148,11 +3153,20 @@ void InstallTriggerTelemetryGt7(u8* base) {
                (info.Protect & ReadAccess) != 0 && (info.Protect & PAGE_GUARD) == 0 &&
                address + size <= static_cast<const u8*>(info.BaseAddress) + info.RegionSize;
     };
-    if (!readable(base + 0x53efcb0, sizeof(*slot)) || *slot != original ||
-        !readable(base + 0x1d10f53, sizeof(magic)) ||
-        std::memcmp(base + 0x1d10f53, magic, sizeof(magic)) != 0) {
-        return;
+    TelemetryUpdateFn* slot = nullptr;
+    TelemetryUpdateFn original{};
+    for (const Site& site : kSites) {
+        auto* candidate = reinterpret_cast<TelemetryUpdateFn*>(base + site.slot);
+        auto update = reinterpret_cast<TelemetryUpdateFn>(base + site.update);
+        if (readable(base + site.slot, sizeof(*candidate)) && *candidate == update &&
+            readable(base + site.update + 0x43, sizeof(magic)) &&
+            std::memcmp(base + site.update + 0x43, magic, sizeof(magic)) == 0) {
+            slot = candidate;
+            original = update;
+            break;
+        }
     }
+    if (!slot) return;
     // FEAT-GTS-436: always installed, for the telemetry haptics and the adaptive triggers; the
     // launcher's sliders scale or silence each effect while the game runs, and
     // SHADGT_ADAPTIVE_TRIGGERS=0 still releases the triggers in the input bridge.

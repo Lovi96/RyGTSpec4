@@ -1,0 +1,37 @@
+# Test build: GT7 1.73 DualSense telemetry haptics (renderer only).
+name: 1.73 haptics test build
+on:
+  push:
+    branches: [claude/project-thread-69r3z5]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    steps:
+      - name: Support long paths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Build renderer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./ci/setup-hosted-windows.ps1
+          & ./ci/build-windows.ps1 -Target Renderer
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rygt-173-haptics-${{ github.sha }}
+          path: |
+            artifacts/renderer/*.prx
+            artifacts/renderer/*.exe
+            artifacts/renderer/ryGT_dlss.dll
+          if-no-files-found: error
+          retention-days: 30
