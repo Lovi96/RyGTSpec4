@@ -2,7 +2,7 @@
 name: 1.73 haptics test build
 on:
   push:
-    branches: [claude/project-thread-69r3z5]
+    branches: [gt7-173-haptics]
   workflow_dispatch:
 permissions:
   contents: read
