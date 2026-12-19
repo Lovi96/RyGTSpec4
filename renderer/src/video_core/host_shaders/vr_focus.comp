@@ -1,0 +1,24 @@
+// SPDX-FileCopyrightText: Copyright 2026 RyGT Team
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// FEAT-GT7-300 (ryty_gpu/ryty_vr.cpp): copies the sharp view for the headset. It lies over the wide
+// view there, so it fades out towards its edges.
+
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2DArray sharp;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2DArray shown;
+
+void main() {
+    const ivec3 at = ivec3(gl_GlobalInvocationID);
+    const ivec3 size = imageSize(shown);
+    if (any(greaterThanEqual(at, size))) {
+        return;
+    }
+    const vec2 middle = abs((vec2(at.xy) + 0.5) / vec2(size.xy) * 2.0 - 1.0);
+    const vec2 inside = smoothstep(0.0, 0.12, 1.0 - middle);
+    imageStore(shown, at, vec4(texelFetch(sharp, at, 0).rgb, inside.x * inside.y));
+}

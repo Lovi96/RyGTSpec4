@@ -39,6 +39,8 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/host_shaders/vr_focus_comp.h"
 
 namespace Vulkan {
 // ryty_game_patch.cpp
@@ -47,6 +49,7 @@ u64 RytyGt7RaceFrames(); // the race module's frames so far
 }
 
 namespace Vulkan::RytyVr {
+u32 EyePixels();
 namespace {
 
 template <typename... Args>
@@ -371,13 +374,19 @@ struct Picture {
     u64 sequence = 0; ///< 0: holds nothing
     u64 tick = 0;     ///< the GPU finished it at this tick; 0: not submitted yet
     bool reading = false;
+    VkImage sharp{}; ///< the sharp view's copy, if the frame has one ("shown" set)
+    VmaAllocation sharp_memory{};
+    VkImageView sharp_view{};
+    FocusShown shown;
 };
 struct Retired {
     VkImage image;
     VmaAllocation memory;
     u64 tick;
+    VkImageView view{};
 };
 
+std::atomic<float> g_asked_width{6496.0f}, g_asked_height{6427.0f}; // pixels an eye the headset asks for
 const Instance* g_vulkan{};
 std::mutex g_pictures_mutex;
 std::array<Picture, 5> g_pictures;
@@ -394,6 +403,9 @@ bool MakePicture(Picture& picture, u32 width, u32 height, u32 layers, vk::Format
     if (picture.image) {
         // The last commands that wrote it may still run.
         g_retired.push_back({picture.image, picture.memory, picture.tick});
+    }
+    if (picture.sharp) {
+        g_retired.push_back({picture.sharp, picture.sharp_memory, picture.tick, picture.sharp_view});
     }
     picture = {};
     const VkImageCreateInfo info{
@@ -551,6 +563,8 @@ private:
         if (XR_SUCCEEDED(xrEnumerateViewConfigurationViews(g_instance, g_system,
                                                            XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2,
                                                            &view_count, sizes.data()))) {
+            g_asked_width = float(sizes[0].recommendedImageRectWidth);
+            g_asked_height = float(sizes[0].recommendedImageRectHeight);
             Log("session ready; the headset asks for %ux%u, takes up to %ux%u",
                 sizes[0].recommendedImageRectWidth, sizes[0].recommendedImageRectHeight,
                 sizes[0].maxImageRectWidth, sizes[0].maxImageRectHeight);
@@ -777,6 +791,13 @@ private:
         for (u32 eye = 0; eye < 2; ++eye) {
             views.eye[eye] = located[eye].pose;
             views.fov[eye] = located[eye].fov;
+            if (FocusReady()) {
+                // Both eyes' sharp views are drawn around the same place in their pictures: straight ahead
+                // has to be at the same place in both, so each sees as far in as out.
+                const float out = std::max(-views.fov[eye].angleLeft, views.fov[eye].angleRight);
+                views.fov[eye].angleLeft = -out;
+                views.fov[eye].angleRight = out;
+            }
         }
         views.head = head_at.pose;
 #ifdef RYGT_VR_DEV
@@ -904,12 +925,12 @@ private:
 
 #ifdef RYGT_VR_DEV
     /// Writes a picture as it goes to the headset: width, height, layers, then its bytes.
-    void Shoot(const Picture& picture) {
+    bool Shoot(const Picture& picture, bool with_last = false) {
         static u32 number = 0;
         static std::chrono::steady_clock::time_point last{};
         const auto now = std::chrono::steady_clock::now();
-        if (!Dev("shots") || now - last < std::chrono::milliseconds(1500)) {
-            return;
+        if (!with_last && (!Dev("shots") || now - last < std::chrono::milliseconds(1500))) {
+            return false;
         }
         last = now;
         const u64 size = u64{picture.width} * picture.height * picture.layers * 4;
@@ -924,7 +945,7 @@ private:
         VmaAllocationInfo mapped{};
         if (vmaCreateBuffer(g_vulkan->GetAllocator(), &info, &host, &buffer, &memory, &mapped) !=
             VK_SUCCESS) {
-            return;
+            return false;
         }
         (void)commands.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
         commands.copyImageToBuffer(
@@ -948,6 +969,7 @@ private:
             }
         }
         vmaDestroyBuffer(g_vulkan->GetAllocator(), buffer, memory);
+        return true;
     }
 #endif
 
@@ -971,6 +993,9 @@ private:
                 if (old.tick > finished) {
                     return false;
                 }
+                if (old.view) {
+                    g_vulkan->GetDevice().destroyImageView(vk::ImageView{old.view});
+                }
                 vmaDestroyImage(g_vulkan->GetAllocator(), old.image, old.memory);
                 return true;
             });
@@ -987,6 +1012,17 @@ private:
         }
         const bool eyes = newest->layers == 2;
         if (Fill(eyes ? eye_chain : flat_chain, *newest)) {
+            sharp_shown = {};
+            if (eyes && newest->shown.side != 0) {
+                Picture sharp;
+                sharp.image = newest->sharp;
+                sharp.width = sharp.height = newest->shown.side;
+                sharp.layers = 2;
+                sharp.swapped = newest->swapped;
+                if (Fill(sharp_chain, sharp)) {
+                    sharp_shown = newest->shown;
+                }
+            }
             show_eyes = eyes;
             ++taken;
             if (eyes) {
@@ -994,7 +1030,16 @@ private:
             }
         }
 #ifdef RYGT_VR_DEV
-        Shoot(*newest);
+        if (Shoot(*newest) && newest->shown.side != 0) {
+            Picture sharp;
+            sharp.image = newest->sharp;
+            sharp.width = sharp.height = newest->shown.side;
+            sharp.layers = 2;
+            sharp.swapped = newest->swapped;
+            Shoot(sharp, true);
+            const FocusShown& s = newest->shown;
+            Log("sharp picture: around %.3f %.3f, enlarged %.2f %.2f", s.x, s.y, s.zoom_x, s.zoom_y);
+        }
 #endif
         shown = newest->sequence;
         std::scoped_lock lock{g_pictures_mutex};
@@ -1023,8 +1068,11 @@ private:
 
         std::array<XrCompositionLayerProjectionView, 2> eyes{};
         XrCompositionLayerProjection stereo{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        std::array<XrCompositionLayerProjectionView, 2> sharp_eyes{};
+        XrCompositionLayerProjection sharp{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         XrCompositionLayerQuad flat{XR_TYPE_COMPOSITION_LAYER_QUAD};
-        const XrCompositionLayerBaseHeader* layer = nullptr;
+        std::array<const XrCompositionLayerBaseHeader*, 2> layers{};
+        u32 layer_count = 0;
         if (state.shouldRender && show_eyes && eye_chain.filled && eye_views.valid) {
             for (u32 eye = 0; eye < 2; ++eye) {
                 eyes[eye] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
@@ -1037,7 +1085,30 @@ private:
             stereo.space = space;
             stereo.viewCount = 2;
             stereo.views = eyes.data();
-            layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&stereo);
+            layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&stereo);
+            if (sharp_shown.side != 0 && !Dev("nosharp")) {
+                // The middle part of the same view again, over it.
+                for (u32 eye = 0; eye < 2; ++eye) {
+                    sharp_eyes[eye] = eyes[eye];
+                    const XrFovf& fov = eyes[eye].fov;
+                    const auto part = [](float from, float to, float at) {
+                        return std::atan(std::tan(from) + (std::tan(to) - std::tan(from)) * at);
+                    };
+                    const float x = 0.5f / sharp_shown.zoom_x, y = 0.5f / sharp_shown.zoom_y;
+                    sharp_eyes[eye].fov = {part(fov.angleLeft, fov.angleRight, sharp_shown.x - x),
+                                           part(fov.angleLeft, fov.angleRight, sharp_shown.x + x),
+                                           part(fov.angleUp, fov.angleDown, sharp_shown.y - y),
+                                           part(fov.angleUp, fov.angleDown, sharp_shown.y + y)};
+                    sharp_eyes[eye].subImage.swapchain = sharp_chain.handle;
+                    sharp_eyes[eye].subImage.imageRect.extent = {s32(sharp_chain.width), s32(sharp_chain.height)};
+                }
+                sharp.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
+                                   XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+                sharp.space = space;
+                sharp.viewCount = 2;
+                sharp.views = sharp_eyes.data();
+                layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&sharp);
+            }
         } else if (state.shouldRender && !show_eyes && flat_chain.filled) {
             flat.space = space;
             flat.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -1045,13 +1116,13 @@ private:
             flat.subImage.imageRect.extent = {s32(flat_chain.width), s32(flat_chain.height)};
             flat.pose = {{0, 0, 0, 1}, {0, 0, -2.0f}};
             flat.size = {2.4f, 2.4f * float(flat_chain.height) / float(flat_chain.width)};
-            layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&flat);
+            layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&flat);
         }
         XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
         end.displayTime = state.predictedDisplayTime;
         end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        end.layerCount = layer ? 1 : 0;
-        end.layers = layer ? &layer : nullptr;
+        end.layerCount = layer_count;
+        end.layers = layer_count != 0 ? layers.data() : nullptr;
         if (!Ok(xrEndFrame(session, &end), "xrEndFrame") && ++failed_frames > 100) {
             lost = true;
         }
@@ -1103,7 +1174,8 @@ private:
     vk::CommandPool pool;
     vk::CommandBuffer commands;
     vk::Fence fence;
-    Chain eye_chain, flat_chain;
+    Chain eye_chain, flat_chain, sharp_chain;
+    FocusShown sharp_shown; ///< what the sharp chain's newest image shows; no side: nothing
     Views eye_views;
     bool show_eyes = false, told_views = false, lost = false, wanted = false;
     bool recentre = false, centred = false, home_down = false;
@@ -1291,6 +1363,143 @@ void UpdateRates(Scheduler& scheduler, u32 width, u32 height) {
     g_rates.gaze = gaze;
     g_rates.fov = views.fov;
     g_rates.tracked = views.gaze_valid;
+}
+
+/// Where the next frame's sharp view looks. It stays while the eyes move little: each move
+/// makes the game's smoothing over time start over at the view's edge.
+std::optional<FocusShown> AimSharpView() {
+    Views views;
+    {
+        std::scoped_lock lock{g_views_mutex};
+        views = g_views;
+    }
+    if (!FocusReady() || !views.valid) {
+        return std::nullopt;
+    }
+    XrVector3f direction = views.gaze_valid ? views.gaze : XrVector3f{0, 0, -1};
+#ifdef RYGT_VR_DEV
+    if (Dev("look")) {
+        direction = {0.34f, 0.0f, -0.94f}; // 20 degrees to the right
+    } else if (Dev("gazeswing")) {
+        const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        direction = {float(0.4 * std::sin(t)), float(0.2 * std::cos(t * 0.7)), -0.9f};
+    }
+#endif
+    direction = Turn(views.head.orientation, direction);
+    float x = 0.0f, y = 0.0f, across = 0.0f, high = 0.0f;
+    for (u32 eye = 0; eye < 2; ++eye) {
+        const XrQuaternionf& q = views.eye[eye].orientation;
+        const XrVector3f gaze = Turn({-q.x, -q.y, -q.z, q.w}, direction);
+        const float left = std::tan(views.fov[eye].angleLeft), right = std::tan(views.fov[eye].angleRight);
+        const float up = std::tan(views.fov[eye].angleUp), down = std::tan(views.fov[eye].angleDown);
+        const float away = std::max(-gaze.z, 0.1f);
+        x += 0.5f * (gaze.x / away - left) / (right - left);
+        y += 0.5f * (up - gaze.y / away) / (up - down);
+        across = right - left;
+        high = up - down;
+    }
+    static float at_x = 0.5f, at_y = 0.5f;
+    constexpr float kStill = 0.05f; // tangent, about 3 degrees
+    if (std::abs(x - at_x) * across > kStill || std::abs(y - at_y) * high > kStill) {
+        at_x = x;
+        at_y = y;
+    }
+    // As many pixels to a degree as the headset asks for. Its own eye views are narrower (Locate).
+    const float sharp = static_cast<float>(EyePixels());
+    const float density = g_asked_height / high;
+    return FocusShown{.x = at_x, .y = at_y, .zoom_x = across * density / sharp, .zoom_y = high * density / sharp};
+}
+
+/// Into the frame's command list: the sharp view's copy for the headset, with its soft edge.
+void CopySharpView(vk::CommandBuffer commands, Picture& picture, vk::Image wide) {
+    picture.shown = {};
+    FocusShown shown;
+    if (!FocusPicture(commands, wide, shown)) {
+        return;
+    }
+    const vk::Device device = g_vulkan->GetDevice();
+    static vk::DescriptorSetLayout set_layout;
+    static vk::PipelineLayout layout;
+    static vk::Pipeline pipeline;
+    static bool made = false;
+    if (!made) {
+        made = true;
+        const std::array<vk::DescriptorSetLayoutBinding, 2> bindings{
+            {{0, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
+             {1, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute}}};
+        const vk::DescriptorSetLayoutCreateInfo set_info{
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = 2,
+            .pBindings = bindings.data()};
+        const vk::ShaderModule module = CompileSPV(VR_FOCUS_COMP, device);
+        if (module && device.createDescriptorSetLayout(&set_info, nullptr, &set_layout) == vk::Result::eSuccess) {
+            const vk::PipelineLayoutCreateInfo layout_info{.setLayoutCount = 1, .pSetLayouts = &set_layout};
+            if (device.createPipelineLayout(&layout_info, nullptr, &layout) == vk::Result::eSuccess) {
+                const vk::ComputePipelineCreateInfo info{
+                    .stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = "main"},
+                    .layout = layout};
+                (void)device.createComputePipelines({}, 1, &info, nullptr, &pipeline);
+            }
+        }
+        device.destroyShaderModule(module);
+        Log(pipeline ? "the sharp view goes to the headset" : "the sharp view's copy could not be built");
+    }
+    if (!pipeline) {
+        return;
+    }
+    if (!picture.sharp) {
+        const VkImageCreateInfo info{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = {shown.side, shown.side, 1},
+            .mipLevels = 1,
+            .arrayLayers = 2,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+        };
+        const VmaAllocationCreateInfo allocation{.usage = VMA_MEMORY_USAGE_AUTO};
+        if (vmaCreateImage(g_vulkan->GetAllocator(), &info, &allocation, &picture.sharp, &picture.sharp_memory,
+                           nullptr) != VK_SUCCESS) {
+            picture.sharp = {};
+            return;
+        }
+        const auto [result, view] = device.createImageView({.image = vk::Image{picture.sharp},
+                                                            .viewType = vk::ImageViewType::e2DArray,
+                                                            .format = vk::Format::eR8G8B8A8Unorm,
+                                                            .subresourceRange = Range(2)});
+        if (result != vk::Result::eSuccess) {
+            vmaDestroyImage(g_vulkan->GetAllocator(), picture.sharp, picture.sharp_memory);
+            picture.sharp = {};
+            return;
+        }
+        picture.sharp_view = view;
+    }
+    const vk::ImageMemoryBarrier2 target{
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eGeneral,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = vk::Image{picture.sharp},
+        .subresourceRange = Range(2),
+    };
+    commands.pipelineBarrier2(
+        vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &target});
+    const vk::DescriptorImageInfo from{.imageView = vk::ImageView{shown.view},
+                                       .imageLayout = vk::ImageLayout::eGeneral};
+    const vk::DescriptorImageInfo to{.imageView = vk::ImageView{picture.sharp_view},
+                                     .imageLayout = vk::ImageLayout::eGeneral};
+    const std::array<vk::WriteDescriptorSet, 2> writes{
+        {{.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &from},
+         {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &to}}};
+    commands.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+    commands.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+    commands.dispatch((shown.side + 7) / 8, (shown.side + 7) / 8, 2);
+    picture.shown = shown;
 }
 
 bool WantsFoveation() {
@@ -1873,9 +2082,18 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
                                .dstOffsets = corners};
     commands.blitImage(source, vk::ImageLayout::eGeneral, vk::Image{picture->image},
                        vk::ImageLayout::eGeneral, region, vk::Filter::eNearest);
+    picture->shown = {};
+    if (layers == 2) {
+        if (const auto aim = AimSharpView()) {
+            commands.Invoke([picture, source, aim = *aim](vk::CommandBuffer list) {
+                CopySharpView(list, *picture, source);
+                FocusAim(aim.x, aim.y, aim.zoom_x, aim.zoom_y);
+            });
+        }
+    }
     const vk::MemoryBarrier2 copied{
-        .srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
-        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer | vk::PipelineStageFlagBits2::eComputeShader,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderStorageWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
         .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
     };

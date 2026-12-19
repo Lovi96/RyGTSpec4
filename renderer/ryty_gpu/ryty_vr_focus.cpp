@@ -46,14 +46,28 @@ VmaAllocator g_allocator{};
 VkDevice g_device{};
 u32 g_side{};  // the wide view's
 u32 g_sharp{}; // the twins'
-float g_zoom{};
+/// Where the sharp view looks: its middle in the wide one (0 to 1) and how much it enlarges. Changes at flips.
+struct Aim {
+    float x = 0.5f, y = 0.5f, zoom_x = 1.0f, zoom_y = 1.0f;
+};
+Aim g_aim;
+bool g_fixed_zoom = false;
+u64 g_flips = 1; // as the commands are replayed
 std::atomic<bool> g_on{}, g_compute{}, g_log{}, g_steps_on{};
 
 /// Full-screen steps the finished picture goes through, each with its own way to read the twins.
-enum class Step : u8 { None, Fog, Smooth, Final };
-constexpr std::array<std::pair<std::string_view, Step>, 3> kSteps{{{"fs_0x00000000fe46fd51", Step::Fog},
-                                                                    {"fs_0x000000005ab75ff4", Step::Smooth},
-                                                                    {"fs_0x00000000df75f23b", Step::Final}}};
+/// The interface's shaders only look the depth up, by pixel.
+enum class Step : u8 { None, Fog, Smooth, Final, Depth };
+constexpr std::array<std::pair<u32, Step>, 10> kSteps{{{0xfe46fd51, Step::Fog},
+                                                       {0x5ab75ff4, Step::Smooth},
+                                                       {0xdf75f23b, Step::Final},
+                                                       {0x3d917449, Step::Depth},
+                                                       {0xe636f112, Step::Depth},
+                                                       {0xb4d8eead, Step::Depth},
+                                                       {0x4b710c53, Step::Depth},
+                                                       {0xf74903c8, Step::Depth},
+                                                       {0x05ba82c6, Step::Depth},
+                                                       {0xeaba226d, Step::Depth}}};
 /// A descriptor push with what it points to.
 struct Kept {
     VkPipelineLayout layout{};
@@ -167,6 +181,9 @@ struct Twin {
     VkImage image{};
     VmaAllocation memory{};
     bool fresh = true;
+    VkImageView whole{}; ///< both layers, for the copy to the headset
+    Aim aim;             ///< of what was drawn into it last
+    u64 flip = 0;        ///< when; 0: never
 };
 struct Source {
     VkImageCreateInfo info{};
@@ -179,6 +196,7 @@ struct View {
 std::mutex g_images_mutex;
 std::unordered_map<VkImage, Source> g_images;
 std::unordered_map<VkImageView, View> g_views;
+std::unordered_map<VkImageView, VkImage> g_wide_of; // by a twin's view: the wide picture
 u64 g_twin_bytes{};
 
 Table Real{};
@@ -329,6 +347,7 @@ VkImageView TwinOf(VkCommandBuffer cmd, VkImageView view, VkImage* image = nullp
         VkImageViewCreateInfo info = found->second.info;
         info.image = from.twin.image;
         if (Real.vkCreateImageView(g_device, &info, nullptr, &found->second.twin) != VK_SUCCESS) return {};
+        g_wide_of[found->second.twin] = found->second.info.image;
     }
     return found->second.twin;
 }
@@ -397,22 +416,23 @@ void Simple(bool by_first = false) {
     d.*Member = &Hook<Member>::Call;
 }
 
-float Moved(float at) {
-    return (at / static_cast<float>(g_side) - 0.5f) * g_zoom * static_cast<float>(g_sharp) +
-           static_cast<float>(g_sharp) * 0.5f;
-}
-float Grown() {
-    return g_zoom * static_cast<float>(g_sharp) / static_cast<float>(g_side);
+float Moved(float at, float middle, float zoom) {
+    return ((at / static_cast<float>(g_side) - middle) * zoom + 0.5f) * static_cast<float>(g_sharp);
 }
 VkViewport Moved(const VkViewport& v) {
-    return {Moved(v.x), Moved(v.y), v.width * Grown(), v.height * Grown(), v.minDepth, v.maxDepth};
+    const float grown = static_cast<float>(g_sharp) / static_cast<float>(g_side);
+    return {Moved(v.x, g_aim.x, g_aim.zoom_x), Moved(v.y, g_aim.y, g_aim.zoom_y), v.width * g_aim.zoom_x * grown,
+            v.height * g_aim.zoom_y * grown, v.minDepth, v.maxDepth};
 }
 VkRect2D Moved(const VkRect2D& r) {
-    const auto edge = [](s64 at) {
-        return static_cast<s32>(std::clamp(Moved(static_cast<float>(at)), 0.0f, static_cast<float>(g_sharp)));
+    const auto edge = [](s64 at, float middle, float zoom) {
+        return static_cast<s32>(
+            std::clamp(Moved(static_cast<float>(at), middle, zoom), 0.0f, static_cast<float>(g_sharp)));
     };
-    const s32 x0 = edge(r.offset.x), y0 = edge(r.offset.y);
-    const s32 x1 = edge(s64{r.offset.x} + r.extent.width), y1 = edge(s64{r.offset.y} + r.extent.height);
+    const Aim& a = g_aim;
+    const s32 x0 = edge(r.offset.x, a.x, a.zoom_x), y0 = edge(r.offset.y, a.y, a.zoom_y);
+    const s32 x1 = edge(s64{r.offset.x} + r.extent.width, a.x, a.zoom_x);
+    const s32 y1 = edge(s64{r.offset.y} + r.extent.height, a.y, a.zoom_y);
     return {{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}};
 }
 
@@ -438,20 +458,22 @@ VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBuffe
 void VKAPI_CALL SetViewports(VkCommandBuffer cmd, u32 count, const VkViewport* v) {
     Real.vkCmdSetViewportWithCount(cmd, count, v);
     if (!Tracked(cmd)) return;
-    auto kept = Copy(v, count);
-    ListOf(cmd).viewports = kept;
-    for (auto& one : kept) one = Moved(one);
-    State(cmd, 1, 0, [kept](VkCommandBuffer to) {
+    auto wide = Copy(v, count);
+    ListOf(cmd).viewports = wide;
+    State(cmd, 1, 0, [wide](VkCommandBuffer to) {
+        auto kept = wide;
+        for (auto& one : kept) one = Moved(one);
         Real.vkCmdSetViewportWithCount(to, static_cast<u32>(kept.size()), kept.data());
     });
 }
 void VKAPI_CALL SetScissors(VkCommandBuffer cmd, u32 count, const VkRect2D* r) {
     Real.vkCmdSetScissorWithCount(cmd, count, r);
     if (!Tracked(cmd)) return;
-    auto kept = Copy(r, count);
-    ListOf(cmd).scissors = kept;
-    for (auto& one : kept) one = Moved(one);
-    State(cmd, 2, 0, [kept](VkCommandBuffer to) {
+    auto wide = Copy(r, count);
+    ListOf(cmd).scissors = wide;
+    State(cmd, 2, 0, [wide](VkCommandBuffer to) {
+        auto kept = wide;
+        for (auto& one : kept) one = Moved(one);
         Real.vkCmdSetScissorWithCount(to, static_cast<u32>(kept.size()), kept.data());
     });
 }
@@ -530,22 +552,27 @@ struct Constants {
 std::mutex g_constants_mutex;
 Constants g_constants;
 
-/// {index, value} of the constants to change, from those seen.
-std::vector<std::pair<u32, float>> Changes(Step step, const std::vector<float>& c) {
+/// {index, value} of the constants to change, from those seen. "before": where the history's picture looked.
+std::vector<std::pair<u32, float>> Changes(Step step, const std::vector<float>& c, const Aim& before) {
     const float side = static_cast<float>(g_side);
+    const Aim& a = g_aim;
     switch (step) {
     case Step::Fog: // pixel = place * [34, 35] + [32, 33]
-        return {{32, c[32] * g_zoom + side * 0.5f * (1.0f - g_zoom)},
-                {33, c[33] * g_zoom + side * 0.5f * (1.0f - g_zoom)},
-                {34, c[34] * g_zoom},
-                {35, c[35] * g_zoom}};
-    case Step::Smooth: // pixels the motion and the shake of the view are multiplied with
-        return {{14, c[14] * g_zoom}, {15, c[15] * g_zoom}};
+        return {{32, c[32] * a.zoom_x + side * (0.5f - a.x * a.zoom_x)},
+                {33, c[33] * a.zoom_y + side * (0.5f - a.y * a.zoom_y)},
+                {34, c[34] * a.zoom_x},
+                {35, c[35] * a.zoom_y}};
+    case Step::Smooth: // pixels the motion and the shake of the view are multiplied with, then the history's offset
+        return {{14, c[14] * a.zoom_x},
+                {15, c[15] * a.zoom_y},
+                {24, c[24] + (a.x - before.x) * a.zoom_x * side},
+                {25, c[25] + (a.y - before.y) * a.zoom_y * side}};
     case Step::Final: { // places in the glow and in the overlay: place * [+2, +3] + [+0, +1]
         std::vector<std::pair<u32, float>> out;
         for (const u32 at : {72u, 73u, 40u, 41u}) {
-            out.push_back({at, c[at] + c[at + 2] * 0.5f * (1.0f - 1.0f / g_zoom)});
-            out.push_back({at + 2, c[at + 2] / g_zoom});
+            const float middle = at % 2 == 0 ? a.x : a.y, zoom = at % 2 == 0 ? a.zoom_x : a.zoom_y;
+            out.push_back({at, c[at] + c[at + 2] * (middle - 0.5f / zoom)});
+            out.push_back({at + 2, c[at + 2] / zoom});
         }
         return out;
     }
@@ -602,8 +629,31 @@ bool Triangle(const Vertices& from, const std::vector<float>& seen, float* out) 
     return true;
 }
 
+/// The draw's descriptors with the twins in place of the wide view's pictures.
+std::shared_ptr<Kept> WithTwins(VkCommandBuffer cmd, const Kept& wide) {
+    auto sharp = std::make_shared<Kept>();
+    sharp->layout = wide.layout;
+    sharp->writes = wide.writes;
+    PointToOwn(*sharp);
+    for (auto& write : sharp->writes) {
+        if (!ImageType(write.descriptorType)) continue;
+        auto* const images = const_cast<VkDescriptorImageInfo*>(write.pImageInfo);
+        for (u32 i = 0; i < write.descriptorCount; ++i) {
+            if (const VkImageView twin = TwinOf(cmd, images[i].imageView)) {
+                images[i].imageView = twin;
+                images[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            }
+        }
+    }
+    return sharp;
+}
+
 /// Before the second run begins: the twins to read and the changed constants.
 void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
+    if (draw.step == Step::Depth) {
+        draw.sharp = WithTwins(cmd, *draw.wide);
+        return;
+    }
     const VkDescriptorBufferInfo* from = nullptr;
     for (const auto& write : draw.wide->writes) {
         if (write.dstBinding == 0 && write.pBufferInfo) from = write.pBufferInfo;
@@ -682,24 +732,22 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
     const auto& seen = k.seen[static_cast<size_t>(draw.step)];
     if (seen.empty()) return;
     Barrier(cmd, nullptr);
-    for (const auto& [index, value] : Changes(draw.step, seen)) {
+    Aim before = g_aim;
+    for (const auto& write : draw.wide->writes) {
+        if (draw.step == Step::Smooth && write.dstBinding == 4 && ImageType(write.descriptorType)) {
+            std::scoped_lock images{g_images_mutex};
+            const auto view = g_views.find(write.pImageInfo->imageView);
+            const auto source = view == g_views.end() ? g_images.end() : g_images.find(view->second.info.image);
+            if (source != g_images.end() && source->second.twin.flip != 0) before = source->second.twin.aim;
+        }
+    }
+    for (const auto& [index, value] : Changes(draw.step, seen, before)) {
         Real.vkCmdUpdateBuffer(cmd, k.buffer, to_draw + draw.constants_at + u64{index} * 4, 4, &value);
     }
-    auto sharp = std::make_shared<Kept>();
-    sharp->layout = draw.wide->layout;
-    sharp->writes = draw.wide->writes;
-    PointToOwn(*sharp);
+    auto sharp = WithTwins(cmd, *draw.wide);
     for (auto& write : sharp->writes) {
         if (write.dstBinding == 0 && write.pBufferInfo) {
             *const_cast<VkDescriptorBufferInfo*>(write.pBufferInfo) = {k.buffer, to_draw, size};
-        } else if (ImageType(write.descriptorType)) {
-            auto* const images = const_cast<VkDescriptorImageInfo*>(write.pImageInfo);
-            for (u32 i = 0; i < write.descriptorCount; ++i) {
-                if (const VkImageView twin = TwinOf(cmd, images[i].imageView)) {
-                    images[i].imageView = twin;
-                    images[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-                }
-            }
         }
     }
     if (draw.step != Step::Fog &&
@@ -732,7 +780,7 @@ Command StepCommand(std::shared_ptr<StepDraw> draw, Command&& command) {
                                            static_cast<u32>(kept.writes.size()), kept.writes.data());
         };
         // The fog needs each pixel's direction, so it stays enlarged; the others only read by place.
-        const bool plain = draw->step != Step::Fog;
+        const bool plain = draw->step == Step::Smooth || draw->step == Step::Final;
         if (plain) Viewports(to, draw->viewports, draw->scissors, false);
         push(*draw->sharp);
         if (draw->triangle) {
@@ -958,6 +1006,16 @@ void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
     Real.vkCmdBeginRendering(cmd, &info);
     for (const Shared& command : pass.commands) (*command)(cmd);
     Real.vkCmdEndRendering(cmd);
+    {
+        std::scoped_lock images{g_images_mutex};
+        for (u32 i = 0; i < pass.info.colorAttachmentCount; ++i) {
+            const auto view = g_wide_of.find(pass.colors[i].imageView);
+            if (view == g_wide_of.end()) continue;
+            Twin& drawn = g_images.at(view->second).twin;
+            drawn.aim = g_aim;
+            drawn.flip = g_flips;
+        }
+    }
     // The second run left its viewport and scissor: put the wide view's back.
     if (!list.viewports.empty()) {
         Real.vkCmdSetViewportWithCount(cmd, static_cast<u32>(list.viewports.size()), list.viewports.data());
@@ -1133,13 +1191,55 @@ void FocusNotePipeline(VkPipeline pipeline, const std::string& name) {
     std::scoped_lock lock{g_trace_mutex};
     g_names[pipeline] = name;
     for (const auto& [shader, step] : kSteps) {
-        if (name.find(shader) != std::string::npos) g_step_of[pipeline] = step;
+        char text[32];
+        std::snprintf(text, sizeof(text), "fs_0x%016x", shader);
+        if (name.find(text) != std::string::npos) g_step_of[pipeline] = step;
     }
 }
 
 bool FocusPushes(u64 fragment_hash) {
     static const bool on = std::getenv("SHADGT_VR_FOCUS_TEST") != nullptr;
-    return on && (fragment_hash == 0xfe46fd51 || fragment_hash == 0x5ab75ff4 || fragment_hash == 0xdf75f23b);
+    return on && std::ranges::any_of(kSteps, [&](const auto& step) { return step.first == fragment_hash; });
+}
+
+bool FocusReady() {
+    return g_side != 0 && g_sharp == g_side;
+}
+
+void FocusAim(float x, float y, float zoom_x, float zoom_y) {
+    ++g_flips;
+    if (!g_fixed_zoom) g_aim.zoom_x = std::max(zoom_x, 1.0f), g_aim.zoom_y = std::max(zoom_y, 1.0f);
+    // No further than the wide view's edges.
+    const float half_x = 0.5f / g_aim.zoom_x, half_y = 0.5f / g_aim.zoom_y;
+    g_aim.x = std::clamp(x, half_x, 1.0f - half_x);
+    g_aim.y = std::clamp(y, half_y, 1.0f - half_y);
+}
+
+bool FocusPicture(VkCommandBuffer cmd, VkImage wide, FocusShown& shown) {
+    static u64 since = 0;
+    if (!g_on || !g_steps_on) {
+        since = g_flips;
+        return false;
+    }
+    if (g_flips - since < 60) return false; // the steps' constants are not all seen
+    std::scoped_lock lock{g_images_mutex};
+    const auto source = g_images.find(wide);
+    if (source == g_images.end() || source->second.twin.flip != g_flips ||
+        source->second.info.format != VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
+        return false;
+    }
+    Twin& twin = source->second.twin;
+    if (!twin.whole) {
+        const VkImageViewCreateInfo info{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                         .image = twin.image,
+                                         .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                         .format = source->second.info.format,
+                                         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2}};
+        if (Real.vkCreateImageView(g_device, &info, nullptr, &twin.whole) != VK_SUCCESS) return false;
+    }
+    Barrier(cmd, nullptr);
+    shown = {twin.image, twin.whole, g_sharp, twin.aim.x, twin.aim.y, twin.aim.zoom_x, twin.aim.zoom_y};
+    return true;
 }
 
 void FocusFlip() {
@@ -1189,7 +1289,9 @@ void FocusStart(VmaAllocator allocator, VkDevice device, u32 side, bool (*word)(
     const char* const sharp = std::getenv("SHADGT_VR_FOCUS_PIXELS");
     g_sharp = sharp ? static_cast<u32>(std::atoi(sharp)) : side;
     const char* const zoom = std::getenv("SHADGT_VR_FOCUS_ZOOM");
-    g_zoom = zoom ? static_cast<float>(std::atof(zoom)) : 6496.0f / static_cast<float>(g_sharp);
+    g_fixed_zoom = zoom != nullptr;
+    g_aim.zoom_x = g_aim.zoom_y =
+        zoom ? static_cast<float>(std::atof(zoom)) : 6496.0f / static_cast<float>(g_sharp);
     g_side = side;
     d.vkBeginCommandBuffer = BeginCommandBuffer;
     d.vkCmdSetViewportWithCount = SetViewports;
@@ -1263,7 +1365,7 @@ void FocusStart(VmaAllocator allocator, VkDevice device, u32 side, bool (*word)(
     d.vkCmdCopyBufferToImage = BufferToImage;
     d.vkUpdateDescriptorSets = UpdateSets;
     d.vkEndCommandBuffer = EndCommandBuffer;
-    std::fprintf(stderr, "[vr] focus test ready: %u wide, %u sharp, enlarged %.2f times\n", side, g_sharp, g_zoom);
+    std::fprintf(stderr, "[vr] focus test ready: %u wide, %u sharp, enlarged %.2f times\n", side, g_sharp, g_aim.zoom_x);
 }
 
 } // namespace Vulkan::RytyVr
