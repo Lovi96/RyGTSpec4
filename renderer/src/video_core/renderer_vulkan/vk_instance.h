@@ -389,6 +389,11 @@ public:
 
     /// Returns true if VK_NV_framebuffer_mixed_samples or
     /// VK_AMD_mixed_attachment_samples is supported
+    /// FEAT-GT7-300: game pipelines take a shading rate attachment (VR's foveated rendering).
+    bool IsShadingRateAttachmentOn() const {
+        return shading_rate_attachment;
+    }
+
     bool IsMixedDepthSamplesSupported() const {
         return nv_framebuffer_mixed_samples || amd_mixed_attachment_samples;
     }
@@ -828,6 +833,7 @@ private:
     bool conditional_rendering{}; ///< FIX-SGT-314
     bool depth_clip_enable{};
     bool dynamic_state_3{};
+    bool shading_rate_attachment{};
     bool shader_object{}; ///< SO-001
     bool shader_object_tessellation{}; ///< SO-003
     bool shader_independent_sets{};     ///< SO-006

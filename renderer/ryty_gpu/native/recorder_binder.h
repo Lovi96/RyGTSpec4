@@ -29,6 +29,7 @@
 #include <immintrin.h>
 #endif
 
+#include "common/sampling_profiler.h"
 #include "common/thread.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
 
@@ -136,6 +137,7 @@ private:
 
     void Loop(std::stop_token stop) {
         Common::SetCurrentThreadName("shadGT:Binder");
+        Common::SamplingProfiler::RegisterCurrentThread("Binder"); // DIAG-048
         Common::ClaimRendererCore(Common::RendererCore::Binder); // PERF-SGT-301
         std::uint64_t next = 1;
         while (!stop.stop_requested()) {

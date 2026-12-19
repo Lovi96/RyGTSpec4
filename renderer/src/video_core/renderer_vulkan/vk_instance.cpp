@@ -37,6 +37,7 @@
 #include "ryty_gpu/ryty_dlss.h"
 #include "ryty_gpu/ryty_dlssg.h"
 #include "ryty_gpu/native/gpu_checkpoints.h"
+#include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_xess.h"
 #endif
 
@@ -1115,7 +1116,18 @@ bool Instance::CreateDevice() {
     // On AMD the device-coherent memory feature lets the GPU write them past its caches, so a hung
     // GPU's last writes are not left in them.
     bool gpu_markers = false, gpu_markers_coherent = false;
+    bool address_reports = false; // DIAG-GT7-300
     if (GpuMarkers::Requested()) {
+        address_reports =
+            physical_device
+                .getFeatures2<vk::PhysicalDeviceFeatures2,
+                              vk::PhysicalDeviceAddressBindingReportFeaturesEXT>()
+                .get<vk::PhysicalDeviceAddressBindingReportFeaturesEXT>()
+                .reportAddressBinding &&
+            add_extension(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
+        if (address_reports) {
+            GpuMarkers::ListenToAddresses(*instance);
+        }
         gpu_markers = add_extension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
         if (gpu_markers) {
             const auto coherent_chain =
@@ -1214,6 +1226,17 @@ bool Instance::CreateDevice() {
         xess_mutable_descriptor |= added && name == VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME;
         return added;
     });
+    RytyVr::AddDeviceExtensions(*instance, physical_device, add_extension); // FEAT-GT7-300
+    if (RytyVr::WantsFoveation()) {
+        const auto rates =
+            physical_device
+                .getFeatures2<vk::PhysicalDeviceFeatures2,
+                              vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>()
+                .get<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
+        shading_rate_attachment = rates.pipelineFragmentShadingRate &&
+                                  rates.attachmentFragmentShadingRate &&
+                                  add_extension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+    }
 #endif
 
     const auto family_properties = physical_device.getQueueFamilyProperties();
@@ -1239,14 +1262,21 @@ bool Instance::CreateDevice() {
 
     // ryGT: with frame generation on, three more queues of the graphics family for its
     // swapchain's own threads (async compute, present, image acquire), when the family has them.
-    static constexpr std::array queue_priorities = {1.0f, 1.0f, 1.0f, 1.0f};
+    static constexpr std::array queue_priorities = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
     const u32 num_queues = EmulatorSettings.IsFrameGenEnabled() &&
                                    family_properties[queue_family_index].queueCount >= 4
                                ? 4u
                                : 1u;
+    u32 vr_queues = 0;
+#ifdef RYTY_GPU
+    // FEAT-GT7-300: one more for the headset's thread.
+    if (RytyVr::WantsQueue() && family_properties[queue_family_index].queueCount > num_queues) {
+        vr_queues = 1;
+    }
+#endif
     const vk::DeviceQueueCreateInfo queue_info = {
         .queueFamilyIndex = queue_family_index,
-        .queueCount = num_queues,
+        .queueCount = num_queues + vr_queues,
         .pQueuePriorities = queue_priorities.data(),
     };
 
@@ -1451,10 +1481,17 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceShaderQuadControlFeaturesKHR{
             .shaderQuadControl = true, // AMD-306
         },
+        vk::PhysicalDeviceFragmentShadingRateFeaturesKHR{
+            .pipelineFragmentShadingRate = true, // FEAT-GT7-300
+            .attachmentFragmentShadingRate = true,
+        },
         vk::DeviceMemoryOverallocationCreateInfoAMD{
             .overallocationBehavior = vk::MemoryOverallocationBehaviorAMD::eAllowed, // AMD-VRAM-002
         },
     };
+    if (!shading_rate_attachment) {
+        device_chain.unlink<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
+    }
     if (!amd_overallocation) {
         device_chain.unlink<vk::DeviceMemoryOverallocationCreateInfoAMD>();
     }
@@ -1564,6 +1601,14 @@ bool Instance::CreateDevice() {
         coherent_memory_features.pNext = const_cast<void*>(create_info.pNext);
         create_info.pNext = &coherent_memory_features;
     }
+    vk::PhysicalDeviceAddressBindingReportFeaturesEXT address_report_features{
+        .reportAddressBinding = true, // DIAG-GT7-300
+    };
+    if (address_reports) {
+        auto& create_info = device_chain.get<vk::DeviceCreateInfo>();
+        address_report_features.pNext = const_cast<void*>(create_info.pNext);
+        create_info.pNext = &address_report_features;
+    }
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
     if (device_result != vk::Result::eSuccess) {
         // ryGT: on some NVIDIA driver and setup combinations the driver rejects the device once
@@ -1671,6 +1716,11 @@ bool Instance::CreateDevice() {
     }
 
     CreateAllocator();
+#ifdef RYTY_GPU
+    if (vr_queues != 0) {
+        RytyVr::Start(*this, queue_family_index, num_queues); // FEAT-GT7-300
+    }
+#endif
     return true;
 }
 
@@ -2150,6 +2200,9 @@ void Instance::LogDeviceFault() const {
                 LOG_CRITICAL(Render_Vulkan, "DIAG-206: address {:#x} (precision {:#x}): {}",
                              address.reportedAddress, address.addressPrecision,
                              type < std::size(types) ? types[type] : "?");
+                if (GpuMarkers::On()) {
+                    GpuMarkers::ReportAddress(address.reportedAddress); // DIAG-GT7-300
+                }
             }
             for (u32 i = 0; i < counts.vendorInfoCount && i < vendor.size(); ++i) {
                 const auto& entry = vendor[i];

@@ -36,6 +36,10 @@ RYGT_SWITCH_EXPORT extern const char* const RyGT_SwitchDescriptions[];
 RYGT_SWITCH_EXPORT extern const std::size_t RyGT_SwitchDescriptionCount;
 
 RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
+    // FEAT-GT7-300
+    "RYGTSW1|SHADGT_VR|flag|VR|off|1 = on (needs a build with OpenXR)|Shows GT7 in a PC headset through OpenXR: races in stereo with head tracking, the menus on a flat screen. Experimental.",
+    "RYGTSW1|SHADGT_VR_EYE_PIXELS|int|VR|the game's 1344x1512|960-4096|Width and height of each eye's picture in a headset. Higher is sharper and costs graphics time and memory.",
+    "RYGTSW1|SHADGT_VR_FOVEATION|bool|VR|1||Foveated rendering in a headset: full detail where the eyes look, less around it. 0 draws everything in full detail.",
     // Shader objects & caches
     "RYGTSW1|SHADGT_STORE_NAME_INDEX|flag|Shader objects & caches|on|0 = off|Lists the shader store's file names once at start instead of asking the disk for each missing one (slow under Wine/Proton).",
     "RYGTSW1|SHADGT_STORE_ZSTD_LEVEL|int|Shader objects & caches|3|0 = written uncompressed; 1..22 = zstd level|The zstd level new shader store translations (.spv) and shader info (.meta) are written at; files of either form are read. 0 keeps new ones readable by builds from before PERF-SGT-441.",

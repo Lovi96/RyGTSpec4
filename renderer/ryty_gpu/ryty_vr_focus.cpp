@@ -1,0 +1,914 @@
+// SPDX-FileCopyrightText: Copyright 2026 RyGT Team
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// FEAT-GT7-300, test builds only (RYGT_VR_DEV): what a second, sharp view of the middle costs the GPU.
+// Every Vulkan command goes through one table of functions. This takes the places of those a pass uses,
+// keeps each eye-size, two-layer pass's commands with the state they began with, and runs them again
+// after the pass with the middle of the view enlarged, into pictures of their own ("twins"). Textures
+// are still the wide view's, so what reads the finished picture is wrong in the twin; its cost is not.
+// Words in SHADGT_VR_TEST's file: "twin", "twincs" (image-size dispatches run twice too), "twinlog",
+// "twinshot" (writes the pictures of one frame's large passes beside the file).
+
+#if defined(RYGT_OPENXR) && defined(RYGT_VR_DEV)
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <vector>
+
+#include "ryty_gpu/ryty_vr_focus.h"
+
+namespace Vulkan::RytyVr {
+namespace {
+
+using Table = std::remove_cvref_t<decltype(VULKAN_HPP_DEFAULT_DISPATCHER)>;
+using Command = std::function<void(VkCommandBuffer)>;
+using Shared = std::shared_ptr<const Command>;
+
+bool (*g_word)(const char*){};
+VmaAllocator g_allocator{};
+VkDevice g_device{};
+u32 g_side{};  // the wide view's
+u32 g_sharp{}; // the twins'
+float g_zoom{};
+std::atomic<bool> g_on{}, g_compute{}, g_log{};
+
+struct Pass {
+    VkRenderingInfo info{};
+    std::vector<VkRenderingAttachmentInfo> colors;
+    VkRenderingAttachmentInfo depth{}, stencil{};
+    std::vector<Shared> commands;
+    u32 draws = 0;
+    bool active = false;
+};
+struct List {
+    bool tracked = false;
+    u64 sequence = 0;
+    std::map<std::pair<u32, u64>, std::pair<u64, Shared>> state;
+    Pass pass;
+    std::vector<VkViewport> viewports; ///< the wide view's, last set
+    std::vector<VkRect2D> scissors;
+};
+std::shared_mutex g_lists_mutex;
+std::unordered_map<VkCommandBuffer, std::unique_ptr<List>> g_lists;
+
+List& ListOf(VkCommandBuffer cmd) {
+    static thread_local VkCommandBuffer last{};
+    static thread_local List* list{};
+    if (last != cmd) {
+        {
+            std::shared_lock lock{g_lists_mutex};
+            const auto found = g_lists.find(cmd);
+            list = found == g_lists.end() ? nullptr : found->second.get();
+        }
+        if (!list) {
+            std::unique_lock lock{g_lists_mutex};
+            auto& made = g_lists[cmd];
+            if (!made) made = std::make_unique<List>();
+            list = made.get();
+        }
+        last = cmd;
+    }
+    return *list;
+}
+
+void State(VkCommandBuffer cmd, u32 kind, u64 part, Command&& command) {
+    List& list = ListOf(cmd);
+    if (!list.tracked) return;
+    auto shared = std::make_shared<const Command>(std::move(command));
+    if (list.pass.active) list.pass.commands.push_back(shared);
+    list.state[{kind, part}] = {++list.sequence, std::move(shared)};
+}
+void Draw(VkCommandBuffer cmd, Command&& command) {
+    List& list = ListOf(cmd);
+    if (!list.pass.active) return;
+    ++list.pass.draws;
+    list.pass.commands.push_back(std::make_shared<const Command>(std::move(command)));
+}
+bool Tracked(VkCommandBuffer cmd) {
+    return g_on.load(std::memory_order_relaxed) && ListOf(cmd).tracked;
+}
+
+// --- The twins -------------------------------------------------------------------------------------
+struct Twin {
+    VkImage image{};
+    VmaAllocation memory{};
+    bool fresh = true;
+};
+struct Source {
+    VkImageCreateInfo info{};
+    Twin twin;
+};
+struct View {
+    VkImageViewCreateInfo info{};
+    VkImageView twin{};
+};
+std::mutex g_images_mutex;
+std::unordered_map<VkImage, Source> g_images;
+std::unordered_map<VkImageView, View> g_views;
+u64 g_twin_bytes{};
+
+Table Real{};
+
+// --- A frame's trace ("twinlog"): each pass, dispatch and copy with the pictures it reads and writes -----
+struct Known {
+    u32 number, width, height, layers;
+    VkFormat format;
+};
+std::mutex g_trace_mutex;
+std::unordered_map<VkImage, Known> g_known;
+std::unordered_map<VkImageView, std::pair<VkImage, VkImageViewType>> g_known_views;
+std::unordered_map<VkPipeline, std::string> g_names;
+std::unordered_map<VkDescriptorSet, std::map<u32, std::pair<VkImageView, VkDescriptorType>>> g_set_views;
+struct Reads {
+    std::string pipeline;
+    std::map<u64, std::pair<VkImageView, VkDescriptorType>> push;
+    std::map<u32, VkDescriptorSet> sets;
+};
+struct Trace {
+    std::array<Reads, 2> bound; // graphics, compute
+    std::vector<std::string> lines;
+    u32 repeats = 0;
+};
+std::unordered_map<VkCommandBuffer, Trace> g_traces;
+
+std::string Describe(VkImage image) { // g_trace_mutex held
+    const auto at = g_known.find(image);
+    if (at == g_known.end()) return "?";
+    const Known& k = at->second;
+    char text[96];
+    std::snprintf(text, sizeof(text), "#%u(%ux%ux%u f%d)", k.number, k.width, k.height, k.layers, k.format);
+    return text;
+}
+std::string Describe(VkImageView view) {
+    const auto at = g_known_views.find(view);
+    return at == g_known_views.end() ? "?" : Describe(at->second.first);
+}
+std::string ReadsOf(const Reads& reads) {
+    std::string out = reads.pipeline + " reads";
+    const auto add = [&](u32 set, u32 binding, const std::pair<VkImageView, VkDescriptorType>& one) {
+        if (!one.first) return;
+        out += " [" + std::to_string(set) + "." + std::to_string(binding) + "]";
+        out += one.second == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? " RW" : " ";
+        out += Describe(one.first);
+    };
+    for (const auto& [at, one] : reads.push) add(u32(at >> 40), u32(at >> 16 & 0xffffff), one);
+    for (const auto& [index, set] : reads.sets) {
+        if (const auto found = g_set_views.find(set); found != g_set_views.end()) {
+            for (const auto& [at, one] : found->second) add(index, at >> 8, one);
+        }
+    }
+    return out;
+}
+bool ImageType(VkDescriptorType type) {
+    return type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+           type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+}
+void Line(VkCommandBuffer cmd, std::string line) { // g_trace_mutex held
+    if (!g_log.load(std::memory_order_relaxed)) return;
+    auto& lines = g_traces[cmd].lines;
+    if (!lines.empty() && lines.back() == line) {
+        ++g_traces[cmd].repeats;
+        return;
+    }
+    if (const u32 n = std::exchange(g_traces[cmd].repeats, 0u)) lines.push_back("      ... and " + std::to_string(n) + " more");
+    lines.push_back(std::move(line));
+}
+void TraceDraw(VkCommandBuffer cmd) {
+    if (!g_log.load(std::memory_order_relaxed)) return;
+    std::scoped_lock lock{g_trace_mutex};
+    Line(cmd, "    draw " + ReadsOf(g_traces[cmd].bound[0]));
+}
+
+VkImageMemoryBarrier2 General(VkImage image, VkImageAspectFlags aspect, VkImageLayout from) {
+    return {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .oldLayout = from,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = {aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
+}
+void Barrier(VkCommandBuffer cmd, const VkImageMemoryBarrier2* image) {
+    const VkMemoryBarrier2 all{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                               .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+                               .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+    const VkDependencyInfo info{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                .memoryBarrierCount = 1,
+                                .pMemoryBarriers = &all,
+                                .imageMemoryBarrierCount = image ? 1u : 0u,
+                                .pImageMemoryBarriers = image};
+    Real.vkCmdPipelineBarrier2(cmd, &info);
+}
+VkImageAspectFlags AspectOf(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_D16_UNORM:
+    case VK_FORMAT_D32_SFLOAT:
+    case VK_FORMAT_X8_D24_UNORM_PACK32:
+        return VK_IMAGE_ASPECT_DEPTH_BIT;
+    case VK_FORMAT_D16_UNORM_S8_UINT:
+    case VK_FORMAT_D24_UNORM_S8_UINT:
+    case VK_FORMAT_D32_SFLOAT_S8_UINT:
+        return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    case VK_FORMAT_S8_UINT:
+        return VK_IMAGE_ASPECT_STENCIL_BIT;
+    default:
+        return VK_IMAGE_ASPECT_COLOR_BIT;
+    }
+}
+
+/// The twin of a target's view, made at its first use; null if the view is not one to copy.
+VkImageView TwinOf(VkCommandBuffer cmd, VkImageView view, VkImage* image = nullptr) {
+    if (!view) return {};
+    std::scoped_lock lock{g_images_mutex};
+    const auto found = g_views.find(view);
+    if (found == g_views.end()) return {};
+    const auto source = g_images.find(found->second.info.image);
+    if (source == g_images.end()) return {};
+    Source& from = source->second;
+    if (!from.twin.image) {
+        const VmaAllocationCreateInfo device{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        VmaAllocationInfo made{};
+        if (vmaCreateImage(g_allocator, &from.info, &device, &from.twin.image, &from.twin.memory, &made) !=
+            VK_SUCCESS) {
+            from.twin.image = {};
+            return {};
+        }
+        g_twin_bytes += made.size;
+        std::fprintf(stderr, "[vr] twin of a %ux%u picture, format %d, %u samples; %llu MiB in all\n",
+                     from.info.extent.width, from.info.extent.height, from.info.format, from.info.samples,
+                     static_cast<unsigned long long>(g_twin_bytes >> 20));
+    }
+    if (from.twin.fresh) {
+        from.twin.fresh = false;
+        const auto barrier = General(from.twin.image, AspectOf(from.info.format), VK_IMAGE_LAYOUT_UNDEFINED);
+        Barrier(cmd, &barrier);
+    }
+    if (image) *image = from.twin.image;
+    if (!found->second.twin) {
+        VkImageViewCreateInfo info = found->second.info;
+        info.image = from.twin.image;
+        if (Real.vkCreateImageView(g_device, &info, nullptr, &found->second.twin) != VK_SUCCESS) return {};
+    }
+    return found->second.twin;
+}
+
+// --- Pictures for checking ---------------------------------------------------------------------------
+struct Shot {
+    VkBuffer buffer{};
+    VmaAllocation memory{};
+    void* data{};
+    VkFormat format{};
+    u32 side{};
+    std::string name;
+};
+std::mutex g_shots_mutex;
+std::vector<Shot> g_shots;
+int g_shot_left = 0;      // pictures still to take
+int g_shot_wait = 0;      // flips until they are written
+u32 g_pass_number = 0;
+
+void Take(VkCommandBuffer cmd, VkImage image, VkFormat format, const std::string& name, u32 side) {
+    const u32 bytes = format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
+    const VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                  .size = u64{side} * side * bytes,
+                                  .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    const VmaAllocationCreateInfo host{
+        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO};
+    Shot shot{.format = format, .side = side, .name = name};
+    VmaAllocationInfo mapped{};
+    if (vmaCreateBuffer(g_allocator, &info, &host, &shot.buffer, &shot.memory, &mapped) != VK_SUCCESS) return;
+    shot.data = mapped.pMappedData;
+    Barrier(cmd, nullptr);
+    const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                   .imageExtent = {side, side, 1}};
+    Real.vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL, shot.buffer, 1, &region);
+    g_shots.push_back(std::move(shot));
+}
+
+// --- The functions taken over --------------------------------------------------------------------------
+template <auto Member>
+struct Hook;
+template <typename... Args, void(VKAPI_PTR* Table::*Member)(VkCommandBuffer, Args...)>
+struct Hook<Member> {
+    static inline u32 kind = 0;
+    static inline bool by_first = false;
+    static void VKAPI_CALL Call(VkCommandBuffer cmd, Args... args) {
+        (Real.*Member)(cmd, args...);
+        if (!Tracked(cmd)) return;
+        const std::tuple<Args...> kept{args...};
+        u64 part = 0;
+        if constexpr (std::is_integral_v<std::tuple_element_t<0, std::tuple<Args...>>>) {
+            if (by_first) part = static_cast<u64>(std::get<0>(kept));
+        }
+        State(cmd, kind, part, [kept](VkCommandBuffer to) {
+            std::apply([&](Args... a) { (Real.*Member)(to, a...); }, kept);
+        });
+    }
+};
+u32 g_kinds = 100;
+template <auto Member>
+void Simple(bool by_first = false) {
+    auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
+    if (!(d.*Member)) return;
+    Hook<Member>::kind = g_kinds++;
+    Hook<Member>::by_first = by_first;
+    d.*Member = &Hook<Member>::Call;
+}
+
+float Moved(float at) {
+    return (at / static_cast<float>(g_side) - 0.5f) * g_zoom * static_cast<float>(g_sharp) +
+           static_cast<float>(g_sharp) * 0.5f;
+}
+float Grown() {
+    return g_zoom * static_cast<float>(g_sharp) / static_cast<float>(g_side);
+}
+VkViewport Moved(const VkViewport& v) {
+    return {Moved(v.x), Moved(v.y), v.width * Grown(), v.height * Grown(), v.minDepth, v.maxDepth};
+}
+VkRect2D Moved(const VkRect2D& r) {
+    const auto edge = [](s64 at) {
+        return static_cast<s32>(std::clamp(Moved(static_cast<float>(at)), 0.0f, static_cast<float>(g_sharp)));
+    };
+    const s32 x0 = edge(r.offset.x), y0 = edge(r.offset.y);
+    const s32 x1 = edge(s64{r.offset.x} + r.extent.width), y1 = edge(s64{r.offset.y} + r.extent.height);
+    return {{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}};
+}
+
+template <typename T>
+std::vector<T> Copy(const T* from, u32 count) {
+    return from ? std::vector<T>(from, from + count) : std::vector<T>{};
+}
+
+VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBufferBeginInfo* info) {
+    List& list = ListOf(cmd);
+    list.tracked = g_on.load();
+    list.state.clear();
+    list.viewports.clear();
+    list.scissors.clear();
+    list.pass.active = false;
+    list.pass.commands.clear();
+    return Real.vkBeginCommandBuffer(cmd, info);
+}
+void VKAPI_CALL SetViewports(VkCommandBuffer cmd, u32 count, const VkViewport* v) {
+    Real.vkCmdSetViewportWithCount(cmd, count, v);
+    if (!Tracked(cmd)) return;
+    auto kept = Copy(v, count);
+    ListOf(cmd).viewports = kept;
+    for (auto& one : kept) one = Moved(one);
+    State(cmd, 1, 0, [kept](VkCommandBuffer to) {
+        Real.vkCmdSetViewportWithCount(to, static_cast<u32>(kept.size()), kept.data());
+    });
+}
+void VKAPI_CALL SetScissors(VkCommandBuffer cmd, u32 count, const VkRect2D* r) {
+    Real.vkCmdSetScissorWithCount(cmd, count, r);
+    if (!Tracked(cmd)) return;
+    auto kept = Copy(r, count);
+    ListOf(cmd).scissors = kept;
+    for (auto& one : kept) one = Moved(one);
+    State(cmd, 2, 0, [kept](VkCommandBuffer to) {
+        Real.vkCmdSetScissorWithCount(to, static_cast<u32>(kept.size()), kept.data());
+    });
+}
+void VKAPI_CALL BindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) {
+    Real.vkCmdBindPipeline(cmd, point, pipeline);
+    if (Tracked(cmd)) {
+        std::scoped_lock lock{g_trace_mutex};
+        const auto name = g_names.find(pipeline);
+        g_traces[cmd].bound[point == VK_PIPELINE_BIND_POINT_COMPUTE].pipeline =
+            name == g_names.end() ? "host" : name->second;
+    }
+    if (point != VK_PIPELINE_BIND_POINT_GRAPHICS || !Tracked(cmd)) return;
+    State(cmd, 3, 0, [=](VkCommandBuffer to) { Real.vkCmdBindPipeline(to, point, pipeline); });
+}
+void VKAPI_CALL BindSets(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipelineLayout layout, u32 first,
+                         u32 count, const VkDescriptorSet* sets, u32 offsets, const u32* offset) {
+    Real.vkCmdBindDescriptorSets(cmd, point, layout, first, count, sets, offsets, offset);
+    if (Tracked(cmd)) {
+        std::scoped_lock lock{g_trace_mutex};
+        for (u32 i = 0; i < count; ++i) {
+            g_traces[cmd].bound[point == VK_PIPELINE_BIND_POINT_COMPUTE].sets[first + i] = sets[i];
+        }
+    }
+    if (point != VK_PIPELINE_BIND_POINT_GRAPHICS || !Tracked(cmd)) return;
+    State(cmd, 4, u64{first} << 8 | count,
+          [=, s = Copy(sets, count), o = Copy(offset, offsets)](VkCommandBuffer to) {
+              Real.vkCmdBindDescriptorSets(to, point, layout, first, count, s.data(), offsets, o.data());
+          });
+}
+void VKAPI_CALL PushSet(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipelineLayout layout, u32 set,
+                        u32 count, const VkWriteDescriptorSet* writes) {
+    Real.vkCmdPushDescriptorSetKHR(cmd, point, layout, set, count, writes);
+    if (Tracked(cmd)) {
+        std::scoped_lock lock{g_trace_mutex};
+        auto& reads = g_traces[cmd].bound[point == VK_PIPELINE_BIND_POINT_COMPUTE];
+        if (count && writes[0].dstBinding == 0) reads.push.clear();
+        for (u32 i = 0; i < count; ++i) {
+            if (!ImageType(writes[i].descriptorType)) continue;
+            for (u32 n = 0; n < writes[i].descriptorCount; ++n) {
+                reads.push[u64{set} << 40 | u64{writes[i].dstBinding} << 16 | (writes[i].dstArrayElement + n)] = {
+                    writes[i].pImageInfo[n].imageView, writes[i].descriptorType};
+            }
+        }
+    }
+    if (point != VK_PIPELINE_BIND_POINT_GRAPHICS || count == 0 || !Tracked(cmd)) return;
+    struct Kept {
+        std::vector<VkWriteDescriptorSet> writes;
+        std::vector<std::vector<VkDescriptorImageInfo>> images;
+        std::vector<std::vector<VkDescriptorBufferInfo>> buffers;
+        std::vector<std::vector<VkBufferView>> texels;
+    };
+    auto kept = std::make_shared<Kept>();
+    kept->writes = Copy(writes, count);
+    for (auto& write : kept->writes) {
+        switch (write.descriptorType) {
+        case VK_DESCRIPTOR_TYPE_SAMPLER:
+        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+            write.pImageInfo = kept->images.emplace_back(Copy(write.pImageInfo, write.descriptorCount)).data();
+            break;
+        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+        case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+            write.pTexelBufferView =
+                kept->texels.emplace_back(Copy(write.pTexelBufferView, write.descriptorCount)).data();
+            break;
+        default:
+            write.pBufferInfo =
+                kept->buffers.emplace_back(Copy(write.pBufferInfo, write.descriptorCount)).data();
+            break;
+        }
+    }
+    State(cmd, 5, u64{set} << 32 | writes[0].dstBinding, [=](VkCommandBuffer to) {
+        Real.vkCmdPushDescriptorSetKHR(to, point, layout, set, count, kept->writes.data());
+    });
+}
+void VKAPI_CALL PushConstants(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stages,
+                              u32 offset, u32 size, const void* data) {
+    Real.vkCmdPushConstants(cmd, layout, stages, offset, size, data);
+    if ((stages & VK_SHADER_STAGE_ALL_GRAPHICS) == 0 || !Tracked(cmd)) return;
+    State(cmd, 6, u64{offset} << 32 | size,
+          [=, kept = Copy(static_cast<const u8*>(data), size)](VkCommandBuffer to) {
+              Real.vkCmdPushConstants(to, layout, stages, offset, size, kept.data());
+          });
+}
+void VKAPI_CALL VertexBuffers(VkCommandBuffer cmd, u32 first, u32 count, const VkBuffer* buffers,
+                              const VkDeviceSize* offsets) {
+    Real.vkCmdBindVertexBuffers(cmd, first, count, buffers, offsets);
+    if (!Tracked(cmd)) return;
+    State(cmd, 7, u64{first} << 32 | count,
+          [=, b = Copy(buffers, count), o = Copy(offsets, count)](VkCommandBuffer to) {
+              Real.vkCmdBindVertexBuffers(to, first, count, b.data(), o.data());
+          });
+}
+void VKAPI_CALL VertexBuffers2(VkCommandBuffer cmd, u32 first, u32 count, const VkBuffer* buffers,
+                               const VkDeviceSize* offsets, const VkDeviceSize* sizes,
+                               const VkDeviceSize* strides) {
+    Real.vkCmdBindVertexBuffers2(cmd, first, count, buffers, offsets, sizes, strides);
+    if (!Tracked(cmd)) return;
+    State(cmd, 8, u64{first} << 32 | count,
+          [=, b = Copy(buffers, count), o = Copy(offsets, count), s = Copy(sizes, count),
+           t = Copy(strides, count)](VkCommandBuffer to) {
+              Real.vkCmdBindVertexBuffers2(to, first, count, b.data(), o.data(), s.empty() ? nullptr : s.data(),
+                                           t.empty() ? nullptr : t.data());
+          });
+}
+void VKAPI_CALL VertexInput(VkCommandBuffer cmd, u32 bindings,
+                            const VkVertexInputBindingDescription2EXT* binding, u32 attributes,
+                            const VkVertexInputAttributeDescription2EXT* attribute) {
+    Real.vkCmdSetVertexInputEXT(cmd, bindings, binding, attributes, attribute);
+    if (!Tracked(cmd)) return;
+    State(cmd, 9, 0, [b = Copy(binding, bindings), a = Copy(attribute, attributes)](VkCommandBuffer to) {
+        Real.vkCmdSetVertexInputEXT(to, static_cast<u32>(b.size()), b.data(), static_cast<u32>(a.size()),
+                                    a.data());
+    });
+}
+void VKAPI_CALL BlendConstants(VkCommandBuffer cmd, const float values[4]) {
+    Real.vkCmdSetBlendConstants(cmd, values);
+    if (!Tracked(cmd)) return;
+    State(cmd, 10, 0, [kept = Copy(values, 4)](VkCommandBuffer to) {
+        Real.vkCmdSetBlendConstants(to, kept.data());
+    });
+}
+template <auto Member, typename T, u32 Kind>
+void VKAPI_CALL PerTarget(VkCommandBuffer cmd, u32 first, u32 count, const T* values) {
+    (Real.*Member)(cmd, first, count, values);
+    if (!Tracked(cmd)) return;
+    State(cmd, Kind, u64{first} << 32 | count, [=, kept = Copy(values, count)](VkCommandBuffer to) {
+        (Real.*Member)(to, first, count, kept.data());
+    });
+}
+void VKAPI_CALL SampleMask(VkCommandBuffer cmd, VkSampleCountFlagBits samples, const VkSampleMask* mask) {
+    Real.vkCmdSetSampleMaskEXT(cmd, samples, mask);
+    if (!Tracked(cmd)) return;
+    State(cmd, 14, 0, [=, kept = *mask](VkCommandBuffer to) { Real.vkCmdSetSampleMaskEXT(to, samples, &kept); });
+}
+void VKAPI_CALL SampleLocations(VkCommandBuffer cmd, const VkSampleLocationsInfoEXT* info) {
+    Real.vkCmdSetSampleLocationsEXT(cmd, info);
+    if (!Tracked(cmd)) return;
+    State(cmd, 15, 0, [i = *info, l = Copy(info->pSampleLocations, info->sampleLocationsCount)](VkCommandBuffer to) {
+        VkSampleLocationsInfoEXT copy = i;
+        copy.pSampleLocations = l.data();
+        Real.vkCmdSetSampleLocationsEXT(to, &copy);
+    });
+}
+template <auto Member>
+struct DrawHook;
+template <typename... Args, void(VKAPI_PTR* Table::*Member)(VkCommandBuffer, Args...)>
+struct DrawHook<Member> {
+    static void VKAPI_CALL Call(VkCommandBuffer cmd, Args... args) {
+        (Real.*Member)(cmd, args...);
+        if (Tracked(cmd)) TraceDraw(cmd);
+        if (Tracked(cmd)) Draw(cmd, [=](VkCommandBuffer to) { (Real.*Member)(to, args...); });
+    }
+};
+template <auto Member>
+void Drawing() {
+    auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
+    if (d.*Member) d.*Member = &DrawHook<Member>::Call;
+}
+
+void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info) {
+    Real.vkCmdBeginRendering(cmd, info);
+    if (!Tracked(cmd)) return;
+    if (g_log.load(std::memory_order_relaxed)) {
+        std::scoped_lock lock{g_trace_mutex};
+        std::string line = "PASS " + std::to_string(info->renderArea.extent.width) + "x" +
+                           std::to_string(info->renderArea.extent.height) + "x" +
+                           std::to_string(info->layerCount);
+        for (u32 i = 0; i < info->colorAttachmentCount; ++i) {
+            line += " colour " + Describe(info->pColorAttachments[i].imageView);
+        }
+        if (info->pDepthAttachment) line += " depth " + Describe(info->pDepthAttachment->imageView);
+        Line(cmd, line);
+    }
+    List& list = ListOf(cmd);
+    Pass& pass = list.pass;
+    pass.active = info->layerCount == 2 && info->renderArea.extent.width == g_side &&
+                  info->renderArea.extent.height == g_side;
+    if (!pass.active) return;
+    pass.info = *info;
+    pass.colors = Copy(info->pColorAttachments, info->colorAttachmentCount);
+    pass.depth = info->pDepthAttachment ? *info->pDepthAttachment : VkRenderingAttachmentInfo{};
+    pass.stencil = info->pStencilAttachment ? *info->pStencilAttachment : VkRenderingAttachmentInfo{};
+    pass.draws = 0;
+    pass.commands.clear();
+    std::vector<std::pair<u64, Shared>> state;
+    state.reserve(list.state.size());
+    for (const auto& [key, value] : list.state) state.push_back(value);
+    std::ranges::sort(state, {}, &std::pair<u64, Shared>::first);
+    for (auto& [at, command] : state) pass.commands.push_back(std::move(command));
+}
+
+void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
+    Real.vkCmdEndRendering(cmd);
+    if (!Tracked(cmd)) return;
+    List& list = ListOf(cmd);
+    Pass& pass = list.pass;
+    if (!std::exchange(pass.active, false) || (pass.draws == 0 && pass.info.colorAttachmentCount == 0 &&
+                                               pass.depth.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)) {
+        return;
+    }
+    const VkImageView first = pass.colors.empty() ? VkImageView{} : pass.colors[0].imageView;
+    VkImage twin{};
+    bool whole = true;
+    const auto swap = [&](VkRenderingAttachmentInfo& at, VkImage* image = nullptr) {
+        if (!at.imageView) return;
+        at.imageView = TwinOf(cmd, at.imageView, image);
+        at.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        whole &= at.imageView != VkImageView{};
+    };
+    for (size_t i = 0; i < pass.colors.size(); ++i) swap(pass.colors[i], i == 0 ? &twin : nullptr);
+    if (pass.info.pDepthAttachment) swap(pass.depth);
+    if (pass.info.pStencilAttachment) swap(pass.stencil);
+    static std::atomic<u32> missed{}, done{};
+    if (!whole) {
+        if (missed++ < 10) std::fprintf(stderr, "[vr] a pass of %u draws has a target without a twin\n", pass.draws);
+        return;
+    }
+    VkRenderingInfo info = pass.info;
+    info.pNext = nullptr; // full detail
+    info.renderArea = {{0, 0}, {g_sharp, g_sharp}};
+    info.pColorAttachments = pass.colors.data();
+    info.pDepthAttachment = pass.info.pDepthAttachment ? &pass.depth : nullptr;
+    info.pStencilAttachment = pass.info.pStencilAttachment ? &pass.stencil : nullptr;
+    Real.vkCmdBeginRendering(cmd, &info);
+    for (const Shared& command : pass.commands) (*command)(cmd);
+    Real.vkCmdEndRendering(cmd);
+    // The second run left its viewport and scissor: put the wide view's back.
+    if (!list.viewports.empty()) {
+        Real.vkCmdSetViewportWithCount(cmd, static_cast<u32>(list.viewports.size()), list.viewports.data());
+    }
+    if (!list.scissors.empty()) {
+        Real.vkCmdSetScissorWithCount(cmd, static_cast<u32>(list.scissors.size()), list.scissors.data());
+    }
+    const u32 number = ++g_pass_number;
+    ++done;
+    std::scoped_lock lock{g_shots_mutex};
+    if (g_shot_left > 0 && twin) {
+        VkImage original{};
+        VkFormat format{};
+        {
+            std::scoped_lock images{g_images_mutex};
+            const auto& view = g_views.at(first);
+            original = view.info.image;
+            format = view.info.format;
+        }
+        --g_shot_left;
+        const std::string name = std::to_string(number) + "-" + std::to_string(pass.draws);
+        Take(cmd, twin, format, name + "-focus", g_sharp);
+        Take(cmd, original, format, name + "-wide", g_side);
+    }
+}
+
+void VKAPI_CALL ClearDepth(VkCommandBuffer cmd, VkImage image, VkImageLayout layout,
+                           const VkClearDepthStencilValue* value, u32 count, const VkImageSubresourceRange* ranges) {
+    Real.vkCmdClearDepthStencilImage(cmd, image, layout, value, count, ranges);
+    if (!Tracked(cmd)) return;
+    VkImage twin{};
+    {
+        std::scoped_lock lock{g_images_mutex};
+        const auto found = g_images.find(image);
+        if (found != g_images.end() && !found->second.twin.fresh) twin = found->second.twin.image;
+    }
+    if (twin) Real.vkCmdClearDepthStencilImage(cmd, twin, VK_IMAGE_LAYOUT_GENERAL, value, count, ranges);
+}
+void VKAPI_CALL ClearColor(VkCommandBuffer cmd, VkImage image, VkImageLayout layout, const VkClearColorValue* value,
+                           u32 count, const VkImageSubresourceRange* ranges) {
+    Real.vkCmdClearColorImage(cmd, image, layout, value, count, ranges);
+    if (!Tracked(cmd)) return;
+    VkImage twin{};
+    {
+        std::scoped_lock lock{g_images_mutex};
+        const auto found = g_images.find(image);
+        if (found != g_images.end() && !found->second.twin.fresh) twin = found->second.twin.image;
+    }
+    if (twin) Real.vkCmdClearColorImage(cmd, twin, VK_IMAGE_LAYOUT_GENERAL, value, count, ranges);
+}
+void VKAPI_CALL Dispatch(VkCommandBuffer cmd, u32 x, u32 y, u32 z) {
+    Real.vkCmdDispatch(cmd, x, y, z);
+    if (!Tracked(cmd)) return;
+    if (g_log.load(std::memory_order_relaxed)) {
+        std::scoped_lock lock{g_trace_mutex};
+        Line(cmd, "COMPUTE " + std::to_string(x) + "x" + std::to_string(y) + "x" + std::to_string(z) + " " +
+                      ReadsOf(g_traces[cmd].bound[1]));
+    }
+    // Of the game's compute work only the long one-row dispatches grow with the eye's size.
+    if (g_compute.load(std::memory_order_relaxed) && x >= 512 && y == 1) {
+        Real.vkCmdDispatch(cmd, x, y, z);
+    }
+}
+void VKAPI_CALL DispatchIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset) {
+    Real.vkCmdDispatchIndirect(cmd, buffer, offset);
+    if (g_log.load(std::memory_order_relaxed)) {
+        std::scoped_lock lock{g_trace_mutex};
+        Line(cmd, "COMPUTE indirect " + ReadsOf(g_traces[cmd].bound[1]));
+    }
+}
+
+void VKAPI_CALL CopyImage(VkCommandBuffer cmd, VkImage from, VkImageLayout a, VkImage to, VkImageLayout b,
+                          u32 count, const VkImageCopy* regions) {
+    Real.vkCmdCopyImage(cmd, from, a, to, b, count, regions);
+    std::scoped_lock lock{g_trace_mutex};
+    Line(cmd, "COPY " + Describe(from) + " to " + Describe(to));
+}
+void VKAPI_CALL BlitImage(VkCommandBuffer cmd, VkImage from, VkImageLayout a, VkImage to, VkImageLayout b,
+                          u32 count, const VkImageBlit* regions, VkFilter filter) {
+    Real.vkCmdBlitImage(cmd, from, a, to, b, count, regions, filter);
+    std::scoped_lock lock{g_trace_mutex};
+    Line(cmd, "BLIT " + Describe(from) + " to " + Describe(to));
+}
+void VKAPI_CALL ImageToBuffer(VkCommandBuffer cmd, VkImage from, VkImageLayout a, VkBuffer to, u32 count,
+                              const VkBufferImageCopy* regions) {
+    Real.vkCmdCopyImageToBuffer(cmd, from, a, to, count, regions);
+    std::scoped_lock lock{g_trace_mutex};
+    Line(cmd, "COPY " + Describe(from) + " to buffer");
+}
+void VKAPI_CALL BufferToImage(VkCommandBuffer cmd, VkBuffer from, VkImage to, VkImageLayout a, u32 count,
+                              const VkBufferImageCopy* regions) {
+    Real.vkCmdCopyBufferToImage(cmd, from, to, a, count, regions);
+    std::scoped_lock lock{g_trace_mutex};
+    Line(cmd, "COPY buffer to " + Describe(to));
+}
+void VKAPI_CALL UpdateSets(VkDevice device, u32 count, const VkWriteDescriptorSet* writes, u32 copies,
+                           const VkCopyDescriptorSet* copy) {
+    Real.vkUpdateDescriptorSets(device, count, writes, copies, copy);
+    std::scoped_lock lock{g_trace_mutex};
+    for (u32 i = 0; i < count; ++i) {
+        if (!ImageType(writes[i].descriptorType)) continue;
+        for (u32 n = 0; n < writes[i].descriptorCount; ++n) {
+            g_set_views[writes[i].dstSet][writes[i].dstBinding << 8 | (writes[i].dstArrayElement + n)] = {
+                writes[i].pImageInfo[n].imageView, writes[i].descriptorType};
+        }
+    }
+}
+/// What was recorded for a frame, list by list as they ended.
+VkResult VKAPI_CALL EndCommandBuffer(VkCommandBuffer cmd) {
+    {
+        std::scoped_lock lock{g_trace_mutex};
+        if (const auto at = g_traces.find(cmd); at != g_traces.end() && !at->second.lines.empty()) {
+            if (std::FILE* file = std::fopen((std::string{std::getenv("SHADGT_VR_TEST")} + ".trace").c_str(), "a")) {
+                std::fprintf(file, "--- list\n");
+                for (const auto& line : at->second.lines) std::fprintf(file, "%s\n", line.c_str());
+                if (at->second.repeats) std::fprintf(file, "      ... and %u more\n", at->second.repeats);
+                std::fclose(file);
+            }
+            at->second = {};
+        }
+    }
+    return Real.vkEndCommandBuffer(cmd);
+}
+
+VkResult VKAPI_CALL CreateView(VkDevice device, const VkImageViewCreateInfo* info,
+                               const VkAllocationCallbacks* allocator, VkImageView* view) {
+    const VkResult result = Real.vkCreateImageView(device, info, allocator, view);
+    if (result == VK_SUCCESS) {
+        std::scoped_lock lock{g_trace_mutex};
+        g_known_views[*view] = {info->image, info->viewType};
+    }
+    if (result == VK_SUCCESS) {
+        std::scoped_lock lock{g_images_mutex};
+        if (g_images.contains(info->image)) {
+            View kept{.info = *info};
+            kept.info.pNext = nullptr;
+            g_views[*view] = kept;
+        } else {
+            g_views.erase(*view);
+        }
+    }
+    return result;
+}
+
+} // namespace
+
+void FocusNoteImage(VkImage image, const VkImageCreateInfo& info) {
+    if (g_side == 0) return;
+    {
+        static u32 number = 0;
+        std::scoped_lock trace{g_trace_mutex};
+        g_known[image] = {++number, info.extent.width, info.extent.height, info.arrayLayers, info.format};
+    }
+    std::scoped_lock lock{g_images_mutex};
+    g_images.erase(image); // (an old twin is left: a test build)
+    if (info.extent.width == g_side && info.extent.height == g_side && info.arrayLayers >= 2 &&
+        (info.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) {
+        Source source{.info = info};
+        source.info.pNext = nullptr;
+        source.info.extent.width = source.info.extent.height = g_sharp;
+        source.info.queueFamilyIndexCount = 0;
+        source.info.pQueueFamilyIndices = nullptr;
+        source.info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        g_images[image] = source;
+    }
+}
+
+void FocusNotePipeline(VkPipeline pipeline, const std::string& name) {
+    std::scoped_lock lock{g_trace_mutex};
+    g_names[pipeline] = name;
+}
+
+void FocusFlip() {
+    if (g_side == 0) return;
+    const bool log = g_word("twinlog");
+    static bool logged = false;
+    g_log = log && !logged; // one frame
+    logged = log;
+    g_on = g_word("twin");
+    g_compute = g_word("twincs");
+    std::scoped_lock lock{g_shots_mutex};
+    static bool shot = false;
+    const bool wanted = g_word("twinshot");
+    if (wanted && !shot) {
+        g_shot_left = 40;
+        g_shot_wait = 60;
+    } else if (g_shot_wait > 0) {
+        g_shot_left = 0; // one frame's passes
+        if (--g_shot_wait == 0) {
+            for (Shot& one : g_shots) {
+                vmaInvalidateAllocation(g_allocator, one.memory, 0, VK_WHOLE_SIZE);
+                const std::string path = std::string{std::getenv("SHADGT_VR_TEST")} + ".twin-" + one.name + ".bin";
+                if (std::FILE* file = std::fopen(path.c_str(), "wb")) {
+                    const u32 head[2]{one.side, static_cast<u32>(one.format)};
+                    std::fwrite(head, sizeof(head), 1, file);
+                    std::fwrite(one.data, u64{one.side} * one.side * (one.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4),
+                                1, file);
+                    std::fclose(file);
+                }
+                vmaDestroyBuffer(g_allocator, one.buffer, one.memory);
+            }
+            std::fprintf(stderr, "[vr] %zu twin pictures written\n", g_shots.size());
+            g_shots.clear();
+        }
+    }
+    shot = wanted;
+}
+
+void FocusStart(VmaAllocator allocator, VkDevice device, u32 side, bool (*word)(const char*)) {
+    if (side == 0 || !std::getenv("SHADGT_VR_FOCUS_TEST")) return;
+    auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
+    Real = d;
+    g_word = word;
+    g_allocator = allocator;
+    g_device = device;
+    const char* const sharp = std::getenv("SHADGT_VR_FOCUS_PIXELS");
+    g_sharp = sharp ? static_cast<u32>(std::atoi(sharp)) : side;
+    const char* const zoom = std::getenv("SHADGT_VR_FOCUS_ZOOM");
+    g_zoom = zoom ? static_cast<float>(std::atof(zoom)) : 6496.0f / static_cast<float>(g_sharp);
+    g_side = side;
+    d.vkBeginCommandBuffer = BeginCommandBuffer;
+    d.vkCmdSetViewportWithCount = SetViewports;
+    d.vkCmdSetScissorWithCount = SetScissors;
+    d.vkCmdBindPipeline = BindPipeline;
+    d.vkCmdBindDescriptorSets = BindSets;
+    if (d.vkCmdPushDescriptorSetKHR) d.vkCmdPushDescriptorSetKHR = PushSet;
+    d.vkCmdPushConstants = PushConstants;
+    d.vkCmdBindVertexBuffers = VertexBuffers;
+    d.vkCmdBindVertexBuffers2 = VertexBuffers2;
+    if (d.vkCmdSetVertexInputEXT) d.vkCmdSetVertexInputEXT = VertexInput;
+    d.vkCmdSetBlendConstants = BlendConstants;
+    if (d.vkCmdSetColorBlendEnableEXT)
+        d.vkCmdSetColorBlendEnableEXT = PerTarget<&Table::vkCmdSetColorBlendEnableEXT, VkBool32, 11>;
+    if (d.vkCmdSetColorBlendEquationEXT)
+        d.vkCmdSetColorBlendEquationEXT =
+            PerTarget<&Table::vkCmdSetColorBlendEquationEXT, VkColorBlendEquationEXT, 12>;
+    if (d.vkCmdSetColorWriteMaskEXT)
+        d.vkCmdSetColorWriteMaskEXT = PerTarget<&Table::vkCmdSetColorWriteMaskEXT, VkColorComponentFlags, 13>;
+    if (d.vkCmdSetSampleMaskEXT) d.vkCmdSetSampleMaskEXT = SampleMask;
+    if (d.vkCmdSetSampleLocationsEXT) d.vkCmdSetSampleLocationsEXT = SampleLocations;
+    Simple<&Table::vkCmdBindIndexBuffer>();
+    Simple<&Table::vkCmdSetStencilWriteMask>(true);
+    Simple<&Table::vkCmdSetStencilReference>(true);
+    Simple<&Table::vkCmdSetStencilCompareMask>(true);
+    Simple<&Table::vkCmdSetStencilOp>(true);
+    Simple<&Table::vkCmdSetStencilTestEnable>();
+    Simple<&Table::vkCmdSetRasterizerDiscardEnable>();
+    Simple<&Table::vkCmdSetPrimitiveRestartEnable>();
+    Simple<&Table::vkCmdSetLineWidth>();
+    Simple<&Table::vkCmdSetFrontFace>();
+    Simple<&Table::vkCmdSetDepthWriteEnable>();
+    Simple<&Table::vkCmdSetDepthTestEnable>();
+    Simple<&Table::vkCmdSetDepthCompareOp>();
+    Simple<&Table::vkCmdSetDepthBoundsTestEnable>();
+    Simple<&Table::vkCmdSetDepthBounds>();
+    Simple<&Table::vkCmdSetDepthBiasEnable>();
+    Simple<&Table::vkCmdSetDepthBias>();
+    Simple<&Table::vkCmdSetCullMode>();
+    Simple<&Table::vkCmdSetPrimitiveTopology>();
+    Simple<&Table::vkCmdSetAttachmentFeedbackLoopEnableEXT>();
+    Simple<&Table::vkCmdSetTessellationDomainOriginEXT>();
+    Simple<&Table::vkCmdSetRasterizationSamplesEXT>();
+    Simple<&Table::vkCmdSetProvokingVertexModeEXT>();
+    Simple<&Table::vkCmdSetPolygonModeEXT>();
+    Simple<&Table::vkCmdSetPatchControlPointsEXT>();
+    Simple<&Table::vkCmdSetLogicOpEnableEXT>();
+    Simple<&Table::vkCmdSetLogicOpEXT>();
+    Simple<&Table::vkCmdSetDepthClipNegativeOneToOneEXT>();
+    Simple<&Table::vkCmdSetDepthClipEnableEXT>();
+    Simple<&Table::vkCmdSetDepthClampEnableEXT>();
+    Simple<&Table::vkCmdSetCoverageReductionModeNV>();
+    Simple<&Table::vkCmdSetCoverageModulationModeNV>();
+    Simple<&Table::vkCmdSetAlphaToCoverageEnableEXT>();
+    Drawing<&Table::vkCmdDraw>();
+    Drawing<&Table::vkCmdDrawIndexed>();
+    Drawing<&Table::vkCmdDrawIndirect>();
+    Drawing<&Table::vkCmdDrawIndexedIndirect>();
+    Drawing<&Table::vkCmdDrawIndirectCount>();
+    Drawing<&Table::vkCmdDrawIndexedIndirectCount>();
+    d.vkCmdBeginRendering = BeginRendering;
+    d.vkCmdEndRendering = EndRendering;
+    d.vkCmdClearDepthStencilImage = ClearDepth;
+    d.vkCmdClearColorImage = ClearColor;
+    d.vkCmdDispatch = Dispatch;
+    d.vkCmdDispatchIndirect = DispatchIndirect;
+    d.vkCreateImageView = CreateView;
+    d.vkCmdCopyImage = CopyImage;
+    d.vkCmdBlitImage = BlitImage;
+    d.vkCmdCopyImageToBuffer = ImageToBuffer;
+    d.vkCmdCopyBufferToImage = BufferToImage;
+    d.vkUpdateDescriptorSets = UpdateSets;
+    d.vkEndCommandBuffer = EndCommandBuffer;
+    std::fprintf(stderr, "[vr] focus test ready: %u wide, %u sharp, enlarged %.2f times\n", side, g_sharp, g_zoom);
+}
+
+} // namespace Vulkan::RytyVr
+
+#endif

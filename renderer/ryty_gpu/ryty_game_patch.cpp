@@ -47,6 +47,7 @@
 #include "core/debug_state.h"
 #include "core/memory.h"
 #include "ryty_gpu/native/entry_hook.h"
+#include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/native/menu_snapshot_session.h"
 #include "ryty_gpu/native/menu_capture_compile_guard.h"
 #include "ryty_gpu/native/menu_compile_policy.h"
@@ -1724,6 +1725,8 @@ using OrgRaceFn = void(PS4_SYSV_ABI*)(void*);
 OrgRaceFn g_gt7_org_race = nullptr;
 std::atomic<bool> g_gt7_race_hook_installed{false};
 std::atomic<u64> g_gt7_org_race_ms{0};
+std::atomic<u64> g_gt7_org_race_calls{0}; // FEAT-GT7-300
+std::atomic<bool> g_gt7_race_on_track{false}; // FEAT-GT7-300: GAME-006's race, pauses included
 
 // GAME-006: the race runs, from its start countdown (3-2-1, or a rolling start's start) to its
 // finish: the time the player drives. Both games keep it in the race's context P (the race
@@ -2008,6 +2011,7 @@ void PS4_SYSV_ABI Gt7OrgRaceHook(void* self) {
     const u8* const gate = *reinterpret_cast<u8* const*>(holder + 0x18);
     const bool open = gate[0x74] != 0 && gate[0x77] == 0;
     g_gt7_org_race_ms.store(GetTickCount64(), std::memory_order_relaxed);
+    g_gt7_org_race_calls.fetch_add(1, std::memory_order_relaxed);
     NoteGt7Race(open, open ? "org_race's gate is open" : "org_race's gate is closed");
     // GAME-006: G is the race's context P; +0xb8 the start requested (countdown), +0x75 started,
     // +0x118 the session phase (0 open, 1 start requested, 2 finished, 3 none), +0x11c the race
@@ -2045,6 +2049,8 @@ void PS4_SYSV_ABI Gt7OrgRaceHook(void* self) {
         }
         const bool paused = t.paused > 0 && !online;
         const bool running = open && (t.requested != 0 || t.started != 0) && t.type != 3 && !paused;
+        g_gt7_race_on_track.store(open && (t.requested != 0 || t.started != 0) && t.type != 3,
+                                  std::memory_order_relaxed);
         NoteRaceTrace("GT7", t, running);
         NoteRaceRunning(running, "GT7");
         if (open && (t.phase != 3 || t.ready != 0)) {
@@ -5444,6 +5450,7 @@ void RytyApplyGamePatches() {
     Gt7Cipher::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));     // PERF-GT7-113
     Gt7RaceContextGuard::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FIX-GT7-162
     Gt7JobXmmCopy::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));       // FIX-GT7-201
+    Vulkan::RytyVr::InstallGamePatches(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-GT7-300
 #ifndef NDEBUG
     InstallTextEntryDiag(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
 #endif
@@ -5495,6 +5502,15 @@ bool RytyRaceStartSignal() {
 // FIX-GTS-531: a GT Sport replay plays (its time runs).
 bool RytyReplayPlaying() {
     return g_replay_playing.load(std::memory_order_relaxed);
+}
+// FEAT-GT7-300: counts the race module's frames: it stands still as soon as a race is left.
+u64 RytyGt7RaceFrames() {
+    return g_gt7_org_race_calls.load(std::memory_order_relaxed);
+}
+// FEAT-GT7-300: a race from its countdown to its finish, its pause menu included. Only as new as the
+// race module's last frame (RytyGt7RaceFrames).
+bool RytyGt7RaceOnTrack() {
+    return g_gt7_race_on_track.load(std::memory_order_relaxed);
 }
 bool RytyGt7RaceHookInstalled() {
     return g_gt7_race_hook_installed.load(std::memory_order_relaxed);

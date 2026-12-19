@@ -1,6 +1,7 @@
 //  SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 //  SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/renderer_vulkan/host_passes/pp_pass.h"
 
 #include "common/assert.h"
@@ -589,7 +590,7 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *hud_bar_pipeline);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *hud_bar_layout, 0,
                                     hud_bar_writes);
-        cmdbuf.dispatch(1, 1, 1);
+        CmdBuf{cmdbuf}.dispatch(1, 1, 1);
         const vk::MemoryBarrier2 after_hud_bar{
             .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
             .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
@@ -631,7 +632,7 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *edges_pipeline);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *edges_layout, 0,
                                     edges_writes);
-        cmdbuf.dispatch(1, 1, 1);
+        CmdBuf{cmdbuf}.dispatch(1, 1, 1);
         const vk::MemoryBarrier2 after_edges{
             .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
             .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
@@ -775,7 +776,7 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
                          sizeof(constants), &constants);
 
     cmdbuf.beginRendering(rendering_info);
-    cmdbuf.draw(3, 1, 0, 0);
+    CmdBuf{cmdbuf}.draw(3, 1, 0, 0);
     cmdbuf.endRendering();
 
     const auto post_barrier = vk::ImageMemoryBarrier2{

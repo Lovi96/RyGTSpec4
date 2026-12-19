@@ -18,6 +18,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_binary_store.h" // FIX-SGT-192
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "ryty_gpu/ryty_vr_focus.h"
 
 namespace Vulkan {
 
@@ -122,6 +123,9 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
+#ifdef RYGT_VR_DEV
+    RytyVr::FocusNotePipeline(*pipeline, debug_str);
+#endif
 }
 
 ComputePipeline::~ComputePipeline() = default;

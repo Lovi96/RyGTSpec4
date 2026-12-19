@@ -65,6 +65,7 @@
 #include "ryty_gpu/ryty_upscale.h"
 #include "ryty_gpu/ryty_diag.h"
 #include "ryty_gpu/ryty_fsr3.h"
+#include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_upscaler_status.h"
 
 namespace Vulkan {
@@ -1462,6 +1463,8 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     if (!display) {
         return PrepareBlankFrame(false, frame);
     }
+    RytyVr::RecordFrame(native, draw_scheduler, display->image, display->width, display->height,
+                        display->picture_format, view_format); // FEAT-GT7-300
     const vk::ImageSubresourceRange single{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
         .baseMipLevel = 0,
@@ -1840,6 +1843,7 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     frame->ready_scheduler = &draw_scheduler;
     SubmitInfo info{};
     frame->ready_tick = draw_scheduler.Flush(info);
+    RytyVr::FrameSubmitted(draw_scheduler, frame->ready_tick); // FEAT-GT7-300
     native.NoteTemporalRead(*display, frame->ready_tick);
     return frame;
 }
@@ -2279,7 +2283,11 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
             ImGui::PopStyleVar(3);
             ImGui::PopStyleColor();
         }
-        ImGui::Core::Render(cmdbuf, swapchain_image_view, swapchain.GetExtent());
+        {
+            const CmdBuf marked{cmdbuf};
+            const CommandMark mark{marked, "window frame", std::source_location::current(), {}};
+            ImGui::Core::Render(cmdbuf, swapchain_image_view, swapchain.GetExtent());
+        }
 
         // Not of a minimized window (a 0x0 swapchain: a 0-byte readback buffer stopped the game).
         const bool recorder_frame =

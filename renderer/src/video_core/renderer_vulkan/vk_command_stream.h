@@ -305,6 +305,35 @@ private:
     std::atomic<bool> sleeping{};
 };
 
+class CmdBuf;
+
+/// DIAG-GT7-300: SHADGT_GPU_MARKERS=1 also marks the copies, clears, fills, blits and dispatches
+/// recorded through CmdBuf (a GPU fault in one of them left no draw or dispatch unfinished). Null
+/// when the markers are off.
+struct CommandMarkHooks {
+    u32 (*begin)(const CmdBuf& cmd, const char* what, const std::source_location& where,
+                 const std::array<u64, 5>& values){};
+    void (*end)(const CmdBuf& cmd, u32 id){};
+};
+inline CommandMarkHooks g_command_marks{};
+
+class CommandMark {
+public:
+    CommandMark(const CmdBuf& cmd_, const char* what, const std::source_location& where,
+                const std::array<u64, 5>& values)
+        : cmd{cmd_}, id{g_command_marks.begin ? g_command_marks.begin(cmd_, what, where, values)
+                                              : 0} {}
+    ~CommandMark() {
+        if (id) g_command_marks.end(cmd, id);
+    }
+    CommandMark(const CommandMark&) = delete;
+    CommandMark& operator=(const CommandMark&) = delete;
+
+private:
+    const CmdBuf& cmd;
+    const u32 id;
+};
+
 /// PERF-084: what Scheduler::CommandBuffer() returns. Records into the scheduler's command ring
 /// when it has a command thread, else calls the command buffer directly. The methods are the
 /// vk::CommandBuffer calls the renderer makes, with the same arguments; data they point at is
@@ -359,7 +388,9 @@ public:
         Call([=](vk::CommandBuffer cmd) { cmd.bindPipeline(bind_point, pipeline); });
     }
 
-    void draw(u32 vertex_count, u32 instance_count, u32 first_vertex, u32 first_instance) const {
+    void draw(u32 vertex_count, u32 instance_count, u32 first_vertex, u32 first_instance,
+              const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "draw", where, {vertex_count, instance_count}};
         Call([=](vk::CommandBuffer cmd) {
             cmd.draw(vertex_count, instance_count, first_vertex, first_instance);
         });
@@ -402,7 +433,9 @@ public:
         });
     }
 
-    void dispatch(u32 x, u32 y, u32 z) const {
+    void dispatch(u32 x, u32 y, u32 z,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "dispatch", where, {x, y, z}};
 #if !defined(NDEBUG)
         DiagNoteDispatch();
 #endif
@@ -474,14 +507,18 @@ public:
     }
 
     void blitImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
-                   vk::ImageLayout dst_layout, vk::ImageBlit region, vk::Filter filter) const {
+                   vk::ImageLayout dst_layout, vk::ImageBlit region, vk::Filter filter,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "blitImage", where, {reinterpret_cast<u64>(static_cast<VkImage>(src)), reinterpret_cast<u64>(static_cast<VkImage>(dst))}};
         Call([=](vk::CommandBuffer cmd) { cmd.blitImage(src, src_layout, dst, dst_layout, region, filter); });
     }
 
     template <typename F>
     void Invoke(F&& fn) const { Call(std::forward<F>(fn)); }
 
-    void dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset) const {
+    void dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "dispatchIndirect", where, {reinterpret_cast<u64>(static_cast<VkBuffer>(buffer)), offset}};
 #if !defined(NDEBUG)
         DiagNoteDispatch();
 #endif
@@ -654,10 +691,15 @@ public:
             direct.beginRendering(info);
             return;
         }
-        ASSERT(info.pNext == nullptr);
-        Record(CommandRing::Bytes<vk::RenderingAttachmentInfo>(info.colorAttachmentCount + 2),
+        // FEAT-GT7-300: the one structure a pass may chain is its shading rates.
+        using Rates = vk::RenderingFragmentShadingRateAttachmentInfoKHR;
+        const auto* const rates = static_cast<const Rates*>(info.pNext);
+        ASSERT(!rates || (rates->sType == Rates::structureType && !rates->pNext));
+        Record(CommandRing::Bytes<vk::RenderingAttachmentInfo>(info.colorAttachmentCount + 2) +
+                   CommandRing::Bytes<Rates>(rates ? 1 : 0),
                [&](CommandRing::Extra& extra) {
                    vk::RenderingInfo copy = info;
+                   copy.pNext = rates ? extra.Copy(rates, 1) : nullptr;
                    copy.pColorAttachments =
                        extra.Copy(info.pColorAttachments, info.colorAttachmentCount);
                    copy.pDepthAttachment = extra.Copy(info.pDepthAttachment, 1);
@@ -671,7 +713,9 @@ public:
     }
 
     void copyBuffer(vk::Buffer src, vk::Buffer dst,
-                    vk::ArrayProxy<const vk::BufferCopy> const& regions) const {
+                    vk::ArrayProxy<const vk::BufferCopy> const& regions,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "copyBuffer", where, {reinterpret_cast<u64>(static_cast<VkBuffer>(src)), reinterpret_cast<u64>(static_cast<VkBuffer>(dst)), regions.empty() ? 0 : u64(regions.front().srcOffset), regions.empty() ? 0 : u64(regions.front().dstOffset), regions.empty() ? 0 : u64(regions.front().size)}};
         if (!ring) {
             direct.copyBuffer(src, dst, regions);
             return;
@@ -682,7 +726,9 @@ public:
     }
 
     void copyBufferToImage(vk::Buffer src, vk::Image dst, vk::ImageLayout layout,
-                           vk::ArrayProxy<const vk::BufferImageCopy> const& regions) const {
+                           vk::ArrayProxy<const vk::BufferImageCopy> const& regions,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "copyBufferToImage", where, {reinterpret_cast<u64>(static_cast<VkBuffer>(src)), reinterpret_cast<u64>(static_cast<VkImage>(dst)), regions.empty() ? 0 : u64(regions.front().bufferOffset), regions.empty() ? 0 : u64(regions.front().imageExtent.width) << 32 | regions.front().imageExtent.height, regions.size()}};
         if (!ring) {
             direct.copyBufferToImage(src, dst, layout, regions);
             return;
@@ -694,7 +740,9 @@ public:
     }
 
     void copyImageToBuffer(vk::Image src, vk::ImageLayout layout, vk::Buffer dst,
-                           vk::ArrayProxy<const vk::BufferImageCopy> const& regions) const {
+                           vk::ArrayProxy<const vk::BufferImageCopy> const& regions,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "copyImageToBuffer", where, {reinterpret_cast<u64>(static_cast<VkImage>(src)), reinterpret_cast<u64>(static_cast<VkBuffer>(dst)), regions.empty() ? 0 : u64(regions.front().bufferOffset), regions.empty() ? 0 : u64(regions.front().imageExtent.width) << 32 | regions.front().imageExtent.height, regions.size()}};
         if (!ring) {
             direct.copyImageToBuffer(src, layout, dst, regions);
             return;
@@ -707,7 +755,9 @@ public:
 
     void copyImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
                    vk::ImageLayout dst_layout,
-                   vk::ArrayProxy<const vk::ImageCopy> const& regions) const {
+                   vk::ArrayProxy<const vk::ImageCopy> const& regions,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "copyImage", where, {reinterpret_cast<u64>(static_cast<VkImage>(src)), reinterpret_cast<u64>(static_cast<VkImage>(dst)), regions.empty() ? 0 : u64(regions.front().extent.width) << 32 | regions.front().extent.height, regions.size()}};
         if (!ring) {
             direct.copyImage(src, src_layout, dst, dst_layout, regions);
             return;
@@ -719,7 +769,9 @@ public:
 
     void resolveImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
                       vk::ImageLayout dst_layout,
-                      vk::ArrayProxy<const vk::ImageResolve> const& regions) const {
+                      vk::ArrayProxy<const vk::ImageResolve> const& regions,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "resolveImage", where, {reinterpret_cast<u64>(static_cast<VkImage>(src)), reinterpret_cast<u64>(static_cast<VkImage>(dst))}};
         if (!ring) {
             direct.resolveImage(src, src_layout, dst, dst_layout, regions);
             return;
@@ -731,7 +783,9 @@ public:
 
     void clearColorImage(vk::Image image, vk::ImageLayout layout,
                          const vk::ClearColorValue& color,
-                         vk::ArrayProxy<const vk::ImageSubresourceRange> const& ranges) const {
+                         vk::ArrayProxy<const vk::ImageSubresourceRange> const& ranges,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "clearColorImage", where, {reinterpret_cast<u64>(static_cast<VkImage>(image))}};
         if (!ring) {
             direct.clearColorImage(image, layout, color, ranges);
             return;
@@ -744,7 +798,9 @@ public:
 
     void clearDepthStencilImage(vk::Image image, vk::ImageLayout layout,
                                 const vk::ClearDepthStencilValue& value,
-                                vk::ArrayProxy<const vk::ImageSubresourceRange> const& ranges) const {
+                                vk::ArrayProxy<const vk::ImageSubresourceRange> const& ranges,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "clearDepthStencilImage", where, {reinterpret_cast<u64>(static_cast<VkImage>(image))}};
         if (!ring) {
             direct.clearDepthStencilImage(image, layout, value, ranges);
             return;
@@ -755,12 +811,16 @@ public:
                       });
     }
 
-    void fillBuffer(vk::Buffer dst, vk::DeviceSize offset, vk::DeviceSize size, u32 data) const {
+    void fillBuffer(vk::Buffer dst, vk::DeviceSize offset, vk::DeviceSize size, u32 data,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "fillBuffer", where, {reinterpret_cast<u64>(static_cast<VkBuffer>(dst)), offset, size, data}};
         Call([=](vk::CommandBuffer cmd) { cmd.fillBuffer(dst, offset, size, data); });
     }
 
     void updateBuffer(vk::Buffer dst, vk::DeviceSize offset, vk::DeviceSize size,
-                      const void* data) const {
+                      const void* data,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "updateBuffer", where, {reinterpret_cast<u64>(static_cast<VkBuffer>(dst)), offset, size}};
         if (!ring) {
             direct.updateBuffer(dst, offset, size, data);
             return;

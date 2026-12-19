@@ -180,6 +180,9 @@ ryty_add_library(ryty_gpu libSceVideoOut
         ryty_gpu/ryty_fsr3.cpp
         # Intel XeSS-SR through libxess.dll (ryty_xess.h).
         ryty_gpu/ryty_xess.cpp
+        # GT7 in a headset through OpenXR (ryty_vr.h).
+        ryty_gpu/ryty_vr.cpp
+        ryty_gpu/ryty_vr_focus.cpp
         # AMD FSR 3.1 frame generation (ryty_framegen.h).
         ryty_gpu/ryty_framegen.cpp
         # NVIDIA DLSS frame generation through Streamline (ryty_dlssg.h).
@@ -244,6 +247,29 @@ endif()
 # RYTY_DIAG: this library holds the stutter diagnostics (ryty_diag.h), when the build has them.
 target_compile_definitions(ryty_gpu PRIVATE RYTY_HAS_CPU_PATCHES=1
     $<${SHADGT_DIAGNOSTICS_ON}:RYTY_DIAG=1>)
+
+# FEAT-GT7-300: VR needs Khronos's OpenXR SDK (its static loader); without it the switch does nothing.
+set(RYGT_OPENXR_SDK "" CACHE PATH "The OpenXR-SDK source folder, for GT7 in a headset")
+if (RYGT_OPENXR_SDK)
+    set(DYNAMIC_LOADER OFF CACHE BOOL "" FORCE)
+    set(BUILD_WITH_SYSTEM_JSONCPP OFF CACHE BOOL "" FORCE)
+    set(BUILD_API_LAYERS OFF CACHE BOOL "" FORCE)
+    set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${RYGT_OPENXR_SDK}" openxr EXCLUDE_FROM_ALL)
+    target_link_libraries(ryty_gpu PRIVATE openxr_loader)
+    target_compile_definitions(ryty_gpu PRIVATE RYGT_OPENXR)
+    option(RYGT_VR_DEV "Test switches and picture dumps for GT7 in a headset" OFF)
+    if (RYGT_VR_DEV)
+        set_property(SOURCE ryty_gpu/ryty_vr.cpp ryty_gpu/ryty_vr_focus.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_fences.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_dispatch.cpp
+            src/video_core/amdgpu/liverpool.cpp src/core/libraries/gnmdriver/gnmdriver.cpp
+            src/core/libraries/videoout/driver.cpp src/core/libraries/videoout/video_out.cpp
+            ryty_gpu/native/rhi/rhi_vulkan.cpp
+            src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+            src/video_core/renderer_vulkan/vk_compute_pipeline.cpp APPEND PROPERTY COMPILE_DEFINITIONS RYGT_VR_DEV)
+    endif()
+endif()
 
 # Discord Rich Presence is linked into the renderer library only.
 if (ENABLE_DISCORD_RPC)

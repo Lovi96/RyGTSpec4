@@ -40,6 +40,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "ryty_gpu/ryty_vr_focus.h"
 #undef near
 #undef far
 #endif
@@ -1513,6 +1514,9 @@ std::unique_ptr<Image> VulkanDevice::CreateImageFrom(const VkImageCreateInfo& im
                        allocation_start, desc.name);
 #endif
     InitImageLayout(image, AspectOf(static_cast<vk::Format>(image_ci.format)));
+#ifdef RYGT_VR_DEV
+    Vulkan::RytyVr::FocusNoteImage(image, image_ci);
+#endif
     return std::make_unique<VulkanImage>(*this, desc, image, allocation);
 }
 

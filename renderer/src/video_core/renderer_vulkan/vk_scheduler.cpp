@@ -14,6 +14,7 @@
 #include "common/logging/log.h"
 #include "common/perf_monitor.h"
 #include "common/scope_exit.h"
+#include "common/sampling_profiler.h"
 #include "common/thread.h"
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -256,6 +257,7 @@ vk::CommandBuffer Scheduler::DirectCommandBuffer() {
 void Scheduler::CommandThread(std::stop_token stoken) {
     SCOPE_EXIT { Common::UpdateCoreOwner(2, false); };
     Common::SetCurrentThreadName("shadGT:VkCommands");
+    Common::SamplingProfiler::RegisterCurrentThread("VkCommands"); // DIAG-048
     Common::PreferPerformanceCores(); // PERF-088
     Common::ClaimRendererCore(Common::RendererCore::VulkanCommands); // PERF-SGT-301
     auto& commands = *ring;

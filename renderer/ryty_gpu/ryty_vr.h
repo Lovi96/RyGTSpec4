@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: Copyright 2026 RyGT Team
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// FEAT-GT7-300: GT7 in a PC headset through OpenXR (SHADGT_VR=1). The PS4 game keeps its PSVR path and
+// a mode of it that needs no headset: it draws both eyes into one two-layer picture. In races this turns
+// that mode on, answers the game's head pose question with the headset's, and shows the two layers in the
+// headset with the pose they were drawn for. Elsewhere the game's flat picture is shown on a screen.
+// docs/dev/GT7-VR.md has the addresses. Built only with RYGT_OPENXR_SDK set (RytyGpu.cmake).
+
+#pragma once
+
+#include <functional>
+#include <optional>
+#include <string_view>
+#include <vector>
+
+#include "common/types.h"
+#include "video_core/renderer_vulkan/vk_common.h"
+
+namespace Vulkan {
+class Instance;
+class NativeRenderer;
+class Scheduler;
+} // namespace Vulkan
+
+namespace Vulkan::RytyVr {
+
+#ifdef RYGT_OPENXR
+
+/// SHADGT_VR=1.
+bool Requested();
+
+/// The hooks and patches in the game's code (DllMain, before the game runs).
+void InstallGamePatches(u8* exe_base);
+
+/// The Vulkan extensions the OpenXR runtime needs (called while the renderer creates them).
+void AddInstanceExtensions(std::vector<const char*>& extensions);
+void AddDeviceExtensions(vk::Instance instance, vk::PhysicalDevice physical_device,
+                         const std::function<bool(std::string_view)>& add_extension);
+/// Whether OpenXR wants a queue of its own: then the game's submissions need no lock shared with it.
+bool WantsQueue();
+/// The device exists: starts the headset's thread, which uses only `queue_index`.
+void Start(const Instance& instance, u32 queue_family, u32 queue_index);
+
+/// On the recorder's thread at a flip: copies the frame's picture for the headset. `display` is the
+/// game's flat picture, in the general layout; `view_format` tells the order of its colours.
+void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display, u32 width,
+                 u32 height, vk::Format format, vk::Format view_format);
+/// In stereo the game may hand over its next frame, built already, as soon as this one is recorded: the
+/// GPU works on one frame while the next is recorded. Memory of this frame is only written again once
+/// the game builds another, and that (the head pose question) waits for the GPU. Called at a frame's end
+/// of pipe event; true: signal it now, and call FrameEndOnGpu when the GPU gets there.
+bool TakeEarlyFrameEnd();
+void FrameEndOnGpu();
+
+/// The commands of RecordFrame were submitted and signal `tick`.
+void FrameSubmitted(Scheduler& scheduler, u64 tick);
+
+/// Foveated rendering (SHADGT_VR_FOVEATION, on by default): fewer pixel shader runs away from where
+/// the eyes look. Every game pipeline must then allow a shading rate attachment.
+bool WantsFoveation();
+/// The shading rates for a pass that draws both eyes' scene; nothing for any other pass. Passes without
+/// depth put the finished picture together: cheap, and coarse there turns every edge into blocks. From
+/// any thread.
+std::optional<vk::RenderingFragmentShadingRateAttachmentInfoKHR> PassRates(u32 width, u32 height,
+                                                                           u32 layers, bool depth);
+
+#else
+
+inline bool Requested() {
+    return false;
+}
+inline void InstallGamePatches(u8*) {}
+inline void AddInstanceExtensions(std::vector<const char*>&) {}
+inline void AddDeviceExtensions(vk::Instance, vk::PhysicalDevice,
+                                const std::function<bool(std::string_view)>&) {}
+inline bool WantsQueue() {
+    return false;
+}
+inline void Start(const Instance&, u32, u32) {}
+inline void RecordFrame(NativeRenderer&, Scheduler&, vk::Image, u32, u32, vk::Format, vk::Format) {}
+inline void FrameSubmitted(Scheduler&, u64) {}
+inline bool TakeEarlyFrameEnd() {
+    return false;
+}
+inline void FrameEndOnGpu() {}
+inline bool WantsFoveation() {
+    return false;
+}
+inline std::optional<vk::RenderingFragmentShadingRateAttachmentInfoKHR> PassRates(u32, u32, u32,
+                                                                                  bool) {
+    return std::nullopt;
+}
+
+#endif
+
+} // namespace Vulkan::RytyVr

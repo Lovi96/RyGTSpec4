@@ -1,6 +1,7 @@
 // REFACTOR-SGT-308: NativeRenderer's command lists, rendering passes, barriers and GPU timing, moved from vk_rasterizer_native.cpp.
 #include <atomic>
 
+#include "ryty_gpu/ryty_vr.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -424,6 +425,9 @@ void NativeRenderer::GpuTimeMark(Stream& s) {
     seg.upload_bytes += upload_bytes - t->upload_bytes_at;
     t->uploads_at = uploads;
     t->upload_bytes_at = upload_bytes;
+    seg.width = s.render.width;
+    seg.height = s.render.height;
+    seg.layers = s.render.num_layers;
     s.cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, t->pool, t->used++);
     t->segments.emplace_back();
 }
@@ -476,11 +480,36 @@ void NativeRenderer::GpuTimeCollect() {
             const double cpu_gap_ms =
                 gpu_timing_prev_cpu_end != 0.0 ? (t.cpu_s - gpu_timing_prev_cpu_end) * 1000.0 : 0.0;
             gpu_timing_prev_cpu_end = t.cpu_end_s;
+            // FEAT-GT7-300: after each report, every list of a few frames in order.
+            if (gpu_time_trace != 0) {
+                --gpu_time_trace;
+                u32 draws = 0, dispatches = 0, width = 0;
+                for (const GpuSegment& g : t.segments) {
+                    draws += g.draws;
+                    dispatches += g.dispatches;
+                    width = std::max(width, g.draws ? g.width : 0);
+                }
+                LOG_WARNING(Render_Vulkan,
+                            "GPU-LIST f{} gpu {:.2f}..{:.2f} cpu {:.2f}..{:.2f} idle {:.2f} cpu-idle {:.2f}: "
+                            "{} draws {} dispatches w{}",
+                            t.frame, double(stamps[0]) * period_ms, double(stamps[t.used - 1]) * period_ms,
+                            t.cpu_s * 1000.0, t.cpu_end_s * 1000.0, gap_ms, cpu_gap_ms, draws, dispatches, width);
+            }
             auto& st = gpu_time_stats;
             ++st.lists;
             st.busy_ms += list_ms;
             st.max_list_ms = std::max(st.max_list_ms, list_ms);
             st.max_gap_ms = std::max(st.max_gap_ms, gap_ms);
+            for (u32 i = 0; i + 1 < t.used && i < t.segments.size(); ++i) {
+                const GpuSegment& g = t.segments[i];
+                const u64 target = g.draws ? u64{g.width} << 32 | u64{g.height} << 8 | g.layers : 0;
+                const u64 program = g.draws ? g.max_prims_ps : g.max_groups_cs;
+                auto& kind = gpu_time_kinds[{target, program, g.draws ? 1u : g.dispatches ? 2u : 0u}];
+                kind.ms += double(stamps[i + 1] - stamps[i]) * period_ms;
+                ++kind.count;
+                kind.draws += g.draws;
+                kind.dispatches += g.dispatches;
+            }
             // The slowest segments of a slow list (or after a long gap), with what they held.
             std::vector<std::pair<double, u32>> segs;
             for (u32 i = 0; i + 1 < t.used && i < t.segments.size(); ++i) {
@@ -527,6 +556,30 @@ void NativeRenderer::GpuTimeCollect() {
                     "{:.2f} ms, longest gap between lists {:.2f} ms, {} slow lists logged",
                     st.lists, st.busy_ms, st.max_list_ms, st.max_gap_ms, st.slow);
         st = {};
+        const double frames = double(std::max<u64>(1, frame - gpu_time_first_frame));
+        gpu_time_first_frame = frame;
+        std::vector<std::pair<std::array<u64, 3>, GpuKind>> kinds(gpu_time_kinds.begin(),
+                                                                  gpu_time_kinds.end());
+        std::ranges::sort(kinds, [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+        double all = 0.0;
+        u64 segments = 0;
+        for (const auto& [key, kind] : kinds) {
+            all += kind.ms;
+            segments += kind.count;
+        }
+        LOG_WARNING(Render_Vulkan, "GPU-KINDS {:.0f} frames: {:.2f} ms a frame in {:.0f} segments, {} kinds",
+                    frames, all / frames, segments / frames, kinds.size());
+        for (size_t i = 0; i < std::min<size_t>(kinds.size(), 70); ++i) {
+            const auto& [key, kind] = kinds[i];
+            LOG_WARNING(Render_Vulkan,
+                        "GPU-KIND {:.3f} ms, {:.1f} times: {} {}x{}x{} {:#x}, {:.1f} draws, {:.1f} dispatches",
+                        kind.ms / frames, kind.count / frames,
+                        key[2] == 1 ? "draw" : key[2] == 2 ? "compute" : "none", key[0] >> 32,
+                        key[0] >> 8 & 0xffffff, key[0] & 0xff, key[1], kind.draws / frames,
+                        kind.dispatches / frames);
+        }
+        gpu_time_kinds.clear();
+        gpu_time_trace = 200;
         gpu_timing_report = now;
     }
 }
@@ -993,7 +1046,9 @@ void NativeRenderer::BeginRendering(const RenderState& state) {
         .clearValue = vk::ClearValue{.depthStencil =
                                          vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
     };
+    const auto rates = RytyVr::PassRates(state.width, state.height, state.num_layers, db.has_depth); // FEAT-GT7-300
     s.cmd.beginRendering(vk::RenderingInfo{
+        .pNext = rates ? &*rates : nullptr,
         .renderArea{.offset = {0, 0}, .extent = {state.width, state.height}},
         .layerCount = state.num_layers,
         .colorAttachmentCount = state.num_color_attachments,

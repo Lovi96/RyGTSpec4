@@ -182,6 +182,7 @@ public:
         vk::Format capture_format{};
         bool capture_transfer_src{};
 #endif
+        vk::Format picture_format{}; ///< FEAT-GT7-300: the image's own (the view may swap red and blue)
         vk::ImageView output_view{};
         vk::ImageView ui_layer{};
         vk::Extent2D output_size{};
@@ -203,6 +204,16 @@ public:
     void NoteTemporalRead(const Display& display, u64 tick);
     std::optional<Display> FindDisplay(const VideoCore::ImageInfo& info, vk::Format view_format,
                                        vk::Extent2D output_size);
+
+    /// FEAT-GT7-300: the newest drawn picture of at least two layers at the address (GT7's eyes).
+    struct LayeredPicture {
+        vk::Image image{};
+        u32 width = 0;
+        u32 height = 0;
+        vk::Format format{};
+        u64 version = 0; ///< later draws have higher ones, across pictures
+    };
+    std::optional<LayeredPicture> FindLayeredPicture(VAddr address);
 
     /// NAT-116: saves the render targets noted while the rasterizer collected a frame.
     void DumpFrame(const std::filesystem::path& dir);
@@ -323,6 +334,7 @@ private:
         u64 upload_bytes = 0;
         u64 max_groups = 0, max_groups_cs = 0; ///< the largest direct dispatch and its program
         u64 max_prims = 0, max_prims_ps = 0;   ///< the largest draw (indices x instances), its PS
+        u32 width = 0, height = 0, layers = 0; ///< FEAT-GT7-300: the last pass's target
     };
     /// DIAG-GT7-001: a list's timestamps (at its start, after each global barrier, at its end).
     struct GpuTiming {
@@ -1337,6 +1349,14 @@ private:
         u64 lists = 0, slow = 0;
         double busy_ms = 0.0, max_list_ms = 0.0, max_gap_ms = 0.0;
     } gpu_time_stats;
+    /// FEAT-GT7-300 (SHADGT_DIAG_GPU_TIME=1): the GPU's time by kind of segment, over a report.
+    struct GpuKind {
+        double ms = 0.0;
+        u64 count = 0, draws = 0, dispatches = 0;
+    };
+    std::map<std::array<u64, 3>, GpuKind> gpu_time_kinds;
+    u64 gpu_time_first_frame = 0;
+    u32 gpu_time_trace = 0;
     /// OPT-013..015 (SHADGT_NATIVE_REUSE=0 turns them off): work the previous draws of the list
     /// already did is not done again.
     static bool ReuseOn();

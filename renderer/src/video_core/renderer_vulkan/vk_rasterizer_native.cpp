@@ -1,3 +1,4 @@
+#include "ryty_gpu/ryty_vr.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -1088,7 +1089,10 @@ bool NativeRenderer::HudSplitOn() {
     // FIX-SGT-472
     static const bool allowed = [] {
         const char* env = std::getenv("SHADGT_HUD_SPLIT");
-        return Common::IsGt7() && !(env && env[0] == '0');
+        // FEAT-GT7-300: not in VR. Records of the interface into the HUD's pictures lost the GPU device
+        // where stereo goes on and off (Retry: within 6 tries with them, 16 of 16 fine without), and
+        // the headset shows the display itself, without those pictures.
+        return Common::IsGt7() && !(env && env[0] == '0') && !RytyVr::Requested();
     }();
     static const bool split = allowed && (RytyDisplayAspect() > 0.0f || Gt7TemporalRequested());
     return split || (allowed && HybridFgHudSplitRequested());

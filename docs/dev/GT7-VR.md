@@ -1,0 +1,207 @@
+# GT7 VR: what the PS4 version still has
+
+Static analysis of GT7 1.71 (CUSA24769), 2026-12-18. Addresses are the ELF's; the converted
+executable has them at +0x10000. What was tried in the running game is under "Live tests"; the rest
+is from reading the code.
+
+## Found
+
+| What | Where |
+| --- | --- |
+| Frame loop, with the VR mode changes | `0x304f4a0` |
+| VR switch request `(frames, on, no_headset)` | `0x30550c0` |
+| Display settings' VR mode (0 off, 1 headset, 2 no headset), applied to the switch | object `+0x78`, read by `0x27923d0` |
+| Head pose getter (`sceVrTrackerGetResult`, or a fixed pose without a headset) | `0x3456bf0` |
+| Present to the headset: `sceHmdReprojectionStart` (stereo), `...Start2dVr` (flat) | `0x3456eb0`, `0x3457060` |
+| Race renderer, which says whether it wants stereo | `0x1ede070` |
+| Race script calls `setVRInRaceEnabled`, `setForceVREnabled` | race object `+0x9ea81`, `+0x9ea82` |
+
+Flags:
+
+| Address | Meaning |
+| --- | --- |
+| `0x62df608` | VR on (any kind) |
+| `0x62df609` | flat "cinema" picture; stereo is `608 && !609` |
+| `0x62df60a` | no headset: fixed pose, no `sceHmdReprojection*` calls |
+| `0x640c200` | head tracked |
+| `0x640c201` | the scene wants stereo |
+| `0x640c150`, `0x640c160` | head rotation and position |
+| `0x640c170`-`0x640c1a0` | the two eyes' rotations and positions |
+| `0x640c1b0` | field of view tangents |
+
+The loop takes stereo when `200` and `201` are both set. The race renderer sets `201` from
+`setForceVREnabled`, or from bit 22 of the camera's flags together with `setVRInRaceEnabled`
+(probably the cockpit view only: to be checked).
+
+## Missing
+
+The startup code is gone: `sceHmdInitialize315`, `sceHmdOpen`, `sceHmdGetFieldOfView`,
+`sceHmdReprojectionInitialize`, `...SetDisplayBuffers`, `sceVrTrackerInit` and others are imported
+but have no callers, so answering them in `libSceHmd` would not be enough. The mode without a
+headset needs none of them.
+
+The second eye's interface surface is gone too: the interface's drawing context has one per eye
+(`+0x780`, `+0x790`), and every write to `+0x790` found sets it to null. It is read at `0x1a1597a` and
+`0x1947a56`.
+
+## Live tests
+
+2026-12-18, in a race from the cockpit, installed build bc3e176b3 (the tip of `development`):
+
+- `0x640c201` (the scene wants stereo) was already 1 with VR off.
+- The first request was undone at once: the display request at FrameManager `+0x164` rests at 0, is
+  taken after the VR one and turns VR off. It has to be -1.
+- With that, VR came on after 32 ms and stereo (`609` = 0) after 50 ms. Then the game crashed reading
+  null at `0x18e44c4`, called from `0x1a1593a`: the missing second eye surface above.
+- Second run, with both eyes given the first surface (two bytes, see the probe): **stereo works**, no
+  crash in the first seconds of watching. The window shows the two eyes side by side, squeezed, with
+  part of the normal picture still in the rest of the window (nothing redraws it). Lens mask, wheel,
+  arms and mirrors are drawn; the HUD is small in both eyes. The window counter read 31 to 42 fps.
+- Values read while it ran: eye size 1344x1512 (`0x58fc094`); eye positions -0.03 and +0.03 m
+  (`0x640c180`, `0x640c1a0`), so `170`/`180` is the left eye and `190`/`1a0` the right; tangents per
+  eye, left -1.207 / 1.181 / 1.263 / -1.263 (`0x640c1b0`) and the right one mirrored (`0x640c1c0`).
+  That is the same form as OpenXR's eye poses and field of view.
+
+- The same session lost the GPU device at 23:54:31, in the second the race was left with stereo still
+  on (`nvlddmkm` 153; DIAG-206: invalid read at `0x59ff000`). `RytyGtsInRace` falls only five seconds
+  after that. Cause not found; stereo has to be off by then.
+
+## The headset (FEAT-GT7-300)
+
+`renderer/ryty_gpu/ryty_vr.cpp`, off unless `SHADGT_VR=1`, built only with
+`-DRYGT_OPENXR_SDK=<OpenXR-SDK source>` (release 1.1.65 used). How it works:
+
+- **Pose**: the getter `0x3456bf0` is hooked and answers OpenXR's head and eye poses; the hook also
+  writes the field of view tangents (`0x640c1b0`, `0x640c1c0`) and their half height (`0x640c1d0`),
+  which the frame loop fills with constants just before the call. The getter's layout: `+0x20` left eye,
+  `+0x40` right, `+0x60` head, each a position and a quaternion (absolute, not relative to the head).
+- **Pairing**: the getter's second argument is the index (0-2) of the two-layer picture the frame will
+  draw its eyes into (descriptors at `0x62df3e0`, 0x40 bytes each, address / 256 first; layer 0 left,
+  layer 1 right). At the flip, the one drawn last is this frame's, and is shown with the pose kept for it.
+- **Output**: the recorder copies the picture; a thread of its own, with a Vulkan queue of its own, runs
+  the OpenXR frame loop at the headset's rate and shows the newest finished copy.
+- **Switching**: on at the countdown, off when the race is over, read from the race module's state
+  (GAME-006's fields, pauses included: `RytyGt7RaceOnTrack`). Not by "the race module runs": it also runs
+  behind the menu before a race, after the finish and in replays, where VR mode draws a small flat picture
+  over the old one and flickers. Going off in the moment the pause menu opened lost the GPU device once
+  (invalid read at `0x5b8e000`, like the one below 2026-12-18), so a pause keeps stereo. Cause not found.
+  The second eye's interface surface is patched at start.
+- **Elsewhere** the game's flat picture is shown on a 2.4 m wide screen, 2 m away.
+- **Recentre**: when the headset is first in use, when stereo goes on, and with Home.
+
+Lines starting `[vr]` in stderr.log tell what it did, with the frame rates every ten seconds.
+
+`-DRYGT_VR_DEV=ON` adds test words in the file `SHADGT_VR_TEST` names: `keep`, `off`, `shots` (dumps what
+the headset gets).
+
+Tested 2026-12-19 on a Varjo XR-4, quick race at Northern Isle: menus, the pre-race menu, stereo in the
+cockpit (dumped eye pictures: right view per eye, colours), the pause menu in stereo, Retry, and leaving the
+race from the pause menu seven times. 30 to 60 stereo pictures a second, 90 frames in the headset.
+
+Seen in the headset the same day: stereo from inside the car once the race starts.
+
+xrdesk covers the game if it is started after it ("VR game: already running"): Ctrl+Shift+Down.
+
+Retry used to lose the GPU device within 1 to 6 retries. Cause: the ultrawide HUD split (it draws the HUD a
+second time into pictures of its own), which the window's shape turns on and which does not know the eye
+pictures. `SHADGT_GPU_MARKERS=1` named its extra draw as the unfinished work. It is off in VR
+(`HudSplitOn`); the same fault had made larger eye pictures fail at random.
+
+## Picture quality
+
+- **Eye size**: `SHADGT_VR_EYE_PIXELS` (960-4096, square) replaces the game's 960x1080 base size at
+  `0x1783300`; everything else in a race is sized by it.
+- **Memory**: all of a race's pictures lie in one block, 176 MiB (443 on a Pro), asked for at `0x27ba9e0`.
+  It is full at about 2200x2200; the next picture asked for, the 256x256 reflection cube, is then missing
+  and the game reads null (`0x27eb7f3`, `0x1a157c1`). The block is enlarged with the eye size.
+- **Foveated rendering**: `VK_KHR_fragment_shading_rate` with one image of rates per eye (16x16 pixel tiles),
+  written at each flip from `XR_EXT_eye_gaze_interaction`: full detail within 12 degrees of the gaze, 2x2 to
+  25, 4x4 beyond; 20 and 35 around the middle when the eyes are not tracked. Only for passes that draw both
+  eyes at full size with depth: without depth they put the picture together, and coarse there made every
+  edge blocky for no gain. `SHADGT_VR_FOVEATION=0` turns it off. Test words: `look` (gaze 30 degrees right),
+  `norates`, `allrates`.
+
+Northern Isle, RTX 5090, standing car, pictures a second from the game:
+
+| Eye size | Foveated | Full detail |
+| --- | --- | --- |
+| 3072 | 51 | 51 |
+| 4096 | 42 | 39 to 41 |
+
+At 3072 and below resolution is not the limit: see "What limits the frame rate".
+
+A Retry can bring a display request of the game's own, which clears `0x62df608` but not `0x62df60a`; stereo
+is on only while both are set, and is asked for again otherwise.
+
+## What limits the frame rate
+
+Measured 2026-12-19, Northern Isle, standing car, RTX 5090, diagnostics build (`-DSHADGT_DIAGNOSTICS=ON`)
+with `SHADGT_DIAG_GPU_TIME=1` (GPU time by kind of work, `GPU-KIND`; each command list, `GPU-LIST`) and
+`SHADGT_PROFILE=1`.
+
+| Eye size | GPU time a frame | Frame time |
+| --- | --- | --- |
+| 1344 | 12.4 to 12.6 ms | 16.8 to 17.4 ms |
+| 2048 | 14.1 to 14.4 ms | 17.5 to 19 ms |
+| 4096 | 21.0 ms | 23 to 25 ms |
+
+- About 12 ms of GPU time does not depend on the eye size: some 1600 draws into the eyes, 160 dispatches,
+  mirrors, reflections, shadows, and about 540 places where the GPU drains (2 ms in segments with no work).
+- At 2048 the recorder is the limit: 17 ms recording and 4 ms waiting in a frame, the GPU idle for 6 of it
+  (medians of 16 whole frames). Two thirds of the recorder's samples are draws, a third finding their
+  buffers and textures (`BindStages`). `Binder` has work for 3 % of its samples, `VkCommands` waits for 62 %.
+- At 4096 the GPU is the limit.
+- `SHADGT_PARALLEL_RECORDING=1` (with EXTENDED, VERTEX, 4 workers, with and without RING): no gain. It moves
+  the writing of commands, not the binding. Same for `SHADGT_STAGE_WORKERS`, which native mode does not use.
+- 60 Hz vblank and the 60 fps race lock: raising both (120 Hz, no lock) gained nothing, but the new vblank
+  rate was not confirmed from a log. They will matter once a frame takes less than 16.7 ms.
+
+## Four views (design; cost measured)
+
+Wide 2048x2048 plus a focus view of about 2200x2200 at the headset's density per eye: 9 million pixels an
+eye, against 16.8 at 4096 and 41.7 at what the headset asks for. From the table (0.5 ms per million pixels
+an eye) about 17 ms of GPU time, up to 24 if all geometry and compute work doubles.
+
+- In stereo the game doubles a draw's count (`0x3612f52`) and its shader picks the eye's layer, so one
+  command draws both eyes. Four layers and twice the instances would add no commands for the recorder.
+- The focus view has the wide one's eye position, so its clip position is the wide one's times a scale plus
+  an offset times w. The vertex shader translation can add that; the game's matrices stay.
+- The hard part is everything that works on the finished picture: compute and full-screen passes read depth
+  and colour by pixel and turn depth into a position with the wide view's constants. They need a second run
+  with the focus view's pictures and constants, and their history (motion, exposure) kept apart.
+- The other way, the game's race renderer run twice a frame, gets those right by itself but doubles the
+  recorder's work, which is the limit already.
+- Output: OpenXR's quad views (`XR_VARJO_quad_views`), gaze from the runtime; to be checked on the headset.
+
+### Cost test (`ryty_vr_focus.cpp`, built only with `RYGT_VR_DEV`)
+
+It takes over Vulkan's command functions, keeps each eye-size two-layer pass's commands and runs them again
+after the pass into pictures of their own, with the viewport and scissor enlarged about the middle (the same
+as the scale and offset above) and without foveation. `SHADGT_VR_FOCUS_TEST=1`, `SHADGT_VR_FOCUS_PIXELS`,
+then the words `twin`, `twincs`, `twinshot`, `twinlog` in `SHADGT_VR_TEST`'s file.
+
+Northern Isle, car standing, focus at the headset's density (6496 across the whole view), same race on and off:
+
+| Wide | Focus | GPU ms, off | GPU ms, with focus and its compute | Pictures/s, off | Pictures/s, with |
+|---|---|---|---|---|---|
+| 1344 | 2048 (32% of the width) | 12.2-12.6 | 17.1-17.7 | 56-60 | 46.5-48 |
+| 1344 | 2560 (39%) | 12.4-13.1 | 18.1-19.0 | 54-59 | 43.5-46 |
+| 2048 | 2048 | 14.1-14.7 | about 19.4 (18.6-19.0 plus 0.6 of compute not repeated) | 53-55 | 44 |
+| 2048 | 2560 | 14.1-14.7 | 20.5-20.7 | 52-55 | 41 |
+
+- The scene passes come out right, with full detail. Full-screen steps after them still read the wide view's
+  pictures, so the finished focus picture is blocky: they need the twins bound and their constants changed.
+- Only one compute shader grows with the eye's size (`0xabe484108a360b66`: 0.45 ms at 1344, 0.78 at 2048,
+  2.68 at 4096). At a 1344 wide view `twincs` repeats it at the wide view's size, so add 0.3-0.8 ms.
+- Repeating recorded commands costs the recorder nothing: this works without doubled instances.
+
+Order: the focus view by repeating commands, its full-screen and compute steps, quad views output; then threads
+for the binding and the fixed 12 ms, for a margin above 45.
+
+## Not tested or not done
+
+- A race driven to its finish, replays, other cameras than the cockpit in stereo.
+- The HUD by the dashboard leaned far over in one picture from a banked turn.
+- The game's window shows the two eyes squeezed and cropped while stereo is on.
+- Foveated rendering with a real gaze: tested with a fixed one and with the middle only.
+- HDR output on the flat screen, frame generation, and what DLSS does to two views.

@@ -14,7 +14,7 @@ namespace Common::SamplingProfiler {
 /// thread, the code addresses with the most samples: where the thread was (self) and every
 /// function on its stack (inclusive), as module + offset, to be resolved offline with the
 /// build's PDB. Windows only; does nothing elsewhere or without the variable.
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
 void RegisterCurrentThread(const char* name);
 #else
 inline void RegisterCurrentThread(const char*) {}
@@ -24,7 +24,7 @@ inline void RegisterCurrentThread(const char*) {}
 /// where it waits: the emulated library function on its stack (guest code itself has no unwind
 /// data, so the walk stops at the first guest frame and guest addresses are logged raw).
 /// Null bounds: the thread runs on its host stack (the game's main thread).
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
 void RegisterGuestThread(const char* name, const void* stack_low, const void* stack_high);
 #else
 inline void RegisterGuestThread(const char*, const void*, const void*) {}
@@ -37,7 +37,7 @@ std::string DescribeCode(u64 address);
 std::string DescribeStack();
 
 /// True on the profiler's own thread, whose faults while unwinding it handles itself.
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
 bool IsProfilerThread();
 #else
 inline constexpr bool IsProfilerThread() { return false; }

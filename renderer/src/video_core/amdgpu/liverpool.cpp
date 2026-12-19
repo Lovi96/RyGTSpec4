@@ -52,6 +52,8 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "core/libraries/system/systemservice.h"
 #include "ryty_gpu/ryty_diag.h"
+#include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_times.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/native/shadow.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
@@ -105,12 +107,32 @@ static void CheckIbAtDecode(const u32* data, u32 dwords, u64 decoding); // DIAG-
 static std::atomic<u64> g_eop_submit{0}; // DIAG-066: submission of the last EOP signaled
 static std::atomic<u64> g_eop_count{0};
 static void NoteEop(u64 submit = 0) {
+    RYVR_TIME('I', submit);
 #ifndef NDEBUG
     g_last_eop_ns.store(NowNs());
     g_eop_submit.store(submit);
     ++g_eop_count;
     Common::Nvtx::Mark("EOP interrupt"); // DIAG-056
 #endif
+}
+
+// FEAT-GT7-300: the end of a stereo frame, signaled once every queue's work of it is recorded (the game
+// takes the command memory of all of them back), at the latest when the GPU is done.
+static std::mutex g_early_end_mutex;
+static std::function<void()> g_early_end;
+static u64 g_early_end_submit{}; // whose end it is
+static void SignalEarlyEnd(u64 submit = 0) {
+    std::function<void()> signal;
+    {
+        std::scoped_lock lock{g_early_end_mutex};
+        if (submit != 0 && submit != g_early_end_submit) {
+            return; // signaled already; this is a later frame's
+        }
+        signal = std::exchange(g_early_end, nullptr);
+    }
+    if (signal) {
+        signal();
+    }
 }
 
 static void WriteDeferredFence(void* address, const void* data, u32 num_bytes) {
@@ -1686,6 +1708,19 @@ void Liverpool::Process(std::stop_token stoken) {
                     if (curr_qid != GfxQueueId) queue.pending.fetch_sub(1, std::memory_order_relaxed);
                 }
                 --num_tasks;
+#ifdef RYGT_VR_DEV
+                if (curr_qid == GfxQueueId) {
+                    static u64 decoded_submits = 0;
+                    const u64 number = ++decoded_submits;
+                    RYVR_TIME('d', number);
+                    RecordSafe([this, number] {
+                        RYVR_TIME('r', number);
+                        if (rasterizer && RyVr::g_times_on.load(std::memory_order_relaxed)) {
+                            rasterizer->WhenGpuDone([number] { RYVR_TIME('G', number); });
+                        }
+                    });
+                }
+#endif
 #ifndef NDEBUG
                 // DIAG-051: a graphics submission is decoded; time it through the pipeline.
                 std::optional<std::chrono::steady_clock::time_point> submitted;
@@ -1710,7 +1745,9 @@ void Liverpool::Process(std::stop_token stoken) {
                     , submitted, decoded, ranges
 #endif
                 ] {
-                    --num_submits;
+                    if (--num_submits == 0) {
+                        SignalEarlyEnd();
+                    }
 #ifndef NDEBUG
                     u64 gpu_range = 0;
                     if (ranges) {
@@ -2890,11 +2927,37 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     FenceValueBytes(event.data_sel.Value(), event.DataDWord(), event.DataQWord()),
                     [this, event, eop_submit, retire_prepared] {
                         const auto* event_eop = &event;
+                        // FEAT-GT7-300: a stereo frame's end is signaled here, the recorder being
+                        // done with it; the game waits for the GPU before it builds another.
+                        const bool early = rasterizer &&
+                                           event.int_sel.Value() != InterruptSelect::None &&
+                                           Vulkan::RytyVr::TakeEarlyFrameEnd();
+                        if (early) {
+                            std::scoped_lock lock{g_early_end_mutex};
+                            g_early_end_submit = eop_submit;
+                            g_early_end = [event, eop_submit, retire_prepared] {
+                                retire_prepared();
+                                event.SignalFence(
+                                    [](void* address, u64 data, u32 num_bytes) {
+                                        WriteDeferredFence(address, &data, num_bytes);
+                                    },
+                                    [eop_submit] {
+                                        NoteEop(eop_submit);
+                                        Platform::IrqC::Instance()->Signal(
+                                            Platform::InterruptId::GfxEop);
+                                    });
+                            };
+                        }
                         const bool deferred =
                             rasterizer &&
                             rasterizer->DeferFenceSignal(
                                 reinterpret_cast<VAddr>(event_eop->Address<u32>()),
-                                [event, eop_submit, retire_prepared] {
+                                [event, eop_submit, retire_prepared, early] {
+                                    if (early) {
+                                        SignalEarlyEnd(eop_submit);
+                                        Vulkan::RytyVr::FrameEndOnGpu();
+                                        return;
+                                    }
                                     retire_prepared();
                                     event.SignalFence(
                                         [](void* address, u64 data, u32 num_bytes) {
@@ -2913,7 +2976,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                 FenceValueBytes(event_eop->data_sel.Value(), event_eop->DataDWord(),
                                                 event_eop->DataQWord()),
                                 true); // D5: EOP submits; labels before it ride along
-                        if (!deferred) {
+                        if (early && !deferred) {
+                            SignalEarlyEnd();
+                            Vulkan::RytyVr::FrameEndOnGpu();
+                        } else if (!deferred) {
                             if (rasterizer) {
                                 rasterizer->OnFence(Vulkan::Rasterizer::DrainSource::GfxEop);
                             }
@@ -3840,6 +3906,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto cmd_address = reinterpret_cast<const void*>(header);
             RecordDraw(
                 [this, vqid, cmd_address, ib_address, size] {
+#ifdef RYGT_VR_DEV
+                    if (RyVr::g_times_on.load(std::memory_order_relaxed)) {
+                        std::fprintf(stderr, "[asc] q%d indirect\n", int(vqid + 1));
+                    }
+#endif
                     rasterizer->ScopeMarker(
                         "asc[{}]:{}:DispatchIndirect", fmt::make_format_args(vqid, cmd_address),
                         [&] { rasterizer->DispatchIndirect(ib_address, 0, size); });
@@ -4046,6 +4117,14 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             // this fence once the GPU has executed the work and the data is in guest memory,
             // instead of letting the CPU access drain the GPU.
             const auto pipe_id = queue.pipe_id;
+#ifdef RYGT_VR_DEV
+            // Each compute fence: read here (k), recorded (j), signaled (c).
+            static u64 releases = 0;
+            const u64 release_number = ++releases;
+            RYVR_TIME('k', release_number);
+#else
+            constexpr u64 release_number = 0;
+#endif
             if (release.data_sel != DataSelect::GdsMemStore &&
                 release.data_sel != DataSelect::None) {
                 const auto bytes = FenceValueBytes(release.data_sel.Value(), release.DataDWord(),
@@ -4060,13 +4139,15 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             RecordLabelWrite(
                 release.data_sel != DataSelect::GdsMemStore ? release.Address<VAddr>() : 0,
                 FenceValueBytes(release.data_sel.Value(), release.DataDWord(), release.DataQWord()),
-                [this, release, pipe_id] {
+                [this, release, pipe_id, release_number] {
                     const auto* release_mem = &release;
+                    RYVR_TIME('j', release_number);
                     const bool deferred =
                         rasterizer && release.data_sel != DataSelect::GdsMemStore &&
                         rasterizer->DeferFenceSignal(
                             release.Address<VAddr>(),
-                            [release, pipe_id] {
+                            [release, pipe_id, release_number] {
+                                RYVR_TIME('c', release_number);
                                 u64 value{};
                                 u32 num_bytes = sizeof(u64);
                                 switch (release.data_sel.Value()) {
@@ -4425,6 +4506,8 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
     const auto original_dcb = dcb;
     if (!dcb.empty()) {
         const u64 submit = submitted_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        RYVR_TIME('S', submit);
+        RYVR_TIME('A', reinterpret_cast<u64>(dcb.data()));
         if (TessSubmitCheckEnabled()) {
             static std::array<u32, 16> hs{}; // only this thread submits graphics work
             const s64 now = NowNs();
@@ -4533,6 +4616,7 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
 
 void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
     ASSERT_MSG(gnm_vqid > 0 && gnm_vqid < NumTotalQueues, "Invalid virtual ASC queue index");
+    RYVR_TIME('C', reinterpret_cast<u64>(acb.data()));
     auto& queue = mapped_queues[gnm_vqid];
 
     const auto vqid = gnm_vqid - 1;

@@ -27,6 +27,7 @@
 #include "ryty_gpu/gt7_car_sign.h"
 #endif
 #include "ryty_gpu/ryty_diag.h"
+#include "ryty_gpu/ryty_vr_times.h"
 #include "common/path_util.h"
 #include "video_core/renderdoc.h"
 #include <chrono>
@@ -96,7 +97,11 @@ static void ResetSubmissionLock(Platform::InterruptId irq) {
 static void WaitGpuIdle() {
     HLE_TRACE;
     std::unique_lock lock{m_wait_idle};
-    cv_lock.wait(lock, [] { return submission_lock == 0; });
+    if (submission_lock != 0) {
+        RYVR_TIME('W');
+        cv_lock.wait(lock, [] { return submission_lock == 0; });
+        RYVR_TIME('w');
+    }
 }
 
 // Write a special ending NOP packet with N DWs data block
@@ -2390,6 +2395,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     LOG_DEBUG(Lib_GnmDriver, "called");
     std::scoped_lock lk{m_submit_lock};
     WaitGpuIdle();
+    RYVR_TIME('D', liverpool->IsGpuIdle() ? 0 : 1);
     if (!liverpool->IsGpuIdle()) {
         submission_lock = true;
     }

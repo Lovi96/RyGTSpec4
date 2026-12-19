@@ -49,6 +49,8 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_binary_store.h" // BIN-001
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_focus.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 #ifdef _WIN32
@@ -894,8 +896,20 @@ GraphicsPipeline::GraphicsPipeline(
             LiverpoolToVK::NumSamples(key.depth_samples, instance.GetDepthSampleCounts()),
     };
 
-    const vk::PipelineRenderingCreateInfo pipeline_rendering_ci = {
+    // FEAT-GT7-300: in VR a pass may bring a shading rate attachment, whose rate then counts.
+    const bool takes_rates = instance.IsShadingRateAttachmentOn();
+    const vk::PipelineFragmentShadingRateStateCreateInfoKHR shading_rate = {
         .pNext = instance.IsMixedDepthSamplesSupported() ? &mixed_samples : nullptr,
+        .fragmentSize = {1, 1},
+        .combinerOps = std::array{vk::FragmentShadingRateCombinerOpKHR::eKeep,
+                                  vk::FragmentShadingRateCombinerOpKHR::eReplace},
+    };
+    const vk::PipelineCreateFlags rate_flags =
+        takes_rates ? vk::PipelineCreateFlagBits::eRenderingFragmentShadingRateAttachmentKHR
+                    : vk::PipelineCreateFlags{};
+
+    const vk::PipelineRenderingCreateInfo pipeline_rendering_ci = {
+        .pNext = takes_rates ? static_cast<const void*>(&shading_rate) : shading_rate.pNext,
         .colorAttachmentCount = key.num_color_attachments,
         .pColorAttachmentFormats = color_formats.data(),
         .depthAttachmentFormat = key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid
@@ -1284,8 +1298,9 @@ GraphicsPipeline::GraphicsPipeline(
 
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
         .pNext = &pipeline_rendering_ci,
-        .flags = tessellated && plain_tessellated ? vk::PipelineCreateFlagBits::eDisableOptimization
-                                                  : vk::PipelineCreateFlags{},
+        .flags = rate_flags | (tessellated && plain_tessellated
+                                   ? vk::PipelineCreateFlagBits::eDisableOptimization
+                                   : vk::PipelineCreateFlags{}),
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
         .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
@@ -1326,6 +1341,9 @@ GraphicsPipeline::GraphicsPipeline(
             pipeline = PipelineBinaryStore::TryLoadWholeGraphics(instance, device, pipeline_info);
             if (pipeline) {
                 SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+#ifdef RYGT_VR_DEV
+                RytyVr::FocusNotePipeline(*pipeline, debug_str);
+#endif
 #ifdef SHADGT_DIAGNOSTICS
                 const auto elapsed = std::chrono::steady_clock::now() - create_start;
                 LOG_INFO(Render_Vulkan, "PERF-SGT-471: {} restored from whole binary in {:.1f} ms",
@@ -1662,6 +1680,9 @@ GraphicsPipeline::GraphicsPipeline(
                    vk::to_string(link_result));
         pipeline = std::move(linked);
         SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+#ifdef RYGT_VR_DEV
+        RytyVr::FocusNotePipeline(*pipeline, debug_str);
+#endif
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         const double library_ms =
             std::chrono::duration<double, std::milli>(libraries_done - create_start).count();
@@ -1703,7 +1724,7 @@ GraphicsPipeline::GraphicsPipeline(
         library_link->optimized = promise->get_future();
         const auto layout = *pipeline_layout;
         const bool queued = PipelineLinkWorkers::Instance().TryPush(
-            [this, device, layout, library_handles, promise,
+            [this, device, layout, library_handles, promise, rate_flags,
              cache = pipeline_cache, debug_str, tessellated,
              store_instance = &instance](bool stopping) {
             struct Complete {
@@ -1731,7 +1752,7 @@ GraphicsPipeline::GraphicsPipeline(
             };
             const vk::GraphicsPipelineCreateInfo optimized_info = {
                 .pNext = &libraries_info,
-                .flags = vk::PipelineCreateFlagBits::eLinkTimeOptimizationEXT,
+                .flags = vk::PipelineCreateFlagBits::eLinkTimeOptimizationEXT | rate_flags,
                 .layout = layout,
             };
             BuildWatch watch{debug_str, "optimized link"};
@@ -1796,6 +1817,9 @@ GraphicsPipeline::GraphicsPipeline(
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+#ifdef RYGT_VR_DEV
+    RytyVr::FocusNotePipeline(*pipeline, debug_str);
+#endif
 }
 
 bool GraphicsPipeline::CreateShaderObjects(

@@ -18,6 +18,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "ryty_gpu/ryty_diag.h"
+#include "ryty_gpu/ryty_vr_times.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/ryty_pro_mode.h"
 #endif
@@ -422,6 +423,7 @@ void VideoOutDriver::Flip(const Request& req) {
         Common::FrameQueueTrace::Complete(trace);
     }
 #endif
+    RYVR_TIME('P', u64(u32(req.index)));
     // Update flip status.
     auto* port = req.port;
     {
@@ -532,6 +534,7 @@ u64 VideoOutDriver::AntiLagInput() {
 
 bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
                                 bool is_eop, u64 anti_lag_frame) {
+    RYVR_TIME('R', u64(u32(index)));
     auto trace = Common::FrameQueueTrace::Start();
     RyDiag::Mark(RyDiag::Zone::GameFlip, u64(index));
     RyDiag::Timeline('R', RyDiag::Seconds(std::chrono::steady_clock::now()), 0.0, 0.0, 0.0,

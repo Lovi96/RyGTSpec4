@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: Rasterizer's write hazards, held labels and deferred fences, moved from vk_rasterizer.cpp.
+#include "ryty_gpu/ryty_vr_times.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
 
 namespace Vulkan {
@@ -221,6 +222,11 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
             }
         }
     }
+#ifdef RYGT_VR_DEV
+    if (compute_queue && RyVr::g_compute_not_held.load(std::memory_order_relaxed)) {
+        return false;
+    }
+#endif
     if (!readbacks_pending && !address_pending && !earlier_deferred && !direct_hold) {
         return false;
     }

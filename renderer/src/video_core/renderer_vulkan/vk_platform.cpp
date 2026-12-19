@@ -26,9 +26,11 @@
 #include "common/path_util.h"
 #include "core/emulator_settings.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/gpu_markers.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/ryty_dlss.h"
+#include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_xess.h"
 #include "ryty_gpu/ryty_dlssg.h"
 #endif
@@ -219,7 +221,7 @@ std::vector<const char*> GetInstanceExtensions(Frontend::WindowSystemType window
 #endif
     }
 
-    if (enable_debug_utils) {
+    if (enable_debug_utils || GpuMarkers::Requested()) { // DIAG-GT7-300: address reports
         extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     }
 #ifdef RYTY_GPU
@@ -227,6 +229,7 @@ std::vector<const char*> GetInstanceExtensions(Frontend::WindowSystemType window
     RytyDlss::AddInstanceExtensions(extensions, properties);
     // XESS-200: and Intel XeSS's, when it is the temporal upscaler.
     RytyXess::AddInstanceExtensions(extensions, properties);
+    RytyVr::AddInstanceExtensions(extensions); // FEAT-GT7-300
 #endif
 
     // Sanitize extension list

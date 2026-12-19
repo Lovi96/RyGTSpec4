@@ -287,6 +287,28 @@ const Native::ImageEntry* NativeRenderer::CropDisplay(const Native::ImageEntry& 
     return crop;
 }
 
+std::optional<NativeRenderer::LayeredPicture> NativeRenderer::FindLayeredPicture(VAddr address) {
+    std::scoped_lock lock{mutex};
+    const Native::ImageEntry* entry = registry->FindExisting(
+        address,
+        [](const Native::ImageEntry& candidate) {
+            return !candidate.from_cpu && !candidate.info.props.is_depth && candidate.image &&
+                   candidate.info.num_samples == 1 && candidate.info.resources.layers >= 2 &&
+                   candidate.write_version.load(std::memory_order_relaxed) != 0;
+        },
+        true);
+    if (!entry) {
+        return std::nullopt;
+    }
+    return LayeredPicture{
+        .image = vk::Image{Handle<VkImage_T>(entry->image->NativeHandle())},
+        .width = entry->info.size.width,
+        .height = entry->info.size.height,
+        .format = entry->info.pixel_format,
+        .version = entry->write_version.load(std::memory_order_relaxed),
+    };
+}
+
 std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCore::ImageInfo& info,
                                                                    vk::Format view_format,
                                                                    vk::Extent2D output_size) {
@@ -545,6 +567,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     Display display{vk::Image{Handle<VkImage_T>(source->image->NativeHandle())}, view,
                     source->info.size.width, source->info.size.height};
     display.center_menu = native_panel ? (narrow_flip || finished_title) : finished_wide_menu;
+    display.picture_format = source->info.pixel_format;
     r.scheduler.EndRendering(); // WIDE-042: TakeFrame may blit
 #ifndef NDEBUG
     // FIX-SGT-315: the bytes as the display's view reads them. An A8R8G8B8 display buffer is

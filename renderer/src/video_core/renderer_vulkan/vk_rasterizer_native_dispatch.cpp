@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's GPU fills, rewrites and dispatches, moved from vk_rasterizer_native.cpp.
+#include "ryty_gpu/ryty_vr_times.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -680,6 +681,17 @@ void NativeRenderer::DispatchDirect() {
     NoteSkippedReads(b, &pipeline->GetStage(Shader::SwStage::Compute)); // FIX-SGT-048
     ReadFillShader(pipeline->GetStage(Shader::SwStage::Compute), b); // NAT-120
     const bool image_work = device->PendingImageInit() || registry->HasPendingUploads();
+#ifdef RYGT_VR_DEV
+    if (RyVr::g_times_on.load(std::memory_order_relaxed)) {
+        const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
+        std::string pictures;
+        for (const auto* e : b.sampled) if (e) pictures += fmt::format(" r{}x{}", e->info.size.width, e->info.size.height);
+        for (const auto* e : b.stored) if (e) pictures += fmt::format(" W{}x{}", e->info.size.width, e->info.size.height);
+        std::fprintf(stderr, "[asc] q%d %llx %ux%ux%u buffers %zu%s dma%d push%d%s\n", int(AmdGpu::t_guest_dispatch.queue),
+                     (unsigned long long)cs.pgm_hash, u32(cs_program.dim_x), u32(cs_program.dim_y), u32(cs_program.dim_z),
+                     b.buffers.size(), b.writes_buffers ? "w" : "", int(cs.uses_dma), int(image_work), pictures.c_str());
+    }
+#endif
 #if !defined(NDEBUG)
     {
         // DIAG-GTS-452: what "image work recorded" is, for listed programs' dispatches.
