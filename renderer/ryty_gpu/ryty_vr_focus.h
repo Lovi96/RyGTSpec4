@@ -25,6 +25,8 @@ struct FocusShown {
 #ifdef RYGT_OPENXR
 /// Whether there is a sharp view to show at all.
 bool FocusReady();
+/// The side of its picture.
+u32 FocusSide();
 /// Both in the order of the commands (CmdBuf::Invoke). Ends a frame; for the next one: the middle of the sharp view in the wide one, and how much it enlarges.
 void FocusAim(float x, float y, float zoom_x, float zoom_y);
 /// Before that: the sharp picture of the frame's eye picture; false if it was not drawn.
@@ -45,6 +47,9 @@ inline bool FocusWanted() {
 }
 inline bool FocusReady() {
     return false;
+}
+inline u32 FocusSide() {
+    return 0;
 }
 inline void FocusAim(float, float, float, float) {}
 inline bool FocusPicture(VkCommandBuffer, VkImage, FocusShown&) {

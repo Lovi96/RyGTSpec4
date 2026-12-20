@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <string>
@@ -11,6 +13,7 @@
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/diagnostics.h"
+#include "common/light_wait.h"
 #include "common/logging/log.h"
 #include "common/perf_monitor.h"
 #include "common/scope_exit.h"
@@ -192,11 +195,11 @@ void CommandRing::WaitForWork(u64 seen, const std::stop_token& stoken) {
         const char* env = std::getenv("SHADGT_CMD_SPIN");
         return env && *env ? u32(std::strtoul(env, nullptr, 10)) : 2048u;
     }();
-    for (u32 i = 0; i < spin; ++i) {
+    for (u32 i = 0; i < spin;) {
         if (head.load(std::memory_order_acquire) != seen) {
             return;
         }
-        _mm_pause();
+        i += Common::LightPause(head, seen); // PERF-GT7-314
     }
     const u32 wake_value = wake.load(std::memory_order_acquire);
     sleeping.store(true, std::memory_order_seq_cst);
@@ -784,6 +787,19 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
             priority_pending_ops.pop();
         }
 
+        // PERF-GT7-313: GT7 waits for several answers in a row; asleep, this thread tells each a little late.
+        static const s64 spin_us = [] {
+            const char* env = std::getenv("SHADGT_ANSWER_SPIN_US");
+            return env && *env ? std::clamp<s64>(std::atoll(env), 0, 5000) : s64{0};
+        }();
+        if (spin_us > 0 && !work_semaphore.IsFree(op.gpu_tick)) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds{spin_us};
+            do {
+                for (int i = 0; i < 16; ++i) _mm_pause();
+                work_semaphore.Refresh();
+            } while (!work_semaphore.IsFree(op.gpu_tick) && !stoken.stop_requested() &&
+                     std::chrono::steady_clock::now() < until);
+        }
         work_semaphore.Wait(op.gpu_tick);
         if (stoken.stop_requested()) {
             break;

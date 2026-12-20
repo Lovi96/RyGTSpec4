@@ -2017,6 +2017,10 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
     };
 
 #ifdef RYTY_GPU
+    if (!RytyVr::MonitorPictureDue()) {
+        free_frame();
+        return;
+    }
     if (swapchain.FrameGenStartDue()) {
         // FIX-102: frame generation's swapchain takes over the graphics queue, so nothing may be
         // submitted to it or running on it while it is made.

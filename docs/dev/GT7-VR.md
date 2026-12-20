@@ -382,3 +382,32 @@ with a 96 MB level 3 cache each). Pictures a second in five windows of the same 
 - The early frame end (word `early`) crashed the game as soon as it was switched on. Motion smoothing (`SHADGT_VR_SMOOTH=1`) with
   half rate fell to 29 to 34 pictures a second and showed no made-up frames: leave it off.
 - Built in, nothing set (release build to play with): 58 68 64 61 69. 2 rounds and 12 Retries passed. Not driven.
+
+### The menus in the headset's own views (FEAT-GT7-318)
+
+The flat pictures (3200x1800) went to the headset as a quad layer. The Varjo compositor draws such a layer coarsely, so
+letters were soft. Now a compute shader (`vr_panel.comp`) draws the same panel, 2.4 m wide and 2 m away, into both eyes'
+views for every headset frame: a wide view of 2048x2048 and a sharp one at the density the headset asks for, where the
+eyes look. Without the sharp view there is one view of 4096x4096. If the pipeline cannot be built, the quad layer is used.
+Checked by dumped pictures of the title screen and by race starts; not looked at through the headset yet.
+
+### Frames that overlap, and the card's share (PERF-GT7-311 to 319)
+
+Diagnostics build, 2048 eyes unless given, the same race start, one run per setting, average of five windows. Two equal runs
+differ by about 5 %, so only the larger steps say something. All of these are off unless set.
+
+| | pictures/s |
+|---|---|
+| nothing set | 60 and 65 |
+| wide view 1536, sharp view 2048 (`SHADGT_VR_EYE_PIXELS=1536 SHADGT_VR_SHARP_PIXELS=2048`) | 64 |
+| `SHADGT_VR_LATE_COMPLETION=1` alone | 60 |
+| 1536/2048, late completion, `SHADGT_ANSWER_SPIN_US=2000`, `SHADGT_VR_HELPERS_AWAY=1`, particles every 2nd frame (`SHADGT_VR_EFFECTS_EVERY=2`) | 71, 71, 72 |
+| the same with `SHADGT_VR_WIDE_WITHOUT=92b3458d`, `SHADGT_GT7_FILL_TRANSFER=1` and `SHADGT_COMPUTE_BARRIERS=1` | 74 |
+| the same, wide view 1280 | 74 |
+| without those three, sharp view 1024 | 77 |
+| particles frozen, 1024/1024 | 74 |
+
+- The picture on the monitor costs nothing that can be measured (`SHADGT_VR_MONITOR_EVERY`).
+- A wide view of 1024 floods the left eye with yellow glow; 1280 and up do not. Cause not known.
+- `SHADGT_VR_WIDE_WITHOUT=92b3458d` leaves the glow of lamps out of the wide view: visible at night, not looked at yet.
+- All of it together (1536/2048): 2 rounds and 12 Retries passed; the new menus with nothing set: 1 round. Not driven.

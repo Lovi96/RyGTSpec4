@@ -345,6 +345,7 @@ private:
         u64 max_groups = 0, max_groups_cs = 0; ///< the largest direct dispatch and its program
         u64 max_prims = 0, max_prims_ps = 0;   ///< the largest draw (indices x instances), its PS
         u32 width = 0, height = 0, layers = 0; ///< FEAT-GT7-300: the last pass's target
+        u32 opened = 0, closed = 0; ///< PERF-GT7-319: the lines of the barriers before and after it
     };
     /// DIAG-GT7-001: a list's timestamps (at its start, after each global barrier, at its end).
     struct GpuTiming {
@@ -1344,7 +1345,7 @@ private:
     /// DIAG-GT7-001: GPU timestamps of the main stream's lists.
     static bool GpuTimeOn();
     void GpuTimeBegin(Stream& s);
-    void GpuTimeMark(Stream& s);
+    void GpuTimeMark(Stream& s, u32 line = 0);
     void GpuTimeEnd(Stream& s, u64 tick);
     void GpuTimeCollect();
     GpuSegment* GpuSeg() {
@@ -1481,6 +1482,7 @@ private:
                         bool is_indexed);
     bool NeedsBarrierFor(const DrawBindings& b) const;
     // PERF-GT7-043; PERF-136: `cs` decides whether an unlisted program's run may go on too.
+    bool ComputeBarrier(Stream& s, bool recorded); // PERF-GT7-319
     bool RunNeedsBarrier(const Stream& s, const DrawBindings& b, const Shader::Info& cs,
                          bool recorded,
                          std::optional<u64> texel = std::nullopt) const; // PERF-GT7-057: texel

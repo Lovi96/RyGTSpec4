@@ -13,10 +13,12 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -44,6 +46,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/host_shaders/vr_focus_comp.h"
+#include "video_core/host_shaders/vr_panel_comp.h"
 
 namespace Vulkan {
 // ryty_game_patch.cpp
@@ -54,6 +57,7 @@ u64 RytyGt7RaceFrames(); // the race module's frames so far
 namespace Vulkan::RytyVr {
 
 void UseOneCpuHalf(bool one); // PERF-GT7-307
+std::optional<FocusShown> AimSharpView();
 u32 EyePixels();
 namespace {
 
@@ -178,8 +182,179 @@ std::atomic<u64> g_frames_begun{};
 u64 g_ends_done{};
 bool g_end_may_be_early{}; // one per frame the game builds in stereo
 
+// PERF-GT7-316 (SHADGT_VR_LATE_COMPLETION=1): the end interrupt lets the game's submit thread go on, but in
+// the game it also means "the GPU is finished": the interrupt thread frees the frame's two arenas, the submit
+// thread then raises the completed-frame numbers, runs listeners and drops the frame's context (two more
+// arenas). Freed 2 MB chunks go to whoever asks next, so labels of the frame the GPU still drew landed in new
+// command lists. Here an early end only releases the submit thread. The rest, the frame's completion, runs on
+// the submit thread once the GPU is done: while it waits for the next frame, else right after that one's
+// submit. The frame after that is not begun before, so no more memory is in use than without this.
+struct LateCompletion {
+    bool ready{}; ///< set before the game runs
+    u8* game{};
+    // Under g_ends_mutex.
+    u64 ends_seen{};                           ///< early ends the interrupt thread has met
+    bool end_early{};                          ///< the newest end was early
+    std::vector<std::pair<u64, u64*>> frames;  ///< early end, the game's render frame
+    u64 held{}, completed{}, builder_needs{};  ///< counts of completions
+    // The submit thread's.
+    bool waiting{};
+    u64 end{}, context{}, numbers[2]{};
+    void* loop{};
+    u64(PS4_SYSV_ABI* build)(void*, void*){};
+};
+LateCompletion g_late;
+
+template <typename... Args>
+u64 CallGame(u64 address, Args... args) {
+    return reinterpret_cast<u64(PS4_SYSV_ABI*)(Args...)>(g_late.game + address)(args...);
+}
+
+/// Submit thread: what the game does when a frame is finished. `wait`: for the GPU; else only if it is done.
+void CompleteLate(bool wait) {
+    LateCompletion& l = g_late;
+    if (!l.waiting) {
+        return;
+    }
+    u64* frame = nullptr;
+    {
+        std::unique_lock lock{g_ends_mutex};
+        const auto done = [&] { return g_ends_done >= l.end; };
+        if (!wait && !done()) {
+            return;
+        }
+        // Not for good: a lost device signals nothing any more.
+        if (!g_ends_cv.wait_for(lock, std::chrono::seconds(5), done)) {
+            Log("the GPU did not finish a frame in 5 s; the game goes on");
+        }
+        for (auto it = l.frames.begin(); it != l.frames.end(); ++it) {
+            if (it->first == l.end) {
+                frame = it->second;
+                l.frames.erase(it);
+                break;
+            }
+        }
+    }
+    l.waiting = false;
+    if (frame) { // 0x1796c6d to 0x1796df8
+        std::atomic_ref<u64> head{frame[9]};
+        u64 list = head.load();
+        while (list >= 0x10000 && !head.compare_exchange_weak(list, u16(list + 1))) {
+        }
+        while (list >= 0x10000) {
+            const u64* const node = reinterpret_cast<const u64*>(s64(list) >> 16);
+            list = node[0];
+            reinterpret_cast<void(PS4_SYSV_ABI*)(u64)>(node[1])(node[2]);
+        }
+        CallGame(0x1782690, frame + 4);
+        CallGame(0x1782690, frame);
+    }
+    u8* const game = l.game;
+    CallGame(0x3d57ef0, game + 0x68471e8); // 0x333c0f0, with the numbers of this frame
+    std::memcpy(game + 0x6847240, l.numbers, sizeof(l.numbers));
+    CallGame(0x3d57fd0, game + 0x68471f0);
+    CallGame(0x3d57f10, game + 0x68471e8);
+    CallGame(0x3025db0, l.context); // 0x305436a to 0x30543a2
+    CallGame(0x304d780, u64{3});
+    CallGame(0x304cdb0, game + 0x67f2870, game + 0x304ced0);
+    void* const object = *static_cast<void**>(l.loop);
+    (*reinterpret_cast<u64(PS4_SYSV_ABI***)(void*)>(object))[0xa8 / 8](object);
+    CallGame(0x30628d0);
+    CallGame(0x3025e40);
+    CallGame(0x3025f10);
+    {
+        std::scoped_lock lock{g_ends_mutex};
+        ++l.completed;
+    }
+    g_ends_cv.notify_all();
+}
+
+/// Interrupt thread, at a frame's end, before the submit thread hears of it.
+void PS4_SYSV_ABI LateEndHook(u64* frame) {
+    std::scoped_lock lock{g_ends_mutex};
+    LateCompletion& l = g_late;
+    l.end_early = g_ends_early != l.ends_seen;
+    l.ends_seen = g_ends_early;
+    if (l.end_early) {
+        l.frames.emplace_back(l.ends_seen, frame);
+    }
+}
+/// Interrupt thread, after it: leave the frame's memory alone?
+u64 PS4_SYSV_ABI LateKeepHook(u64* frame) {
+    std::scoped_lock lock{g_ends_mutex};
+    // The submit thread may have completed it by now; then it is not to be freed here either.
+    return g_late.end_early ? 1 : 0;
+}
+/// Submit thread: a frame was submitted, its end is awaited. First the one before it.
+u64 PS4_SYSV_ABI LateWaitHook() {
+    CompleteLate(true);
+    return CallGame(0x179bf00);
+}
+/// Submit thread: the completed-frame numbers.
+void PS4_SYSV_ABI LateNumbersHook() {
+    bool early;
+    {
+        std::scoped_lock lock{g_ends_mutex};
+        early = g_late.end_early;
+        g_late.end = g_late.ends_seen;
+    }
+    if (!early) {
+        CallGame(0x333c0f0);
+        return;
+    }
+    std::memcpy(g_late.numbers, g_late.game + 0x6847230, sizeof(g_late.numbers));
+    g_late.waiting = true;
+}
+/// Submit thread: the rest of the completion. Not 0: later.
+u64 PS4_SYSV_ABI LateContextHook(u64 context, void* loop) {
+    if (!g_late.waiting) {
+        return 0;
+    }
+    g_late.context = context;
+    g_late.loop = loop;
+    std::scoped_lock lock{g_ends_mutex};
+    ++g_late.held;
+    return 1;
+}
+/// Submit thread: takes the next built frame. Taking it lets the builder begin another.
+u64 PS4_SYSV_ABI LatePopHook(u8* queue, void* out) {
+    const auto filled = [&] { // a frame is there, or the queue is closed
+        return static_cast<volatile u8*>(queue)[0x19] != 0 || static_cast<volatile u8*>(queue)[0x1b] != 0;
+    };
+    while (g_late.waiting && !filled()) {
+        CompleteLate(false);
+        if (g_late.waiting) {
+            std::unique_lock lock{g_ends_mutex};
+            g_ends_cv.wait_for(lock, std::chrono::microseconds(200), [] { return g_ends_done >= g_late.end; });
+        }
+    }
+    if (static_cast<volatile u8*>(queue)[0x1b] != 0) {
+        CompleteLate(true);
+    }
+    {
+        std::scoped_lock lock{g_ends_mutex};
+        g_late.builder_needs = g_late.held;
+    }
+    return CallGame(0x304f400, queue, out);
+}
+/// Render thread: begins to build a frame.
+u64 PS4_SYSV_ABI LateBuildHook(void* loop, void* entry) {
+    {
+        std::unique_lock lock{g_ends_mutex};
+        g_ends_cv.wait_for(lock, std::chrono::seconds(6),
+                           [] { return g_late.completed >= g_late.builder_needs; });
+    }
+    return g_late.build(loop, entry);
+}
+
 /// The game begins to build a frame: not before the GPU is done with the frame whose memory it takes.
 void WaitForEarlyEnds() {
+    if (g_late.ready) { // LateBuildHook has waited
+        g_frames_begun.fetch_add(1, std::memory_order_relaxed);
+        std::scoped_lock lock{g_ends_mutex};
+        g_end_may_be_early = true;
+        return;
+    }
     g_frames_begun.fetch_add(1, std::memory_order_relaxed);
     std::unique_lock lock{g_ends_mutex};
     g_end_may_be_early = true;
@@ -336,6 +511,11 @@ bool CreateInstance() {
         xrEnumerateInstanceExtensionProperties(nullptr, 0, &offered, nullptr);
         std::vector<XrExtensionProperties> offers(offered, {XR_TYPE_EXTENSION_PROPERTIES});
         xrEnumerateInstanceExtensionProperties(nullptr, offered, &offered, offers.data());
+        if (const char* const list = std::getenv("SHADGT_VR_LIST_EXTENSIONS"); list && list[0] == '1') {
+            for (const XrExtensionProperties& offer : offers) {
+                Log("the runtime offers %s %u", offer.extensionName, offer.extensionVersion);
+            }
+        }
         const auto has = [&](std::string_view name) {
             return std::ranges::any_of(offers, [&](const XrExtensionProperties& offer) {
                 return name == offer.extensionName;
@@ -958,6 +1138,255 @@ private:
         return true;
     }
 
+    // --- The menus' panel (FEAT-GT7-318) ---
+    // A quad layer looks coarse: the headset's compositor draws it into a view of few pixels. So the panel
+    // is drawn here into the same four views as a race's eyes, at the headset's density where they look.
+
+    static constexpr float kPanelHalf = 1.2f, kPanelAway = 2.0f; // metres
+
+    /// A picture of our own, with a view for the panel's shader.
+    struct Drawn {
+        Picture picture;
+        vk::ImageView view;
+    };
+
+    bool MakeDrawn(Drawn& drawn, u32 width, u32 height, u32 layers, u32 levels, vk::ImageUsageFlags usage) {
+        const vk::Device device = g_vulkan->GetDevice();
+        Picture& picture = drawn.picture;
+        if (picture.image && picture.width == width && picture.height == height) {
+            return true;
+        }
+        if (picture.image) { // what used it was waited for
+            device.destroyImageView(drawn.view);
+            vmaDestroyImage(g_vulkan->GetAllocator(), picture.image, picture.memory);
+            drawn = {};
+        }
+        const VkImageCreateInfo info{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = {width, height, 1},
+            .mipLevels = levels,
+            .arrayLayers = layers,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = static_cast<VkImageUsageFlags>(usage),
+        };
+        const VmaAllocationCreateInfo allocation{.usage = VMA_MEMORY_USAGE_AUTO};
+        if (vmaCreateImage(g_vulkan->GetAllocator(), &info, &allocation, &picture.image, &picture.memory, nullptr) !=
+            VK_SUCCESS) {
+            drawn = {};
+            return false;
+        }
+        const auto [result, view] = device.createImageView(
+            {.image = vk::Image{picture.image},
+             .viewType = layers == 2 ? vk::ImageViewType::e2DArray : vk::ImageViewType::e2D,
+             .format = vk::Format::eR8G8B8A8Unorm,
+             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, levels, 0, layers}});
+        if (result != vk::Result::eSuccess) {
+            vmaDestroyImage(g_vulkan->GetAllocator(), picture.image, picture.memory);
+            drawn = {};
+            return false;
+        }
+        drawn.view = view;
+        picture.width = width;
+        picture.height = height;
+        picture.layers = layers;
+        return true;
+    }
+
+    bool MakePanelPipeline() {
+        if (panel_tried) {
+            return bool(panel_pipeline);
+        }
+        panel_tried = true;
+        const vk::Device device = g_vulkan->GetDevice();
+        const vk::SamplerCreateInfo sampler{.magFilter = vk::Filter::eLinear,
+                                            .minFilter = vk::Filter::eLinear,
+                                            .mipmapMode = vk::SamplerMipmapMode::eLinear,
+                                            .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+                                            .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+                                            .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+                                            .maxLod = VK_LOD_CLAMP_NONE};
+        const std::array<vk::DescriptorSetLayoutBinding, 2> bindings{
+            {{0, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eCompute},
+             {1, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute}}};
+        const vk::DescriptorSetLayoutCreateInfo set_info{
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = 2,
+            .pBindings = bindings.data()};
+        const vk::PushConstantRange push{vk::ShaderStageFlagBits::eCompute, 0, sizeof(PanelPush)};
+        const vk::ShaderModule module = CompileSPV(VR_PANEL_COMP, device);
+        vk::DescriptorSetLayout set_layout;
+        if (module && device.createSampler(&sampler, nullptr, &panel_sampler) == vk::Result::eSuccess &&
+            device.createDescriptorSetLayout(&set_info, nullptr, &set_layout) == vk::Result::eSuccess) {
+            const vk::PipelineLayoutCreateInfo layout_info{.setLayoutCount = 1,
+                                                           .pSetLayouts = &set_layout,
+                                                           .pushConstantRangeCount = 1,
+                                                           .pPushConstantRanges = &push};
+            if (device.createPipelineLayout(&layout_info, nullptr, &panel_layout) == vk::Result::eSuccess) {
+                const vk::ComputePipelineCreateInfo info{
+                    .stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = "main"},
+                    .layout = panel_layout};
+                if (device.createComputePipelines({}, 1, &info, nullptr, &panel_pipeline) != vk::Result::eSuccess) {
+                    panel_pipeline = nullptr;
+                }
+            }
+        }
+        device.destroyShaderModule(module);
+        Log(panel_pipeline ? "the menus are drawn into the headset's views" : "the menus' panel could not be built");
+        return bool(panel_pipeline);
+    }
+
+    static void Barrier(vk::CommandBuffer list, VkImage image, u32 level, u32 levels, u32 layers, vk::ImageLayout from,
+                        vk::ImageLayout to) {
+        const vk::ImageMemoryBarrier2 barrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+            .oldLayout = from,
+            .newLayout = to,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = vk::Image{image},
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, level, levels, 0, layers}};
+        list.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+    }
+
+    /// Runs what `commands` holds now and waits for it.
+    bool RunCommands() {
+        (void)commands.end();
+        const vk::SubmitInfo submit{.commandBufferCount = 1, .pCommandBuffers = &commands};
+        const vk::Device device = g_vulkan->GetDevice();
+        if (queue.submit(submit, fence) != vk::Result::eSuccess ||
+            device.waitForFences(fence, true, ~0ull) != vk::Result::eSuccess) {
+            Log("the menus' panel could not be drawn");
+            lost = true; // the device is gone
+            return false;
+        }
+        (void)device.resetFences(fence);
+        return true;
+    }
+
+    /// Takes a flat picture over as the panel's, with smaller versions of itself.
+    bool LoadPanel(const Picture& flat) {
+        constexpr u32 kLevels = 5;
+        if (!MakePanelPipeline() ||
+            !MakeDrawn(panel, flat.width, flat.height, 1, kLevels,
+                       vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
+                           vk::ImageUsageFlagBits::eSampled)) {
+            return false;
+        }
+        const VkImage image = panel.picture.image;
+        (void)commands.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        Barrier(commands, image, 0, kLevels, 1, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral);
+        const vk::ImageCopy region{
+            .srcSubresource = Layers(1), .dstSubresource = Layers(1), .extent = {flat.width, flat.height, 1}};
+        CmdBuf{commands}.copyImage(vk::Image{flat.image}, vk::ImageLayout::eGeneral, vk::Image{image},
+                                   vk::ImageLayout::eGeneral, region);
+        for (u32 level = 1; level < kLevels; ++level) {
+            Barrier(commands, image, level - 1, 1, 1, vk::ImageLayout::eGeneral, vk::ImageLayout::eGeneral);
+            const auto corner = [&](u32 of) {
+                return vk::Offset3D{s32(std::max(flat.width >> of, 1u)), s32(std::max(flat.height >> of, 1u)), 1};
+            };
+            const vk::ImageBlit half{
+                .srcSubresource = {vk::ImageAspectFlagBits::eColor, level - 1, 0, 1},
+                .srcOffsets = std::array<vk::Offset3D, 2>{vk::Offset3D{0, 0, 0}, corner(level - 1)},
+                .dstSubresource = {vk::ImageAspectFlagBits::eColor, level, 0, 1},
+                .dstOffsets = std::array<vk::Offset3D, 2>{vk::Offset3D{0, 0, 0}, corner(level)}};
+            CmdBuf{commands}.blitImage(vk::Image{image}, vk::ImageLayout::eGeneral, vk::Image{image},
+                                       vk::ImageLayout::eGeneral, half, vk::Filter::eLinear);
+        }
+        panel.picture.swapped = flat.swapped;
+        return RunCommands();
+    }
+
+    struct PanelPush {
+        float turned[2][4], at[2][4], tangents[2][4], panel[4];
+    };
+
+    void DispatchPanel(const Drawn& into, const Views& views, const FocusShown& part, bool fade) {
+        PanelPush push{};
+        for (u32 eye = 0; eye < 2; ++eye) {
+            const XrPosef& pose = views.eye[eye];
+            const XrFovf& fov = views.fov[eye];
+            const float left = std::tan(fov.angleLeft), right = std::tan(fov.angleRight);
+            const float up = std::tan(fov.angleUp), down = std::tan(fov.angleDown);
+            const float x = 0.5f / part.zoom_x, y = 0.5f / part.zoom_y;
+            const std::array<float, 4> turned{pose.orientation.x, pose.orientation.y, pose.orientation.z,
+                                              pose.orientation.w};
+            const std::array<float, 4> at{pose.position.x, pose.position.y, pose.position.z, 0.0f};
+            const std::array<float, 4> tangents{
+                left + (right - left) * (part.x - x), left + (right - left) * (part.x + x),
+                up + (down - up) * (part.y - y), up + (down - up) * (part.y + y)};
+            std::ranges::copy(turned, push.turned[eye]);
+            std::ranges::copy(at, push.at[eye]);
+            std::ranges::copy(tangents, push.tangents[eye]);
+        }
+        push.panel[0] = kPanelHalf;
+        push.panel[1] = kPanelHalf * float(panel.picture.height) / float(panel.picture.width);
+        push.panel[2] = kPanelAway;
+        push.panel[3] = fade ? 1.0f : 0.0f;
+        Barrier(commands, into.picture.image, 0, 1, 2, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral);
+        const vk::DescriptorImageInfo from{
+            .sampler = panel_sampler, .imageView = panel.view, .imageLayout = vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo to{.imageView = into.view, .imageLayout = vk::ImageLayout::eGeneral};
+        const std::array<vk::WriteDescriptorSet, 2> writes{
+            {{.dstBinding = 0,
+              .descriptorCount = 1,
+              .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+              .pImageInfo = &from},
+             {.dstBinding = 1,
+              .descriptorCount = 1,
+              .descriptorType = vk::DescriptorType::eStorageImage,
+              .pImageInfo = &to}}};
+        commands.bindPipeline(vk::PipelineBindPoint::eCompute, panel_pipeline);
+        commands.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, panel_layout, 0, writes);
+        commands.pushConstants(panel_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+        commands.dispatch((into.picture.width + 7) / 8, (into.picture.height + 7) / 8, 2);
+        Barrier(commands, into.picture.image, 0, 1, 2, vk::ImageLayout::eGeneral, vk::ImageLayout::eGeneral);
+    }
+
+    /// The panel as the eyes see it now, into the chains; what `views` says is where.
+    bool DrawPanel(const Views& views, FocusShown& sharp) {
+        const std::optional<FocusShown> aim = AimSharpView();
+        const u32 side = aim ? 2048 : 4096;
+        constexpr auto kUsage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc;
+        if (!views.valid || !MakeDrawn(panel_wide, side, side, 2, 1, kUsage) ||
+            (aim && !MakeDrawn(panel_sharp, side, side, 2, 1, kUsage))) {
+            return false;
+        }
+        (void)commands.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        DispatchPanel(panel_wide, views, {}, false);
+        sharp = {};
+        if (aim) {
+            // Whatever the race's sharp picture is, as many pixels to a degree here as the headset asks for.
+            sharp = *aim;
+            const float scale = float(FocusSide()) / float(side);
+            sharp.zoom_x *= scale;
+            sharp.zoom_y *= scale;
+            sharp.side = side;
+            DispatchPanel(panel_sharp, views, sharp, true);
+        }
+        if (!RunCommands()) {
+            return false;
+        }
+        panel_wide.picture.swapped = panel_sharp.picture.swapped = panel.picture.swapped;
+        if (!Fill(panel_chain, panel_wide.picture)) {
+            return false;
+        }
+        if (aim && !Fill(panel_sharp_chain, panel_sharp.picture)) {
+            sharp = {};
+        }
+#ifdef RYGT_VR_DEV
+        if (Shoot(panel_wide.picture) && aim) {
+            Shoot(panel_sharp.picture, true);
+        }
+#endif
+        return true;
+    }
+
 #ifdef RYGT_VR_DEV
     /// Writes a picture as it goes to the headset: width, height, layers, then its bytes.
     bool Shoot(const Picture& picture, bool with_last = false) {
@@ -1014,9 +1443,18 @@ private:
     static bool Smooth() {
         static const bool on = [] {
             const char* const env = std::getenv("SHADGT_VR_SMOOTH");
-            return env && env[0] == '1';
+            return env && (env[0] == '1' || env[0] == '2');
         }();
         return on || Dev("smooth");
+    }
+    /// SHADGT_VR_SMOOTH=2 (PERF-GT7-316): waits for the picture between xrBeginFrame and xrEndFrame, as a program
+    /// does that needs two refreshes for a frame, and not before xrWaitFrame, where it looks idle.
+    static bool SmoothInside() {
+        static const bool on = [] {
+            const char* const env = std::getenv("SHADGT_VR_SMOOTH");
+            return env && env[0] == '2';
+        }();
+        return on;
     }
 
     bool NewPicture() const {
@@ -1083,7 +1521,9 @@ private:
             newest->reading = true; // the recorder leaves it alone
         }
         const bool eyes = newest->layers == 2;
-        if (Fill(eyes ? eye_chain : flat_chain, *newest)) {
+        const bool drawn = !eyes && LoadPanel(*newest);
+        panel_shown = drawn;
+        if (drawn || Fill(eyes ? eye_chain : flat_chain, *newest)) {
             sharp_shown = {};
             if (eyes && newest->shown.side != 0) {
                 Picture sharp;
@@ -1124,7 +1564,9 @@ private:
         XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO};
         XrFrameState state{XR_TYPE_FRAME_STATE};
         XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
-        AwaitPicture();
+        if (!SmoothInside()) {
+            AwaitPicture();
+        }
         if (!Ok(xrWaitFrame(session, &wait, &state), "xrWaitFrame") ||
             !Ok(xrBeginFrame(session, &begin), "xrBeginFrame")) {
             lost = true;
@@ -1138,9 +1580,24 @@ private:
         }
         Report();
         // What the game draws with this shows about two of its frames later.
-        Locate(state.predictedDisplayTime + kAhead, state.predictedDisplayTime);
+        Locate(state.predictedDisplayTime + (show_eyes ? kAhead : 0), state.predictedDisplayTime);
+        if (SmoothInside()) {
+            AwaitPicture();
+        }
         TakePicture();
 
+        Views seen = eye_views;
+        FocusShown sharp_part = sharp_shown;
+        bool panel_drawn = false;
+        if (state.shouldRender && !show_eyes && panel_shown) {
+            {
+                std::scoped_lock lock{g_views_mutex};
+                seen = g_views;
+            }
+            panel_drawn = DrawPanel(seen, sharp_part);
+        }
+        const Chain& wide_chain = panel_drawn ? panel_chain : eye_chain;
+        const Chain& middle_chain = panel_drawn ? panel_sharp_chain : sharp_chain;
         std::array<XrCompositionLayerProjectionView, 4> eyes{}; // the last two: the sharp part, if it goes along
         XrCompositionLayerProjection stereo{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         std::array<XrCompositionLayerProjectionView, 2> sharp_eyes{};
@@ -1148,13 +1605,13 @@ private:
         XrCompositionLayerQuad flat{XR_TYPE_COMPOSITION_LAYER_QUAD};
         std::array<const XrCompositionLayerBaseHeader*, 2> layers{};
         u32 layer_count = 0;
-        if (state.shouldRender && show_eyes && eye_chain.filled && eye_views.valid) {
+        if (state.shouldRender && (show_eyes || panel_drawn) && wide_chain.filled && seen.valid) {
             for (u32 eye = 0; eye < 2; ++eye) {
                 eyes[eye] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
-                eyes[eye].pose = eye_views.eye[eye];
-                eyes[eye].fov = eye_views.fov[eye];
-                eyes[eye].subImage.swapchain = eye_chain.handle;
-                eyes[eye].subImage.imageRect.extent = {s32(eye_chain.width), s32(eye_chain.height)};
+                eyes[eye].pose = seen.eye[eye];
+                eyes[eye].fov = seen.fov[eye];
+                eyes[eye].subImage.swapchain = wide_chain.handle;
+                eyes[eye].subImage.imageRect.extent = {s32(wide_chain.width), s32(wide_chain.height)};
                 eyes[eye].subImage.imageArrayIndex = eye;
             }
             stereo.space = space;
@@ -1167,7 +1624,7 @@ private:
                 eyes[3] = eyes[1];
                 stereo.viewCount = 4;
             }
-            if (sharp_shown.side != 0 && !Dev("nosharp")) {
+            if (sharp_part.side != 0 && !Dev("nosharp")) {
                 // The middle part of the same view again, over it.
                 for (u32 eye = 0; eye < 2; ++eye) {
                     sharp_eyes[eye] = eyes[eye];
@@ -1175,13 +1632,13 @@ private:
                     const auto part = [](float from, float to, float at) {
                         return std::atan(std::tan(from) + (std::tan(to) - std::tan(from)) * at);
                     };
-                    const float x = 0.5f / sharp_shown.zoom_x, y = 0.5f / sharp_shown.zoom_y;
-                    sharp_eyes[eye].fov = {part(fov.angleLeft, fov.angleRight, sharp_shown.x - x),
-                                           part(fov.angleLeft, fov.angleRight, sharp_shown.x + x),
-                                           part(fov.angleUp, fov.angleDown, sharp_shown.y - y),
-                                           part(fov.angleUp, fov.angleDown, sharp_shown.y + y)};
-                    sharp_eyes[eye].subImage.swapchain = sharp_chain.handle;
-                    sharp_eyes[eye].subImage.imageRect.extent = {s32(sharp_chain.width), s32(sharp_chain.height)};
+                    const float x = 0.5f / sharp_part.zoom_x, y = 0.5f / sharp_part.zoom_y;
+                    sharp_eyes[eye].fov = {part(fov.angleLeft, fov.angleRight, sharp_part.x - x),
+                                           part(fov.angleLeft, fov.angleRight, sharp_part.x + x),
+                                           part(fov.angleUp, fov.angleDown, sharp_part.y - y),
+                                           part(fov.angleUp, fov.angleDown, sharp_part.y + y)};
+                    sharp_eyes[eye].subImage.swapchain = middle_chain.handle;
+                    sharp_eyes[eye].subImage.imageRect.extent = {s32(middle_chain.width), s32(middle_chain.height)};
                 }
                 if (g_four_views) {
                     eyes[2] = sharp_eyes[0];
@@ -1196,13 +1653,13 @@ private:
                     layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&sharp);
                 }
             }
-        } else if (state.shouldRender && !show_eyes && flat_chain.filled) {
+        } else if (state.shouldRender && !show_eyes && !panel_shown && flat_chain.filled) {
             flat.space = space;
             flat.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
             flat.subImage.swapchain = flat_chain.handle;
             flat.subImage.imageRect.extent = {s32(flat_chain.width), s32(flat_chain.height)};
-            flat.pose = {{0, 0, 0, 1}, {0, 0, -2.0f}};
-            flat.size = {2.4f, 2.4f * float(flat_chain.height) / float(flat_chain.width)};
+            flat.pose = {{0, 0, 0, 1}, {0, 0, -kPanelAway}};
+            flat.size = {2.0f * kPanelHalf, 2.0f * kPanelHalf * float(flat_chain.height) / float(flat_chain.width)};
             layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&flat);
         }
         XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
@@ -1262,7 +1719,12 @@ private:
     vk::CommandPool pool;
     vk::CommandBuffer commands;
     vk::Fence fence;
-    Chain eye_chain, flat_chain, sharp_chain;
+    Chain eye_chain, flat_chain, sharp_chain, panel_chain, panel_sharp_chain;
+    Drawn panel, panel_wide, panel_sharp;
+    bool panel_tried = false, panel_shown = false;
+    vk::Sampler panel_sampler;
+    vk::PipelineLayout panel_layout;
+    vk::Pipeline panel_pipeline;
     FocusShown sharp_shown; ///< what the sharp chain's newest image shows; no side: nothing
     Views eye_views;
     bool show_eyes = false, told_views = false, lost = false, wanted = false;
@@ -1495,7 +1957,7 @@ std::optional<FocusShown> AimSharpView() {
         at_y = y;
     }
     // As many pixels to a degree as the headset asks for. Its own eye views are narrower (Locate).
-    const float sharp = static_cast<float>(EyePixels());
+    const float sharp = static_cast<float>(FocusSide());
     const float density = g_asked_height / high;
     return FocusShown{.x = at_x, .y = at_y, .zoom_x = across * density / sharp, .zoom_y = high * density / sharp};
 }
@@ -1950,6 +2412,11 @@ void LeanSideViews(Native::NearCode& code, u8* game) {
     put({0xc5, 0xf2, 0x59, 0x0d}), rel(cave);                          // vmulss xmm1, xmm1, [word 0]
     put({0x80, 0xbd, 0x9c, 0xfe, 0xff, 0xff, 0x00, 0x74, 0x08});       // cmp byte [rbp-0x164], 0; je +8
     put({0xc5, 0xf2, 0x59, 0x0d}), rel(cave + 4);                      // vmulss xmm1, xmm1, [word 1]
+    if (const float eyes = env("SHADGT_VR_EYE_LOD"); eyes != 1.0f) {
+        std::memcpy(cave + 24, &eyes, 4);
+        put({0x41, 0x83, 0xfb, 0x00, 0x75, 0x08});                     // cmp r11d, 0; jne +8
+        put({0xc5, 0xf2, 0x59, 0x0d}), rel(cave + 24);                 // vmulss xmm1, xmm1, [cave + 24]
+    }
     for (u8 b : lod) *at++ = b;
     put({0xc3});
     u8* const do_mirror_far = at;
@@ -1977,12 +2444,64 @@ void LeanSideViews(Native::NearCode& code, u8* game) {
     patch(0x1c36fc5, 7, 0xe8, do_env_world);
 }
 
+bool MonitorPictureDue() {
+    static const int every = [] {
+        const char* const env = std::getenv("SHADGT_VR_MONITOR_EVERY");
+        return env && *env ? std::atoi(env) : 1;
+    }();
+    static std::atomic<u32> pictures{};
+    if (every == 1 || !g_running.load(std::memory_order_relaxed) || !g_game || g_game[kVrOn] == 0) {
+        return true;
+    }
+    return every > 0 && pictures.fetch_add(1, std::memory_order_relaxed) % u32(every) == 0;
+}
+
 /// PERF-GT7-307: on a processor with two or more level 3 caches of 16 threads each (a Ryzen with two
 /// dies) the process keeps to one of them while a race is in the headset: the game, the recorder and
 /// the threads behind it pass every draw along, and across the caches that took a quarter of the rate
 /// (9950X3D2, race start: 64 pictures/s on the second half, 55 on the first, 52 on both).
 /// SHADGT_VR_CPU_HALF: 0 off, 1, 2... that cache; else the largest, of equals the last (the first takes
 /// most interrupts and other programs' threads).
+/// PERF-GT7-314: the same by CPU sets, which a thread can leave: the ones that mostly spin until a time
+/// comes and share nothing with a frame get the other processors. 0: as it was.
+void UseCpuHalfButHelpers(DWORD_PTR half) {
+    ULONG bytes = 0;
+    GetSystemCpuSetInformation(nullptr, 0, &bytes, GetCurrentProcess(), 0);
+    std::vector<u8> buffer(bytes);
+    if (bytes == 0 || !GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()), bytes,
+                                                  &bytes, GetCurrentProcess(), 0)) {
+        return;
+    }
+    std::vector<ULONG> ours, others;
+    for (ULONG at = 0; at < bytes;) {
+        const auto& entry = *reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + at);
+        if (entry.Size == 0) {
+            break;
+        }
+        ((half >> entry.CpuSet.LogicalProcessorIndex & 1) ? ours : others).push_back(entry.CpuSet.Id);
+        at += entry.Size;
+    }
+    if (half == 0) {
+        ours.clear(), others.clear(); // no selection
+    }
+    const bool set = SetProcessDefaultCpuSets(GetCurrentProcess(), ours.empty() ? nullptr : ours.data(), ULONG(ours.size()));
+    u32 moved = 0;
+    Common::ForEachProcessThread(
+        THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION, [&](void* thread, unsigned long) {
+            static constexpr std::array<std::wstring_view, 4> Helpers{L"SDLTimer", L"SceSndzAudioOutMain",
+                                                                      L"TmBluetoothMainThread", L"FANAP"};
+            PWSTR name = nullptr;
+            if (SUCCEEDED(GetThreadDescription(thread, &name)) && name &&
+                std::ranges::find(Helpers, std::wstring_view{name}) != Helpers.end()) {
+                moved += SetThreadSelectedCpuSets(thread, others.empty() ? nullptr : others.data(), ULONG(others.size())) != 0;
+            }
+            LocalFree(name);
+            return false;
+        });
+    Log("CPU half %#llx by CPU sets: %s, %u helper threads %s", static_cast<unsigned long long>(half),
+        set ? "set" : "refused", moved, half ? "on the other one" : "let go");
+}
+
 void UseOneCpuHalf(bool one) {
     static const std::pair<DWORD_PTR, DWORD_PTR> masks = []() -> std::pair<DWORD_PTR, DWORD_PTR> { // one, as it was
         const char* const env = std::getenv("SHADGT_VR_CPU_HALF");
@@ -2025,6 +2544,15 @@ void UseOneCpuHalf(bool one) {
     if (masks.first == 0 || one == applied) {
         return;
     }
+    static const bool helpers_away = [] { // PERF-GT7-314
+        const char* const env = std::getenv("SHADGT_VR_HELPERS_AWAY");
+        return env && env[0] == '1';
+    }();
+    if (helpers_away) {
+        UseCpuHalfButHelpers(one ? masks.first : 0);
+        applied = one;
+        return;
+    }
     if (SetProcessAffinityMask(GetCurrentProcess(), one ? masks.first : masks.second)) {
         Log("the process runs on processors %#llx", static_cast<unsigned long long>(one ? masks.first : masks.second));
     }
@@ -2033,7 +2561,39 @@ void UseOneCpuHalf(bool one) {
 
 using DrawPass = u64(PS4_SYSV_ABI*)(void*, u8*);
 DrawPass g_draw_pass{};
-std::array<std::atomic<u32>, 6> g_skip_passes{}; // by kind of view: 0 the eyes, 4 and 5 the mirrors
+struct PassCount {
+    std::atomic<u64> calls, ns;
+};
+bool g_count_passes{};
+std::array<std::array<PassCount, 32>, 8> g_pass_counts{}; // by kind of view and bit of the pass
+std::array<std::array<PassCount, 4>, 8> g_slice_counts{}; // the shadow pass (0x80) by kind and slice
+
+void LogPassCounts() {
+    static std::atomic<u64> last{};
+    const u64 now = g_frames_begun.load(std::memory_order_relaxed);
+    u64 from = last.load(std::memory_order_relaxed);
+    if (now < from + 600 || !last.compare_exchange_strong(from, now)) {
+        return;
+    }
+    const double frames = double(now - from);
+    const auto line = [&](const char* what, u32 kind, u32 which, PassCount& count) {
+        const u64 calls = count.calls.exchange(0), ns = count.ns.exchange(0);
+        if (calls && from) { // the first time only empties the counts
+            Log("passes: kind %u %s %#x: %.2f calls, %.0f us a frame", kind, what, which, calls / frames,
+                ns / frames / 1000.0);
+        }
+    };
+    for (u32 kind = 0; kind < 8; ++kind) {
+        for (u32 bit = 0; bit < 32; ++bit) {
+            line("pass", kind, 1u << bit, g_pass_counts[kind][bit]);
+        }
+        for (u32 slice = 0; slice < 4; ++slice) {
+            line("shadow slice", kind, slice, g_slice_counts[kind][slice]);
+        }
+    }
+}
+
+std::array<std::atomic<u32>, 8> g_skip_passes{}; // by kind of view: 0 the eyes, 4 and 5 the mirrors
 u64 PS4_SYSV_ABI DrawPassHook(void* handler, u8* view) {
     u32 kind, pass;
     std::memcpy(&kind, view + 0x120, 4);
@@ -2041,11 +2601,110 @@ u64 PS4_SYSV_ABI DrawPassHook(void* handler, u8* view) {
     if (kind < g_skip_passes.size() && (g_skip_passes[kind].load(std::memory_order_relaxed) & pass)) {
         return 0;
     }
-    return g_draw_pass(handler, view);
+    if (!g_count_passes || kind >= g_pass_counts.size() || !pass) {
+        return g_draw_pass(handler, view);
+    }
+    u32 slice;
+    std::memcpy(&slice, view + 0x68, 4);
+    const auto begin = std::chrono::steady_clock::now();
+    const u64 result = g_draw_pass(handler, view);
+    const u64 ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - begin).count());
+    const auto add = [ns](PassCount& count) {
+        count.calls.fetch_add(1, std::memory_order_relaxed);
+        count.ns.fetch_add(ns, std::memory_order_relaxed);
+    };
+    add(g_pass_counts[kind][std::countr_zero(pass)]);
+    if (pass == 0x80 && slice < 4) {
+        add(g_slice_counts[kind][slice]);
+    }
+    LogPassCounts();
+    return result;
 }
 
 /// The eyes without the game's early depth pass (its draws go, and the opaque ones test depth as usual),
 /// and the mirrors without their transparent passes.
+/// PERF-GT7-316, see LateCompletion.
+void CompleteFramesLate(Native::NearCode& code, u8* exe_base, u8* game) {
+    const char* const env = std::getenv("SHADGT_VR_LATE_COMPLETION");
+    if (!env || env[0] != '1') {
+        return;
+    }
+    static constexpr std::array<u8, 7> end{0x4c, 0x8b, 0x25, 0x99, 0xe9, 0xb4, 0x04};
+    static constexpr std::array<u8, 11> release{0x49, 0x8b, 0x44, 0x24, 0x48, 0x48, 0x3d, 0x00, 0x00, 0x01, 0x00};
+    static constexpr std::array<u8, 10> after{0x41, 0xbe, 0x01, 0x00, 0x00, 0x00, 0x4c, 0x8d, 0x65, 0xac};
+    static constexpr std::array<u8, 5> pop{0xe8, 0x3f, 0xb1, 0xff, 0xff};
+    static constexpr std::array<u8, 10> waits{0xe8, 0xca, 0x7b, 0x74, 0xfe, 0xe8, 0xb5, 0x7d, 0x2e, 0x00};
+    static constexpr std::array<u8, 10> context{0xe8, 0x41, 0x1a, 0xfd, 0xff, 0xbf, 0x03, 0x00, 0x00, 0x00};
+    static constexpr std::array<u8, 9> next{0xe8, 0x69, 0x1b, 0xfd, 0xff, 0x48, 0x8b, 0x3b, 0x48};
+    static constexpr std::array<u8, 13> build{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+    if (!Matches(game, 0x1796c20, end, "the frame end") || !Matches(game, 0x1796c6d, release, "the frame's release") ||
+        !Matches(game, 0x1796dfd, after, "the frame's release") || !Matches(game, 0x30542bc, pop, "the submit loop") ||
+        !Matches(game, 0x3054331, waits, "the submit loop") || !Matches(game, 0x305436a, context, "the submit loop") ||
+        !Matches(game, 0x30543a2, next, "the submit loop")) {
+        return;
+    }
+    u8* const cave = code.Alloc(256);
+    if (!cave) {
+        return;
+    }
+    g_late.game = game;
+    g_late.build = reinterpret_cast<decltype(g_late.build)>(Native::HookEntry(
+        code, exe_base, 0x304f4a0, build, reinterpret_cast<void*>(&LateBuildHook), "GT7 frame build"));
+    if (!g_late.build) {
+        return;
+    }
+    u8* at = cave;
+    const auto put = [&](std::initializer_list<int> bytes) { for (int b : bytes) *at++ = u8(b); };
+    const auto rel = [&](const u8* to) { const s32 d = s32(to - (at + 4)); std::memcpy(at, &d, 4); at += 4; };
+    const auto host = [&](auto* function) { // mov rax, function
+        const u64 address = reinterpret_cast<u64>(function);
+        put({0x48, 0xb8});
+        std::memcpy(at, &address, 8);
+        at += 8;
+    };
+    u8* const do_end = at;
+    put({0x4c, 0x8b, 0x25}), rel(game + 0x62e55c0);             // mov r12, [the frame in flight]
+    put({0x4c, 0x89, 0xe7}), host(&LateEndHook);                // mov rdi, r12
+    put({0xff, 0xd0, 0xe9}), rel(game + 0x1796c27);             // call rax; jmp
+    u8* const do_release = at;
+    put({0x4c, 0x89, 0xe7}), host(&LateKeepHook);
+    put({0xff, 0xd0, 0x84, 0xc0, 0x0f, 0x85}), rel(game + 0x1796dfd); // call rax; test al, al; jne
+    put({0x49, 0x8b, 0x44, 0x24, 0x48, 0xe9}), rel(game + 0x1796c72); // mov rax, [r12+0x48]; jmp
+    u8* const do_context = at;
+    put({0x48, 0x89, 0xde, 0x57, 0x48, 0x83, 0xec, 0x08}), host(&LateContextHook); // mov rsi, rbx; push rdi; sub rsp, 8
+    put({0xff, 0xd0, 0x48, 0x83, 0xc4, 0x08, 0x5f});            // call rax; add rsp, 8; pop rdi
+    put({0x84, 0xc0, 0x0f, 0x85}), rel(game + 0x30543a7);       // test al, al; jne
+    put({0xe8}), rel(game + 0x3025db0), put({0xe9}), rel(game + 0x305436f);
+    u8* const do_pop = at;
+    host(&LatePopHook), put({0xff, 0xe0});                      // jmp rax
+    u8* const do_wait = at;
+    host(&LateWaitHook), put({0xff, 0xe0});
+    u8* const do_numbers = at;
+    host(&LateNumbersHook), put({0xff, 0xe0});
+    FlushInstructionCache(GetCurrentProcess(), cave, 256);
+    bool patched = true;
+    const auto patch = [&](u64 where, size_t size, u8 op, const u8* to) { // op: 0xe8 call, 0xe9 jmp
+        u8* const p = game + where;
+        DWORD old = 0;
+        if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) {
+            patched = false;
+            return;
+        }
+        const s32 d = s32(to - (p + 5));
+        p[0] = op;
+        std::memcpy(p + 1, &d, 4);
+        std::memset(p + 5, 0x90, size - 5);
+        VirtualProtect(p, size, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), p, size);
+    };
+    patch(0x1796c20, 7, 0xe9, do_end);      patch(0x1796c6d, 5, 0xe9, do_release);
+    patch(0x30542bc, 5, 0xe8, do_pop);      patch(0x3054331, 5, 0xe8, do_wait);
+    patch(0x3054336, 5, 0xe8, do_numbers);  patch(0x305436a, 5, 0xe9, do_context);
+    g_late.ready = patched; // without it no end is early, and each hook does what the game did
+    Log(patched ? "frames end early, their completion waits for the GPU" : "late completion: the code cannot be changed");
+}
+
 void SkipPasses(Native::NearCode& code, u8* exe_base, u8* game) {
     const auto wanted = [](const char* name) {
         const char* const env = std::getenv(name);
@@ -2054,7 +2713,9 @@ void SkipPasses(Native::NearCode& code, u8* exe_base, u8* game) {
     // PERF-GT7-309: without the early pass by default (468 draws a frame at a race start, 6,500 pixels).
     const char* const keep = std::getenv("SHADGT_VR_NO_DEPTH_FILL");
     const bool fill = !(keep && keep[0] == '0'), plain = wanted("SHADGT_VR_MIRROR_PLAIN");
-    if (!fill && !plain) {
+    const char* const skip = std::getenv("SHADGT_VR_PASS_SKIP");
+    g_count_passes = wanted("SHADGT_VR_PASS_COUNT");
+    if (!fill && !plain && !g_count_passes && !(skip && *skip)) {
         return;
     }
     static constexpr std::array<u8, 13> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
@@ -2072,9 +2733,21 @@ void SkipPasses(Native::NearCode& code, u8* exe_base, u8* game) {
     if (!g_draw_pass) {
         return;
     }
+    for (const char* p = skip; p && *p;) { // kind:mask, ...
+        char* end = nullptr;
+        const unsigned long kind = std::strtoul(p, &end, 10);
+        if (end == p || *end != ':' || kind >= g_skip_passes.size()) {
+            Log("SHADGT_VR_PASS_SKIP is not understood at \"%s\"", p);
+            break;
+        }
+        const u32 passes = u32(std::strtoul(end + 1, &end, 16));
+        g_skip_passes[kind] |= passes;
+        Log("kind of view %lu: passes %#x are left out", kind, passes);
+        p = *end == ',' ? end + 1 : "";
+    }
     if (plain) {
-        g_skip_passes[4] = 0x80003;
-        g_skip_passes[5] = 0x80003;
+        g_skip_passes[4] |= 0x80003;
+        g_skip_passes[5] |= 0x80003;
     }
     if (!fill) {
         return;
@@ -2087,7 +2760,412 @@ void SkipPasses(Native::NearCode& code, u8* exe_base, u8* game) {
             FlushInstructionCache(GetCurrentProcess(), game + a, 4);
         }
     }
-    g_skip_passes[0] = 0x10000040;
+    g_skip_passes[0] |= 0x10000040;
+}
+
+// The game's module tasks (0x3045a60 makes them): +0 the module, +0x30 the function.
+using ModuleTask = u64(PS4_SYSV_ABI*)(void**);
+using WaitJobs = void(PS4_SYSV_ABI*)(void*);
+WaitJobs g_wait_jobs{};
+const u8* g_task_game{};
+bool g_time_tasks{};
+u32 g_effects_every{1};
+float* g_effects_step{};                  // what the particles' time steps are multiplied by
+std::atomic<void*> g_effects_resting{};   // the particle module that keeps last frame's state in this frame
+
+struct PlaceTime {
+    std::atomic<u64> place, calls, ns, start_ns;
+};
+std::array<PlaceTime, 512> g_task_places{}, g_wait_places{};
+std::atomic<u64> g_timed_frame{}, g_timed_frame_ns{}, g_times_logged{};
+
+u64 TimeNs() {
+    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void LogPlaces(const char* what, std::array<PlaceTime, 512>& places, double frames) {
+    struct Line {
+        u64 place, calls, ns, start_ns;
+    };
+    std::vector<Line> lines;
+    for (PlaceTime& p : places) {
+        const u64 place = p.place.load(std::memory_order_relaxed);
+        const Line line{place, p.calls.exchange(0), p.ns.exchange(0), p.start_ns.exchange(0)};
+        if (place && line.calls) {
+            lines.push_back(line);
+        }
+    }
+    std::sort(lines.begin(), lines.end(), [](const Line& a, const Line& b) { return a.ns > b.ns; });
+    if (lines.size() > 30) {
+        lines.resize(30);
+    }
+    for (const Line& l : lines) {
+        Log("%s %#llx: %.2f calls, %.0f us a frame, begins at %.2f ms", what, static_cast<unsigned long long>(l.place),
+            l.calls / frames, l.ns / frames / 1000.0, l.start_ns / double(l.calls) / 1e6);
+    }
+}
+
+/// Times are counted from the first task or wait seen in the frame.
+void AddPlace(std::array<PlaceTime, 512>& places, u64 place, u64 begin, u64 end) {
+    for (u64 i = 0, at = place * 0x9e3779b97f4a7c15ull >> 55; i < places.size(); ++i, at = (at + 1) % places.size()) {
+        u64 seen = places[at].place.load(std::memory_order_relaxed);
+        if (seen != place && (seen || !places[at].place.compare_exchange_strong(seen, place)) && seen != place) {
+            continue;
+        }
+        const u64 from = g_timed_frame_ns.load(std::memory_order_relaxed);
+        places[at].calls.fetch_add(1, std::memory_order_relaxed);
+        places[at].ns.fetch_add(end - begin, std::memory_order_relaxed);
+        places[at].start_ns.fetch_add(begin > from ? begin - from : 0, std::memory_order_relaxed);
+        return;
+    }
+}
+
+void NoteFrame(u64 now_ns) {
+    const u64 frame = g_frames_begun.load(std::memory_order_relaxed);
+    u64 last = g_timed_frame.load(std::memory_order_relaxed);
+    if (last == frame || !g_timed_frame.compare_exchange_strong(last, frame)) {
+        return;
+    }
+    g_timed_frame_ns = now_ns;
+    u64 logged = g_times_logged.load(std::memory_order_relaxed);
+    if (frame >= logged + 600 && g_times_logged.compare_exchange_strong(logged, frame)) {
+        LogPlaces("task", g_task_places, double(frame - logged));
+        LogPlaces("wait at", g_wait_places, double(frame - logged));
+    }
+}
+
+/// True for a task of the particle system in a frame that keeps the last frame's particles. All of its steps
+/// rest together: each one waits for the card's answer to the one before, and the first swaps their memory.
+bool EffectsRest(void** task, u64 function) {
+    static constexpr std::array<u64, 6> steps{0x349dbb0, 0x349dbd0, 0x349dcb0, 0x349dd90, 0x349de70, 0x349df50};
+    if (function == 0x349d9b0) { // the first one of the frame
+        static std::atomic<u32> rested{};
+        const bool stereo = g_task_game[0x62df608] && !g_task_game[0x62df609];
+        const u32 before = rested.load(std::memory_order_relaxed);
+        if (stereo && before + 1 < g_effects_every) {
+            rested = before + 1;
+            g_effects_resting = task[0];
+            return true;
+        }
+        rested = 0;
+        g_effects_resting = nullptr;
+        *g_effects_step = float(std::min(before + 1, 3u));
+        return false;
+    }
+    return std::find(steps.begin(), steps.end(), function) != steps.end() &&
+           g_effects_resting.load(std::memory_order_relaxed) == task[0];
+}
+
+u64 PS4_SYSV_ABI ModuleTaskHook(void** task) {
+    const auto run = reinterpret_cast<ModuleTask>(task[6]);
+    const u64 function = u64(reinterpret_cast<const u8*>(task[6]) - g_task_game);
+    if (g_effects_every > 1 && EffectsRest(task, function)) {
+        return 0;
+    }
+    if (!g_time_tasks) {
+        return run(task);
+    }
+    const u64 begin = TimeNs();
+    NoteFrame(begin);
+    const u64 result = run(task);
+    AddPlace(g_task_places, function, begin, TimeNs());
+    return result;
+}
+
+void PS4_SYSV_ABI WaitJobsHook(void* counter) {
+    const u64 caller = u64(static_cast<const u8*>(__builtin_return_address(0)) - g_task_game);
+    const u64 begin = TimeNs();
+    NoteFrame(begin);
+    g_wait_jobs(counter);
+    AddPlace(g_wait_places, caller, begin, TimeNs());
+}
+
+void LeanEffects(Native::NearCode& code, u8* exe_base, u8* game) {
+    const auto wanted = [](const char* name) {
+        const char* const env = std::getenv(name);
+        return env && env[0] == '1';
+    };
+    const char* const every = std::getenv("SHADGT_VR_EFFECTS_EVERY");
+    const u32 rate = every ? u32(std::clamp(std::atoi(every), 1, 1000000)) : 1;
+    const bool tasks = wanted("SHADGT_VR_TASK_TIMES"), waits = wanted("SHADGT_VR_WAIT_TIMES");
+    g_task_game = game;
+    const auto write = [](u8* p, const u8* bytes, size_t size) {
+        DWORD old = 0;
+        if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) {
+            return false;
+        }
+        std::memcpy(p, bytes, size);
+        VirtualProtect(p, size, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), p, size);
+        return true;
+    };
+    const auto call = [&](u8* p, const u8* to, size_t size) {
+        std::array<u8, 16> bytes;
+        bytes.fill(0x90);
+        const s32 d = s32(to - (p + 5));
+        bytes[0] = 0xe8;
+        std::memcpy(bytes.data() + 1, &d, 4);
+        return write(p, bytes.data(), size);
+    };
+    static constexpr std::array<u8, 6> probes{0x8a, 0x91, 0xb1, 0x1a, 0x00, 0x00}; // mov dl, [rcx+0x1ab1]
+    static constexpr std::array<u8, 6> no_probes{0xb2, 0x00, 0x0f, 0x1f, 0x40, 0x00};
+    if (wanted("SHADGT_VR_NO_VIRTUAL_PROBES") && Matches(game, 0x235fca1, probes, "the virtual probes' switch") &&
+        write(game + 0x235fca1, no_probes.data(), no_probes.size())) {
+        Log("no virtual light probes in stereo");
+    }
+    static constexpr std::array<u8, 13> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+    if (waits) {
+        g_wait_jobs = reinterpret_cast<WaitJobs>(Native::HookEntry(
+            code, exe_base, 0x302bcb0, entry, reinterpret_cast<void*>(&WaitJobsHook), "GT7 wait for jobs"));
+    }
+    if (rate == 1 && !tasks) {
+        return;
+    }
+    // mov rdi, r14 (r15); call [r14 (r15) + 0x30]: the two places that run a task.
+    static constexpr std::array<u8, 7> run_1{0x4c, 0x89, 0xf7, 0x41, 0xff, 0x56, 0x30};
+    static constexpr std::array<u8, 7> run_2{0x4c, 0x89, 0xff, 0x41, 0xff, 0x57, 0x30};
+    // mov r14, [r13+0x80]; vmovss [rsp+0x10], xmm0: the particles' real time step; the race's is at [rsp+0x20].
+    static constexpr std::array<u8, 13> step{0x4d, 0x8b, 0xb5, 0x80, 0x00, 0x00, 0x00, 0xc5, 0xfa, 0x11, 0x44, 0x24, 0x10};
+    if (!Matches(game, 0x3060ac7, run_1, "a task's call") || !Matches(game, 0x3060beb, run_2, "a task's call") ||
+        !Matches(game, 0x349ece8, step, "the particles' time step")) {
+        return;
+    }
+    u8* const cave = code.Alloc(128);
+    if (!cave) {
+        return;
+    }
+    g_effects_step = reinterpret_cast<float*>(cave);
+    *g_effects_step = 1.0f;
+    u8* at = cave + 16;
+    const auto put = [&](std::initializer_list<int> bytes) {
+        for (const int b : bytes) {
+            *at++ = u8(b);
+        }
+    };
+    const auto factor = [&] { // the rip-relative address of the factor
+        const s32 d = s32(cave - (at + 4));
+        std::memcpy(at, &d, 4);
+        at += 4;
+    };
+    const auto jump = [&](int modrm) {
+        put({0x4c, 0x89, modrm, 0x48, 0xb8}); // mov rdi, r14 (r15); mov rax, hook
+        const u64 to = reinterpret_cast<u64>(&ModuleTaskHook);
+        std::memcpy(at, &to, 8);
+        at += 8;
+        put({0xff, 0xe0}); // jmp rax
+    };
+    u8* const do_1 = at;
+    jump(0xf7);
+    u8* const do_2 = at;
+    jump(0xff);
+    u8* const do_step = at; // the stack is 8 bytes lower here
+    put({0x4d, 0x8b, 0xb5, 0x80, 0x00, 0x00, 0x00});  // mov r14, [r13+0x80]
+    put({0xc5, 0xfa, 0x59, 0x05}), factor();          // vmulss xmm0, xmm0, [factor]
+    put({0xc5, 0xfa, 0x11, 0x44, 0x24, 0x18});        // vmovss [rsp+0x18], xmm0
+    put({0xc5, 0xfa, 0x10, 0x44, 0x24, 0x28});        // vmovss xmm0, [rsp+0x28]
+    put({0xc5, 0xfa, 0x59, 0x05}), factor();          // vmulss xmm0, xmm0, [factor]
+    put({0xc5, 0xfa, 0x11, 0x44, 0x24, 0x28, 0xc3});  // vmovss [rsp+0x28], xmm0; ret
+    FlushInstructionCache(GetCurrentProcess(), cave, 128);
+    if (rate > 1 && !call(game + 0x349ece8, do_step, step.size())) {
+        return;
+    }
+    g_time_tasks = tasks;
+    g_effects_every = rate;
+    call(game + 0x3060ac7, do_1, run_1.size());
+    call(game + 0x3060beb, do_2, run_2.size());
+    if (rate > 1) {
+        Log("the particles are simulated every %u frames", rate);
+    }
+}
+
+using DrawShadows = u64(PS4_SYSV_ABI*)(void*, u8*);
+DrawShadows g_draw_shadows{};
+u32 g_shadow_near{}; // slices redrawn every frame; 0: all of them
+
+/// What the far slices were drawn with, to be read with the same values a frame later.
+struct FarSlices {
+    u64 frame{};  // 0: nothing to reuse
+    u32 count{};
+    const u8* target{};
+    std::array<u8, 0x60> surface{};
+    std::array<u8, 0x40> light{};            // the light's matrix, common to the slices
+    std::array<std::array<u8, 8>, 4> range{}; // near and far of a slice
+    std::array<std::array<u8, 0x80>, 4> matrices{};
+    std::array<std::array<u8, 16>, 4> scales{};
+};
+
+/// The game's shadow drawer (0x36453d0) clears and draws slices 0 to [view+0x94]-1 of one picture with a layer per
+/// slice, then gives the shaders the matrices of all [cascades+0x480] slices. With fewer in the view, the far layers
+/// keep the last frame's shadows, and the matrices they were drawn with go back in.
+u64 PS4_SYSV_ABI DrawShadowsHook(void* self, u8* view) {
+    static std::mutex mutex;
+    static FarSlices kept;
+    static std::atomic<u64> reused{}, redrawn{};
+    const auto get = [](const u8* at) { const u8* p; std::memcpy(&p, at, 8); return p; };
+    const auto word = [](const u8* at) { u32 v; std::memcpy(&v, at, 4); return v; };
+    const u64 now = g_frames_begun.load(std::memory_order_relaxed);
+    const u8* const owner = get(view);
+    const u8* const holder = owner ? get(owner + 0x88) : nullptr;
+    u8* const cascades = holder ? const_cast<u8*>(get(holder)) : nullptr;
+    const u8* const picture = get(view + 0x58);
+    const u8* const target = picture ? get(picture + 0x40) : nullptr;
+    const u32 count = word(view + 0x94);
+    if (!cascades || !target || cascades[0x520] || word(view + 0x120) != 0) {
+        return g_draw_shadows(self, view);
+    }
+    if (g_count_passes) {
+        static std::atomic<u64> logged{};
+        u64 last = logged.load();
+        if (now >= last + 600 && logged.compare_exchange_strong(last, now)) {
+            std::array<float, 8> split{};
+            for (u32 i = 0; i < 4; ++i) {
+                std::memcpy(&split[i * 2], cascades + i * 0x120, 8);
+            }
+            float far_end;
+            std::memcpy(&far_end, view + 0x7c, 4);
+            Log("eye shadows: %u slices to %.1f, %.2f-%.2f %.2f-%.2f %.2f-%.2f %.2f-%.2f; far ones reused %llu, redrawn %llu",
+                count, far_end, split[0], split[1], split[2], split[3], split[4], split[5], split[6], split[7],
+                static_cast<unsigned long long>(reused.load()), static_cast<unsigned long long>(redrawn.load()));
+            const u8* const settings = g_side_views ? get(reinterpret_cast<const u8*>(g_side_views) + 16) : nullptr;
+            if (settings) {
+                std::array<float, 12> lod{};
+                for (u32 i = 0; i < 4; ++i) { // lod, lodEnv, lodVR, lodVRHq
+                    std::memcpy(&lod[i * 3], settings + 0x740 + i * 0x10, 12);
+                }
+                Log("detail: %.3f %.3f %g, cube %.3f %.3f %g, VR %.3f %.3f %g, VR Pro %.3f %.3f %g", lod[0], lod[1],
+                    lod[2], lod[3], lod[4], lod[5], lod[6], lod[7], lod[8], lod[9], lod[10], lod[11]);
+            }
+        }
+    }
+    const u32 keep = g_shadow_near;
+    if (!keep || count <= keep || count > 4 || word(cascades + 0x480) != count) {
+        return g_draw_shadows(self, view);
+    }
+    std::scoped_lock lock{mutex};
+    bool same = kept.frame && now == kept.frame + 1 && kept.count == count && kept.target == target &&
+                std::memcmp(kept.surface.data(), target + 8, kept.surface.size()) == 0 &&
+                std::memcmp(kept.light.data(), cascades + 0x570, kept.light.size()) == 0;
+    for (u32 i = keep; same && i < count; ++i) {
+        same = std::memcmp(kept.range[i].data(), cascades + i * 0x120, 8) == 0;
+    }
+    // By slice: the matrices at +0x10 and +0x50, and four numbers the shaders get (+0x698, +0x6a8, +0x6b8).
+    const auto scales = [&](u32 i, bool put) {
+        u8* const own = kept.scales[i].data();
+        const std::array<std::array<u64, 3>, 3> parts{{{0x698 + i * 4, 0, 4}, {0x6a8 + i * 4, 4, 4}, {0x6b8 + i * 8, 8, 8}}};
+        for (const auto& [at, in, size] : parts) {
+            put ? std::memcpy(cascades + at, own + in, size) : std::memcpy(own + in, cascades + at, size);
+        }
+    };
+    if (same) {
+        for (u32 i = keep; i < count; ++i) {
+            std::memcpy(cascades + i * 0x120 + 0x10, kept.matrices[i].data(), 0x80);
+            scales(i, true);
+        }
+        std::memcpy(view + 0x94, &keep, 4);
+        const u64 result = g_draw_shadows(self, view);
+        std::memcpy(view + 0x94, &count, 4);
+        reused.fetch_add(1, std::memory_order_relaxed);
+        return result;
+    }
+    kept.frame = now;
+    kept.count = count;
+    kept.target = target;
+    std::memcpy(kept.surface.data(), target + 8, kept.surface.size());
+    std::memcpy(kept.light.data(), cascades + 0x570, kept.light.size());
+    for (u32 i = keep; i < count; ++i) {
+        std::memcpy(kept.range[i].data(), cascades + i * 0x120, 8);
+        std::memcpy(kept.matrices[i].data(), cascades + i * 0x120 + 0x10, 0x80);
+        scales(i, false);
+    }
+    redrawn.fetch_add(1, std::memory_order_relaxed);
+    return g_draw_shadows(self, view);
+}
+
+using UpdateProbes = u64(PS4_SYSV_ABI*)(u8*, void*, void*, void*);
+UpdateProbes g_update_probes{};
+
+/// The light probes' update (0x358a170) with the game's own "0 updates a frame" on every second frame.
+u64 PS4_SYSV_ABI UpdateProbesHook(u8* scene, void* a, void* b, void* c) {
+    u8* probes;
+    std::memcpy(&probes, scene + 0x2928, 8);
+    u32 count = 0;
+    if (probes) {
+        std::memcpy(&count, probes + 0xbc, 4);
+    }
+    if (!count || !(g_frames_begun.load(std::memory_order_relaxed) & 1)) {
+        return g_update_probes(scene, a, b, c);
+    }
+    const u32 none = 0;
+    std::memcpy(probes + 0xbc, &none, 4);
+    const u64 result = g_update_probes(scene, a, b, c);
+    std::memcpy(probes + 0xbc, &count, 4);
+    return result;
+}
+
+void LeanShadowsAndProbes(Native::NearCode& code, u8* exe_base, u8* game) {
+    static constexpr std::array<u8, 13> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+    static constexpr std::array<u8, 7> slices{0x45, 0x89, 0x9d, 0x94, 0x00, 0x00, 0x00}; // mov [r13+0x94], r11d
+    static constexpr std::array<u8, 5> distance{0xc5, 0xfa, 0x11, 0x46, 0x7c};           // vmovss [rsi+0x7c], xmm0
+    const auto number = [](const char* name) {
+        const char* const env = std::getenv(name);
+        return env && *env ? std::strtof(env, nullptr) : 0.0f;
+    };
+    g_shadow_near = u32(std::clamp(number("SHADGT_VR_SHADOW_NEAR"), 0.0f, 4.0f));
+    if (g_shadow_near || g_count_passes) {
+        g_draw_shadows = reinterpret_cast<DrawShadows>(Native::HookEntry(
+            code, exe_base, 0x36453d0, entry, reinterpret_cast<void*>(&DrawShadowsHook), "GT7 shadow slices"));
+    }
+    if (number("SHADGT_VR_PROBE_HALF") == 1.0f) {
+        g_update_probes = reinterpret_cast<UpdateProbes>(Native::HookEntry(
+            code, exe_base, 0x358a170, entry, reinterpret_cast<void*>(&UpdateProbesHook), "GT7 light probes"));
+    }
+    const u32 most = u32(std::clamp(number("SHADGT_VR_SHADOW_SLICES"), 0.0f, 4.0f));
+    const float reach = number("SHADGT_VR_SHADOW_FAR");
+    if ((!most && reach <= 0.0f) || !Matches(game, 0x1c3588b, slices, "the shadow slices") ||
+        !Matches(game, 0x1c3581a, distance, "the shadow distance")) {
+        return;
+    }
+    u8* const cave = code.Alloc(128);
+    if (!cave) {
+        return;
+    }
+    std::memcpy(cave, &most, 4);
+    std::memcpy(cave + 4, &reach, 4);
+    u8* at = cave + 16;
+    const auto put = [&](std::initializer_list<int> bytes) { for (int b : bytes) *at++ = u8(b); };
+    const auto rel = [&](const u8* to) { const s32 d = s32(to - (at + 4)); std::memcpy(at, &d, 4); at += 4; };
+    u8* const do_slices = at;
+    put({0x45, 0x89, 0x9d, 0x94, 0x00, 0x00, 0x00});       // mov [r13+0x94], r11d
+    put({0x41, 0x83, 0xbd, 0x20, 0x01, 0x00, 0x00, 0x00}); // cmp dword [r13+0x120], 0
+    put({0x75, 0x14, 0x50, 0x8b, 0x05}), rel(cave);        // jne ret; push rax; mov eax, [most]
+    put({0x44, 0x39, 0xd8, 0x7d, 0x07});                   // cmp eax, r11d; jge +7
+    put({0x41, 0x89, 0x85, 0x94, 0x00, 0x00, 0x00});       // mov [r13+0x94], eax
+    put({0x58, 0xc3});                                     // pop rax; ret
+    u8* const do_distance = at;
+    put({0x83, 0xbe, 0x20, 0x01, 0x00, 0x00, 0x00, 0x75, 0x08}); // cmp dword [rsi+0x120], 0; jne +8
+    put({0xc5, 0xfa, 0x59, 0x05}), rel(cave + 4);          // vmulss xmm0, xmm0, [reach]
+    put({0xc5, 0xfa, 0x11, 0x46, 0x7c, 0xc3});             // vmovss [rsi+0x7c], xmm0; ret
+    FlushInstructionCache(GetCurrentProcess(), cave, 128);
+    const auto patch = [&](u64 where, size_t size, const u8* to) {
+        u8* const p = game + where;
+        DWORD old = 0;
+        if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) {
+            return;
+        }
+        const s32 d = s32(to - (p + 5));
+        p[0] = 0xe8;
+        std::memcpy(p + 1, &d, 4);
+        std::memset(p + 5, 0x90, size - 5);
+        VirtualProtect(p, size, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), p, size);
+    };
+    if (most) {
+        patch(0x1c3588b, slices.size(), do_slices);
+    }
+    if (reach > 0.0f) {
+        patch(0x1c3581a, distance.size(), do_distance);
+    }
 }
 
 void InstallGamePatches(u8* exe_base) {
@@ -2135,6 +3213,9 @@ void InstallGamePatches(u8* exe_base) {
         HookRaceSteps(code, exe_base, game);
         LeanSideViews(code, game);
     SkipPasses(code, exe_base, game);
+    LeanShadowsAndProbes(code, exe_base, game);
+    LeanEffects(code, exe_base, game);
+    CompleteFramesLate(code, exe_base, game);
 #ifdef RYGT_VR_DEV
         g_make_target = reinterpret_cast<MakeTarget>(
             Native::HookEntry(code, exe_base, 0x178df80, std::span{getter}.first(6),
@@ -2267,7 +3348,7 @@ bool SkipGlowDraw(u32 width, u32 height, u64 colour, u64 depth, u32 blend, u32 d
 #endif
 
 bool TakeEarlyFrameEnd() {
-    if (!Dev("early")) {
+    if (g_late.ready ? Dev("noearly") : !Dev("early")) {
         return false;
     }
     std::scoped_lock lock{g_ends_mutex};

@@ -726,7 +726,7 @@ void NativeRenderer::DispatchDirect() {
         ? SameTexelKey(pipeline->GetStage(Shader::SwStage::Compute), b.image_entries)
         : std::nullopt;
     if (RunNeedsBarrier(s, b, pipeline->GetStage(Shader::SwStage::Compute), recorded, texel)) {
-        GlobalBarrier();
+        if (!ComputeBarrier(s, recorded)) GlobalBarrier(); // PERF-GT7-319
     } else {
         EndRendering();
     }

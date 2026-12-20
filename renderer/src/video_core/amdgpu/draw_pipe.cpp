@@ -10,6 +10,7 @@
 #include <immintrin.h>
 #include <string>
 #include <fmt/format.h>
+#include "common/light_wait.h"
 #include "common/logging/log.h"
 #include "common/nvtx.h"
 #include "common/perf_monitor.h"
@@ -594,8 +595,8 @@ void DrawPipe::Run(std::stop_token stop) {
                 u32 turns = 0;
                 while (!has_work.load(std::memory_order_acquire) &&
                        !has_urgent.load(std::memory_order_acquire)) {
-                    _mm_pause();
-                    if ((++turns & 63) == 0 && std::chrono::steady_clock::now() >= until) break;
+                    const u32 worth = Common::LightPause(has_work, false); // PERF-GT7-314
+                    if (((++turns & 63) == 0 || worth > 1) && std::chrono::steady_clock::now() >= until) break;
                 }
                 lk.lock();
             }

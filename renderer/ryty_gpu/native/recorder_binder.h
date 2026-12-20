@@ -29,6 +29,7 @@
 #include <immintrin.h>
 #endif
 
+#include "common/light_wait.h"
 #include "common/sampling_profiler.h"
 #include "common/thread.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
@@ -144,8 +145,8 @@ private:
             if (published.load(std::memory_order_acquire) < next) {
                 // The recorder hands jobs over steadily while it works: spin before sleeping.
                 std::uint32_t turns = 0;
-                while (published.load(std::memory_order_acquire) < next && ++turns < 8192) {
-                    Pause();
+                while (published.load(std::memory_order_acquire) < next && turns < 8192) {
+                    turns += Common::LightPause(published, next - 1); // PERF-GT7-314
                 }
                 if (published.load(std::memory_order_acquire) < next) {
                     const std::uint32_t seen = wake.load(std::memory_order_acquire);

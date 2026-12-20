@@ -71,6 +71,10 @@ bool SkipMirrorDraw(u32 width, u32 height);
 bool SkipGlowDraw(u32 width, u32 height, u64 colour, u64 depth, u32 blend, u32 depth_control, u64 shader, u32 count);
 #endif
 
+/// SHADGT_VR_MONITOR_EVERY=n (PERF-GT7-317): in stereo the desktop window shows every n-th picture, 0: none.
+/// Asked once for each picture it would show.
+bool MonitorPictureDue();
+
 /// The commands of RecordFrame were submitted and signal `tick`.
 void FrameSubmitted(Scheduler& scheduler, u64 tick);
 
@@ -103,6 +107,9 @@ inline bool WantsQueue() {
 }
 inline void Start(const Instance&, u32, u32) {}
 inline void RecordFrame(NativeRenderer&, Scheduler&, vk::Image, u32, u32, vk::Format, vk::Format) {}
+inline bool MonitorPictureDue() {
+    return true;
+}
 inline void FrameSubmitted(Scheduler&, u64) {}
 inline bool SkipMirrorDraw(u32, u32) {
     return false;

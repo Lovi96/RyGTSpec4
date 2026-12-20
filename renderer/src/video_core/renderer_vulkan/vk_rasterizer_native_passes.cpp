@@ -412,7 +412,7 @@ void NativeRenderer::GpuTimeBegin(Stream& s) {
     s.gpu_timing = std::move(timing);
 }
 
-void NativeRenderer::GpuTimeMark(Stream& s) {
+void NativeRenderer::GpuTimeMark(Stream& s, u32 line) {
     GpuTiming* t = s.gpu_timing.get();
     if (!t || t->used + 1 >= GpuTimeQueries) {
         return; // (past the pool's size the rest of the list goes in its last segment)
@@ -428,8 +428,10 @@ void NativeRenderer::GpuTimeMark(Stream& s) {
     seg.width = s.render.width;
     seg.height = s.render.height;
     seg.layers = s.render.num_layers;
+    seg.closed = line;
     s.cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, t->pool, t->used++);
     t->segments.emplace_back();
+    t->segments.back().opened = line;
 }
 
 void NativeRenderer::GpuTimeEnd(Stream& s, u64 tick) {
@@ -503,7 +505,9 @@ void NativeRenderer::GpuTimeCollect() {
             for (u32 i = 0; i + 1 < t.used && i < t.segments.size(); ++i) {
                 const GpuSegment& g = t.segments[i];
                 const u64 target = g.draws ? u64{g.width} << 32 | u64{g.height} << 8 | g.layers : 0;
-                const u64 program = g.draws ? g.max_prims_ps : g.max_groups_cs;
+                const u64 program = g.draws        ? g.max_prims_ps
+                                    : g.dispatches ? g.max_groups_cs
+                                                   : u64{g.opened & 0xffff} << 16 | (g.closed & 0xffff);
                 auto& kind = gpu_time_kinds[{target, program, g.draws ? 1u : g.dispatches ? 2u : 0u}];
                 kind.ms += double(stamps[i + 1] - stamps[i]) * period_ms;
                 ++kind.count;
@@ -1152,7 +1156,7 @@ void NativeRenderer::GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> 
             .pImageMemoryBarriers = images.data(),
         }, where);
     }
-    GpuTimeMark(s); // DIAG-GT7-001
+    GpuTimeMark(s, where.line()); // DIAG-GT7-001
     s.full_barrier_ring = ring; // PERF-SGT-447
     if (ring) s.full_barrier_mark = ring->Recorded();
     // PERF-SGT-466
@@ -1163,6 +1167,38 @@ void NativeRenderer::GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> 
     s.run_texels.Clear();
     NATIVE_DIAGNOSTIC(++stats.barriers);
     FlushWritebacks();
+}
+
+// PERF-GT7-319 (SHADGT_COMPUTE_BARRIERS=1): the barrier between two dispatches when only dispatches were
+// recorded since the last full one: compute and copies wait for compute and copies. What was noted as written
+// stays noted, so the next draw asks for a full barrier, whose first scope takes in all of them.
+bool NativeRenderer::ComputeBarrier(Stream& s, bool recorded) {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_COMPUTE_BARRIERS");
+        return env && env[0] == '1';
+    }();
+    if (!on || recorded || s.commands == 0 || s.run_commands != s.commands ||
+        s.run_serial != s.resource_recording_serial || s.rendering || s.fb_held || !writebacks.empty() ||
+        !s.attach_dirty.entries.empty()) {
+        return false;
+    }
+    EndRendering();
+    ++s.resource_recording_serial;
+    constexpr auto stages =
+        vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eAllTransfer;
+    const vk::MemoryBarrier2 barrier{
+        .srcStageMask = stages,
+        .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+        .dstStageMask = stages,
+        .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+    };
+    s.cmd.pipelineBarrier2(vk::DependencyInfo{
+        .memoryBarrierCount = 1,
+        .pMemoryBarriers = &barrier,
+    });
+    GpuTimeMark(s, __LINE__);
+    s.run_texels.Clear();
+    return true;
 }
 
 void NativeRenderer::PassBarrier(std::source_location where) {
