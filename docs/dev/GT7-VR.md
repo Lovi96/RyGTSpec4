@@ -444,3 +444,25 @@ the graphics still uses, or uses the global counters. `SHADGT_ASYNC_QUEUES` (bit
 
 `SHADGT_GT7_MESH_COPY=1`: the shadow passes and one scenery pass read a mesh of 12,078 triangles from main memory every time.
 With the copy the passes of one frame take 6.1 instead of 8.0 ms, but the picture rate moves by less than two runs differ.
+
+### The queue hangs the card at night: leave it off (PERF-GT7-332 to 335, 2026-12-20)
+
+Driving at noon the queue gives 4 to 5 pictures a second (81.2 and 78.8 with it, 75.9 and 75.5 without, in turn). At night every
+drive with it has ended in a lost device within about a minute and a half. Daytime drives survived, but none was longer than about
+100 seconds. `SHADGT_GPU_MARKERS=1` shows what hangs: a list on the compute queue that was submitted, waits for nothing any more
+and never starts its first dispatch. The cause is not known. None of these changed it: waits done by the CPU, finished waits left
+out, empty submissions to wake the queue, another queue of the family, each of the ring's programs kept off it in turn, no stars,
+without late completion, without the other speed switches, releases and reuse held back by 100 to 300 submissions.
+A second queue of the graphics family hangs too, and brings no speed (75.6, 76.0).
+
+## Judged by driving, and the stars (PERF-GT7-332, 2026-12-20)
+
+Standing on the grid and driving have different limits; changes are judged by driving now. 1536 wide, 2048 sharp, particle queue off,
+pictures per second: noon 73.3, 75.9, 75.5; night 80.4, 80.6. Two equal runs differ by up to about 5 %.
+
+The game draws its star catalogue (123,160 stars, pixel shader 92b3458d) in full daylight too, as 564 small draws a frame and view.
+`SkipStars` in `ryty_vr.cpp` works out on the CPU, from the same constants as the shader, whether any star of a draw can light a
+pixel, and leaves the draw out if none can: 131 of 564 stay. One run each at noon with the particle queue on: 79.6 with, 71.8 without.
+At night 614 draws were checked against their pixel counts: 488 left out, none of which lit a pixel. `SHADGT_VR_STAR_SKIP=0` draws all.
+
+Without gain: shading rates inside the sharp view (74.4 and 74.2 against 73.4).
