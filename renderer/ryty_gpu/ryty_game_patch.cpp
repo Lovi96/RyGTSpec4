@@ -3865,6 +3865,24 @@ void InstallDebugSettingsTab(u8* base) {
     patch(0x277d40, {0xe8, 0x7f, 0x7d, 0x68, 0x03}, "1.73 Settings debug tab (IsDebugSettingAvailable)");
 }
 
+// 1.73 only: a straight start. The boot script reads the opening-movie option (eboot 0x2da5630:
+// mov al, [rax+0x1c]; mov [rbx], al), which plays both the PlayStation Studios clip and the
+// opening movie; it now always reads off (the Options toggle shows Off). A new save's first-start
+// Music Rally flag (eboot 0x2db9cac: and ebx, 0x20) reads as done, so a new save goes from the
+// display settings and the start menu to the World Map; finishing the rally only clears that flag,
+// so the save stays valid. SHADGT_GT7_SKIP_INTRO=0: off.
+void InstallGt7SkipIntro(u8* base) {
+    if (const char* env = std::getenv("SHADGT_GT7_SKIP_INTRO"); env && env[0] == '0') {
+        return;
+    }
+    Apply(base, Patch{0x2db5630, {0x48, 0x8b, 0x40, 0x18, 0x8a, 0x40, 0x1c, 0x88, 0x03},
+                      {0x48, 0x8b, 0x40, 0x18, 0x31, 0xc0, 0x88, 0x03, 0x90},
+                      "1.73 skip the opening movies"});
+    Apply(base, Patch{0x2dc9cac, {0x83, 0xe3, 0x20, 0xc1, 0xeb, 0x05, 0x89, 0xd8},
+                      {0x83, 0xe3, 0x00, 0xc1, 0xeb, 0x05, 0x89, 0xd8},
+                      "1.73 skip the first-start Music Rally"});
+}
+
 // PERF-GT7-113: GT7's file cipher. The game decrypts what it reads (ChaCha20: 20 rounds, a 32-bit
 // block counter in state word 12, 16 state words at +8 of the cipher object) one 64-byte block at
 // a time and XORs the keystream one byte at a time: while a race loads its file thread (FexpR)
@@ -5630,6 +5648,7 @@ void RytyApplyGamePatches() {
     InstallFileShareDelete();
     InstallRetailBuild(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallDebugSettingsTab(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
+    InstallGt7SkipIntro(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallExperimentalSceneViewport(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMenuSnapshotSessionGuard(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallIdleKeyboardClose(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));

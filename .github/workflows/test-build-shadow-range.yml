@@ -3,7 +3,7 @@
 name: Shadow distance test build
 on:
   push:
-    branches: [claude/gt7-shadow-distance]
+    branches: [claude/gt7-shadow-distance-disabled]
   workflow_dispatch:
 permissions:
   contents: read
