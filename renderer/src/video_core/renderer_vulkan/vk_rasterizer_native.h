@@ -75,6 +75,7 @@ union Regs;
 }
 
 namespace Shader {
+struct ImageResource;
 struct Info;
 }
 
@@ -103,6 +104,9 @@ class PipelineLayout;
 } // namespace Native
 
 namespace Vulkan {
+
+class AsyncCompute;
+struct SubmitInfo;
 class OneOffObserver;
 
 #ifdef SHADGT_DIAGNOSTICS
@@ -164,6 +168,21 @@ public:
     /// buffer (called before anything else is recorded there or it is submitted).
     /// DIAG-SGT-023: `where` names the most frequent callers.
     void Splice(std::source_location where = std::source_location::current());
+
+    /// FEAT-GT7-300 (vk_rasterizer_native_async.cpp), on the recorder's thread. Submits the compute
+    /// list recorded so far.
+    void SubmitAsync();
+    /// A graphics submission waits for the compute lists before it.
+    void WaitForAsync(SubmitInfo& info);
+    /// The guest queue whose job runs waits for graphics value `tick`.
+    void AsyncWaitsFor(u64 tick);
+    /// The guest queue whose job runs, if its work may go to the compute queue, else 0.
+    u32 AsyncQueueNow() const;
+    /// The compute value a fence of that queue waits for; 0: it waits for the graphics work.
+    u64 AsyncFenceValue();
+    AsyncCompute* Async() const {
+        return async.get();
+    }
 
     /// FIX-SGT-266: queues the CPU write-backs recorded so far to run once `tick` is done.
     void QueueCpuWritebacks(u64 tick);
@@ -2088,9 +2107,66 @@ private:
     std::shared_ptr<OneOffObserver> one_off_observer;
     std::unique_ptr<AsyncMirrorBuffer<Native::Rhi::Buffer>> mirror_preparation;
     std::unique_ptr<Native::Rhi::Fence> timeline;
+    // FEAT-GT7-300
+    std::unique_ptr<AsyncCompute> async;
+    std::unique_ptr<Native::Rhi::Fence> async_timeline;
+    bool in_async = false;
+    u64 async_wait = 0;   ///< graphics value the open compute list waits for
+    u64 async_waited = 0; ///< the latest one a submitted list waits for
+    std::array<u64, 32> async_after{}; ///< by guest queue: graphics value its work comes after
+    struct {
+        u64 submits, taken, pictures, region, writeback, after, fences, graphics_fences, ends,
+            copies, held;
+    } async_stats{};
+    const char* async_why = ""; ///< why the last piece of work stayed with the graphics
+    // PERF-GT7-318: the ring's frame now and the one before, with the graphics value that was being
+    // recorded at their first work: all graphics work of earlier frames has that value or a lower one.
+    std::array<std::pair<u64, u64>, 2> async_frames{};
+    /// What the ring writes outside GT7's per-frame memory, and the last graphics value that used it.
+    struct AsyncRange {
+        VAddr begin, end;
+        u64 used;
+    };
+    std::vector<AsyncRange> async_ranges;
+    VAddr async_lowest = ~VAddr{0}, async_highest = 0;
+    void NoteGraphicsUse(VAddr address, u64 size) {
+        if (address < async_highest && address + size > async_lowest && !in_async) {
+            NoteGraphicsUseIn(address, size);
+        }
+    }
+    void NoteGraphicsUseIn(VAddr address, u64 size);
+    bool AsyncWriteOk(VAddr address, u64 size, u64& wait);
+    bool AsyncPictureOk(const Shader::ImageResource& image, const Shader::Info& cs, u64& wait);
+    /// What the graphics list copied from guest memory into regions, until the GPU is past it: the
+    /// renderer's own work, which the guest's labels know nothing of.
+    struct RegionCopy {
+        u64 tick;
+        VAddr begin, end;
+    };
+    std::vector<RegionCopy> async_region_copies;
+    void NoteRegionCopy(VAddr begin, VAddr end);
+    void StartAsync();
+    Stream& BeginAsync();
+    void SwapAsync(bool to_async);
+    bool AsyncRangeOk(VAddr address, u64 size, u64& wait);
+    bool AsyncShaderOk(const Shader::Info& cs, u64& wait);
+    /// Around one dispatch or fill: recorded into the compute list where that is possible.
+    class AsyncScope {
+    public:
+        AsyncScope(NativeRenderer& native, const Shader::Info* cs, VAddr address = 0, u64 size = 0);
+        ~AsyncScope();
+        AsyncScope(const AsyncScope&) = delete;
+        AsyncScope& operator=(const AsyncScope&) = delete;
+
+    private:
+        NativeRenderer& native;
+        u32 queue = 0;
+        bool entered = false;
+    };
     std::unique_ptr<Native::ImageRegistry> registry;
     std::unique_ptr<Native::Rhi::Buffer> gds;
     std::unique_ptr<Native::Rhi::Buffer> lds;
+    std::unique_ptr<Native::Rhi::Buffer> lds_async; // PERF-GT7-318: the compute queue's
     /// FIX-SGT-314: the guest's occlusion queries, one Vulkan query and one 32-bit predicate
     /// word per slot of the book; `predicate` is the slot the next draws are predicated on.
     struct OcclusionPredication {
@@ -2147,6 +2223,10 @@ private:
         /// DLSS-GT7-001: in a frame left as the game draws it, the HUD draws over black, in a list
         /// of their own too (the main list then draws them into the display as the game does).
         Stream hud_black_stream;
+        /// FEAT-GT7-300: the list for the compute queue, swapped with `stream` while it is
+        /// recorded (AsyncScope), and its snapshot memo.
+        Stream async_stream;
+        std::unique_ptr<SnapshotUploadMemo> async_snapshot_memo;
         std::unique_ptr<SnapshotUploadMemo> snapshot_upload_memo;
         /// FEAT-SGT-022: the per-draw bindings scratch, one slot per draw whose binds the
         /// binder may still be making (one slot is used while the binder is off).

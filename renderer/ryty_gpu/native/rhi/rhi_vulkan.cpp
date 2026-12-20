@@ -495,6 +495,7 @@ struct VulkanContext {
     vk::Device device;
     VmaAllocator allocator = nullptr;
     u32 queue_family = 0;
+    u32 compute_family = ~0u;
     vk::Queue queue;
     std::mutex* submit_mutex = nullptr;
     bool external_memory_host = false;
@@ -541,7 +542,7 @@ public:
     std::unique_ptr<Fence> CreateFence(u64 initial) override;
     std::unique_ptr<Fence> ImportFence(u64 native_handle) override;
     CommandList* AcquireCommandList(CommandListLevel level) override;
-    CommandList* AcquireDeferredCommandList(void* command_ring) override;
+    CommandList* AcquireDeferredCommandList(void* command_ring, bool compute) override;
     std::unique_ptr<CommandList> WrapCommandBuffer(u64 native_cmdbuf) override;
     void ReleaseUnsubmitted(CommandList* list) override;
     void MarkExecuted(CommandList* list, FenceValue retire) override;
@@ -656,6 +657,7 @@ public:
     CompletedResourceWorker completed_resources;
     std::mutex pools_mutex;
     std::unordered_map<std::thread::id, std::unique_ptr<ThreadPool>> pools;
+    std::unique_ptr<ThreadPool> compute_pool; ///< FEAT-GT7-300: the compute queue's deferred lists
     // New images go from UNDEFINED to GENERAL in a command buffer submitted before the next list.
     PendingImageWork init_work;
     std::mutex init_mutex;
@@ -863,6 +865,9 @@ VulkanDevice::~VulkanDevice() {
         VmaStatistics stats{};
         vmaGetPoolStatistics(allocator, upload_reserve, &stats);
         if (stats.allocationCount == 0) vmaDestroyPool(allocator, upload_reserve);
+    }
+    if (compute_pool) {
+        device.destroyCommandPool(compute_pool->pool);
     }
     for (auto& [id, pool] : pools) {
         for (auto& list : pool->all) {
@@ -1425,6 +1430,10 @@ std::unique_ptr<Image> VulkanDevice::CreateImage(const ImageDesc& desc) {
         flags |= vk::ImageCreateFlagBits::eMutableFormat | vk::ImageCreateFlagBits::eExtendedUsage;
     }
     if (desc.dim == ImageDim::D3) flags |= vk::ImageCreateFlagBits::e2DArrayCompatible;
+    // PERF-GT7-318: small pictures may be read on the compute queue as well.
+    const std::array families{ctx.queue_family, ctx.compute_family};
+    const bool shared = ctx.compute_family != ~0u && desc.samples <= 1 && desc.width <= 256 &&
+                        desc.height <= 256;
     const VkImageCreateInfo image_ci = static_cast<VkImageCreateInfo>(vk::ImageCreateInfo{
         .flags = flags,
         .imageType = desc.dim == ImageDim::D1   ? vk::ImageType::e1D
@@ -1437,6 +1446,9 @@ std::unique_ptr<Image> VulkanDevice::CreateImage(const ImageDesc& desc) {
         .samples = static_cast<vk::SampleCountFlagBits>(desc.samples),
         .tiling = vk::ImageTiling::eOptimal,
         .usage = usage,
+        .sharingMode = shared ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
+        .queueFamilyIndexCount = shared ? 2u : 0u,
+        .pQueueFamilyIndices = shared ? families.data() : nullptr,
         .initialLayout = vk::ImageLayout::eUndefined,
     });
     // An image the device can't make with this format and usage is refused here, so the caller
@@ -1943,7 +1955,7 @@ CommandList* VulkanDevice::AcquireCommandList(CommandListLevel level) {
     return list;
 }
 
-CommandList* VulkanDevice::AcquireDeferredCommandList(void* command_ring) {
+CommandList* VulkanDevice::AcquireDeferredCommandList(void* command_ring, bool compute) {
 #ifndef NDEBUG
     // The existing timing collector owns recorder-thread counters and raw command buffers.
     // Retain that diagnostic path until it can be synchronized across ring replay.
@@ -1955,12 +1967,12 @@ CommandList* VulkanDevice::AcquireDeferredCommandList(void* command_ring) {
     ThreadPool* pool;
     {
         std::scoped_lock lock{pools_mutex};
-        auto& slot = pools[std::thread::id{}];
+        auto& slot = compute ? compute_pool : pools[std::thread::id{}];
         if (!slot) {
             slot = std::make_unique<ThreadPool>();
             const auto [result, command_pool] = device.createCommandPool(vk::CommandPoolCreateInfo{
                 .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
-                .queueFamilyIndex = ctx.queue_family,
+                .queueFamilyIndex = compute ? ctx.compute_family : ctx.queue_family,
             });
             ASSERT_MSG(result == vk::Result::eSuccess, "NAT-011: command pool failed");
             slot->pool = command_pool;
@@ -1985,7 +1997,8 @@ CommandList* VulkanDevice::AcquireDeferredCommandList(void* command_ring) {
     } else {
         // Its command buffer is made by its first Begin, where the ring is replayed.
         pool->all.push_back(std::make_unique<VulkanCommandList>(*this, pool, vk::CommandBuffer{},
-                                                                CommandListLevel::Secondary));
+                                                                compute ? CommandListLevel::Primary
+                                                                        : CommandListLevel::Secondary));
         list = pool->all.back().get();
     }
     list->ring = static_cast<Vulkan::CommandRing*>(command_ring);
@@ -2218,7 +2231,9 @@ void VulkanCommandList::BeginHere() {
             const auto [result, buffers] =
                 device.device.allocateCommandBuffers(vk::CommandBufferAllocateInfo{
                     .commandPool = pool->pool,
-                    .level = vk::CommandBufferLevel::eSecondary,
+                    .level = level == CommandListLevel::Secondary
+                                 ? vk::CommandBufferLevel::eSecondary
+                                 : vk::CommandBufferLevel::ePrimary,
                     .commandBufferCount = 1,
                 });
             ASSERT_MSG(result == vk::Result::eSuccess, "NAT-011: command buffer failed");
@@ -2675,6 +2690,7 @@ std::unique_ptr<Device> CreateVulkanDevice(const Vulkan::Instance& instance) {
         .device = instance.GetDevice(),
         .allocator = instance.GetAllocator(),
         .queue_family = instance.GetGraphicsQueueFamilyIndex(),
+        .compute_family = instance.GetAsyncComputeFamily(),
         .queue = instance.GetGraphicsQueue(),
         .submit_mutex = &Vulkan::Scheduler::submit_mutex,
         .external_memory_host = instance.IsExternalMemoryHostSupported(),

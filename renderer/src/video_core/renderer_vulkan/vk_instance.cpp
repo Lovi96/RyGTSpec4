@@ -1272,12 +1272,27 @@ bool Instance::CreateDevice() {
     // FEAT-GT7-300: one more for the headset's thread.
     if (RytyVr::WantsQueue() && family_properties[queue_family_index].queueCount > num_queues) {
         vr_queues = 1;
+        const char* const particles = std::getenv("SHADGT_VR_PARTICLE_QUEUE"); // PERF-GT7-318
+        for (u32 i = 0; particles && particles[0] == '1' && i < family_properties.size(); ++i) {
+            const auto flags = family_properties[i].queueFlags;
+            if ((flags & vk::QueueFlagBits::eCompute) && !(flags & vk::QueueFlagBits::eGraphics)) {
+                async_compute_family = i;
+                break;
+            }
+        }
     }
 #endif
-    const vk::DeviceQueueCreateInfo queue_info = {
-        .queueFamilyIndex = queue_family_index,
-        .queueCount = num_queues + vr_queues,
-        .pQueuePriorities = queue_priorities.data(),
+    const std::array queue_infos = {
+        vk::DeviceQueueCreateInfo{
+            .queueFamilyIndex = queue_family_index,
+            .queueCount = num_queues + vr_queues,
+            .pQueuePriorities = queue_priorities.data(),
+        },
+        vk::DeviceQueueCreateInfo{
+            .queueFamilyIndex = async_compute_family,
+            .queueCount = 1,
+            .pQueuePriorities = queue_priorities.data(),
+        },
     };
 
     const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
@@ -1285,8 +1300,8 @@ bool Instance::CreateDevice() {
     vk13_features = feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
     vk::StructureChain device_chain = {
         vk::DeviceCreateInfo{
-            .queueCreateInfoCount = 1u,
-            .pQueueCreateInfos = &queue_info,
+            .queueCreateInfoCount = async_compute_family != ~0u ? 2u : 1u,
+            .pQueueCreateInfos = queue_infos.data(),
             .enabledExtensionCount = static_cast<u32>(enabled_extensions.size()),
             .ppEnabledExtensionNames = enabled_extensions.data(),
         },
@@ -1682,6 +1697,9 @@ bool Instance::CreateDevice() {
 
     graphics_queue = device->getQueue(queue_family_index, 0);
     present_queue = device->getQueue(queue_family_index, 0);
+    if (async_compute_family != ~0u) {
+        async_compute_queue = device->getQueue(async_compute_family, 0);
+    }
     framegen_queues.clear();
     for (u32 i = 1; i < num_queues; ++i) {
         framegen_queues.push_back(device->getQueue(queue_family_index, i));

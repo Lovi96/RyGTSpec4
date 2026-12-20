@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: NativeRenderer's GPU fills, rewrites and dispatches, moved from vk_rasterizer_native.cpp.
 #include "ryty_gpu/ryty_vr_times.h"
+#include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -659,6 +660,7 @@ void NativeRenderer::DispatchDirect() {
 #endif
     const auto& regs = r.liverpool->DrawRegs();
     MetaClearDispatch(pipeline->GetStage(Shader::SwStage::Compute));
+    const AsyncScope async_scope{*this, &pipeline->GetStage(Shader::SwStage::Compute)}; // FEAT-GT7-300
     if (r.FrameDumpActive()) {
         r.FrameDumpDispatch(pipeline->GetStage(Shader::SwStage::Compute), cs_program,
                             false); // NAT-118
@@ -674,6 +676,13 @@ void NativeRenderer::DispatchDirect() {
     b.push = UserData(regs);
     BindStagesStable(pipeline->GetStages(), regs, true, b);
     WritebacksBefore(b);
+    if (in_async && std::ranges::any_of(b.sampled, [](const Native::ImageEntry* e) {
+            return e && (e->info.size.width > 256 || e->info.size.height > 256 ||
+                         e->needs_upload.load(std::memory_order_relaxed));
+        })) { // PERF-GT7-318: not the picture AsyncPictureOk looked at
+        LOG_ERROR(Render_Vulkan, "PERF-GT7-318: another picture was bound; the compute queue is off from now on");
+        AsyncCompute::enabled.store(false, std::memory_order_relaxed);
+    }
     if (b.failed) {
         NATIVE_DIAGNOSTIC(++stats.skipped);
         return;
@@ -1153,6 +1162,8 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         return;
     }
     const auto& regs = r.liverpool->DrawRegs();
+    const AsyncScope async_scope{*this, &pipeline->GetStage(Shader::SwStage::Compute),
+                                 address + offset, std::max<u32>(size, 12)}; // FEAT-GT7-300
     if (r.FrameDumpActive()) {
         r.FrameDumpDispatch(pipeline->GetStage(Shader::SwStage::Compute),
                             r.liverpool->DrawCsRegs(), true); // NAT-118

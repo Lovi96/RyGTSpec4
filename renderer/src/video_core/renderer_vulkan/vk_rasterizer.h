@@ -346,6 +346,10 @@ public:
     }
     /// Submits recorded GPU work if deferred fences are outstanding (before blocking waits).
     void FlushForDeferredFences();
+    /// FEAT-GT7-300 (recorder): a guest compute submission ends: its part on the compute queue goes.
+    void SubmitAsyncCompute();
+    /// FEAT-GT7-300 (recorder): the guest queue whose job runs passed a wait for this label.
+    void NoteAsyncWait(VAddr address);
     void SubmitChunkIfNeeded();
     void RecordDeferredFenceLatency(std::chrono::steady_clock::time_point deferred_at);
 
@@ -742,6 +746,11 @@ private:
     } deferred_fence_stats;
     std::unordered_map<VAddr, u32> deferred_fence_addresses;
     std::unordered_map<VAddr, std::vector<u8>> pending_fence_bytes;
+    // FEAT-GT7-300, guarded by deferred_fences_mutex: labels the graphics work still writes (how
+    // many times, its last value), and the last compute fence of a label.
+    std::unordered_map<VAddr, std::pair<u32, u64>> graphics_fence_ticks;
+    std::unordered_map<VAddr, u64> async_fence_numbers;
+    std::array<std::atomic<u32>, 32> async_graphics_fences{}; ///< by guest queue
     Shader::FlatSourcesProbe flat_sources_probe{&FlatSourcesMayChange, this}; // FIX-SGT-115
     u64 gpu_constant_refresh_count{};
     u64 next_gpu_constant_refresh_report{1000};

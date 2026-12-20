@@ -133,12 +133,16 @@ CmdBuf NativeRenderer::CmdOf(Native::Rhi::CommandList& list) const {
     if (Ctx().stream.list == &list) return Ctx().stream.cmd;
     if (Ctx().hud_stream.list == &list) return Ctx().hud_stream.cmd; // GT7-UW
     if (Ctx().hud_black_stream.list == &list) return Ctx().hud_black_stream.cmd; // DLSS-GT7-001
+    if (Ctx().async_stream.list == &list) return Ctx().async_stream.cmd; // FEAT-GT7-300
     ASSERT_MSG(list.NativeHandleSlot() == nullptr, "Deferred list is not the active stream");
     return CmdBuf{vk::CommandBuffer{Handle<VkCommandBuffer_T>(list.NativeHandle())}};
 }
 
 NativeRenderer::Stream& NativeRenderer::Begin() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Begin}; // DIAG-SGT-023
+    if (in_async) {
+        return BeginAsync(); // FEAT-GT7-300
+    }
     // DLSS-GT7-001: work other than a HUD draw of the open batch runs after the batch.
     if (temporal.hud_batch_open && !temporal.display_draw_now) {
         CloseHudBatch();

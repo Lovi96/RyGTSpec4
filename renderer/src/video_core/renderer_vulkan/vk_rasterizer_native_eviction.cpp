@@ -810,7 +810,7 @@ void NativeRenderer::EvictImages() {
         held_versions.erase(&entry);
         // PERF-SGT-466
         auto& ctx = Ctx();
-        for (Stream* list : {&ctx.stream, &ctx.hud_stream, &ctx.hud_black_stream}) {
+        for (Stream* list : {&ctx.stream, &ctx.hud_stream, &ctx.hud_black_stream, &ctx.async_stream}) {
             std::erase(list->written.entries, &entry);
             std::erase(list->read.entries, &entry);
             std::erase(list->attach_dirty.entries, &entry);

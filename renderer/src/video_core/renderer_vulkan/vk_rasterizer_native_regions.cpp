@@ -151,6 +151,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     u64 guest_init_bytes = 0;
     for (const auto gap : gaps) guest_init_bytes += gap.end-gap.begin;
     Stream& s = Begin();
+    NoteRegionCopy(begin, end); // FEAT-GT7-300
     GlobalBarrier();
     const vk::Buffer dst{Handle<VkBuffer_T>(region.buffer->NativeHandle())};
     // Initialize only uncovered guest spans. The covered bytes come from the
@@ -1412,6 +1413,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         return;
     }
     std::vector<VAddr> pages(first, last);
+    NoteRegionCopy(pages.front(), pages.back() + 4096); // FEAT-GT7-300
 #if !defined(NDEBUG)
     const auto refresh_start = std::chrono::steady_clock::now();
     struct Timed {

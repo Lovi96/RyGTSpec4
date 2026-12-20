@@ -120,6 +120,15 @@ public:
         return graphics_queue;
     }
 
+    /// FEAT-GT7-300: a queue of a family that only computes, for guest compute beside the graphics
+    /// work; null when there is none or nothing wants it.
+    vk::Queue GetAsyncComputeQueue() const {
+        return async_compute_queue;
+    }
+    u32 GetAsyncComputeFamily() const {
+        return async_compute_family;
+    }
+
     vk::Queue GetPresentQueue() const {
         return present_queue;
     }
@@ -823,6 +832,8 @@ private:
     std::unordered_map<vk::Format, vk::FormatProperties3> format_properties;
     TracyVkCtx profiler_context{};
     u32 queue_family_index{0};
+    u32 async_compute_family{~0u};
+    vk::Queue async_compute_queue{};
     bool custom_border_color{};
     bool fragment_shader_barycentric{};
     bool amd_shader_explicit_vertex_parameter{};

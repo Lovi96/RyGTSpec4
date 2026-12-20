@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: Rasterizer's write hazards, held labels and deferred fences, moved from vk_rasterizer.cpp.
 #include "ryty_gpu/ryty_vr_times.h"
+#include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
 
 namespace Vulkan {
@@ -98,8 +99,33 @@ void Rasterizer::FlushDeferredFences() {
     }
 }
 
+void Rasterizer::SubmitAsyncCompute() {
+#ifdef RYTY_GPU
+    if (native) {
+        native->SubmitAsync();
+    }
+#endif
+}
+
+void Rasterizer::NoteAsyncWait(VAddr address) {
+#ifdef RYTY_GPU
+    if (!native || native->AsyncQueueNow() == 0) {
+        return;
+    }
+    std::scoped_lock lk{deferred_fences_mutex};
+    for (const VAddr start : {address, address - sizeof(u32)}) {
+        if (const auto it = graphics_fence_ticks.find(start); it != graphics_fence_ticks.end()) {
+            native->AsyncWaitsFor(it->second.second);
+        }
+    }
+#endif
+}
+
 void Rasterizer::OnRecorderIdle() {
 #ifdef RYTY_GPU
+    if (native) {
+        native->SubmitAsync(); // FEAT-GT7-300
+    }
     if (native && NativeFenceBatchInterval() > 0) {
         FlushDeferredFences();
     }
@@ -155,6 +181,46 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
         std::scoped_lock lk{deferred_fences_mutex};
         address_pending = deferred_fence_addresses.contains(address);
     }
+#ifdef RYTY_GPU
+    // FEAT-GT7-300: a fence behind work on the compute queue waits for that queue only.
+    const u32 async_queue = native && compute_queue ? native->AsyncQueueNow() : 0;
+    if (async_queue != 0 && !readbacks_pending &&
+        async_graphics_fences[async_queue].load(std::memory_order_acquire) == 0) {
+        bool graphics_label;
+        {
+            std::scoped_lock lk{deferred_fences_mutex};
+            graphics_label = graphics_fence_ticks.contains(address);
+        }
+        if (const u64 after = graphics_label ? 0 : native->AsyncFenceValue(); after != 0) {
+            auto token = Common::GuestMappingWritebackGate().Capture(
+                address, value.empty() ? 8 : value.size());
+            std::scoped_lock lk{deferred_fences_mutex};
+            ++deferred_fence_addresses[address];
+            if (value.empty()) {
+                pending_fence_bytes.erase(address);
+            } else {
+                pending_fence_bytes[address].assign(value.begin(), value.end());
+            }
+            ++deferred_fences;
+            async_fence_numbers[address] = native->Async()->Defer(
+                after, [this, address, mapping_token = std::move(token),
+                        signal = std::move(signal)]() mutable {
+                    Common::ScopedMappingWritebackToken mapping_scope{mapping_token};
+                    signal();
+                    {
+                        std::scoped_lock lk{deferred_fences_mutex};
+                        if (--deferred_fence_addresses[address] == 0) {
+                            deferred_fence_addresses.erase(address);
+                            pending_fence_bytes.erase(address);
+                            async_fence_numbers.erase(address);
+                        }
+                    }
+                    --deferred_fences;
+                });
+            return true;
+        }
+    }
+#endif
     // FIX-049: fences reach memory in order, as on hardware. A fence signaled now while an
     // earlier one is still deferred would let the game see the later fence first, reuse memory
     // the earlier fence's label lives in, and then have that label written over the new data:
@@ -247,6 +313,9 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
     if (brings_data) {
         ++readback_fences;
     }
+#ifdef RYTY_GPU
+    u64 async_before = 0; // FEAT-GT7-300: the compute queue's fence of the same label comes first
+#endif
     {
         std::scoped_lock lk{deferred_fences_mutex};
         ++deferred_fence_addresses[address];
@@ -255,6 +324,18 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
         } else {
             pending_fence_bytes[address].assign(value.begin(), value.end());
         }
+#ifdef RYTY_GPU
+        if (native && native->Async()) { // FEAT-GT7-300
+            auto& label = graphics_fence_ticks[address];
+            ++label.first;
+            label.second = scheduler.CurrentTick();
+            if (const auto it = async_fence_numbers.find(address);
+                it != async_fence_numbers.end()) {
+                async_before = it->second;
+            }
+            ++async_graphics_fences[async_queue];
+        }
+#endif
     }
     ++deferred_fences;
 #ifndef NDEBUG
@@ -270,7 +351,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
     scheduler.DeferPriorityOperation(
         [this, address,
 #ifdef RYTY_GPU
-         mapping_token = std::move(mapping_token),
+         mapping_token = std::move(mapping_token), async_before, async_queue,
 #endif
 #ifndef NDEBUG
          deferred_at,
@@ -280,6 +361,9 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
             texture_cache.CompleteReadbacks(readbacks);
             buffer_cache.CompleteAsyncReadbacks(async_readbacks);
 #ifdef RYTY_GPU
+            if (async_before != 0) {
+                native->Async()->WaitRan(async_before);
+            }
             Common::ScopedMappingWritebackToken mapping_scope{mapping_token};
 #endif
             signal();
@@ -292,6 +376,15 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
                     deferred_fence_addresses.erase(address);
                     pending_fence_bytes.erase(address);
                 }
+#ifdef RYTY_GPU
+                if (const auto it = graphics_fence_ticks.find(address);
+                    it != graphics_fence_ticks.end()) {
+                    --async_graphics_fences[async_queue];
+                    if (--it->second.first == 0) {
+                        graphics_fence_ticks.erase(it);
+                    }
+                }
+#endif
             }
             --deferred_fences;
             if (brings_data) {

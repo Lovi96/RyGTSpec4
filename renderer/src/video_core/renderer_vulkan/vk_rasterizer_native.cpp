@@ -1,4 +1,5 @@
 #include "ryty_gpu/ryty_vr.h"
+#include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -507,6 +508,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     const VkSemaphore semaphore = r.scheduler.GetWorkSemaphore()->Handle();
     timeline = device->ImportFence(reinterpret_cast<u64>(semaphore));
     device->UseExternalTimeline(timeline.get(), [this] { return r.scheduler.CurrentTick(); });
+    StartAsync(); // FEAT-GT7-300
     LOG_INFO(Render_Vulkan, "DRAW-PREP: mask {} (1 range union, 2 region dedup, 4 thread-local stats, 8 batched diagnostic polling)", DrawPreparationMask());
     registry = std::make_unique<Native::ImageRegistry>(*device);
     {

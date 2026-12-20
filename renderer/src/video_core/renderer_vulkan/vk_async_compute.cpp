@@ -1,0 +1,163 @@
+// SPDX-FileCopyrightText: Copyright 2026 RyGT Team
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <immintrin.h>
+
+#include "common/assert.h"
+#include "common/logging/log.h"
+#include "common/thread.h"
+#include "video_core/renderer_vulkan/vk_async_compute.h"
+#include "video_core/renderer_vulkan/vk_command_stream.h"
+#include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_swapchain.h"
+
+namespace Vulkan {
+
+AsyncCompute::AsyncCompute(const Instance& instance_, Semaphore& graphics_)
+    : instance{instance_}, graphics{graphics_}, timeline{instance_} {
+    thread = std::jthread([this](std::stop_token stop) { Run(stop); });
+}
+
+AsyncCompute::~AsyncCompute() = default;
+
+u64 AsyncCompute::Submit(CommandRing& ring, const vk::CommandBuffer* slot,
+                         vk::Semaphore graphics_handle, u64 wait) {
+    const u64 value = timeline.NextTick();
+    ring.RecordControl([this, slot, graphics_handle, wait, value](Scheduler&) {
+        const vk::SemaphoreSubmitInfo before{
+            .semaphore = graphics_handle,
+            .value = wait,
+            .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        };
+        const vk::SemaphoreSubmitInfo after{
+            .semaphore = timeline.Handle(),
+            .value = value,
+            .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        };
+        const vk::CommandBufferSubmitInfo commands{.commandBuffer = *slot};
+        const vk::SubmitInfo2 submit{
+            .waitSemaphoreInfoCount = wait != 0 ? 1u : 0u,
+            .pWaitSemaphoreInfos = &before,
+            .commandBufferInfoCount = 1,
+            .pCommandBufferInfos = &commands,
+            .signalSemaphoreInfoCount = 1,
+            .pSignalSemaphoreInfos = &after,
+        };
+        const auto result = instance.GetAsyncComputeQueue().submit2(submit);
+        if (result == vk::Result::eErrorDeviceLost) {
+            instance.LogDeviceFault();
+        }
+        ASSERT_MSG(result == vk::Result::eSuccess, "async compute submit failed: {}",
+                   vk::to_string(result));
+        if (wait != 0) list_waits.store(wait, std::memory_order_relaxed);
+        submitted.store(value, std::memory_order_relaxed);
+    });
+    return value;
+}
+
+u64 AsyncCompute::Defer(u64 value, Common::UniqueFunction<void>&& fn) {
+    u64 number;
+    {
+        std::scoped_lock lock{mutex};
+        ops.push({std::move(fn), value});
+        number = ++deferred;
+    }
+    added.notify_one();
+    return number;
+}
+
+void AsyncCompute::WaitRan(u64 number) {
+    using namespace std::chrono;
+    steady_clock::time_point begun{};
+    u64 told = 0;
+    for (u32 turns = 1; ran.load(std::memory_order_acquire) < number; ++turns) {
+        std::this_thread::yield();
+        if (turns % 1024 == 0) {
+            const auto now = steady_clock::now();
+            if (begun == steady_clock::time_point{}) begun = now;
+            const u64 seconds = duration_cast<std::chrono::seconds>(now - begun).count();
+            if (seconds >= told + (told < 10 ? 2 : 10)) {
+                told = seconds;
+                TellStuck("a graphics label waits for the compute queue's label number", number, seconds);
+            }
+        }
+    }
+}
+
+/// Both timelines, to see which one stands still and whether what is awaited was submitted at all.
+void AsyncCompute::TellStuck(const char* who, u64 value, u64 seconds) {
+    timeline.Refresh();
+    graphics.Refresh();
+    u64 labels;
+    {
+        std::scoped_lock lock{mutex};
+        labels = deferred;
+    }
+    LOG_WARNING(Render_Vulkan,
+                "PERF-GT7-318: {} {} for {} s; compute: recorded {}, submitted {}, completed {}, the last "
+                "graphics submission waits for {}; graphics: recorded {}, completed {}, the last compute "
+                "list waits for {}; labels: {} deferred, {} signalled",
+                who, value, seconds, timeline.CurrentTick() - 1, submitted.load(), timeline.KnownGpuTick(),
+                graphics_waits.load(), graphics.CurrentTick() - 1, graphics.KnownGpuTick(),
+                list_waits.load(), labels, ran.load());
+}
+
+void AsyncCompute::WaitFor(u64 value) {
+    if (timeline.IsFree(value)) {
+        return;
+    }
+    timeline.Refresh();
+    if (timeline.IsFree(value)) {
+        return;
+    }
+    const vk::Semaphore handle = timeline.Handle();
+    const vk::SemaphoreWaitInfo wait_info = {
+        .semaphoreCount = 1,
+        .pSemaphores = &handle,
+        .pValues = &value,
+    };
+    const DeviceWaitWatch watched{"wait for the card's compute queue", true}; // FIX-SGT-292
+    for (u64 waits = 1; instance.GetDevice().waitSemaphores(&wait_info, 2'000'000'000) !=
+                        vk::Result::eSuccess; ++waits) {
+        if (waits <= 5 || waits % 5 == 0) {
+            TellStuck("a label waits for compute value", value, waits * 2); // asserts if the device is lost
+        }
+    }
+    timeline.Refresh();
+}
+
+void AsyncCompute::Run(std::stop_token stop) {
+    Common::SetCurrentThreadName("shadGT:AsyncComputeFences");
+    while (true) {
+        Op op;
+        {
+            std::unique_lock lock{mutex};
+            if (!added.wait(lock, stop, [this] { return !ops.empty(); })) {
+                return;
+            }
+            op = std::move(ops.front());
+            ops.pop();
+        }
+        // As Scheduler's priority thread (PERF-GT7-313): the game waits for several answers in a row.
+        static const s64 spin_us = [] {
+            const char* env = std::getenv("SHADGT_ANSWER_SPIN_US");
+            return env && *env ? std::clamp<s64>(std::atoll(env), 0, 5000) : s64{0};
+        }();
+        if (spin_us > 0 && !timeline.IsFree(op.value)) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds{spin_us};
+            do {
+                for (int i = 0; i < 16; ++i) _mm_pause();
+                timeline.Refresh();
+            } while (!timeline.IsFree(op.value) && !stop.stop_requested() &&
+                     std::chrono::steady_clock::now() < until);
+        }
+        WaitFor(op.value);
+        op.fn();
+        ran.fetch_add(1, std::memory_order_release);
+    }
+}
+
+} // namespace Vulkan

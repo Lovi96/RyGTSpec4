@@ -204,7 +204,7 @@ bool NativeRenderer::SendWritebacksDue() {
 
 void NativeRenderer::FlushWritebacks() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::FlushWritebacks}; // DIAG-SGT-023
-    if (writebacks.empty() || !Ctx().stream.list) {
+    if (writebacks.empty() || !Ctx().stream.list || in_async) {
         return;
     }
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::WriteBacks};
@@ -733,6 +733,9 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> sa
     AmdGpu::RecorderParts::Scope part{AmdGpu::RecorderParts::Part::Uploads}; // DIAG-GT7-005
     Native::SlowCallTrace<6> trace{t_timed, "prepare-images",
         {"pending-init-lock", "pending-upload-lock", "end-rendering", "initialize", "global-barrier", "uploads"}};
+    if (in_async) {
+        return; // FEAT-GT7-300: it uses no pictures; the graphics list prepares them
+    }
     const bool init = device->PendingImageInit();
     trace.Next(1);
     registry->SetUploadFrame(frame); // PERF-GTS-384
@@ -776,6 +779,9 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> sa
 void NativeRenderer::ChunkFlushCheck() {
     // Long lists are run and submitted as they grow, so the GPU starts on them (as the old
     // path's SubmitChunkIfNeeded does).
+    if (in_async) {
+        return; // FEAT-GT7-300: submitted when its guest submission ends
+    }
     if (Ctx().stream.commands >= SpliceAfter) {
         Splice();
         r.scheduler.Flush();
@@ -1029,7 +1035,7 @@ vk::DescriptorBufferInfo NativeRenderer::UploadFlatData(u32 stage, const u8* sou
     Native::SlowCallTrace<5> trace{t_timed, "upload-flat-data",
         {"compare", "allocate", "copy-upload", "copy-reference", "finish"}};
     trace.Next(0, reinterpret_cast<u64>(source), size);
-    const bool reuse_enabled = FlatUploadReuseEnabled();
+    const bool reuse_enabled = FlatUploadReuseEnabled() && !in_async;
     auto& memo = UploadMemoFor(this);
     const std::span<const u8> bytes{source, size};
     FlatUploadMemo::Lookup lookup;

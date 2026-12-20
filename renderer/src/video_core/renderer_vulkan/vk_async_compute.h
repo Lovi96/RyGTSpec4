@@ -1,0 +1,75 @@
+// SPDX-FileCopyrightText: Copyright 2026 RyGT Team
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <queue>
+#include <thread>
+
+#include "common/types.h"
+#include "common/unique_function.h"
+#include "video_core/renderer_vulkan/vk_semaphore.h"
+
+namespace Vulkan {
+
+class CommandRing;
+class Instance;
+
+/// FEAT-GT7-300: the card's compute-only queue, for the guest's compute queues whose work reads and
+/// writes guest memory only. GT7 builds a frame on answers from a chain of some thirty small
+/// compute submits; behind the graphics work in one queue each answer took milliseconds.
+/// Every graphics submission waits for the compute lists before it, so graphics work sees their
+/// results, and whatever they use can retire with the graphics timeline.
+class AsyncCompute {
+public:
+    AsyncCompute(const Instance& instance, Semaphore& graphics);
+    ~AsyncCompute();
+
+    /// Switched by tests; lists and fences in flight finish as they were begun.
+    static inline std::atomic<bool> enabled{true};
+
+    Semaphore& Timeline() {
+        return timeline;
+    }
+    /// The value the list being recorded (or the next one) will signal.
+    u64 OpenValue() const {
+        return timeline.CurrentTick();
+    }
+    /// Submits the command buffer at `slot` on the thread that replays `ring`, behind graphics
+    /// value `wait` (0: nothing). Returns the value it signals.
+    u64 Submit(CommandRing& ring, const vk::CommandBuffer* slot, vk::Semaphore graphics, u64 wait);
+    /// Runs `fn` once `value` is reached, in order. Returns its number, for WaitRan.
+    u64 Defer(u64 value, Common::UniqueFunction<void>&& fn);
+    void WaitRan(u64 number);
+    /// A graphics submission waits for compute value `value` (for the log).
+    void NoteGraphicsWait(u64 value) {
+        graphics_waits.store(value, std::memory_order_relaxed);
+    }
+
+private:
+    void Run(std::stop_token stop);
+    void WaitFor(u64 value);
+    void TellStuck(const char* who, u64 value, u64 seconds);
+
+    struct Op {
+        Common::UniqueFunction<void> fn;
+        u64 value{};
+    };
+    const Instance& instance;
+    Semaphore& graphics;
+    Semaphore timeline;
+    std::atomic<u64> submitted{0};      ///< the last value handed to the card
+    std::atomic<u64> list_waits{0};     ///< the last graphics value a list waits for
+    std::atomic<u64> graphics_waits{0}; ///< the last compute value a graphics submission waits for
+    std::mutex mutex;
+    std::condition_variable_any added;
+    std::queue<Op> ops;
+    u64 deferred = 0;
+    std::atomic<u64> ran{0};
+    std::jthread thread;
+};
+
+} // namespace Vulkan

@@ -557,7 +557,8 @@ public:
     /// (Vulkan: a Vulkan::CommandRing) and are made by the thread that replays it, which also
     /// makes and resets the list's command buffer; one thread acquires and records these lists.
     /// nullptr when unsupported.
-    virtual CommandList* AcquireDeferredCommandList(void* command_ring) {
+    /// `compute`: a primary list for the compute queue (FEAT-GT7-300).
+    virtual CommandList* AcquireDeferredCommandList(void* command_ring, bool compute = false) {
         return nullptr;
     }
     /// Wraps an externally managed command buffer (e.g. from the scheduler's primary session).

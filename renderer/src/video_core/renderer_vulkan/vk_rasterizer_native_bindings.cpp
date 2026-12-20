@@ -295,16 +295,17 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     std::max<u64>(u64(cs_program.SharedMemSize()) * cs_program.NumWorkgroups(), 16);
                 // GCN LDS is undefined when a workgroup starts: one GPU-only buffer serves every
                 // dispatch (they are separated by barriers).
-                if (!lds || lds->Size() < lds_size) {
-                    lds = device->CreateBuffer({
+                auto& scratch = in_async ? lds_async : lds; // the queues overlap (PERF-GT7-318)
+                if (!scratch || scratch->Size() < lds_size) {
+                    scratch = device->CreateBuffer({
                         .size = std::max<u64>(Common::AlignUp(lds_size, 1_MB), 4_MB),
                         .usage = Native::Rhi::BufferUsageStorage,
                         .memory = Native::Rhi::MemoryKind::DeviceLocal,
                         .name = "native lds",
                     });
                 }
-                if (lds) {
-                    info = {Handle<VkBuffer_T>(lds->NativeHandle()), 0, lds_size};
+                if (scratch) {
+                    info = {Handle<VkBuffer_T>(scratch->NativeHandle()), 0, lds_size};
                 }
                 break;
             }
@@ -725,6 +726,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     }
 #endif
                     log_buffer("in place through the page table (D3)");
+                    NoteGraphicsUse(base, size); // PERF-GT7-318
                 } else if (const auto found = freeze_fill_args
                                                   ? SnapshotRange(base, 12)
                                                   : (in_view ? in_view : GuestBuffer(

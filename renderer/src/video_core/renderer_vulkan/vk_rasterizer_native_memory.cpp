@@ -25,6 +25,19 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
     if (!is_gds) {
         SyncUiRange(address, num_bytes, false);
     }
+    std::optional<AsyncScope> async_scope; // FEAT-GT7-300
+    if (AsyncQueueNow() != 0) {
+        bool picture = is_gds || known_meta.contains(address);
+        if (!picture) {
+            registry->ForEachOverlapping(address, address + num_bytes,
+                                         [&](Native::ImageEntry&) { picture = true; });
+        }
+        if (picture) {
+            AsyncWaitsFor(r.scheduler.CurrentTick());
+        } else {
+            async_scope.emplace(*this, nullptr, address, num_bytes);
+        }
+    }
     Stream& s = Begin();
     if (is_gds) {
         GlobalBarrier();
@@ -117,6 +130,7 @@ void NativeRenderer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gd
     if (!dst_gds) {
         SyncUiRange(dst, num_bytes, false);
     }
+    AsyncWaitsFor(r.scheduler.CurrentTick()); // FEAT-GT7-300: copies stay with the graphics work
     Stream& s = Begin();
     NATIVE_DIAGNOSTIC(++stats.copies);
     if (r.FrameDumpActive()) {

@@ -20,6 +20,12 @@ void NativeRenderer::Splice(std::source_location where) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Splice}; // DIAG-SGT-023
     std::scoped_lock lock{mutex};
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::Splices};
+    if (in_async) { // FEAT-GT7-300: the graphics list is the one that ends
+        SwapAsync(false);
+        Splice(where);
+        SwapAsync(true);
+        return;
+    }
     Stream& s = Ctx().stream;
     if (!s.list) {
         if (!temporal.retired.empty() && !Ctx().hud_stream.list && !Ctx().hud_black_stream.list) {

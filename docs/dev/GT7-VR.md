@@ -422,3 +422,25 @@ so no renderer thread sets the pace. In the race the game has the card for 84 % 
 
 Tried and dropped: a thread that looks buffers and textures up ahead of the recorder (no wrong answer in 12.8 million, no gain:
 69.9 against 70.4), and sorting particles without waiting (no gain).
+
+## The particles on the card's compute queue, meshes in video memory (PERF-GT7-318, 2026-12-20)
+
+`SHADGT_VR_PARTICLE_QUEUE=1` (off when unset) sends the dispatches of the particles' ring to the card's compute queue. The game
+waits for four of its answers a frame, one after the other; on the graphics queue each waits behind the eye pictures. Only in a race
+in the headset. The ring is found by its first program (e91f7a6f), because its queue number changes between starts. Graphics work
+waits for the compute lists before it. A dispatch stays with the graphics when it reads a picture filled in this frame, writes memory
+the graphics still uses, or uses the global counters. `SHADGT_ASYNC_QUEUES` (bits) names other queues by hand.
+
+1536 wide, 2048 sharp, all particles and lamp glow, pictures per second (windows 2 to 5 of one race start, standing):
+
+| | pictures/s |
+|---|---|
+| without | 73.2, 73.5, 74.2 |
+| particles' ring on the compute queue | 77.6, 77.7 |
+| all compute queues there (`SHADGT_ASYNC_QUEUES=0xfffe`) | 72.8 |
+| particles frozen (the most this can give) | 79.9 |
+| no sharp view, 1024 wide | 76 and 88 (not explained) |
+| the same with particles frozen | 89.6, at the limit of 90 |
+
+`SHADGT_GT7_MESH_COPY=1`: the shadow passes and one scenery pass read a mesh of 12,078 triangles from main memory every time.
+With the copy the passes of one frame take 6.1 instead of 8.0 ms, but the picture rate moves by less than two runs differ.

@@ -3302,6 +3302,10 @@ void Start(const Instance& instance, u32 queue_family, u32 queue_index) {
     std::thread{[queue_family, queue_index] { Headset{queue_family, queue_index}.Run(); }}.detach();
 }
 
+bool InStereo() {
+    return g_game && g_game[kVrOn] && !g_game[kVrFlat] && g_running.load(std::memory_order_relaxed);
+}
+
 bool SkipMirrorDraw(u32 width, u32 height) {
     // Command processor's thread only. The mirrors are one stretch of a frame's draws, about 800 among
     // 3400 others: the first one after a longer stretch of others starts a frame's mirrors.

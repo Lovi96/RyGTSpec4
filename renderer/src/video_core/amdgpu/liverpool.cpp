@@ -3785,12 +3785,15 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if (dma_data->src_sel == DmaDataSrc::Data && dma_data->dst_sel == DmaDataDst::Gds) {
                 RecordDma(
                     [this, dst = dma_data->dst_addr_lo, bytes = dma_data->NumBytes(),
-                     value = dma_data->data] { rasterizer->FillBuffer(dst, bytes, value, true); });
+                     value = dma_data->data, vqid] {
+                        const GuestQueueScope guest{vqid + 1};
+                        rasterizer->FillBuffer(dst, bytes, value, true); });
             } else if ((dma_data->src_sel == DmaDataSrc::Memory ||
                         dma_data->src_sel == DmaDataSrc::MemoryUsingL2) &&
                        dma_data->dst_sel == DmaDataDst::Gds) {
                 RecordDma([this, dst = dma_data->dst_addr_lo, src = dma_data->SrcAddress<VAddr>(),
-                        bytes = dma_data->NumBytes()] {
+                        bytes = dma_data->NumBytes(), vqid] {
+                    const GuestQueueScope guest{vqid + 1};
                     rasterizer->CopyBuffer(dst, src, bytes, true, false);
                 }, dma_data->SrcAddress<VAddr>(), dma_data->NumBytes());
             } else if (dma_data->src_sel == DmaDataSrc::Data &&
@@ -3798,13 +3801,16 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                         dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
                 RecordDma(
                     [this, dst = dma_data->DstAddress<VAddr>(), bytes = dma_data->NumBytes(),
-                     value = dma_data->data] { rasterizer->FillBuffer(dst, bytes, value, false); },
+                     value = dma_data->data, vqid] {
+                        const GuestQueueScope guest{vqid + 1};
+                        rasterizer->FillBuffer(dst, bytes, value, false); },
                     0, 0, dma_data->DstAddress<VAddr>(), dma_data->NumBytes());
             } else if (dma_data->src_sel == DmaDataSrc::Gds &&
                        (dma_data->dst_sel == DmaDataDst::Memory ||
                         dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
                 RecordDma([this, dst = dma_data->DstAddress<VAddr>(), src = dma_data->src_addr_lo,
-                        bytes = dma_data->NumBytes()] {
+                        bytes = dma_data->NumBytes(), vqid] {
+                    const GuestQueueScope guest{vqid + 1};
                     rasterizer->CopyBuffer(dst, src, bytes, false, true);
                 }, 0, 0, dma_data->DstAddress<VAddr>(), dma_data->NumBytes());
             } else if ((dma_data->src_sel == DmaDataSrc::Memory ||
@@ -3821,7 +3827,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                     header->type == 3 && header->type3.opcode == PM4ItOpcode::DispatchDirect) {
                     indirect_patches.emplace_back(header, src_addr);
                 } else {
-                    RecordDma([this, dst_addr, src_addr, num_bytes] {
+                    RecordDma([this, dst_addr, src_addr, num_bytes, vqid] {
+                        const GuestQueueScope guest{vqid + 1};
                         rasterizer->CopyBuffer(dst_addr, src_addr, num_bytes, false, false);
                     }, src_addr, num_bytes, dst_addr, num_bytes);
                 }
@@ -3881,8 +3888,10 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if (auto it = std::ranges::find(indirect_patches, header, &IndirectPatch::header);
                 it != indirect_patches.end()) {
                 const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
-                RecordDraw([this, args = it->indirect_addr,
-                            size] { rasterizer->DispatchIndirect(args, 0, size); },
+                RecordDraw([this, args = it->indirect_addr, size, vqid] {
+                               const GuestQueueScope guest{vqid + 1};
+                               rasterizer->DispatchIndirect(args, 0, size);
+                           },
                            true);
                 break;
             }
@@ -3903,6 +3912,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             RecordDraw(
                 [this, vqid, cmd_address, unsynced] {
                     GuestDispatchScope guest{vqid + 1, unsynced};
+                    const GuestQueueScope guest_queue{vqid + 1};
                     rasterizer->ScopeMarker("asc[{}]:{}:DispatchDirect",
                                             fmt::make_format_args(vqid, cmd_address),
                                             [&] { rasterizer->DispatchDirect(); });
@@ -3927,6 +3937,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto cmd_address = reinterpret_cast<const void*>(header);
             RecordDraw(
                 [this, vqid, cmd_address, ib_address, size] {
+                    const GuestQueueScope guest{vqid + 1};
 #ifdef RYGT_VR_DEV
                     if (RyVr::g_times_on.load(std::memory_order_relaxed)) {
                         std::fprintf(stderr, "[asc] q%d indirect\n", int(vqid + 1));
@@ -4037,7 +4048,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 // PERF-031: a queued fence writes the label; the recorder waits for it in order.
                 ++waits_moved;
                 waits_moved_after_turns += yielded;
-                RecordSafe([this, wait = *wait_reg_mem] { RecorderWaitRegMem(wait); });
+                RecordSafe([this, wait = *wait_reg_mem, vqid] {
+                    RecorderWaitRegMem(wait);
+                    const GuestQueueScope guest{vqid + 1}; // FEAT-GT7-300
+                    rasterizer->NoteAsyncWait(reinterpret_cast<VAddr>(wait.Address<u32*>()));
+                });
                 break;
             }
             // PERF-GT7-046: until the recorder has run dry, other queues decode.
@@ -4072,6 +4087,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             u32 skipped = 0;
             // PERF-031: what is waited on may be written by recorded work; the pending-fence
             // check reads the rasterizer, which only the drained recorder lets the command use.
+            bool on_pending_fence = false;
             const auto unmet = [&](bool first) {
                 if (wait_reg_mem->Test(regs.reg_array)) {
                     return false;
@@ -4099,6 +4115,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 SyncRecorder("wait reg mem");
                 const bool label = wait_reg_mem->Test(regs.reg_array);
                 const bool fence = !label && SatisfiedByPendingFence(rasterizer, wait_reg_mem);
+                on_pending_fence = fence;
 #ifndef NDEBUG
                 if (first) {
                     tally.label_first += label;
@@ -4124,6 +4141,12 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 #endif
             waited_labels[slot] = 0;
             --waiting_queues;
+            if (rasterizer && on_pending_fence) { // FEAT-GT7-300
+                RecordSafe([this, vqid, at = reinterpret_cast<VAddr>(wait_reg_mem->Address<u32*>())] {
+                    const GuestQueueScope guest{vqid + 1};
+                    rasterizer->NoteAsyncWait(at);
+                });
+            }
             if (waited) {
                 RecordFrontendWait(FrontendWait::AscWaitRegMem,
                                    reinterpret_cast<uintptr_t>(wait_reg_mem->Address<u64*>()),
@@ -4160,9 +4183,10 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             RecordLabelWrite(
                 release.data_sel != DataSelect::GdsMemStore ? release.Address<VAddr>() : 0,
                 FenceValueBytes(release.data_sel.Value(), release.DataDWord(), release.DataQWord()),
-                [this, release, pipe_id, release_number] {
+                [this, release, pipe_id, release_number, vqid] {
                     const auto* release_mem = &release;
                     RYVR_TIME('j', release_number);
+                    const GuestQueueScope guest{vqid + 1}; // FEAT-GT7-300
                     const bool deferred =
                         rasterizer && release.data_sel != DataSelect::GdsMemStore &&
                         rasterizer->DeferFenceSignal(
@@ -4245,6 +4269,12 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         if constexpr (!is_indirect) {
             *queue.read_addr += next_dw_off;
             *queue.read_addr %= queue.ring_size_dw;
+        }
+    }
+
+    if constexpr (!is_indirect) {
+        if (rasterizer) {
+            RecordSafe([this] { rasterizer->SubmitAsyncCompute(); }); // FEAT-GT7-300
         }
     }
 
