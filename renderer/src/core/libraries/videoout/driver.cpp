@@ -686,6 +686,9 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     auto last_flip_time = Clock::time_point{};
     const auto current_flip_rate = [&] {
         // PERF-075: SHADGT_FPS_LOCK, from SHADGT_FPS_LOCK_AFTER seconds on.
+        if (const u32 limit = Vulkan::RytyVr::RacePictureLimit(); limit != 0) {
+            return LockedFlipRate(main_port.flip_rate.load(std::memory_order_relaxed), limit, vblank_rate);
+        }
         return LockedFlipRate(main_port.flip_rate.load(std::memory_order_relaxed),
                               FpsLockActive() && vblank_rate == EmulatorSettings.GetVblankFrequency()
                                   ? FpsLock()

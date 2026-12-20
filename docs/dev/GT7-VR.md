@@ -285,12 +285,42 @@ so pictures a second are rough; counts and the recorder's time per frame are not
 - Scenery culled on the CPU (`SHADGT_GT7_OCCLUSION=cpu`, GAME-003): 28 became 35 and 36 became 41 pictures a
   second in two pairs of runs. Now the default with `SHADGT_VR=1`. No scenery seen missing, standing only.
 - Mirrors every other frame (`SHADGT_VR_MIRROR_HALF`, on): draws a frame alternate between about 4500 and 3700.
-  The mirrors kept a correct picture; the gain in frame time is not measured. Their dispatches still run.
+  The mirrors kept a correct picture. Their dispatches still run.
 - `SHADGT_NATIVE_PREPARE=1` with `_FORCE=1`: runs, no gain (22 ms of recorder a frame).
-- A release build should have `RYGT_RELEASE_LTO_PGO` on, as upstream's. Not measured here yet.
+- A release build should have `RYGT_RELEASE_LTO_PGO` on, as upstream's (about 50 instead of 47 pictures a second,
+  few runs).
 - Not retried: a second GPU queue for compute (`exp/async-compute`), more recording threads: no gain. Fences or
   the frame's end told early: crashed.
 
+### With the PC to ourselves (2026-12-19, evening)
+
+Same place, pictures a second: before the cuts about 45, with LTO, CPU culling and half the mirrors about 56.
+Now the card is the limit (recorder 10 to 12 ms of an 18 ms frame). `SHADGT_DIAG_GPU_TIME=1`, diagnostics build,
+card time is the sum of the timed segments:
+
+| Eyes | Sharp view | Card, ms a frame | Pictures/s |
+|---|---|---|---|
+| 2048 | on | 15 to 16.7 | 53 to 55 |
+| 2048 | off | 10.8 | 66 to 71 |
+| 1024 | on | 12.4 | 65 |
+| 1024 | off | 8.2 | 75 to 79 |
+
+- 90 a second (11.1 ms) is therefore out of reach with a smaller picture alone. Of each eye drawing roughly 2 to
+  3 ms do not depend on the pixels, 0.4 to 1.5 ms do. Another 4.5 ms are dispatches and small steps between them.
+- In some reports the shadow passes take 1.4 instead of 0.2 ms. Not theirs: it comes and goes within one run and the
+  picture rate does not follow. Probably other work on the card at that moment.
+- No gain: `SHADGT_NATIVE_NEXT=1`, `SHADGT_ASYNC_DESCRIPTOR_UPDATES=1`, `SHADGT_CORE_OWNERS=2`,
+  `SHADGT_DIAG_NO_DRAW_BARRIERS=1`.
+- Not done: leaving draws out of the sharp view that fall outside it. The only test at hand (samples passed in earlier
+  frames) is out of date at every eye or head movement and would leave holes; at most about 2 ms.
+- `SHADGT_VR_HALF_RATE=1`: each picture for exactly two refreshes (45 a second at 90 Hz), by pacing the flips and
+  by the headset's thread not taking a picture before its time. `SHADGT_FPS_LOCK` does nothing in a race at 90 Hz.
+  The log counts for how many refreshes pictures were shown. Word `half` in builds with `RYGT_VR_DEV`.
+  Standing: 88 to 99 % of pictures for exactly two. 3 rounds and 12 Retries passed with 2048 eyes and the sharp view;
+  not driven yet.
+
 PS4 Pro mode: the game turns motion blur off itself in VR (`0x1c00888` to `0x1c01aaf`), whatever the preset says.
-The eyes are full 2048x2048 targets with one sample. Whether Pro mode or its `lod` option (1.3 instead of 1.0)
-changes the eyes' picture or draw count is not measured yet.
+The eyes are full 2048x2048 targets with one sample. Pro mode is needed for them: the race's block of pictures is
+443 MiB there and 176 without. The preset's options (`SHADGT_NEO_EXTRAS=none`, `lod`, not set) make no difference
+in draws a frame or pictures a second, standing. That checkerboard rendering touches only the flat menus follows from
+the full-size targets; it was not checked separately.

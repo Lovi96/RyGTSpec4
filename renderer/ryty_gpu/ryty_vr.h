@@ -37,6 +37,10 @@ void InstallGamePatches(u8* exe_base);
 /// race's steps made as long; 0: the rate of the settings (menus, replays, no headset).
 u32 RaceRefreshRate();
 
+/// The most pictures a second in a race: half the headset's refreshes with SHADGT_VR_HALF_RATE=1, each
+/// shown for two of them, so that motion is even where the full rate is out of reach. 0: no limit.
+u32 RacePictureLimit();
+
 /// The Vulkan extensions the OpenXR runtime needs (called while the renderer creates them).
 void AddInstanceExtensions(std::vector<const char*>& extensions);
 void AddDeviceExtensions(vk::Instance instance, vk::PhysicalDevice physical_device,
@@ -82,6 +86,9 @@ inline bool Requested() {
 }
 inline void InstallGamePatches(u8*) {}
 inline u32 RaceRefreshRate() {
+    return 0;
+}
+inline u32 RacePictureLimit() {
     return 0;
 }
 inline void AddInstanceExtensions(std::vector<const char*>&) {}

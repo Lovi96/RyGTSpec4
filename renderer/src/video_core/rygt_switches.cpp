@@ -43,6 +43,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_VR_MIRROR_HALF|flag|VR|on|0 = off|In a race in the headset the car's mirrors are drawn every other frame: they take a fifth of the frame's draws.",
     "RYGTSW1|SHADGT_VR_FOCUS|flag|VR|off|1 = on|Draws the part you look at a second time, at the headset's own sharpness (follows the eyes if the headset tracks them). Eyes get SHADGT_VR_EYE_PIXELS, or 2048.",
     "RYGTSW1|SHADGT_VR_RATE|int|VR|90|61-120 Hz; 60 or less = the normal 60 Hz|How often a second a race moves on in a headset. Set it to the headset's refresh rate.",
+    "RYGTSW1|SHADGT_VR_HALF_RATE|flag|VR|off|1 = on|In a race in the headset each picture is shown for exactly two refreshes (45 a second at 90 Hz): even motion where the full rate is out of reach.",
     // Shader objects & caches
     "RYGTSW1|SHADGT_STORE_NAME_INDEX|flag|Shader objects & caches|on|0 = off|Lists the shader store's file names once at start instead of asking the disk for each missing one (slow under Wine/Proton).",
     "RYGTSW1|SHADGT_STORE_ZSTD_LEVEL|int|Shader objects & caches|3|0 = written uncompressed; 1..22 = zstd level|The zstd level new shader store translations (.spv) and shader info (.meta) are written at; files of either form are read. 0 keeps new ones readable by builds from before PERF-SGT-441.",

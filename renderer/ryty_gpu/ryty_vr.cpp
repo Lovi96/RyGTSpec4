@@ -732,9 +732,14 @@ private:
         if (reported.time_since_epoch().count() != 0) {
             Log("%s: %.1f pictures/s from the game, %.1f frames/s in the headset",
                 show_eyes ? "stereo" : "flat", double(taken) / seconds, double(frames) / seconds);
+            if (show_eyes) {
+                Log("pictures shown for 1, 2, 3 and more refreshes: %u %u %u %u", holds[0], holds[1], holds[2],
+                    holds[3]);
+            }
         }
         reported = now;
         frames = taken = 0;
+        holds = {};
     }
 
 #ifdef RYGT_VR_DEV
@@ -1001,6 +1006,10 @@ private:
         if (Dev("nofill")) {
             return;
         }
+        ++held;
+        if (show_eyes && held < 2 && RacePictureLimit() != 0) {
+            return; // each picture for two refreshes
+        }
         Picture* newest = nullptr;
         {
             std::scoped_lock lock{g_pictures_mutex};
@@ -1048,6 +1057,8 @@ private:
             }
             show_eyes = eyes;
             ++taken;
+            ++holds[std::clamp(held, 1u, 4u) - 1];
+            held = 0;
             if (eyes) {
                 eye_views = newest->views;
             }
@@ -1215,6 +1226,8 @@ private:
     bool show_eyes = false, told_views = false, lost = false, wanted = false;
     bool recentre = false, centred = false, home_down = false;
     u32 failed_frames = 0, frames = 0, taken = 0;
+    u32 held = 0;                 ///< headset frames the newest picture has been up
+    std::array<u32, 4> holds{};   ///< pictures by that, since the last report
     u64 shown = 0, race_frames = 0;
     std::chrono::steady_clock::time_point since{}, next_request{}, race_seen{},
         reported{};
@@ -1931,6 +1944,14 @@ u32 RaceRefreshRate() {
         return value > 60 ? u32(std::min(value, 120ul)) : 0u;
     }();
     return g_race_steps && RytyGt7RaceOnTrack() ? rate : 0;
+}
+
+u32 RacePictureLimit() {
+    static const bool half = [] {
+        const char* const env = std::getenv("SHADGT_VR_HALF_RATE");
+        return env && env[0] == '1';
+    }();
+    return half || Dev("half") ? RaceRefreshRate() / 2 : 0;
 }
 
 void AddInstanceExtensions(std::vector<const char*>& extensions) {
