@@ -4,6 +4,7 @@
 // FEAT-GT7-300: the compute lists that run on the card's own compute queue (vk_async_compute.h).
 #include "ryty_gpu/ryty_vr.h"
 #include "video_core/amdgpu/guest_dispatch.h"
+#include "video_core/renderer_vulkan/gpu_markers.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
@@ -309,6 +310,7 @@ void NativeRenderer::SwapAsync(bool to_async) {
     std::swap(c.stream, c.async_stream);
     std::swap(c.snapshot_upload_memo, c.async_snapshot_memo);
     in_async = to_async;
+    GpuMarkers::t_async = to_async;
 }
 
 NativeRenderer::Stream& NativeRenderer::BeginAsync() {

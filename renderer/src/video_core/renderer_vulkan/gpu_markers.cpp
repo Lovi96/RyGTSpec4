@@ -33,6 +33,7 @@ struct Desc {
     Kind kind{};
     u64 frame{}, key{}, detail{};
     std::array<u64, ProgramCount> programs{};
+    bool async{};
 };
 struct Entry {
     std::atomic<u32> id{};
@@ -102,6 +103,7 @@ u32 BeginCommand(const CmdBuf& cmd, const char* what, const std::source_location
     e.d.key = reinterpret_cast<u64>(where.file_name());
     e.d.detail = where.line();
     e.d.programs = values;
+    e.d.async = t_async;
     e.id.store(id, std::memory_order_release);
     const vk::Buffer buffer = g_buffer;
     const vk::DeviceSize offset = vk::DeviceSize{id % SlotCount} * 2 * sizeof(u32);
@@ -358,6 +360,7 @@ u32 Begin(CmdBuf cmd, Kind kind, u64 frame, u64 pipeline_key,
     e.d.frame = frame;
     e.d.key = pipeline_key;
     e.d.detail = detail;
+    e.d.async = t_async;
     for (u32 i = 0; i < ProgramCount; ++i) {
         e.d.programs[i] = i < programs.size() && programs[i] ? programs[i]->pgm_hash : 0;
     }
@@ -395,6 +398,16 @@ void End(CmdBuf cmd, u32 id) {
     });
 }
 
+s64 NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+u32 Newest() {
+    return g_sequence.load(std::memory_order_acquire);
+}
+
 void Report(bool device_lost, const char* note) {
     if (!g_on) return;
     if (!note && (device_lost ? g_lost_reported.test_and_set() : g_stall_reports.fetch_add(1) >= 8)) {
@@ -408,6 +421,8 @@ void Report(bool device_lost, const char* note) {
         Desc entry;
     };
     std::vector<Started> unfinished;
+    // PERF-GT7-332: never started although later work finished: the compute queue's list that hangs.
+    std::vector<Started> overtaken;
     u32 unfinished_count = 0, not_started = 0, last_finished = 0;
     Desc last_finished_entry{};
     for (u32 back = 0; back < span; ++back) {
@@ -423,6 +438,9 @@ void Report(bool device_lost, const char* note) {
         }
         if (began != id) {
             if (!last_finished) ++not_started;
+            else if (Started waiting{.id = id}; overtaken.size() < 4096 && Read(id, waiting.entry)) {
+                overtaken.push_back(waiting);
+            }
             continue;
         }
         ++unfinished_count;
@@ -434,6 +452,25 @@ void Report(bool device_lost, const char* note) {
                  "{} without finishing them; {} recorded after the last one it finished were not "
                  "started (or not submitted)",
                  why, span, unfinished_count, not_started);
+    if (const auto tell = g_tell_async.load()) tell();
+    TellBindings();
+    for (u32 back = 0, shown = 0; back < span && shown < 60; ++back) {
+        const u32 id = newest - back;
+        if (Desc d; Read(id, d) && d.async) {
+            ++shown;
+            LOG_CRITICAL(Render_Vulkan, "PERF-GT7-332:   compute queue, {}: {}",
+                         g_markers[id % SlotCount * 2 + 1] == id ? "finished"
+                         : g_markers[id % SlotCount * 2] == id   ? "STARTED"
+                                                                 : "not started",
+                         Describe(id, d));
+        }
+    }
+    std::ranges::sort(overtaken, {}, &Started::id);
+    for (size_t i = 0; i < overtaken.size() && i < 40; ++i) {
+        LOG_CRITICAL(Render_Vulkan, "DIAG-SGT-473:   never started ({} such): {}", overtaken.size(),
+                     Describe(overtaken[i].id, overtaken[i].entry));
+        if (DrawInputs inputs; i < 4 && ReadInputs(overtaken[i].id, inputs)) LogInputs(inputs);
+    }
     // DIAG-GT7-300: what was recorded after the last one finished.
     for (u32 i = 1; last_finished && i <= 12 && last_finished + i <= newest; ++i) {
         Desc d;
@@ -519,12 +556,6 @@ std::mutex g_bindings_mutex;
 std::vector<Binding> g_bindings;
 size_t g_next_binding = 0;
 
-s64 NowMs() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-
 VKAPI_ATTR vk::Bool32 VKAPI_CALL AddressCallback(
     vk::DebugUtilsMessageSeverityFlagBitsEXT, vk::DebugUtilsMessageTypeFlagsEXT,
     const vk::DebugUtilsMessengerCallbackDataEXT* data, void*) {
@@ -562,6 +593,19 @@ void ListenToAddresses(vk::Instance instance) {
             .pfnUserCallback = AddressCallback,
         });
     LOG_WARNING(Render_Vulkan, "DIAG-GT7-300: GPU address reports: {}", vk::to_string(result));
+}
+
+void TellBindings() {
+    std::scoped_lock lock{g_bindings_mutex};
+    const s64 now = NowMs();
+    const size_t count = g_bindings.size();
+    for (size_t back = 0; back < std::min<size_t>(count, 40); ++back) {
+        const size_t at = count < BindingCount ? count - 1 - back : (g_next_binding - 1 - back) % BindingCount;
+        const Binding& b = g_bindings[at];
+        LOG_WARNING(Render_Vulkan, "PERF-GT7-332:   memory {} {} ms ago: {:#x}+{:#x} {}{}", b.bound ? "bound" : "freed",
+                    now - b.ms, b.base, b.size, vk::to_string(static_cast<vk::ObjectType>(b.object_type)),
+                    b.internal ? " (the driver's own)" : "");
+    }
 }
 
 void ReportAddress(u64 address) {

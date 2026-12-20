@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <array>
+
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -49,6 +51,9 @@ public:
         graphics_waits.store(value, std::memory_order_relaxed);
     }
 
+    /// The last submissions and both timelines, for GpuMarkers' report.
+    void TellLists();
+
 private:
     void Run(std::stop_token stop);
     void WaitFor(u64 value);
@@ -69,6 +74,13 @@ private:
     std::queue<Op> ops;
     u64 deferred = 0;
     std::atomic<u64> ran{0};
+    struct Told {
+        u64 value, wait, graphics_tick;
+        u32 last_work;
+        s64 ms;
+    };
+    std::array<Told, 64> told{};
+    std::atomic<u32> told_count{0};
     std::jthread thread;
 };
 

@@ -9,6 +9,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
+#include "video_core/renderer_vulkan/gpu_markers.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -16,16 +17,30 @@
 
 namespace Vulkan {
 
+static AsyncCompute* g_lists = nullptr;
+
 AsyncCompute::AsyncCompute(const Instance& instance_, Semaphore& graphics_)
     : instance{instance_}, graphics{graphics_}, timeline{instance_} {
+    g_lists = this;
+    GpuMarkers::g_tell_async = [] {
+        if (g_lists) g_lists->TellLists();
+    };
     thread = std::jthread([this](std::stop_token stop) { Run(stop); });
 }
 
-AsyncCompute::~AsyncCompute() = default;
+AsyncCompute::~AsyncCompute() {
+    GpuMarkers::g_tell_async = nullptr;
+    g_lists = nullptr;
+}
 
 u64 AsyncCompute::Submit(CommandRing& ring, const vk::CommandBuffer* slot,
                          vk::Semaphore graphics_handle, u64 wait) {
     const u64 value = timeline.NextTick();
+    if (GpuMarkers::On()) {
+        const u32 at = told_count.load(std::memory_order_relaxed);
+        told[at % told.size()] = {value, wait, graphics.CurrentTick(), GpuMarkers::Newest(), GpuMarkers::NowMs()};
+        told_count.store(at + 1, std::memory_order_release);
+    }
     ring.RecordControl([this, slot, graphics_handle, wait, value](Scheduler&) {
         const vk::SemaphoreSubmitInfo before{
             .semaphore = graphics_handle,
@@ -103,6 +118,18 @@ void AsyncCompute::TellStuck(const char* who, u64 value, u64 seconds) {
                 who, value, seconds, timeline.CurrentTick() - 1, submitted.load(), timeline.KnownGpuTick(),
                 graphics_waits.load(), graphics.CurrentTick() - 1, graphics.KnownGpuTick(),
                 list_waits.load(), labels, ran.load());
+}
+
+void AsyncCompute::TellLists() {
+    TellStuck("report, last submitted list", submitted.load(), 0);
+    const u32 count = told_count.load(std::memory_order_acquire);
+    for (u32 i = count > 12 ? count - 12 : 0; i < count; ++i) {
+        const Told& list = told[i % told.size()];
+        LOG_WARNING(Render_Vulkan,
+                    "PERF-GT7-332:   compute list {}: waits for graphics {}, submitted while graphics {} was "
+                    "recorded, after work #{}, {} ms ago",
+                    list.value, list.wait, list.graphics_tick, list.last_work, GpuMarkers::NowMs() - list.ms);
+    }
 }
 
 void AsyncCompute::WaitFor(u64 value) {

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <span>
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
@@ -40,6 +41,16 @@ extern bool g_on;
 inline bool On() noexcept {
     return g_on;
 }
+
+/// PERF-GT7-332: this thread records for the card's compute queue.
+inline thread_local bool t_async = false;
+/// Says what the compute queue and the graphics wait for, with the report.
+inline std::atomic<void (*)()> g_tell_async{nullptr};
+/// The number of the last work recorded.
+u32 Newest();
+s64 NowMs();
+/// The last objects the driver bound to or took off GPU addresses.
+void TellBindings();
 
 /// Before the device is made: whether SHADGT_GPU_MARKERS=1 asks for the markers.
 bool Requested();
