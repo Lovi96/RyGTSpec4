@@ -3828,6 +3828,36 @@ void InstallRetailBuild(u8* base) {
     // lea rdi, [rip+0xdd6595] ("VersionBuild") -> lea rdi, [rip+0xdd65a2] ("no-build")
     Apply(base, Patch{0x10c552d, {0x48, 0x8d, 0x3d, 0x95, 0x65, 0xdd, 0x00},
                       {0x48, 0x8d, 0x3d, 0xa2, 0x65, 0xdd, 0x00}, "GTS-012 retail build (VersionBuild)"});
+    // FIX-GT7-300, 1.73: the lookup is inlined in five places, so the value itself ("debug", eboot 0x5cfc750,
+    // 32 bytes before the next field) becomes "release", as 1.71's eboot ships it. Without this
+    // 1.73 shows the in-race "Detailed Settings (Debug Only)" and sky debug menus, the reward
+    // debug toasts and the placeholder text in the Cafe menu books.
+    Apply(base, Patch{0x5d0c750, {0x64, 0x65, 0x62, 0x75, 0x67, 0x00, 0x00, 0x00},
+                      {0x72, 0x65, 0x6c, 0x65, 0x61, 0x73, 0x65, 0x00},
+                      "GTS-012 retail build (1.73 VersionBuild)"});
+}
+
+// FEAT-GT7-301, 1.73 only, opt-in: the game's Settings > Debug tab (add tickets, cars and so on),
+// which 1.71 showed with the patch's former "Debug Settings" group (eboot 0x157b9b0 -> xor eax,
+// eax; ret). The Adhoc bindings IsDebugSettingEnable (eboot 0x252ca0) and IsDebugSettingAvailable
+// (0x267d40) answer true; with the retail build (GTS-012) the in-race debug menus stay hidden.
+// SHADGT_DEBUG_SETTINGS=1: on.
+void InstallDebugSettingsTab(u8* base) {
+    if (const char* env = std::getenv("SHADGT_DEBUG_SETTINGS"); !(env && env[0] == '1')) {
+        return;
+    }
+    // Checked up to the call: push rbp; mov rbp, rsp; push rbx; push rax; mov rbx, rdi;
+    // mov rdi, [rsi]; call <impl>. The first 6 bytes become *out = 1; mov al, 1; ret.
+    const auto patch = [base](u64 rva, std::vector<u8> call, const char* name) {
+        std::vector<u8> original{0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48, 0x89, 0xfb, 0x48, 0x8b, 0x3e};
+        original.insert(original.end(), call.begin(), call.end());
+        std::vector<u8> yes = original;
+        const u8 head[] = {0xc6, 0x07, 0x01, 0xb0, 0x01, 0xc3};
+        std::copy(std::begin(head), std::end(head), yes.begin());
+        Apply(base, Patch{rva, original, yes, name});
+    };
+    patch(0x262ca0, {0xe8, 0x2f, 0xb7, 0x6e, 0x03}, "1.73 Settings debug tab (IsDebugSettingEnable)");
+    patch(0x277d40, {0xe8, 0x7f, 0x7d, 0x68, 0x03}, "1.73 Settings debug tab (IsDebugSettingAvailable)");
 }
 
 // PERF-GT7-113: GT7's file cipher. The game decrypts what it reads (ChaCha20: 20 rounds, a 32-bit
@@ -5414,6 +5444,179 @@ void Install(u8* base) {
 }
 } // namespace Gt7NativeMenu
 
+// FEAT-SGT-476: GT7's real-time shadow range. The scene setup (1.71 eboot 0x1c3563c, 1.73
+// 0x1a4dbfa, the same code) reads the course's EnvironmentSetting RealtimeShadowSetting (general,
+// or onboard in a cockpit view): shadowFar into xmm10, firstSplitDistance into xmm9 and
+// maxShadowFar (general only, 0 = no limit) is already in xmm11. Past shadowFar the ground only
+// gets the whole-circuit shadow map, which is far coarser than the cascades. Those six
+// position-independent loads (30 bytes, nothing branches into them) move to a stub that also
+// scales the three distances. The cascades split the range by firstSplitDistance / shadowFar,
+// so a larger first split carries the sharp shadows further out (tested: far x0.25 in a chase
+// view, whose camera far stays, moved the blurry line well ahead of the car).
+// SHADGT_GT7_SHADOW_RANGE=<first split scale> (the Graphics page's "Shadow distance": 2 or 4) or
+// far=<scale>,split=<scale>; unset or 1: off.
+namespace Gt7ShadowRange {
+constexpr u8 kLoads[30] = {
+    0xc4, 0x41, 0x7a, 0x10, 0x08,                   // vmovss xmm9, [r8]
+    0xc5, 0x7a, 0x10, 0x17,                         // vmovss xmm10, [rdi]
+    0x49, 0x8d, 0x8a, 0x20, 0xff, 0xff, 0xff,       // lea rcx, [r10 - 0xe0]
+    0x4c, 0x8b, 0x6d, 0x30,                         // mov r13, [rbp + 0x30]
+    0x44, 0x8b, 0x93, 0xcc, 0x06, 0x00, 0x00,       // mov r10d, [rbx + 0x6cc]
+    0x44, 0x8b, 0x1e,                               // mov r11d, [rsi]
+};
+// The caller's camera parameters can bring their own far distance (+4, 0 = none), which then
+// replaces shadowFar; scaling shadowFar alone changed nothing in a chase view. That load, with
+// the move after it, gets the same scale.
+constexpr u8 kOverride[9] = {
+    0xc4, 0xc1, 0x7a, 0x10, 0x45, 0x04, // vmovss xmm0, [r13 + 4]
+    0x49, 0x89, 0xf5,                   // mov r13, rsi
+};
+struct Sites {
+    u32 loads;
+    u32 override;
+};
+constexpr Sites kSites[] = {{0x1c4563c, 0x1c4581f} /* 1.71 */, {0x1a5dbfa, 0x1a5dddd} /* 1.73 */};
+
+void Install(u8* base) {
+    if (!Common::IsGt7()) return;
+    const char* env = std::getenv("SHADGT_GT7_SHADOW_RANGE");
+    if (!env || !*env) return;
+    float far_scale = 1.0f;
+    float split_scale = 1.0f;
+    const std::string text{env};
+    for (size_t start = 0; start < text.size();) {
+        const size_t end = std::min(text.find(',', start), text.size());
+        const std::string item = text.substr(start, end - start);
+        if (item.rfind("far=", 0) == 0) far_scale = std::strtof(item.c_str() + 4, nullptr);
+        else if (item.rfind("split=", 0) == 0) split_scale = std::strtof(item.c_str() + 6, nullptr);
+        else split_scale = std::strtof(item.c_str(), nullptr);
+        start = end + 1;
+    }
+    const auto valid = [](float v) { return v >= 0.25f && v <= 16.0f; };
+    if (!valid(far_scale) || !valid(split_scale)) {
+        std::fprintf(stderr, "[patch] GT7 shadow range: '%s' is out of range (0.25-16), not applied\n", env);
+        return;
+    }
+    if (far_scale == 1.0f && split_scale == 1.0f) return;
+    const auto matches = [base](u32 rva, const u8* bytes, size_t size) {
+        return ReadableRange(base + rva, size) && std::memcmp(base + rva, bytes, size) == 0;
+    };
+    for (const Sites& site : kSites) {
+        if (!matches(site.loads, kLoads, sizeof(kLoads)) ||
+            !matches(site.override, kOverride, sizeof(kOverride))) {
+            continue;
+        }
+        Native::NearCode near_code{base};
+        u8* memory = near_code.Alloc(192);
+        if (!memory) return;
+        u8* const override_stub = memory + 128;
+        if (std::abs(memory - (base + site.loads)) > INT32_MAX - 256 ||
+            std::abs(memory - (base + site.override)) > INT32_MAX - 256) {
+            return;
+        }
+        Xbyak::CodeGenerator code(128, memory);
+        Xbyak::Label far_value, split_value;
+        code.db(kLoads, sizeof(kLoads));
+        code.vmulss(code.xmm10, code.xmm10, code.ptr[code.rip + far_value]);
+        code.vmulss(code.xmm11, code.xmm11, code.ptr[code.rip + far_value]);
+        code.vmulss(code.xmm9, code.xmm9, code.ptr[code.rip + split_value]);
+        code.jmp(base + site.loads + sizeof(kLoads), Xbyak::CodeGenerator::T_NEAR);
+        code.L(far_value);
+        code.dd(std::bit_cast<u32>(far_scale));
+        code.L(split_value);
+        code.dd(std::bit_cast<u32>(split_scale));
+        // 0 (no override) stays 0; the vucomiss after it sets the flags again.
+        Xbyak::CodeGenerator over(64, override_stub);
+        over.db(kOverride, sizeof(kOverride));
+        over.vmulss(over.xmm0, over.xmm0, over.ptr[over.rip + far_value.getAddress()]);
+        over.jmp(base + site.override + sizeof(kOverride), Xbyak::CodeGenerator::T_NEAR);
+        FlushInstructionCache(GetCurrentProcess(), memory, 192);
+        const auto jump_to = [base](u32 rva, size_t size, const u8* target) {
+            std::vector<u8> jump(size, 0x90);
+            jump[0] = 0xe9;
+            const s32 rel = static_cast<s32>(target - (base + rva + 5));
+            std::memcpy(jump.data() + 1, &rel, 4);
+            return jump;
+        };
+        const Patch loads{site.loads, {std::begin(kLoads), std::end(kLoads)},
+                          jump_to(site.loads, sizeof(kLoads), memory),
+                          "FEAT-SGT-476 GT7 shadow range"};
+        const Patch override{site.override, {std::begin(kOverride), std::end(kOverride)},
+                             jump_to(site.override, sizeof(kOverride), override_stub),
+                             "FEAT-SGT-476 GT7 shadow range (camera far)"};
+        if (Apply(base, loads) && Apply(base, override)) {
+            std::fprintf(stderr, "[patch] GT7 shadow range: far x%g, first split x%g\n", far_scale,
+                         split_scale);
+        }
+        return;
+    }
+    std::fprintf(stderr, "[patch] GT7 shadow range: unsupported executable, not applied\n");
+}
+} // namespace Gt7ShadowRange
+
+// FEAT-SGT-477: GT7's real-time shadow cascades at 2048, 4096 or 8192 texels instead of 1024
+// (8192: about 1 GB in all, experimental; 4096 tested in races). The
+// render-target setup (1.71 eboot 0x27baee3, 1.73 0x2518eb3) describes the cascade array as
+// 1024x1024, four layers (movabs rax, 0x40000000400); the shadow pass and the shaders take the
+// size from that target. Its pool (base mode mov eax, Pro mode mov ecx, set before the targets are
+// made) grows by the extra bytes. Runs after the launcher's SHADGT_PATCH, which may have resized
+// the same pools for the scene, and adds to whatever value is there.
+// SHADGT_GT7_SHADOW_MAP_SIZE=2048|4096|8192 (the Graphics page's "Shadow resolution"); unset: 1024.
+namespace Gt7ShadowMapSize {
+struct Sites {
+    u32 target; // movabs rax, 0x40000000400
+    u32 pool;   // mov eax, imm32
+    u32 pro;    // mov ecx, imm32
+};
+constexpr Sites kSites[] = {{0x27caee3, 0x27caa03, 0x27ca9f2} /* 1.71 */,
+                            {0x2528eb3, 0x25289d3, 0x25289c2} /* 1.73 */};
+
+void Install(u8* base) {
+    if (!Common::IsGt7()) return;
+    const char* env = std::getenv("SHADGT_GT7_SHADOW_MAP_SIZE");
+    if (!env || !*env) return;
+    const u32 size = static_cast<u32>(std::strtoul(env, nullptr, 10));
+    if (size == 1024) return;
+    if (size != 2048 && size != 4096 && size != 8192) {
+        std::fprintf(stderr, "[patch] GT7 shadow map size: '%s' is not 2048, 4096 or 8192, not applied\n", env);
+        return;
+    }
+    const std::vector<u8> original{0x48, 0xb8, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00};
+    for (const Sites& site : kSites) {
+        if (!ReadableRange(base + site.target, original.size()) ||
+            std::memcmp(base + site.target, original.data(), original.size()) != 0 ||
+            !ReadableRange(base + site.pool, 5) || base[site.pool] != 0xb8 ||
+            !ReadableRange(base + site.pro, 5) || base[site.pro] != 0xb9) {
+            continue;
+        }
+        // Four 32-bit depth layers.
+        const u64 extra = (u64{size} * size - 1024u * 1024u) * 4 * 4;
+        const auto grow = [&](u32 rva, const char* name) {
+            u32 value;
+            std::memcpy(&value, base + rva + 1, 4);
+            if (u64{value} + extra > 0xffffffffull) return false;
+            std::vector<u8> before{base + rva, base + rva + 5};
+            std::vector<u8> after = before;
+            const u32 grown = static_cast<u32>(value + extra);
+            std::memcpy(after.data() + 1, &grown, 4);
+            return Apply(base, Patch{rva, before, after, name});
+        };
+        std::vector<u8> replacement = original;
+        std::memcpy(replacement.data() + 2, &size, 4);
+        std::memcpy(replacement.data() + 6, &size, 4);
+        if (grow(site.pool, "FEAT-SGT-477 GT7 render target pool") &&
+            grow(site.pro, "FEAT-SGT-477 GT7 render target pool (Pro)") &&
+            Apply(base, Patch{site.target, original, replacement,
+                              "FEAT-SGT-477 GT7 shadow cascades"})) {
+            std::fprintf(stderr, "[patch] GT7 shadow cascades: %ux%u, pools +%llu MB\n", size,
+                         size, static_cast<unsigned long long>(extra >> 20));
+        }
+        return;
+    }
+    std::fprintf(stderr, "[patch] GT7 shadow map size: unsupported executable, not applied\n");
+}
+} // namespace Gt7ShadowMapSize
+
 void RytyApplyGamePatches() {
     Gt7CarSign::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallPhotoExport();
@@ -5421,6 +5624,7 @@ void RytyApplyGamePatches() {
     InstallPhotoCaptureWatch(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FIX-SGT-049
     InstallFileShareDelete();
     InstallRetailBuild(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
+    InstallDebugSettingsTab(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallExperimentalSceneViewport(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMenuSnapshotSessionGuard(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallIdleKeyboardClose(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
@@ -5434,6 +5638,7 @@ void RytyApplyGamePatches() {
     InstallUi4kImages(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMirrorHalfRate(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMotionBlurOption(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
+    Gt7ShadowRange::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-SGT-476
     InstallUi4kImagesGt7(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // DLSS-GT7-005
     if (!WetReflectionsWanted()) {
         // jne (reflect when wet) -> two nops
@@ -5464,6 +5669,7 @@ void RytyApplyGamePatches() {
     ApplyEnvironmentPatches(base);
     Gt7NativeMenu::Install(base);
     InstallWideSceneAllocation(base); // WIDE-001: after the launcher's scene size
+    Gt7ShadowMapSize::Install(base);  // FEAT-SGT-477: after the launcher's pool sizes
 }
 
 namespace Vulkan {

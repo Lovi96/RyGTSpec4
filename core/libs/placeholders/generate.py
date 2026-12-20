@@ -78,7 +78,15 @@ def main(listing, source, definition):
                      'fputs(names[i], stderr); fputc(10, stderr); fflush(stderr); } }')
         if any(value is not None for _, _, value, _ in entries):
             lines.append(GAME_CHECK)
-        for i, (_, _, value, wait) in enumerate(entries):
+        for i, (_, nid, value, wait) in enumerate(entries):
+            # FEAT-GT7-275: Moza_InitTelemetryData initializes a 35-byte packet even with no wheel.
+            if library == 'libMozaSDK-PS4' and nid == 'orJl-aX4XkU':
+                lines.append(f'__attribute__((sysv_abi)) void s{i}(uint8_t* data) {{ note({i}); '
+                             'if (!data) return; '
+                             'for (int j = 0; j < 16; j += 4) { data[j] = data[j+1] = 0; '
+                             'data[j+2] = 0xc0; data[j+3] = 0x7f; } '
+                             'for (int j = 16; j < 35; ++j) data[j] = 0xff; }')
+                continue
             if wait:
                 # FIX-RT-003: waits as the real call does for its timeout (at most 100 ms), no events.
                 lines.append(f'__attribute__((sysv_abi)) int64_t s{i}(const int64_t* tv) {{ note({i}); '
@@ -87,10 +95,13 @@ def main(listing, source, definition):
                 continue
             result = '(int32_t)0' if value is None else f'running_gt7() ? (int32_t)0x{value:X}u : (int32_t)0'
             lines.append(f'__attribute__((sysv_abi)) int64_t s{i}(void) {{ note({i}); return {result}; }}')
-    else:
+    keep_empty_export = not entries or library == 'libMozaSDK-PS4'
+    if keep_empty_export:
         lines.append('__attribute__((sysv_abi)) int64_t ryty_stub_none(void) { return 0; }')
     Path(source).write_text('\n'.join(lines) + '\n', encoding='ascii', newline='\n')
-    exports = [f'  "{nid}"=s{i}' for i, (_, nid, _, _) in enumerate(entries)] or ['  ryty_stub_none']
+    exports = [f'  "{nid}"=s{i}' for i, (_, nid, _, _) in enumerate(entries)]
+    if keep_empty_export:
+        exports.append('  ryty_stub_none')
     Path(definition).write_text('\n'.join([f'LIBRARY {library}.prx', 'EXPORTS'] + exports) + '\n',
                                 encoding='ascii', newline='\n')
 

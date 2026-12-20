@@ -57,6 +57,47 @@ namespace RyGT
                 BitConverter.GetBytes(field[1]).CopyTo(elf, at + (int)field[0]);
         }
         static long Field(byte[] elf, int index, int field) { return BitConverter.ToInt64(elf, 64 + index * 56 + field); }
+        // FEAT-GT7-275: use synthetic metadata and headers, never a player's files.
+        static void Update173Checks(string root)
+        {
+            var values = new System.Collections.Generic.Dictionary<string, string>();
+            Check(GameLayout.UpdateLevel(values) == null, "Missing version");
+            values["VERSION"] = "01.71";
+            values["APP_VER"] = "01.00";
+            Check(!Gt7Update173.Candidate(GameLayout.UpdateLevel(values)), "Standard 1.71 path");
+            values["APP_VER"] = "01.73";
+            Check(Gt7Update173.Candidate(GameLayout.UpdateLevel(values)), "Separate 1.73 update");
+            values["APP_VER"] = "01.00";
+            values["VERSION"] = "01.73";
+            Check(Gt7Update173.Candidate(GameLayout.UpdateLevel(values)), "Merged 1.73 update");
+            values["VERSION"] = "13.37";
+            Check(Gt7Update173.Candidate(GameLayout.UpdateLevel(values)), "Synthetic version still needs an ELF check");
+            // FIX-RT-147: a malformed field is passed over when the other one parses.
+            values["APP_VER"] = "malformed";
+            Check(GameLayout.UpdateLevel(values) == "13.37", "Malformed APP_VER hides VERSION");
+            Check(!Gt7Update173.Candidate("01.72") && !Gt7Update173.Candidate("01.74"), "Unknown version");
+            string game = Path.Combine(root, "game173"), update = Path.Combine(root, "update173");
+            Sfo(game, GameLayout.TitleId, "01.71");
+            Sfo(update, GameLayout.TitleId, "01.73");
+            Check(Gt7Update173.Selected(game, update) && !Gt7Update173.Selected(game, null), "Update precedence");
+            Sfo(update, "CUSA03220", "01.73");
+            Reject(() => Gt7Update173.Selected(game, update), "Unexpected title accepted");
+            var elf = new byte[64];
+            elf[0] = 0x7f; elf[1] = 69; elf[2] = 76; elf[3] = 70; elf[4] = 2; elf[5] = 1;
+            elf[62] = 41;
+            Reject(() => Gt7Update173.Prepare(elf, null), "Unknown ELF accepted");
+            Check(elf[62] == 41, "Unverified input changed");
+            elf[40] = 1;
+            Gt7Update173.NormalizeModule(elf);
+            Check(elf[62] == 41, "Module with a section table changed");
+            elf[40] = 0;
+            Gt7Update173.NormalizeModule(elf);
+            Check(elf[62] == 0, "Stripped module kept an invalid string table");
+            Check(MozaModule.Count(elf) == 0, "Console module accepted as a Windows library");
+            Reject(() => MozaModule.Check(game), "Missing MOZA accepted");
+            Check(!File.Exists(Path.Combine(game, MozaModule.Name)), "MOZA check wrote a game file");
+        }
+
         static void OfflineChecks(string root)
         {
             string xml = Path.Combine(root, "offline.xml");
@@ -118,6 +159,7 @@ namespace RyGT
             BitConverter.GetBytes((ushort)(0xa000 | 0x17c)).CopyTo(image, 0x608);
             BitConverter.GetBytes((ushort)(0xa000 | 0x170)).CopyTo(image, 0x60a);
             var write = new[] { patch.Writes[0] }.ToList();
+            Reject(() => OfflinePatch.Overlay((byte[])image.Clone(), layout, write, true), "Non-executable guest code accepted");
             var mismatch = (byte[])image.Clone();
             mismatch[0x400 + 0x181] ^= 0xff;
             Reject(() => OfflinePatch.Overlay(mismatch, layout, write), "Patch applied over unexpected code");
@@ -190,6 +232,7 @@ namespace RyGT
             string baseDir = Path.Combine(root, "base"), update = Path.Combine(root, "update");
             try
             {
+                Update173Checks(root);
                 Dump(baseDir);
                 var merged = new GameLayout(baseDir, null, runtime);
                 Check(merged.Version == "01.00", "Merged version");

@@ -431,6 +431,48 @@ namespace RyGT
                 try { WriteSetting("GPU", "texture_lod_bias", sharpnessValues[sharpness.SelectedIndex]); }
                 catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
             };
+            // FEAT-SGT-476: shadow distance (GPU.shadow_range, the game gets it as SHADGT_GT7_SHADOW_RANGE):
+            // GT7's real-time shadows reach further before the coarse whole-circuit shadow map takes
+            // over. The Advanced page's SHADGT_GT7_SHADOW_RANGE wins, for other values.
+            var shadowValues = new[] { "1", "2", "4" };
+            var shadowRange = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230, FlatStyle = FlatStyle.Flat };
+            shadowRange.Items.AddRange(new object[] { "Game default", "Longer (2x)", "Longest (4x)" });
+            graphics.Controls.Add(new SettingRow("Shadow distance", shadowRange) { NoLine = true });
+            var shadowHint = Hint("Sharp shadows further from the car. Costs some GPU time.");
+            shadowHint.AutoSize = false;
+            shadowHint.MaximumSize = Size.Empty;
+            shadowHint.Dock = DockStyle.Fill;
+            shadowHint.Height = 28;
+            shadowHint.Margin = new Padding(0);
+            shadowHint.Paint += (sender, e) => { using (var line = new Pen(Dark.Line)) e.Graphics.DrawLine(line, 0, shadowHint.Height - 1, shadowHint.Width, shadowHint.Height - 1); };
+            graphics.Controls.Add(shadowHint);
+            shadowRange.SelectedIndex = Math.Max(0, Array.IndexOf(shadowValues, ReadStringSetting("GPU", "shadow_range", "1")));
+            shadowRange.SelectedIndexChanged += delegate
+            {
+                try { WriteSetting("GPU", "shadow_range", shadowValues[shadowRange.SelectedIndex]); }
+                catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
+            };
+            // FEAT-SGT-477: shadow resolution (GPU.shadow_map_size, the game gets it as
+            // SHADGT_GT7_SHADOW_MAP_SIZE): the real-time shadow cascades at 2048, 4096 or 8192 texels.
+            // Extreme (8192) takes about 1 GB of video memory for the shadows alone: an accent line says so.
+            var shadowSizes = new[] { "1024", "2048", "4096", "8192" };
+            var shadowSize = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230, FlatStyle = FlatStyle.Flat };
+            shadowSize.Items.AddRange(new object[] { "Game default (1024)", "High (2048)", "Ultra (4096)", "Extreme (8192)" });
+            graphics.Controls.Add(new SettingRow("Shadow resolution", shadowSize));
+            var shadowSizeWarning = noteLabel();
+            shadowSizeWarning.ForeColor = Dark.AccentText;
+            shadowSizeWarning.Text = "Very experimental: Extreme shadows may lower the frame rate and use about 1 GB more video " +
+                                     "memory. The game was never made for shadow maps this big, so it may crash or fail to " +
+                                     "load a race. If it does, pick Ultra.";
+            graphics.Controls.Add(shadowSizeWarning);
+            shadowSize.SelectedIndex = Math.Max(0, Array.IndexOf(shadowSizes, ReadStringSetting("GPU", "shadow_map_size", "1024")));
+            shadowSizeWarning.Visible = shadowSize.SelectedIndex == 3;
+            shadowSize.SelectedIndexChanged += delegate
+            {
+                shadowSizeWarning.Visible = shadowSize.SelectedIndex == 3;
+                try { WriteSetting("GPU", "shadow_map_size", shadowSizes[shadowSize.SelectedIndex]); }
+                catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
+            };
             // Shader cache size (GPU.driver_cache_gb, GPU.driver_cache_unlimited; the game gets it as
             // RYGT_DRIVER_CACHE_MAX_MB): the renderer's saved GPU shader cache, like NVIDIA's own
             // setting. 0 turns it off; a bigger cache keeps more cars and tracks compiled, and is saved
@@ -776,13 +818,14 @@ namespace RyGT
             var layout = new GameLayout(baseDir, updateDir, root);
             settings.Save();
             Log("Gran Turismo 7 (CUSA24769), update " + (layout.Update ?? "unknown") + " (APP_VER " + layout.Version + ")");
-            // FIX-RT-034: RyGT runs update 1.71 only; another update fails to start or crashes
-            // (code is patched at 1.71's addresses), so Set up stops here.
-            if (layout.Update == null)
-                Log("Warning: the game's param.sfo does not say which update it is. RyGT needs GT7 update 1.71; any other update will not run.");
-            else if (layout.Update != GameLayout.RequiredUpdate)
-                throw new Exception("RyGT needs GT7 update 1.71, but the selected game is update " + layout.Update.TrimStart('0') +
-                                    ". Pick a 1.71 update folder too, or a dump merged with update 1.71.");
+            // FEAT-GT7-275, FIX-GT7-276: select the eboot profile by update. Online play is a launch setting.
+            bool update173 = Gt7Update173.Candidate(layout.Update);
+            if (update173)
+                MozaModule.Check(root);
+            else if (layout.Update == null)
+                Log("Warning: unknown GT7 version. Only the standard 1.71 conversion can run without version metadata.");
+            else if (layout.Update != GameLayout.RequiredUpdate && layout.Update != "1.71")
+                throw new InvalidDataException("Unsupported GT7 update " + layout.Update + ". Select 1.71 or a verified 1.73 dump.");
             foreach (string name in new[] { "libSceVideoOut.prx", "libSceMbus.prx", "libSceTextToSpeech.prx" })
                 if (!File.Exists(Path.Combine(root, "libs", name)))
                     throw new Exception("The RyGT runtime is incomplete: libs\\" + name + " is missing. Extract the full release archive first.");
@@ -806,7 +849,16 @@ namespace RyGT
             // The bundled community Offline mode patch (only that group of the file is used).
             string offlinePath = OfflinePatchPath;
             OfflinePatch offline = null;
-            if (File.Exists(offlinePath))
+            OfflinePatch profile173 = null;
+            if (update173)
+            {
+                if (!File.Exists(Profile173Path))
+                    throw new InvalidDataException("GT7 1.73 needs its own local offline profile in patches\\" + Gt7Update173.PatchName + ".");
+                if (new FileInfo(Profile173Path).Length > 1024 * 1024)
+                    throw new InvalidDataException("GT7 1.73 offline profile is too large.");
+                profile173 = OfflinePatch.Load(Profile173Path);
+            }
+            else if (File.Exists(offlinePath))
             {
                 offline = OfflinePatch.Load(offlinePath);
                 Log("Found the " + OfflinePatch.GroupName + " patch " + offline.Version + " (" + offline.Writes.Count + " lines) in patches\\" + GameLayout.TitleId + ".xml.");
@@ -818,19 +870,21 @@ namespace RyGT
             string workModules = Path.Combine(work, "sce_module");
             if (Directory.Exists(workModules)) Directory.Delete(workModules, true);
             Directory.CreateDirectory(workModules);
-            Unwrap(layout.Get("eboot.bin"), Path.Combine(work, "eboot.elf"), offline);
+            if (update173)
+                File.WriteAllBytes(Path.Combine(work, "eboot.elf"), Gt7Update173.Load(layout.Get("eboot.bin"), profile173));
+            else Unwrap(layout.Get("eboot.bin"), Path.Combine(work, "eboot.elf"), offline);
             foreach (var name in new[] { "libc.prx", "libSceFios2.prx" })
             {
                 string source = layout.Get("sce_module\\" + name);
                 if (source == null) throw new DumpFileException("sce_module\\" + name, "The game's sce_module\\" + name + " is missing.");
-                Unwrap(source, Path.Combine(workModules, name));
+                Unwrap(source, Path.Combine(workModules, name), null, update173);
             }
             foreach (var name in new[] { "libSceSecure.prx", "logiWheel.prx" })
             {
                 string source = layout.Get(name);
-                if (source != null) Unwrap(source, Path.Combine(workModules, name));
+                if (source != null) Unwrap(source, Path.Combine(workModules, name), null, update173);
             }
-            foreach (var pair in firmware) Unwrap(pair.Value, Path.Combine(workModules, pair.Key + ".prx"));
+            foreach (var pair in firmware) Unwrap(pair.Value, Path.Combine(workModules, pair.Key + ".prx"), null, update173);
 
             // 2. Convert.
             SetStatus("Converting the game for Windows (this takes a while)...");
@@ -860,6 +914,12 @@ namespace RyGT
                 Directory.CreateDirectory(Path.Combine(info.OwnFolder(root, "data"), "gt7offline"));
                 Log("Applied the " + OfflinePatch.GroupName + " patch to " + info.ExeName + (removed > 0 ? " (" + removed + " overlapping relocations disabled)." : "."));
             }
+            if (update173)
+            {
+                Gt7Update173.VerifyOutput(File.ReadAllBytes(convertedExe), File.ReadAllBytes(Path.Combine(work, "eboot.elf")), profile173);
+                Directory.CreateDirectory(Path.Combine(info.OwnFolder(root, "data"), "gt7offline"));
+                Log("Verified the GT7 1.73 Offline mode patch on the converted executable.");
+            }
             GameExe.PrepareGt7(convertedExe, layout.Get("sce_sys\\icon0.png"));
             Log("Prepared " + info.ExeName + " with the game's icon.");
 
@@ -867,6 +927,7 @@ namespace RyGT
             //    base game folder (FEAT-GTS-251; see core/libs/prx/libc/include/AppOverlay.hpp).
             SetStatus("Linking the game files...");
             // The new GT7.exe loads app0\CUSA24769\sce_module: the folder's older app0 moves there first.
+            if (update173 || Installed173()) File.WriteAllText(OfflineStampPath, "setup-incomplete");
             if (perGame) foreach (string note in App0Layout.Migrate(root, info, true)) Log(note);
             if (RuntimeReadsGameFolders()) UseGt7GameFolders(layout, convertedModules, app0Target);
             else
@@ -898,11 +959,18 @@ namespace RyGT
             UsePortableShaderCache();
             // Which Offline mode patch file GT7.exe was built with, so that Play notices a file added,
             // changed or removed later (adding it alone changes nothing until GT7.exe is rebuilt).
-            File.WriteAllText(OfflineStampPath, OfflinePatchState());
+            File.WriteAllText(OfflineStampPath, update173 ? Gt7Update173.Stamp : OfflinePatchState());
 
             Log("Set up finished.");
         }
 
+
+        string Profile173Path { get { return Path.Combine(root, "patches", Gt7Update173.PatchName); } }
+
+        bool Installed173()
+        {
+            return File.Exists(OfflineStampPath) && File.ReadAllText(OfflineStampPath).Trim() == Gt7Update173.Stamp;
+        }
 
         string OfflinePatchPath { get { return Path.Combine(root, "patches", GameLayout.TitleId + ".xml"); } }
 
@@ -921,6 +989,7 @@ namespace RyGT
         // the dealership catalog folder exists.
         bool OfflinePatchChanged()
         {
+            if (Gt7Update173.Selected(settings.Game, settings.Update)) return !Installed173();
             string state = OfflinePatchState();
             if (File.Exists(OfflineStampPath)) return File.ReadAllText(OfflineStampPath).Trim() != state;
             bool applied = Directory.Exists(Path.Combine(GameInfo.GT7.OwnFolder(root, "data"), "gt7offline"));
@@ -961,7 +1030,8 @@ namespace RyGT
             int linked = 0;
             foreach (var pair in layout.Files)
             {
-                if (pair.Key.Equals("eboot.bin", StringComparison.OrdinalIgnoreCase) ||
+                if ((Gt7Update173.Candidate(layout.Update) && pair.Key.Equals(MozaModule.Name, StringComparison.OrdinalIgnoreCase)) ||
+                    pair.Key.Equals("eboot.bin", StringComparison.OrdinalIgnoreCase) ||
                     pair.Key.StartsWith("sce_module\\", StringComparison.OrdinalIgnoreCase)) continue;
                 string target = Path.Combine(stage, pair.Key);
                 Directory.CreateDirectory(Path.GetDirectoryName(target));
@@ -974,7 +1044,8 @@ namespace RyGT
             if (Wine.Detected) Wine.Link(unixLinks);
             foreach (var pair in layout.Files)
             {
-                if (pair.Key.Equals("eboot.bin", StringComparison.OrdinalIgnoreCase) ||
+                if ((Gt7Update173.Candidate(layout.Update) && pair.Key.Equals(MozaModule.Name, StringComparison.OrdinalIgnoreCase)) ||
+                    pair.Key.Equals("eboot.bin", StringComparison.OrdinalIgnoreCase) ||
                     pair.Key.StartsWith("sce_module\\", StringComparison.OrdinalIgnoreCase)) continue;
                 string problem = ReadProblem(Path.Combine(stage, pair.Key), new FileInfo(pair.Value).Length);
                 if (problem != null) throw new Exception("Linked " + pair.Key + " " + problem + ".");
@@ -982,6 +1053,7 @@ namespace RyGT
             // The converter writes its modules under app0. Copy those small converted files,
             // never the source PRX files, into the new data tree before swapping directories.
             CopyDirectory(convertedModules, Path.Combine(stage, "sce_module"));
+            if (Gt7Update173.Candidate(layout.Update)) MozaModule.Stage(root, stage);
             string previous = PreviousApp0(app0);
             if (Directory.Exists(app0)) Directory.Move(app0, previous);
             Directory.CreateDirectory(Path.GetDirectoryName(app0));
@@ -1062,6 +1134,7 @@ namespace RyGT
             // The converter writes its modules under app0. Copy those small converted files,
             // never the source PRX files, into the new app0 before swapping directories.
             CopyDirectory(convertedModules, Path.Combine(stage, "sce_module"));
+            if (Gt7Update173.Candidate(layout.Update)) MozaModule.Stage(root, stage);
             string previous = PreviousApp0(app0);
             if (Directory.Exists(app0)) Directory.Move(app0, previous);
             Directory.CreateDirectory(Path.GetDirectoryName(app0));
@@ -1201,10 +1274,12 @@ namespace RyGT
                         // patches\CUSA24769.xml was added, changed or removed after Set up: GT7.exe is
                         // rebuilt with it first (the dealerships said "Failed to get sales list" otherwise).
                         SetStatus("The Offline mode patch file changed since Set up; running Set up again...");
-                        Log("patches\\" + GameLayout.TitleId + ".xml changed since Set up; running Set up again.");
+                        Log("The GT7 update or offline profile changed. Running Set up again.");
                         setupLogPath = LogFiles.Prepare(root, "setup.log", info.TitleId);
                         RunSetupGt7();
                     }
+                    if (Installed173())
+                        MozaModule.Stage(root, App0Layout.Top(root, GameInfo.GT7.TitleId));
                     if (OldShaderCacheExists()) SetStatus("Moving your shaders to the shaders folder (once)...");
                     UsePortableShaderCache();
                     ConfigureGT7();
@@ -1297,6 +1372,14 @@ namespace RyGT
                         start.EnvironmentVariables["SHADGT_UPSCALE_QUALITY"] = GpuSetting(root, "upscale_quality") as string ?? "auto";
                     // Texture sharpness from the Graphics page (detail levels added to every sampler's bias).
                     start.EnvironmentVariables["RYGT_TEXTURE_LOD_BIAS"] = GpuSetting(root, "texture_lod_bias") as string ?? "0";
+                    // FEAT-SGT-476: shadow distance from the Graphics page; the game default sets nothing.
+                    string shadowRange = GpuSetting(root, "shadow_range") as string;
+                    if (!string.IsNullOrEmpty(shadowRange) && shadowRange != "1")
+                        start.EnvironmentVariables["SHADGT_GT7_SHADOW_RANGE"] = shadowRange;
+                    // FEAT-SGT-477: shadow resolution from the Graphics page; the game default sets nothing.
+                    string shadowMapSize = GpuSetting(root, "shadow_map_size") as string;
+                    if (shadowMapSize == "2048" || shadowMapSize == "4096" || shadowMapSize == "8192")
+                        start.EnvironmentVariables["SHADGT_GT7_SHADOW_MAP_SIZE"] = shadowMapSize;
                     // FEAT-RT-032: the game language from the Display page (a PS4 language id). Never
                     // chosen: nothing is set, so an RTY_SYSTEM_LANGUAGE set by hand still applies.
                     string language = GameSetting(root, "General", "system_language") as string;
