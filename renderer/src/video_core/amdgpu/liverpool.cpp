@@ -882,6 +882,17 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         if (Vulkan::RytyVr::SkipMirrorDraw(target.width, target.height)) {
             return;
         }
+#ifdef RYGT_VR_DEV
+        if (regs.primitive_type == PrimitiveType::PatchPrimitive && regs.stage_enable.hs_en &&
+            regs.ls_hs_config.hs_input_control_points == 1 && std::popcount(regs.color_target_mask.raw) <= 4 &&
+            (regs.color_target_mask.raw & 0xf) != 0 &&
+            Vulkan::RytyVr::SkipGlowDraw(target.width, target.height, regs.color_buffers[0].Address(),
+                                         regs.depth_buffer.DepthAddress(), std::bit_cast<u32>(regs.blend_control[0]),
+                                         std::bit_cast<u32>(regs.depth_control), regs.ps_program.Address<u64>(),
+                                         regs.num_indices)) {
+            return;
+        }
+#endif
     }
 #ifndef NDEBUG
     const auto pair_token = !compute ? ReadAheadPair::NewToken() : 0;
@@ -3227,6 +3238,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 #ifndef NDEBUG
                 bool diag_drained = false; // DIAG-SGT-027
 #endif
+                [[maybe_unused]] const bool note_wait = !wait_reg_mem->Test(regs.reg_array);
+                if (note_wait) RYVR_TIME('v', reinterpret_cast<uintptr_t>(wait_addr));
+                SCOPE_EXIT { if (note_wait) RYVR_TIME('V', reinterpret_cast<uintptr_t>(wait_addr)); };
                 // PERF-031: what is waited on may be written by recorded work (a fence, a copy, a
                 // flip); let the recorder finish before waiting.
                 if (!wait_reg_mem->Test(regs.reg_array)) {

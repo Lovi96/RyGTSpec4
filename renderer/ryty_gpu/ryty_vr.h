@@ -66,6 +66,10 @@ void FrameEndOnGpu();
 /// anything on a draw, with the size of its target; true: leave the draw out, the mirrors keep their
 /// picture.
 bool SkipMirrorDraw(u32 width, u32 height);
+#ifdef RYGT_VR_DEV
+/// Test words on the small tessellated quads drawn into the eyes; state: what tells one run of them from another.
+bool SkipGlowDraw(u32 width, u32 height, u64 colour, u64 depth, u32 blend, u32 depth_control, u64 shader, u32 count);
+#endif
 
 /// The commands of RecordFrame were submitted and signal `tick`.
 void FrameSubmitted(Scheduler& scheduler, u64 tick);
@@ -101,6 +105,9 @@ inline void Start(const Instance&, u32, u32) {}
 inline void RecordFrame(NativeRenderer&, Scheduler&, vk::Image, u32, u32, vk::Format, vk::Format) {}
 inline void FrameSubmitted(Scheduler&, u64) {}
 inline bool SkipMirrorDraw(u32, u32) {
+    return false;
+}
+inline bool SkipGlowDraw(u32, u32, u64, u64, u32, u32, u64, u32) {
     return false;
 }
 inline bool TakeEarlyFrameEnd() {

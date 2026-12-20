@@ -811,7 +811,11 @@ void NativeRenderer::ChunkFlushCheck() {
         return;
     }
     const u64 tick = r.scheduler.CurrentTick();
-    if (tick > 1 && r.scheduler.IsFree(tick - 1)) {
+    static const u64 ahead = [] { // one list on the card and one behind it
+        const char* env = std::getenv("SHADGT_FEED_GPU_AHEAD");
+        return env && env[0] == '1' ? u64{2} : u64{1};
+    }();
+    if (tick > ahead && r.scheduler.IsFree(tick - ahead)) {
         Splice();
         r.scheduler.Flush();
     }

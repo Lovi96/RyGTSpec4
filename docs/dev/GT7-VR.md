@@ -338,8 +338,13 @@ One run per setting, 2048 eyes, sharp view, race start, standing:
 - Mode 1 (reads only) and mode 2 (GPU writes into the copy too) give the same picture rate.
 - Shader buffers without a size are kept fresh for 64 KB from their start (`SHADGT_GT7_FRAME_COPY_REACH`).
   `SHADGT_DIAG_FRAME_COPY_POISON=1` fills what is not fresh with NaN: no visible fault in four pictures of one race start.
-- The picture rate rises less than the card time falls. The renderer's threads (recorder, Vulkan commands, binder) are at 73 to
-  78 % of a core each and wait for one another; the card is still idle for part of each frame.
+- The picture rate rises less than the card time falls: the recorder's thread is the limit. Timeline of the diagnostics
+  build: it has no idle time in the first 16 ms of a 23.5 ms frame. The other two busy threads mostly wait (the binder
+  works for about 4 % of its time, the Vulkan command thread waits for about 35 %).
+- The copying cost the recorder about 8 % of its time, so the Vulkan command thread does it now (PERF-GT7-304), in pages of
+  4 KB: 5.5 to 5.9 MB instead of about 8 a frame. Diagnostics build, one run each: the frame was recorded after 17.8
+  instead of 20.5 ms and was 21.0 instead of 23.5 ms long in the timed part; pictures a second 42 to 52 against 43 to 50,
+  so no clear gain there. `SHADGT_GT7_FRAME_COPY_THREAD=0`: the recorder copies.
 - Card time left (diagnostics build): draws into the eyes 4.7 ms, compute 2.5 ms, about 290 empty steps between barriers 1.9 ms.
 - Release build with `SHADGT_VR_HALF_RATE=1`: 2 rounds and 10 Retries passed. Not driven; night, rain and replays not tested.
 - `SHADGT_DIAG_PER_FRAME=1` (diagnostics build) counts the reads, writes and pages.
@@ -349,3 +354,31 @@ The eyes are full 2048x2048 targets with one sample. Pro mode is needed for them
 443 MiB there and 176 without. The preset's options (`SHADGT_NEO_EXTRAS=none`, `lod`, not set) make no difference
 in draws a frame or pictures a second, standing. That checkerboard rendering touches only the flat menus follows from
 the full-size targets; it was not checked separately.
+
+### One half of the processor, no early depth pass, answers sooner (PERF-GT7-307 to 309)
+
+Release build with test words, 2048 eyes, sharp view, race start, standing, one run per setting, Ryzen 9950X3D2 (two dies
+with a 96 MB level 3 cache each). Pictures a second in five windows of the same start:
+
+| | pictures/s |
+|---|---|
+| all processors | 44 to 54 |
+| first half only (mask `FFFF`) | 54 to 56 |
+| second half only (mask `FFFF0000`) | 57 65 60 59 65 |
+| second half and a third of the first (`FFFFFF00`) | 63 to 65 (70 in the same race without the third) |
+| second half, one thread per core (`55550000`) | 35 to 39 |
+| second half, no early depth pass | 61 70 64 63 70 |
+| the same, compute answers batched for 0.25 instead of 2 ms | 61 71 72 66 70 |
+
+- `SHADGT_VR_CPU_HALF`: 0 off, 1, 2... that level 3 cache; not set: the largest, of equals the last. Only where one has
+  16 threads or more, only while a race is in the headset, and never when the process was limited from outside.
+  The threads pass every draw along; across the two caches that cost a quarter of the rate.
+- `SHADGT_VR_NO_DEPTH_FILL=0` brings the early depth pass back: about 470 draws a frame that cover 6,500 pixels.
+- `SHADGT_NATIVE_FENCE_BATCH_MS` is 0.25 in VR if not given.
+- The frame after the first of these (40 frames): 18.6 ms, command list decoded after 14.0, recorded after 14.6, card done
+  after 18.5. The recorder is no longer the limit: the game's own part, its waits for compute answers and the card's end are.
+- No gain: copying meshes to video memory (`SHADGT_GT7_MESH_COPY=1`), fills as transfers, feeding the card one submit
+  ahead, simpler or coarser mirrors, flat bindings on the binder's thread, no glow draws.
+- The early frame end (word `early`) crashed the game as soon as it was switched on. Motion smoothing (`SHADGT_VR_SMOOTH=1`) with
+  half rate fell to 29 to 34 pictures a second and showed no made-up frames: leave it off.
+- Built in, nothing set (release build to play with): 58 68 64 61 69. 2 rounds and 12 Retries passed. Not driven.

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -22,6 +23,8 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include <windows.h>
 
@@ -49,6 +52,8 @@ u64 RytyGt7RaceFrames(); // the race module's frames so far
 }
 
 namespace Vulkan::RytyVr {
+
+void UseOneCpuHalf(bool one); // PERF-GT7-307
 u32 EyePixels();
 namespace {
 
@@ -169,11 +174,13 @@ bool RequestStereo(bool on) {
 std::mutex g_ends_mutex;
 std::condition_variable g_ends_cv;
 u64 g_ends_early{};
+std::atomic<u64> g_frames_begun{};
 u64 g_ends_done{};
 bool g_end_may_be_early{}; // one per frame the game builds in stereo
 
 /// The game begins to build a frame: not before the GPU is done with the frame whose memory it takes.
 void WaitForEarlyEnds() {
+    g_frames_begun.fetch_add(1, std::memory_order_relaxed);
     std::unique_lock lock{g_ends_mutex};
     g_end_may_be_early = true;
     const u64 wanted = g_ends_early;
@@ -1001,13 +1008,46 @@ private:
     }
 #endif
 
+    /// FEAT-GT7-306 (SHADGT_VR_SMOOTH=1, with SHADGT_VR_HALF_RATE=1; word `smooth`): in stereo the runtime
+    /// gets a frame only when there is a new picture, not the old one again at each refresh. It then sees a
+    /// program at half the rate, for which Varjo's motion smoothing makes the pictures in between.
+    static bool Smooth() {
+        static const bool on = [] {
+            const char* const env = std::getenv("SHADGT_VR_SMOOTH");
+            return env && env[0] == '1';
+        }();
+        return on || Dev("smooth");
+    }
+
+    bool NewPicture() const {
+        std::scoped_lock lock{g_pictures_mutex};
+        if (!g_timeline) {
+            return false;
+        }
+        const auto [result, done] = g_vulkan->GetDevice().getSemaphoreCounterValue(g_timeline);
+        return result == vk::Result::eSuccess && std::ranges::any_of(g_pictures, [&](const Picture& picture) {
+            return picture.sequence > shown && picture.tick != 0 && picture.tick <= done;
+        });
+    }
+
+    /// Not for long: the runtime has to hear from us in stalls too.
+    void AwaitPicture() const {
+        if (!show_eyes || !Smooth() || RacePictureLimit() == 0) {
+            return;
+        }
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(30);
+        while (!NewPicture() && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
+        }
+    }
+
     /// Shows the newest picture the GPU finished, if it was not shown yet.
     void TakePicture() {
         if (Dev("nofill")) {
             return;
         }
         ++held;
-        if (show_eyes && held < 2 && RacePictureLimit() != 0) {
+        if (show_eyes && held < 2 && RacePictureLimit() != 0 && !Smooth()) {
             return; // each picture for two refreshes
         }
         Picture* newest = nullptr;
@@ -1084,6 +1124,7 @@ private:
         XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO};
         XrFrameState state{XR_TYPE_FRAME_STATE};
         XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
+        AwaitPicture();
         if (!Ok(xrWaitFrame(session, &wait, &state), "xrWaitFrame") ||
             !Ok(xrBeginFrame(session, &begin), "xrBeginFrame")) {
             lost = true;
@@ -1197,6 +1238,7 @@ private:
         // A display request of the game's own (a Retry can bring one) turns VR off and leaves the
         // no-headset flag on: then stereo is asked for again.
         const bool on = g_game[kNoHeadset] != 0 && (g_game[kVrOn] != 0 || !want);
+        UseOneCpuHalf(on && want);
         // On during the countdown, off at once.
         if ((want && now - since < std::chrono::milliseconds(300)) || now < next_request ||
             on == want) {
@@ -1881,6 +1923,173 @@ bool PS4_SYSV_ABI MakeTargetHook(u64* out, u32 width, u32 height, u32 format, u3
 #ifdef RYGT_VR_DEV
 void StartWatch(u8* game); // ryty_vr_watch.cpp
 #endif
+/// The mirrors take their detail from the eyes' own settings (0x1c34f20). Word 0: detail of the mirrors
+/// (above 1 is coarser), 1: of the reflection cube, 2: distance of the mirrors, 3: of the cube. At 16: the settings.
+float* g_side_views{};
+void LeanSideViews(Native::NearCode& code, u8* game) {
+    static constexpr std::array<u8, 13> lod{0xc5, 0xfa, 0x11, 0x4e, 0x34, 0xc5, 0xfa, 0x10, 0x8d, 0x50, 0xfe, 0xff, 0xff};
+    static constexpr std::array<u8, 5> mirror_far{0xc5, 0xfa, 0x10, 0x63, 0x38};
+    static constexpr std::array<u8, 6> mirror_world{0x48, 0x8d, 0x43, 0x44, 0xeb, 0x51};
+    static constexpr std::array<u8, 5> env_far{0xc5, 0xfa, 0x10, 0x6b, 0x1c};
+    static constexpr std::array<u8, 7> env_world{0xc4, 0xa1, 0x7a, 0x10, 0x4c, 0x83, 0x20};
+    if (!Matches(game, 0x1c35188, lod, "a view's detail") || !Matches(game, 0x1c37982, mirror_far, "the mirrors' distance") ||
+        !Matches(game, 0x1c395fe, mirror_world, "the mirrors' distance") || !Matches(game, 0x1c36e18, env_far, "the cube's distance") ||
+        !Matches(game, 0x1c36fc5, env_world, "the cube's distance")) return;
+    u8* const cave = code.Alloc(256);
+    if (!cave) return;
+    g_side_views = reinterpret_cast<float*>(cave);
+    const auto env = [](const char* name) { const char* v = std::getenv(name); return v && *v ? std::strtof(v, nullptr) : 1.0f; };
+    g_side_views[0] = env("SHADGT_VR_MIRROR_LOD"), g_side_views[1] = env("SHADGT_VR_CUBE_LOD");
+    g_side_views[2] = env("SHADGT_VR_MIRROR_FAR"), g_side_views[3] = env("SHADGT_VR_CUBE_FAR");
+    u8* at = cave + 32;
+    const auto put = [&](std::initializer_list<int> bytes) { for (int b : bytes) *at++ = u8(b); };
+    const auto rel = [&](const u8* to) { const s32 d = s32(to - (at + 4)); std::memcpy(at, &d, 4); at += 4; };
+    u8* const do_lod = at;
+    put({0x48, 0x89, 0x1d}), rel(cave + 16);                           // mov [settings], rbx
+    put({0x41, 0x83, 0xfb, 0x04, 0x75, 0x08});                         // cmp r11d, 4; jne +8
+    put({0xc5, 0xf2, 0x59, 0x0d}), rel(cave);                          // vmulss xmm1, xmm1, [word 0]
+    put({0x80, 0xbd, 0x9c, 0xfe, 0xff, 0xff, 0x00, 0x74, 0x08});       // cmp byte [rbp-0x164], 0; je +8
+    put({0xc5, 0xf2, 0x59, 0x0d}), rel(cave + 4);                      // vmulss xmm1, xmm1, [word 1]
+    for (u8 b : lod) *at++ = b;
+    put({0xc3});
+    u8* const do_mirror_far = at;
+    for (u8 b : mirror_far) *at++ = b;
+    put({0xc5, 0xda, 0x59, 0x25}), rel(cave + 8), put({0xc3});         // vmulss xmm4, xmm4, [word 2]; ret
+    u8* const do_mirror_world = at;
+    put({0xc5, 0xfa, 0x10, 0x4b, 0x44, 0xc5, 0xf2, 0x59, 0x0d}), rel(cave + 8); // xmm1 = [rbx+0x44] * word 2
+    put({0x48, 0x8b, 0xbd, 0xa0, 0xfe, 0xff, 0xff, 0xe9}), rel(game + 0x1c36fcc); // mov rdi, [rbp-0x160]; jmp
+    u8* const do_env_far = at;
+    for (u8 b : env_far) *at++ = b;
+    put({0xc5, 0xd2, 0x59, 0x2d}), rel(cave + 12), put({0xc3});        // vmulss xmm5, xmm5, [word 3]; ret
+    u8* const do_env_world = at;
+    for (u8 b : env_world) *at++ = b;
+    put({0xc5, 0xf2, 0x59, 0x0d}), rel(cave + 12), put({0xc3});        // vmulss xmm1, xmm1, [word 3]; ret
+    FlushInstructionCache(GetCurrentProcess(), cave, 256);
+    const auto patch = [&](u64 where, size_t size, u8 op, const u8* to) { // op: 0xe8 call, 0xe9 jmp
+        u8* const p = game + where; DWORD old = 0;
+        if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) return;
+        const s32 d = s32(to - (p + 5));
+        p[0] = op; std::memcpy(p + 1, &d, 4); std::memset(p + 5, 0x90, size - 5);
+        VirtualProtect(p, size, old, &old); FlushInstructionCache(GetCurrentProcess(), p, size);
+    };
+    patch(0x1c35188, 13, 0xe8, do_lod);           patch(0x1c37982, 5, 0xe8, do_mirror_far);
+    patch(0x1c395fe, 6, 0xe9, do_mirror_world);   patch(0x1c36e18, 5, 0xe8, do_env_far);
+    patch(0x1c36fc5, 7, 0xe8, do_env_world);
+}
+
+/// PERF-GT7-307: on a processor with two or more level 3 caches of 16 threads each (a Ryzen with two
+/// dies) the process keeps to one of them while a race is in the headset: the game, the recorder and
+/// the threads behind it pass every draw along, and across the caches that took a quarter of the rate
+/// (9950X3D2, race start: 64 pictures/s on the second half, 55 on the first, 52 on both).
+/// SHADGT_VR_CPU_HALF: 0 off, 1, 2... that cache; else the largest, of equals the last (the first takes
+/// most interrupts and other programs' threads).
+void UseOneCpuHalf(bool one) {
+    static const std::pair<DWORD_PTR, DWORD_PTR> masks = []() -> std::pair<DWORD_PTR, DWORD_PTR> { // one, as it was
+        const char* const env = std::getenv("SHADGT_VR_CPU_HALF");
+        const int wanted = env && *env ? std::atoi(env) : -1;
+        DWORD_PTR process = 0, system = 0;
+        if (wanted == 0 || GetActiveProcessorGroupCount() != 1 ||
+            !GetProcessAffinityMask(GetCurrentProcess(), &process, &system) || process != system) {
+            return {}; // off, over 64 processors, or limited from outside
+        }
+        DWORD bytes = 0;
+        GetLogicalProcessorInformationEx(RelationCache, nullptr, &bytes);
+        std::vector<u8> buffer(bytes);
+        if (bytes == 0 || !GetLogicalProcessorInformationEx(
+                RelationCache, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &bytes)) {
+            return {};
+        }
+        std::vector<std::pair<DWORD_PTR, DWORD>> caches;
+        for (DWORD at = 0; at < bytes;) {
+            const auto& entry = *reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + at);
+            if (entry.Size == 0) {
+                break;
+            }
+            if (entry.Relationship == RelationCache && entry.Cache.Level == 3) {
+                caches.emplace_back(entry.Cache.GroupMask.Mask & process, entry.Cache.CacheSize);
+            }
+            at += entry.Size;
+        }
+        std::ranges::sort(caches);
+        DWORD_PTR best = 0;
+        DWORD size = 0;
+        for (size_t i = 0; i < caches.size(); ++i) {
+            if (caches.size() > 1 && std::popcount(caches[i].first) >= 16 &&
+                (wanted > 0 ? i + 1 == size_t(wanted) : caches[i].second >= size)) {
+                best = caches[i].first, size = caches[i].second;
+            }
+        }
+        return {best, process};
+    }();
+    static bool applied = false; // the headset's thread only
+    if (masks.first == 0 || one == applied) {
+        return;
+    }
+    if (SetProcessAffinityMask(GetCurrentProcess(), one ? masks.first : masks.second)) {
+        Log("the process runs on processors %#llx", static_cast<unsigned long long>(one ? masks.first : masks.second));
+    }
+    applied = one;
+}
+
+using DrawPass = u64(PS4_SYSV_ABI*)(void*, u8*);
+DrawPass g_draw_pass{};
+std::array<std::atomic<u32>, 6> g_skip_passes{}; // by kind of view: 0 the eyes, 4 and 5 the mirrors
+u64 PS4_SYSV_ABI DrawPassHook(void* handler, u8* view) {
+    u32 kind, pass;
+    std::memcpy(&kind, view + 0x120, 4);
+    std::memcpy(&pass, view + 0x124, 4);
+    if (kind < g_skip_passes.size() && (g_skip_passes[kind].load(std::memory_order_relaxed) & pass)) {
+        return 0;
+    }
+    return g_draw_pass(handler, view);
+}
+
+/// The eyes without the game's early depth pass (its draws go, and the opaque ones test depth as usual),
+/// and the mirrors without their transparent passes.
+void SkipPasses(Native::NearCode& code, u8* exe_base, u8* game) {
+    const auto wanted = [](const char* name) {
+        const char* const env = std::getenv(name);
+        return env && env[0] == '1';
+    };
+    // PERF-GT7-309: without the early pass by default (468 draws a frame at a race start, 6,500 pixels).
+    const char* const keep = std::getenv("SHADGT_VR_NO_DEPTH_FILL");
+    const bool fill = !(keep && keep[0] == '0'), plain = wanted("SHADGT_VR_MIRROR_PLAIN");
+    if (!fill && !plain) {
+        return;
+    }
+    static constexpr std::array<u8, 13> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+    static constexpr std::array<u8, 4> mask{0x47, 0x20, 0x08, 0x10}, all{0xff, 0xff, 0xff, 0xff};
+    // Objects the early pass drew are drawn later in a state that expects their depth. Six tests choose it,
+    // each skipped for the passes in this mask: with every pass in it, the state stays the usual one.
+    static constexpr std::array<u64, 6> at{0x2398793, 0x23979d3, 0x2398b33, 0x3435a82, 0x20e41a2, 0x25725f1};
+    for (const u64 a : at) {
+        if (!Matches(game, a, mask, "the depth fill's test")) {
+            return;
+        }
+    }
+    g_draw_pass = reinterpret_cast<DrawPass>(Native::HookEntry(
+        code, exe_base, 0x3641e80, entry, reinterpret_cast<void*>(&DrawPassHook), "GT7 pass draw"));
+    if (!g_draw_pass) {
+        return;
+    }
+    if (plain) {
+        g_skip_passes[4] = 0x80003;
+        g_skip_passes[5] = 0x80003;
+    }
+    if (!fill) {
+        return;
+    }
+    for (const u64 a : at) {
+        DWORD old = 0;
+        if (VirtualProtect(game + a, 4, PAGE_EXECUTE_READWRITE, &old)) {
+            std::memcpy(game + a, all.data(), 4);
+            VirtualProtect(game + a, 4, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), game + a, 4);
+        }
+    }
+    g_skip_passes[0] = 0x10000040;
+}
+
 void InstallGamePatches(u8* exe_base) {
     if (!Requested() || !Common::IsGt7()) {
         return;
@@ -1924,6 +2133,8 @@ void InstallGamePatches(u8* exe_base) {
         SkipEmptyReflections(code, game);
         LeanInterface(game);
         HookRaceSteps(code, exe_base, game);
+        LeanSideViews(code, game);
+    SkipPasses(code, exe_base, game);
 #ifdef RYGT_VR_DEV
         g_make_target = reinterpret_cast<MakeTarget>(
             Native::HookEntry(code, exe_base, 0x178df80, std::span{getter}.first(6),
@@ -2023,6 +2234,37 @@ bool SkipMirrorDraw(u32 width, u32 height) {
     }
     return skip;
 }
+
+#ifdef RYGT_VR_DEV
+bool SkipGlowDraw(u32 width, u32 height, u64 colour, u64 depth, u32 blend, u32 depth_control, u64 shader, u32 count) {
+    // Command processor's thread only.
+    if (width != EyePixels() || height != EyePixels()) {
+        return false;
+    }
+    static u64 frame = 0, logged = 0;
+    static std::vector<std::pair<std::array<u64, 4>, std::array<u64, 2>>> runs;
+    const u64 now = g_frames_begun.load(std::memory_order_relaxed);
+    if (now != frame) {
+        if (Dev("glowlog") && !runs.empty() && now > logged + 100) {
+            logged = now;
+            for (const auto& [key, seen] : runs) {
+                Log("glow run: %u draws, %u points, colour %llx depth %llx blend %08x depth control %08x shader %llx",
+                    u32(seen[0]), u32(seen[1]), key[0], key[1], u32(key[2]), u32(key[2] >> 32), key[3]);
+            }
+        }
+        frame = now;
+        runs.clear();
+    }
+    const std::array<u64, 4> key{colour, depth, u64(depth_control) << 32 | blend, shader};
+    auto at = std::ranges::find(runs, key, [](const auto& run) { return run.first; });
+    if (at == runs.end()) {
+        at = runs.insert(runs.end(), {key, {}});
+    }
+    ++at->second[0];
+    at->second[1] += count;
+    return Dev("glowall") || (Dev("glowtwo") && at != runs.begin());
+}
+#endif
 
 bool TakeEarlyFrameEnd() {
     if (!Dev("early")) {

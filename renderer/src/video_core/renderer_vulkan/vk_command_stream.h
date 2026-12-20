@@ -126,6 +126,15 @@ public:
         PublishHeld(); // PERF-SGT-463: control commands are waited for
     }
 
+    /// PERF-GT7-305: one nobody waits for by itself. While held it is published with the draw's other
+    /// commands (Release, and anything that waits for the command thread, publishes it).
+    template <typename F>
+    void RecordControlHeld(F&& fn) {
+        using G = std::decay_t<F>;
+        auto build = [&](Extra&) -> G { return G(std::forward<F>(fn)); };
+        Emit<G>(0, build, &ExecControl<G>);
+    }
+
     /// Bytes recorded so far (a position the command thread reaches).
     u64 Recorded() const noexcept {
         return head_local;
@@ -376,6 +385,13 @@ public:
     void Control(F&& fn) const {
         ASSERT_MSG(ring, "FEAT-SGT-022: a control command needs a ring");
         ring->RecordControl(std::forward<F>(fn));
+    }
+
+    /// PERF-GT7-305: as Control, published with the commands around it.
+    template <typename F>
+    void ControlHeld(F&& fn) const {
+        ASSERT_MSG(ring, "PERF-GT7-305: a control command needs a ring");
+        ring->RecordControlHeld(std::forward<F>(fn));
     }
 
     /// SO-001: commands recorded by a function of the command buffer (shader object binds).

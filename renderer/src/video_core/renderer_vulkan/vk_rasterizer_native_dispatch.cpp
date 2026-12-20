@@ -908,6 +908,20 @@ void NativeRenderer::DispatchDirect() {
             }
         }
     }
+    static const bool gt7_fill = [] {
+        const char* env = std::getenv("SHADGT_GT7_FILL_TRANSFER");
+        return env && env[0] == '1';
+    }();
+    if (gt7_fill && !transferred && !b.region_writeback && cs.pgm_hash == 0xabe484108a360b66 && b.fill_pattern &&
+        (*b.fill_pattern)[0] == (*b.fill_pattern)[1] && b.fill_size >= 1_MB && (b.fill_address & 3) == 0 &&
+        (b.fill_size & 3) == 0 && cs_program.dim_y == 1 && cs_program.dim_z == 1 && cs_program.start_x == 0 &&
+        cs_program.num_thread_x.full == 256 && u64(cs_program.dim_x) * 2048 >= b.fill_size &&
+        RegionOver(b.fill_address, b.fill_size)) {
+        if (const auto target = GuestBuffer(b.fill_address, b.fill_size, true); target && (target->second & 3) == 0) {
+            cmdbuf.fillBuffer(target->first, target->second, b.fill_size, (*b.fill_pattern)[0]);
+            transferred = true;
+        }
+    }
     if (!transferred) {
         // FIX-SGT-193: a compute pipeline without a handle is never bound (RyGT #124: the A750
         // crashed in the driver's bind); the dispatch is skipped, once logged.

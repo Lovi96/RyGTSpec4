@@ -326,6 +326,15 @@ private:
         std::shared_ptr<WritebackPlan> region_writeback;
         /// DIAG-214 (diagnosis): a 144-byte-stride buffer this work reads (GT7's crowd records).
         VAddr diag_records = 0;
+        /// Flat data the binder copies into its upload place (SHADGT_FLAT_ON_BINDER=1).
+        struct FlatCopy {
+            Shader::Info* from = nullptr;
+            std::vector<u32> words;
+            u8* to = nullptr;
+            u32 size = 0;
+        };
+        std::array<FlatCopy, Shader::MaxStageTypes> flats{};
+        u32 num_flats = 0;
         void Clear();
     };
 
@@ -1236,6 +1245,7 @@ private:
     std::optional<std::pair<vk::Buffer, u64>> SnapshotRange(VAddr address, u64 size);
     /// PERF-GT7-303: the video-memory copy of GT7's per-frame memory, when on and `address` is in it.
     PerFrameShadow* FrameShadow(VAddr address);
+    PerFrameShadow* RewrittenShadow(VAddr address); // PERF-GT7-307
     void DropGathers(VAddr address, u64 size); // PERF-GTS-365, FIX-SGT-282
     std::optional<std::pair<vk::Buffer, u64>> GuestBufferLookup(VAddr address, u64 size, bool write,
                                                                 bool mirror, bool copy_small);
@@ -1401,6 +1411,7 @@ private:
         u64 pipeline_epoch = 0; ///< the list's pipeline bind epoch
         bool invalidate = false; ///< a shader-object bind forgot the list's binds (FIX-GTS-420)
         bool on_binder = false;
+        u32 flats = 0; ///< DrawBindings::flats to copy before the binds
 #if !defined(NDEBUG)
         bool timed = false; ///< PERF-SGT-335: the recorder times this draw (one in 16)
 #endif

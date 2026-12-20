@@ -264,7 +264,7 @@ if (RYGT_OPENXR_SDK)
         set_property(SOURCE ryty_gpu/ryty_vr.cpp ryty_gpu/ryty_vr_focus.cpp ryty_gpu/ryty_vr_watch.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_fences.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_native_dispatch.cpp
-            src/video_core/amdgpu/liverpool.cpp src/core/libraries/gnmdriver/gnmdriver.cpp
+            src/video_core/amdgpu/draw_pipe.cpp src/video_core/amdgpu/liverpool.cpp src/core/libraries/gnmdriver/gnmdriver.cpp
             src/core/libraries/videoout/driver.cpp src/core/libraries/videoout/video_out.cpp
             ryty_gpu/native/rhi/rhi_vulkan.cpp
             src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp

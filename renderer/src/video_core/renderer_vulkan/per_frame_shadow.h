@@ -17,6 +17,7 @@
 #include "core/memory.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/region_definitions.h"
+#include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 
 #include <xxhash.h>
@@ -36,11 +37,15 @@ namespace Vulkan {
 // bytes are left out of the copies until the ring comes round: two frames later, or sooner when
 // the guest's own bytes there change.
 //
+// The Vulkan command thread does the copying (PERF-GT7-304): the recorder, the thread the frame waits
+// for, only says which bytes, in the command ring. They are copied before the submit that follows,
+// and stay the same until the GPU has passed it.
+//
 // SHADGT_GT7_FRAME_COPY: 0 off, 1 reads only (pages the GPU writes are read in guest memory), 2 all
 // (the default in VR).
 class PerFrameShadow {
 public:
-    static constexpr u32 PageBits = 14;
+    static constexpr u32 PageBits = 12;
     static constexpr u64 PageBytes = u64{1} << PageBits;
     static constexpr u64 Capacity = u64{192} << 20;
     static constexpr u64 MaxRange = u64{1} << 20;
@@ -64,10 +69,10 @@ public:
         return reach;
     }
 
-    PerFrameShadow(const Instance& instance, VAddr begin_)
-        : begin{begin_},
+    PerFrameShadow(const Instance& instance, VAddr begin_, CommandRing* ring_)
+        : begin{begin_}, ring{ring_},
           buffer{instance, 0, Capacity, VideoCore::MemoryType::Stream, "GT7 per-frame memory"},
-          pages(Capacity >> PageBits), owner{std::this_thread::get_id()} {
+          pages(Capacity >> PageBits), fresh((Capacity >> PageBits) / 64), owner{std::this_thread::get_id()} {
         usable = !buffer.mapped_data.empty() && buffer.is_coherent;
         LOG_WARNING(Render_Vulkan, "PERF-GT7-303: per-frame memory copy at {:#x}, mode {}, {}", begin, Mode(),
                     usable ? "on" : "no memory for it");
@@ -98,7 +103,10 @@ public:
             ++writes;
             return std::pair{buffer.Handle(), offset};
         }
-        for (u64 page = offset >> PageBits; page <= last; ++page) pages[page].refused_until = frame + 5;
+        for (u64 page = offset >> PageBits; page <= last; ++page) {
+            pages[page].refused_until = frame + 5;
+            fresh[page / 64] &= ~(u64{1} << (page % 64));
+        }
         return std::nullopt;
     }
 
@@ -130,37 +138,84 @@ private:
     bool Refresh(u64 offset, u64 size, u64 frame) {
         // Read first: what is copied after it is at least as new as this epoch's.
         const u32 epoch = VideoCore::g_upload_epoch.load(std::memory_order_acquire);
+        if (epoch != fresh_epoch) {
+            for (const u32 word : fresh_words) fresh[word] = 0;
+            fresh_words.clear();
+            fresh_epoch = epoch;
+        }
+        if (Fresh(offset >> PageBits, (offset + size - 1) >> PageBits)) return true;
+        u64 run_from = 0, run_to = 0; // pages next to each other are copied together
         for (u64 page = offset >> PageBits; page <= (offset + size - 1) >> PageBits; ++page) {
             Page& at = pages[page];
-            if (at.refused_until > frame) return false;
+            if (at.refused_until > frame) return CopyPart(run_from, run_to), false;
             if (at.epoch == epoch) continue;
 #ifdef SHADGT_DIAGNOSTICS
             Poison(page, frame);
 #endif
-            if (!Copy(page, at, frame)) return false;
+            const u64 from = page << PageBits, to = from + PageBytes;
+            if (at.frame == ~u64{0}) { // its first copy is made here: is the memory there?
+                if (!CopyPart(run_from, run_to) || !CopyNow(from, to)) return false;
+                run_from = run_to = 0;
+            } else if (at.owned) {
+                if (!CopyPart(run_from, run_to) || !CopyUnowned(from, to, at, frame)) return false;
+                run_from = run_to = 0;
+            } else if (from == run_to) {
+                run_to = to;
+            } else {
+                if (!CopyPart(run_from, run_to)) return false;
+                run_from = from, run_to = to;
+            }
             at.epoch = epoch;
             at.frame = frame;
+            if (fresh[page / 64] == 0) fresh_words.push_back(static_cast<u32>(page / 64));
+            fresh[page / 64] |= u64{1} << (page % 64);
             ++copies;
         }
 #ifdef SHADGT_DIAGNOSTICS
         Report(frame);
 #endif
+        return CopyPart(run_from, run_to);
+    }
+
+    /// PERF-GT7-305: are all these pages up to date in this epoch? Most reads end here.
+    bool Fresh(u64 first, u64 last) const {
+        for (u64 word = first / 64; word <= last / 64; ++word) {
+            u64 wanted = ~u64{0};
+            if (word == first / 64) wanted &= ~u64{0} << (first % 64);
+            if (word == last / 64) wanted &= ~u64{0} >> (63 - last % 64);
+            if ((fresh[word] & wanted) != wanted) return false;
+        }
         return true;
     }
 
-    bool CopyPart(u64 from, u64 to) {
-        return from >= to || Core::RytyMemory::GuardedCopy(buffer.mapped_data.data() + from,
-                                                           reinterpret_cast<const void*>(begin + from), to - from);
+    bool CopyNow(u64 from, u64 to) {
+        return Core::RytyMemory::GuardedCopy(buffer.mapped_data.data() + from,
+                                             reinterpret_cast<const void*>(begin + from), to - from);
     }
 
-    bool Copy(u64 page, Page& at, u64 frame) {
-        const u64 from = page << PageBits, to = from + PageBytes;
-        if (!at.owned) return CopyPart(from, to);
+    /// Copied at this point of the command thread's work, or here without it.
+    bool CopyPart(u64 from, u64 to) {
+        if (from >= to) return true;
+        ++parts;
+        if (!ring) return CopyNow(from, to);
+        ring->RecordControlHeld([this, from, to](Scheduler&) {
+            if (!CopyNow(from, to)) {
+                static std::atomic<bool> told{};
+                if (!told.exchange(true)) {
+                    LOG_ERROR(Render_Vulkan, "PERF-GT7-304: {:#x}+{:#x} could not be read", begin + from, to - from);
+                }
+            }
+        });
+        return true;
+    }
+
+    /// A page without the bytes the GPU wrote.
+    bool CopyUnowned(u64 from, u64 to, Page& at, u64 frame) {
         std::erase_if(owned, [&](const Owned& o) {
             return o.frame + 1 < frame ||
                    (o.begin < to && o.end > from && Hash(begin + o.begin, o.end - o.begin) != o.hash);
         });
-        std::vector<std::pair<u64, u64>> kept;
+        kept.clear();
         for (const Owned& o : owned) {
             if (o.begin < to && o.end > from) kept.emplace_back(std::max(o.begin, from), std::min(o.end, to));
         }
@@ -182,35 +237,47 @@ private:
             const char* env = std::getenv("SHADGT_DIAG_FRAME_COPY_POISON");
             return env && env[0] == '1';
         }();
-        const u64 block = page & ~u64{127};
-        if (!on || std::exchange(poisoned[block >> 7], frame) == frame) return;
-        for (u64 p = block; p < block + 128; ++p) {
+        constexpr u64 BlockPages = (u64{2} << 20) >> PageBits;
+        const u64 block = page & ~(BlockPages - 1);
+        if (!on || std::exchange(poisoned[block / BlockPages], frame) == frame) return;
+        for (u64 p = block; p < block + BlockPages; ++p) {
             if (p == page || (pages[p].frame != ~u64{0} && pages[p].frame + 1 >= frame)) continue;
             auto* words = reinterpret_cast<u32*>(buffer.mapped_data.data() + (p << PageBits));
-            std::fill_n(words, PageBytes / 4, 0x7fc0deadu);
+            const auto fill = [words](Scheduler&) { std::fill_n(words, PageBytes / 4, 0x7fc0deadu); };
+            if (ring) {
+                ring->RecordControlHeld(fill);
+            } else {
+                std::fill_n(words, PageBytes / 4, 0x7fc0deadu);
+            }
             pages[p].epoch = 0;
+            fresh[p / 64] &= ~(u64{1} << (p % 64));
         }
     }
-    std::array<u64, (Capacity >> PageBits) / 128> poisoned{};
+    std::array<u64, (Capacity >> 21)> poisoned{};
 
     void Report(u64 frame) {
         if (frame < report_frame + 300) return;
         const double n = double(frame - report_frame);
-        LOG_WARNING(Render_Vulkan, "PERF-GT7-303: {:.0f} reads, {:.0f} writes, {:.0f} page copies a frame, {} ranges held",
-                    reads / n, writes / n, copies / n, owned.size());
-        reads = writes = copies = 0;
+        LOG_WARNING(Render_Vulkan, "PERF-GT7-303: {:.0f} reads, {:.0f} writes, {:.0f} page copies ({:.2f} MB) in {:.0f} parts a frame, {} ranges held",
+                    reads / n, writes / n, copies / n, copies / n * PageBytes / 1e6, parts / n, owned.size());
+        reads = writes = copies = parts = 0;
         report_frame = frame;
     }
     u64 report_frame = 0;
 #endif
 
     const VAddr begin;
+    CommandRing* const ring;
     VideoCore::Buffer buffer;
     std::vector<Page> pages;
+    std::vector<u64> fresh; ///< A bit for each page copied in fresh_epoch and not refused.
+    std::vector<u32> fresh_words;
+    u32 fresh_epoch = 0;
     std::vector<Owned> owned;
+    std::vector<std::pair<u64, u64>> kept;
     std::thread::id owner;
     bool usable = false;
-    u64 reads = 0, writes = 0, copies = 0;
+    u64 reads = 0, writes = 0, copies = 0, parts = 0;
 };
 
 } // namespace Vulkan

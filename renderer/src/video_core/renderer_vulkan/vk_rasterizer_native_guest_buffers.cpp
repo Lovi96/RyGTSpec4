@@ -219,8 +219,28 @@ PerFrameShadow* NativeRenderer::FrameShadow(VAddr address) {
     const VAddr begin = PerFrameListed().first;
     if (begin == 0 || address < begin || address >= PerFrameEnd()) return nullptr;
     // Never freed: submitted work may still read it when the game quits.
-    static PerFrameShadow* const shadow = new PerFrameShadow(r.instance, begin);
+    static PerFrameShadow* const shadow = [&] {
+        const char* env = std::getenv("SHADGT_GT7_FRAME_COPY_THREAD"); // PERF-GT7-304, 0: the recorder copies
+        return new PerFrameShadow(r.instance, begin,
+                                  env && env[0] == '0' ? nullptr : r.scheduler.CommandThreadRing());
+    }();
     return shadow;
+}
+
+PerFrameShadow* NativeRenderer::RewrittenShadow(VAddr address) {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_GT7_MESH_COPY");
+        return env && env[0] == '1';
+    }();
+    if (!on || PerFrameShadow::Mode() == 0) return nullptr;
+    static std::vector<std::pair<VAddr, PerFrameShadow*>> windows; // recorder's thread only; never freed, as above
+    const VAddr begin = Common::AlignDown(address, u64{64} << 20);
+    for (const auto& [at, shadow] : windows) {
+        if (at == begin) return shadow;
+    }
+    if (windows.size() >= 4) return nullptr;
+    windows.emplace_back(begin, new PerFrameShadow(r.instance, begin, r.scheduler.CommandThreadRing()));
+    return windows.back().second;
 }
 
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr address, u64 size,
@@ -594,6 +614,17 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
         if (const auto mirrored = MirrorBuffer(address, size)) {
             Ctx().last_bound = Bound::Mirror; // NAT-150
             return mirrored;
+        }
+        // PERF-GT7-307: a mesh in memory the game rewrites gets no mirror; each shadow pass read it over PCIe.
+        if ((g_mirror_miss == 4 || g_mirror_miss == 5) && size <= PerFrameShadow::MaxRange &&
+            !RegionOver(address, size) && !GpuWroteLately(frame, address, size)) {
+            if (auto* shadow = RewrittenShadow(address)) {
+                if (const auto found = shadow->Read(address, size, frame)) {
+                    Ctx().last_bound = Bound::InPlace;
+                    Ctx().memo_kind = MemoKind::None;
+                    return found;
+                }
+            }
         }
     }
     Ctx().last_bound = Bound::InPlace;

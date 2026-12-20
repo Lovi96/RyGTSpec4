@@ -18,6 +18,7 @@
 #include "common/native_thread_priority.h"
 #include "video_core/buffer_cache/direct_memory.h"
 #include "video_core/amdgpu/draw_pipe.h"
+#include "ryty_gpu/ryty_vr_times.h"
 
 #ifdef RYTY_GPU
 namespace Vulkan {
@@ -542,9 +543,12 @@ void DrawPipe::Run(std::stop_token stop) {
     auto core_since = std::chrono::steady_clock::now();
 
     std::deque<Work> batch;
+    [[maybe_unused]] u32 priority_turns = 0;
     while (true) {
 #ifdef RYTY_GPU
-        native_priority.Update(Vulkan::NativeModeRequested() && Common::NativeCpuPriorityRequested());
+        if ((priority_turns++ & 255) == 0) { // PERF-GT7-305: it asks the system each time
+            native_priority.Update(Vulkan::NativeModeRequested() && Common::NativeCpuPriorityRequested());
+        }
 #endif
         {
             RecorderParts::Running running; // DIAG-GT7-005
@@ -581,6 +585,8 @@ void DrawPipe::Run(std::stop_token stop) {
                 const char* env = std::getenv("SHADGT_RECORDER_SPIN_US");
                 return env && *env ? std::strtoull(env, nullptr, 10) : u64{100};
             }();
+            [[maybe_unused]] const bool ran_dry = queue.empty();
+            if (ran_dry) RYVR_TIME('q', finished_jobs.load(std::memory_order_relaxed));
             if (queue.empty() && spin_us != 0 && !stop.stop_requested()) {
                 lk.unlock();
                 const auto until =
@@ -618,6 +624,7 @@ void DrawPipe::Run(std::stop_token stop) {
                 }
                 return; // Stopped with nothing left to do.
             }
+            if (ran_dry) RYVR_TIME('Q', finished_jobs.load(std::memory_order_relaxed));
             // Take what is queued now; new work keeps queueing behind it meanwhile.
             batch.swap(queue);
             has_work.store(false, std::memory_order_release); // PERF-GTS-382 (under the lock)

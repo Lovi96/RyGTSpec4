@@ -230,7 +230,22 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 const u32 size = static_cast<u32>(stage.flattened_ud_buf.size() * sizeof(u32));
                 if (size != 0) {
                     const auto [buffer, offset, data] = Allocate(size, alignment);
-                    std::memcpy(data, stage.flattened_ud_buf.data(), size);
+                    static const bool on_binder = [] {
+                        const char* env = std::getenv("SHADGT_FLAT_ON_BINDER");
+                        return env && env[0] == '1' && !ParallelRecordingRequested();
+                    }();
+                    // GT7's temporal pass reads its constants' descriptors again after the binds.
+                    if (on_binder && binder && !compute && !widen_flat && !hud_spread && !watched && !binding_prepared &&
+                        stage.pgm_hash != 0xcfa125dd && &b >= Ctx().binding_slots.data() &&
+                        &b < Ctx().binding_slots.data() + Ctx().binding_slots.size() &&
+                        b.num_flats < b.flats.size()) {
+                        auto& flat = b.flats[b.num_flats++];
+                        flat.from = const_cast<Shader::Info*>(&stage);
+                        flat.to = reinterpret_cast<u8*>(data);
+                        flat.size = size;
+                    } else {
+                        std::memcpy(data, stage.flattened_ud_buf.data(), size);
+                    }
                     if (widen_flat && stage.sw_stage == Shader::SwStage::Vertex) {
                         WidenFlattened(stage.pgm_hash, reinterpret_cast<u8*>(data), size); // WIDE-030
                     }
@@ -2067,6 +2082,11 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
                          &b < c.binding_slots.data() + c.binding_slots.size();
     // A prepared draw's bindings live in it, kept until its jobs have run (FreePrepared).
     const bool in_prepared = binding_prepared && &b == &binding_prepared->bindings;
+    // The words go along with the job; the next draw puts its own into the stage.
+    const u32 flats = std::exchange(b.num_flats, 0);
+    for (u32 i = 0; i < flats; ++i) {
+        std::swap(b.flats[i].words, b.flats[i].from->flattened_ud_buf);
+    }
     if (binder && (in_slot || in_prepared) && !parallel_binding_capture && s.cmd.Ring()) {
         const u64 from = OT::Enabled() ? OT::Ticks() : 0;
         BindJob& job = binder->Next();
@@ -2078,6 +2098,7 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
         job.cmd = s.cmd.OnRing(&binder->Ring());
         job.inputs = TakeBindInputs(s, b);
         job.inputs.on_binder = true;
+        job.inputs.flats = flats;
         NATIVE_DIAGNOSTIC(job.inputs.timed = t_timed); // PERF-SGT-335
         const u64 seq = binder->Push();
         if (in_slot) {
@@ -2086,7 +2107,7 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
             binding_prepared->binder_job = seq;
         }
         auto* const owner = binder.get();
-        s.cmd.Control([owner, seq](Scheduler& scheduler) {
+        s.cmd.ControlHeld([owner, seq](Scheduler& scheduler) {
             owner->WaitDone(seq);
             scheduler.ReplayFrom(owner->Ring(), owner->Ring().Replayed(), owner->End(seq));
             owner->Replayed(seq);
@@ -2099,12 +2120,17 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
         DrainBinder();
         OT::NoteBinder(OT::BinderInline);
     }
-    PushBindingsWith(pipeline, bind_point, b, s, s.cmd, TakeBindInputs(s, b));
+    BindInputs inputs = TakeBindInputs(s, b);
+    inputs.flats = flats;
+    PushBindingsWith(pipeline, bind_point, b, s, s.cmd, inputs);
 }
 
 void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBindPoint bind_point,
                                       DrawBindings& b, Stream& s, const CmdBuf& cmdbuf,
                                       const BindInputs& inputs) {
+    for (u32 i = 0; i < inputs.flats; ++i) {
+        std::memcpy(b.flats[i].to, b.flats[i].words.data(), b.flats[i].size);
+    }
     // PERF-GTS-375 (SHADGT_LONG_LIVED_SETS=1, with SHADGT_DYNAMIC_BUFFER_OFFSETS=1): sets with
     // dynamic offsets are kept across lists. A list has about 40 draws, so its own cache reused
     // 18% of them; 93% match a set of the last 10 s (DIAG-GTS-373).
