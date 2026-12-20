@@ -6,10 +6,12 @@
 // FEAT-GT7-300, test builds only (RYGT_VR_DEV): when each part of the pipe did what, to see who waits
 // for whom. The word "times" in SHADGT_VR_TEST's file fills the list once; it is written beside it.
 #ifdef RYGT_VR_DEV
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 
@@ -20,7 +22,14 @@ struct TimeNote {
     std::int64_t ns;
     std::uint64_t value;
 };
-inline constexpr std::uint32_t TimeNotes = 40000;
+/// SHADGT_VR_TIMES_FRAMES: how many frames the word "times" takes (400 when unset; the list holds
+/// 40,000 notes or 800 a frame, whichever is more).
+inline const std::uint32_t TimesFrames = [] {
+    const char* const env = std::getenv("SHADGT_VR_TIMES_FRAMES");
+    const int frames = env ? std::atoi(env) : 0;
+    return std::uint32_t(frames > 0 ? std::min(frames, 20000) : 400);
+}();
+inline const std::uint32_t TimeNotes = TimesFrames == 400 ? 40000 : TimesFrames * 800;
 inline std::unique_ptr<TimeNote[]> g_times = std::make_unique<TimeNote[]>(TimeNotes);
 inline std::atomic<bool> g_times_on{};
 /// The word "nohold": compute fences are signaled when recorded (measurement only, renders wrong).
@@ -53,15 +62,15 @@ inline void TimesFrame(bool wanted, const char* beside) {
         frames = 0;
         return;
     }
-    if (frames > 400) {
+    if (frames > TimesFrames) {
         return;
     }
     if (++frames == 1) {
         g_times_next = 0;
         g_times_on = true;
-    } else if (frames == 400) {
+    } else if (frames == TimesFrames) {
         g_times_on = false;
-    } else if (frames == 401) { // nobody is writing a note any more
+    } else if (frames == TimesFrames + 1) { // nobody is writing a note any more
         if (std::FILE* file = std::fopen((std::string{beside} + ".times").c_str(), "w")) {
             for (std::uint32_t i = 0; i < g_times_next && i < TimeNotes; ++i) {
                 std::fprintf(file, "%c,%lld,%llu\n", g_times[i].kind, (long long)g_times[i].ns,

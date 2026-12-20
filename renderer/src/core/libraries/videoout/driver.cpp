@@ -711,10 +711,19 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         const unsigned long value = env && *env ? std::strtoul(env, nullptr, 10) : 1;
         return static_cast<u32>(std::min<unsigned long>(value, 2));
     }();
+    // PERF-GT7-358: a stereo race at the full rate has its own picture to spare (PERF-GT7-357), and a
+    // game right at the headset's rate never fills this queue: the extra 0.5 ms held it under 90.
+    // SHADGT_FLIP_BUFFER_FRAMES or SHADGT_FLIP_PACE_EXACT being set keeps the rules above.
+    static const bool flip_rules_set =
+        std::getenv("SHADGT_FLIP_BUFFER_FRAMES") || std::getenv("SHADGT_FLIP_PACE_EXACT");
+    const auto vr_plain = [&] {
+        return !flip_rules_set && Vulkan::RytyVr::RaceRefreshRate() != 0 &&
+               Vulkan::RytyVr::RacePictureLimit() == 0;
+    };
     // `depth`: the flips queued, the one to flip next included.
     const auto flip_interval = [&](u32 depth) -> std::chrono::nanoseconds {
         const int rate = current_flip_rate();
-        if (buffer_frames == 0) {
+        if (buffer_frames == 0 || vr_plain()) {
             return FastFlipInterval(vblank_period, rate);
         }
         const std::chrono::nanoseconds whole = vblank_period * (rate + 1);
@@ -741,7 +750,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                          flip_interval(request_depth.load(std::memory_order_acquire) + 1);
         const auto began = Clock::now();
         Flip(request);
-        if (!pace_exact && buffer_frames == 0) {
+        if (!pace_exact && buffer_frames == 0 && !vr_plain()) {
             last_flip_time = Clock::now();
         } else if (began >= due && began - due <= std::chrono::milliseconds{2}) {
             last_flip_time = due;

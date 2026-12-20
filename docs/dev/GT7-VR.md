@@ -467,6 +467,20 @@ at noon against 72.0, less than the queue gives. It hung the same way before thi
 
 Stars outside the sharp window are left out of the sharp view (`SHADGT_VR_STAR_SKIP_SHARP`, on): 0.06 to 0.12 ms a frame.
 
+### Pictures made and pictures shown (PERF-GT7-357/358, 2026-12-20)
+
+A 57 s timeline showed the game starting 87 frames a second while the headset got 77 different ones: each refresh took the newest
+finished picture, so of two finished within one refresh one was dropped, and the next refresh had none. In stereo at the full
+rate the pictures are now shown in their order with at most one left waiting (`SHADGT_VR_IN_ORDER=0`: the newest, as before).
+The presenter also no longer adds 0.5 ms to the interval when its queue is empty (86 a second at most for a game right at 90).
+
+Northern Isle noon, shown pictures a second, one run each: 76.8 before, 85.3 in order, 86.7 with the plain pacing. As defaults:
+Northern Isle noon 85.9 and night 87.5, Lago Maggiore dawn 89.9 and day 89.6.
+
+The price: a picture that had to wait is one refresh (11 ms) older when it is shown, in 10 to 75 % of the refreshes. The log's rate line has both
+numbers now ("made"), and how often one was left waiting. Rates in this file from before this point count shown pictures with
+the newest always taken: differences between settings were partly hidden by the losses.
+
 ## Judged by driving, and the stars (PERF-GT7-332, 2026-12-20)
 
 Standing on the grid and driving have different limits; changes are judged by driving now. 1536 wide, 2048 sharp, particle queue off,

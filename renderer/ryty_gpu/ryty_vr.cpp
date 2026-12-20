@@ -927,15 +927,17 @@ private:
                 std::snprintf(stars, sizeof(stars), ", sharp view without %.1f of %.1f star draws a picture",
                               double(counts.left_out) / double(taken), double(counts.asked) / double(taken));
             }
-            Log("%s: %.1f pictures/s from the game, %.1f frames/s in the headset%s",
-                show_eyes ? "stereo" : "flat", double(taken) / seconds, double(frames) / seconds, stars);
+            Log("%s: %.1f pictures/s from the game (%.1f made), %.1f frames/s in the headset%s",
+                show_eyes ? "stereo" : "flat", double(taken) / seconds, double(made) / seconds,
+                double(frames) / seconds, stars);
             if (show_eyes) {
-                Log("pictures shown for 1, 2, 3 and more refreshes: %u %u %u %u", holds[0], holds[1], holds[2],
-                    holds[3]);
+                Log("pictures shown for 1, 2, 3 and more refreshes: %u %u %u %u; %llu times one was left waiting",
+                    holds[0], holds[1], holds[2], holds[3], static_cast<unsigned long long>(waiting));
             }
         }
         reported = now;
         frames = taken = 0;
+        made = waiting = 0;
         holds = {};
     }
 
@@ -1489,7 +1491,18 @@ private:
         }
     }
 
-    /// Shows the newest picture the GPU finished, if it was not shown yet.
+    /// PERF-GT7-357 (SHADGT_VR_IN_ORDER=0: off): in stereo at the full rate the pictures are shown in
+    /// their order, with at most one left waiting. Always the newest lost 9 of the game's 87 a second: two
+    /// finished within one refresh, one was dropped, and the next refresh had none.
+    static bool InOrder() {
+        static const bool on = [] {
+            const char* const env = std::getenv("SHADGT_VR_IN_ORDER");
+            return !env || env[0] != '0';
+        }();
+        return on;
+    }
+
+    /// Shows a picture the GPU finished and that was not shown yet: the next one (PERF-GT7-357) or the newest.
     void TakePicture() {
         if (Dev("nofill")) {
             return;
@@ -1519,15 +1532,24 @@ private:
                 vmaDestroyImage(g_vulkan->GetAllocator(), old.image, old.memory);
                 return true;
             });
+            std::array<Picture*, std::tuple_size_v<decltype(g_pictures)>> ready{};
+            size_t count = 0;
             for (Picture& picture : g_pictures) {
-                if (picture.sequence > shown && picture.tick != 0 && picture.tick <= finished &&
-                    (!newest || picture.sequence > newest->sequence)) {
-                    newest = &picture;
+                if (picture.sequence > shown && picture.tick != 0 && picture.tick <= finished) {
+                    ready[count++] = &picture;
                 }
             }
-            if (!newest) {
+            if (count == 0) {
                 return;
             }
+            std::ranges::sort(ready.begin(), ready.begin() + count, {}, &Picture::sequence);
+            if (const u64 last = ready[count - 1]->sequence; last > made_to) {
+                made += last - made_to;
+                made_to = last;
+            }
+            const bool in_order = show_eyes && InOrder() && RacePictureLimit() == 0 && ready[0]->layers == 2;
+            newest = ready[in_order && count > 1 ? count - 2 : count - 1];
+            waiting += in_order && count > 1;
             newest->reading = true; // the recorder leaves it alone
         }
         const bool eyes = newest->layers == 2;
@@ -1740,6 +1762,8 @@ private:
     bool show_eyes = false, told_views = false, lost = false, wanted = false;
     bool recentre = false, centred = false, home_down = false;
     u32 failed_frames = 0, frames = 0, taken = 0;
+    u64 waiting = 0; ///< refreshes that left a finished picture for the next one (PERF-GT7-357)
+    u64 made = 0, made_to = 0; ///< the pictures the GPU finished, shown or not, and the last one counted
     u32 held = 0;                 ///< headset frames the newest picture has been up
     std::array<u32, 4> holds{};   ///< pictures by that, since the last report
     u64 shown = 0, race_frames = 0;
