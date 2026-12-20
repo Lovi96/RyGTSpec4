@@ -1,7 +1,82 @@
 // REFACTOR-SGT-308: NativeRenderer's buffer and texture bindings, long-lived sets and late binding, moved from vk_rasterizer_native.cpp.
+#include <map>
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
+
+#ifdef SHADGT_DIAGNOSTICS
+// DIAG-GT7-303 (SHADGT_DIAG_PER_FRAME=1): every 5 s, what a video-memory copy of GT7's per-frame memory
+// would take: its shader buffer reads and writes a frame, the upload epochs (submits, waits) they
+// fall in, the 16 KB pages a copy would refresh, and the reads on pages the GPU writes.
+template <class Stage, class Desc>
+static void NotePerFrameUse(const Stage& stage, u32 index, VAddr base, u64 size, u64 frame, const Desc& desc) {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_DIAG_PER_FRAME");
+        return env && env[0] == '1';
+    }();
+    if (!on || !InPerFrameMemory(base, 1)) return;
+    static std::mutex mutex;
+    static std::unordered_map<u64, u64> written;             // page -> frame the GPU wrote it
+    static std::unordered_map<u64, std::pair<u64, u64>> last; // page -> frame, epoch it was copied for
+    static u64 first = ~u64{0}, reads = 0, writes = 0, large_writes = 0, copies = 0, pages = 0, refused = 0, epochs = 0,
+               epoch_seen = ~u64{0}, exact = 0;
+    struct Slot { u64 binds = 0, refused = 0, smallest = ~u64{0}, largest = 0, stride = 0; };
+    static std::map<std::array<u64, 4>, Slot> slots; // shader, buffer, kind, flags
+    static auto since = std::chrono::steady_clock::now();
+    std::scoped_lock lock{mutex};
+    if (first == ~u64{0}) first = frame;
+    const u64 epoch = VideoCore::g_upload_epoch.load();
+    if (epoch != epoch_seen) ++epochs, epoch_seen = epoch;
+    Slot& slot = slots[{stage.pgm_hash, index, u64(desc.post_op),
+                        u64(desc.is_written) | u64(desc.NoDirect()) << 1 | u64(desc.is_formatted) << 2 |
+                            u64(stage.sw_stage) << 4}];
+    ++slot.binds;
+    slot.smallest = std::min(slot.smallest, size);
+    slot.largest = std::max(slot.largest, size);
+    if (desc.is_written) {
+        ++writes;
+        if (size > 1_MB) ++large_writes;
+        for (u64 page = base >> 14; page <= (base + std::min<u64>(size, 1_MB) - 1) >> 14; ++page) written[page] = frame;
+    } else {
+        ++reads;
+        bool bad = false;
+        for (u64 page = base >> 14; page <= (base + std::min<u64>(size, 64_KB) - 1) >> 14; ++page) {
+            if (const auto it = written.find(page); it != written.end() && it->second + 4 >= frame) {
+                bad = true;
+                continue;
+            }
+            auto& at = last[page];
+            if (at.first != frame) ++pages;
+            if (at != std::pair{frame, epoch}) ++copies, at = {frame, epoch};
+        }
+        refused += bad;
+        slot.refused += bad;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - since < std::chrono::seconds{5}) return;
+    const double frames = double(std::max<u64>(1, frame - first));
+    LOG_WARNING(Render_Vulkan,
+                "DIAG-GT7-303: {:.0f} reads a frame ({:.0f} on pages the GPU wrote), {:.0f} writes ({:.1f} over 1 MB), "
+                "{:.1f} epochs, {:.0f} pages of 16 KB, {:.0f} page copies",
+                reads / frames, refused / frames, writes / frames, large_writes / frames, epochs / frames, pages / frames,
+                copies / frames);
+    std::vector<std::pair<std::array<u64, 4>, Slot>> top(slots.begin(), slots.end());
+    std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second.binds > b.second.binds; });
+    u32 n_written = 0, n_read = 0;
+    for (const auto& [key, s] : top) {
+        if ((key[3] & 1 ? n_written : n_read)++ >= 45) continue;
+        LOG_WARNING(Render_Vulkan,
+                    "DIAG-GT7-303: {} {:#x} stage {} buffer {} kind {}{}{}: {:.1f} a frame, {:.1f} refused, size {}-{}",
+                    key[3] & 1 ? "write" : "read", key[0], key[3] >> 4, key[1], key[2], key[3] & 2 ? " nodirect" : "",
+                    key[3] & 4 ? " formatted" : "", s.binds / frames, s.refused / frames, s.smallest, s.largest);
+    }
+    LOG_WARNING(Render_Vulkan, "DIAG-GT7-303: end, {:.0f} frames", frames);
+    reads = writes = large_writes = copies = pages = refused = epochs = 0;
+    slots.clear();
+    first = frame;
+    since = now;
+}
+#endif
 
 namespace {
 
@@ -237,6 +312,9 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 GpuMarkers::NoteRange('b', base, sharp_size, buffer_index, u8(stage.sw_stage), 5,
                                       desc.is_written);
             }
+#ifdef SHADGT_DIAGNOSTICS
+            NotePerFrameUse(stage, buffer_index, base, sharp_size, frame, desc); // DIAG-GT7-303
+#endif
             // PERF-SGT-457 (SHADGT_BUFFER_BIND_MEMO=0: off, =check: the full path still runs and
             // its answer is compared): a buffer read in place resolves to the same imported view
             // and offset while nothing it was resolved from has changed, so the answer is
@@ -273,7 +351,26 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             const u64 memo_epoch = binding_epoch();
             const u64 memo_cut = PerFrameEnd();
             const u32 memo_frame = static_cast<u32>(frame) & 0x7fffffffu;
-            if (memo_mode != 0 && memo_stage && !desc.is_written &&
+            // PERF-GT7-303: a read of GT7's per-frame memory comes from its video-memory copy. An unbounded
+            // one needs the bytes a draw can reach from its start; the rest of its range is only bound.
+            if (!desc.is_written && base != 0 && sharp_size != 0 && stage.pgm_hash != 0x8aa6e00c) {
+                if (auto* shadow = FrameShadow(base)) {
+                    const u64 needed = sharp_size <= PerFrameShadow::MaxRange
+                                           ? sharp_size
+                                           : std::min(PerFrameShadow::Reach(), shadow->Left(base));
+                    if (!RegionOver(base, needed)) {
+                        if (const auto found = shadow->Read(base, needed, frame)) {
+                            const u64 aligned = Common::AlignDown(found->second, alignment);
+                            const u64 adjust = found->second - aligned;
+                            b.push.AddOffset(binding.buffer, static_cast<u32>(adjust));
+                            info = {found->first, aligned, std::min(sharp_size, shadow->Left(base)) + adjust};
+                            Ctx().last_bound = Bound::InPlace;
+                            memo_bound = true;
+                        }
+                    }
+                }
+            }
+            if (!memo_bound && memo_mode != 0 && memo_stage && !desc.is_written &&
                 base != 0 && sharp_size != 0 && sharp_size < GpuAddressLimit) {
                 if (!bind_memos) {
                     bind_memos = std::make_unique<BufferBindMemo[]>(BindMemoSets * 2);

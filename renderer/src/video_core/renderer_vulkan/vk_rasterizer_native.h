@@ -1,3 +1,4 @@
+#include "video_core/renderer_vulkan/per_frame_shadow.h"
 #include "video_core/renderer_vulkan/page_coverage.h"
 #include "video_core/renderer_vulkan/page_watch_tracker.h"
 #include "video_core/renderer_vulkan/descriptor_set_reserve.h"
@@ -1233,6 +1234,8 @@ private:
     static u64 SnapshotBelow();
     /// A copy of the range as it is now (NAT-106 zeros where the CPU can't read).
     std::optional<std::pair<vk::Buffer, u64>> SnapshotRange(VAddr address, u64 size);
+    /// PERF-GT7-303: the video-memory copy of GT7's per-frame memory, when on and `address` is in it.
+    PerFrameShadow* FrameShadow(VAddr address);
     void DropGathers(VAddr address, u64 size); // PERF-GTS-365, FIX-SGT-282
     std::optional<std::pair<vk::Buffer, u64>> GuestBufferLookup(VAddr address, u64 size, bool write,
                                                                 bool mirror, bool copy_small);

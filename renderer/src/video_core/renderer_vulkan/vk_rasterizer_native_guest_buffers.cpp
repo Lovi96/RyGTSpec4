@@ -214,6 +214,15 @@ static void NoteBoundBytes(VAddr address, u64 size, bool write, int kind, u64 fr
     since = now;
 }
 
+PerFrameShadow* NativeRenderer::FrameShadow(VAddr address) {
+    if (PerFrameShadow::Mode() == 0) return nullptr;
+    const VAddr begin = PerFrameListed().first;
+    if (begin == 0 || address < begin || address >= PerFrameEnd()) return nullptr;
+    // Never freed: submitted work may still read it when the game quits.
+    static PerFrameShadow* const shadow = new PerFrameShadow(r.instance, begin);
+    return shadow;
+}
+
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr address, u64 size,
                                                                       bool write, bool mirror,
                                                                       bool copy_small) {
@@ -227,6 +236,23 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     PhaseClock guest_clock{stats.guest_buffer_ns}; // NAT-145
     NATIVE_DIAGNOSTIC(++stats.guest_buffer_calls);
     Ctx().last_mirror = nullptr; // OPT-004
+    if (auto* shadow = FrameShadow(address)) { // PERF-GT7-303
+        if (write) {
+            if (const auto found = shadow->Write(address, size, frame)) {
+                DropGathers(address, size);
+                DropMirrors(address, size);
+                Ctx().last_bound = Bound::InPlace;
+                Ctx().memo_kind = MemoKind::None;
+                return found;
+            }
+        } else if (!RegionOver(address, size)) {
+            if (const auto found = shadow->Read(address, size, frame)) {
+                Ctx().last_bound = Bound::InPlace;
+                Ctx().memo_kind = MemoKind::None;
+                return found;
+            }
+        }
+    }
     // OPT-003: the range's last result, when nothing it depends on changed.
     // PERF-SGT-462: a lookup that copies a small buffer keeps its own results (the region that
     // held it instead), under the flags nothing else asks for: a written mirror. The same range

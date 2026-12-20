@@ -341,6 +341,8 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_WRITE_THROUGH|flag|Native recorder & sync|off|exactly 1 = on; -DisablePerf 103 keeps it off|CPU stores to pages with GPU-written bytes go through without waiting for the GPU (FIX-079). Opt-in: froze some sessions at scene changes.",
     // Memory & VRAM
     "RYGTSW1|SHADGT_UNMAPPED_QUERY_CACHE|flag|Memory & VRAM|on|0 = off|Remembers which guest memory is not mapped instead of asking the system again (much faster under Wine/Proton when a GT7 replay starts).",
+    "RYGTSW1|SHADGT_GT7_FRAME_COPY|choice|Memory & VRAM|2 in VR, 0 otherwise|0 = off; 1 = reads only; 2 = reads and GPU writes|GT7: draws read the game's per-frame memory (constants, instance data) from a video-memory copy instead of over PCIe; halves the GPU time of a VR frame's eye passes (PERF-GT7-303).",
+    "RYGTSW1|SHADGT_GT7_FRAME_COPY_REACH|int|Memory & VRAM|65536|bytes|GT7: how far past its start a shader buffer without a size is copied (PERF-GT7-303).",
     "RYGTSW1|SHADGT_GT7_GRID_VRAM|choice|Memory & VRAM|off|0 = off; 1 = on, changed words written back; 2 = on, whole block written back|GT7: the occlusion pass works on a video-memory copy of its 855 KB block instead of host memory over PCIe (PERF-SGT-284, PERF-SGT-288). Off by default: it hitched races on an RTX 5070 Ti (FIX-SGT-357, RyGT #244).",
     "RYGTSW1|SHADGT_GATHER_LIST_MB|int|Memory & VRAM|512|0 = no limit|Most video memory, in MB, one command list may use for copies of guest ranges split over imported views; past it those draws are skipped instead of running out of memory (FIX-SGT-282).",
     "RYGTSW1|SHADGT_REUSE_FULL_DOWNLOAD|flag|Memory & VRAM|on|0 = off|Skip staging snapshots covered by a full download.",

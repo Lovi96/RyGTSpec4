@@ -319,6 +319,31 @@ card time is the sum of the timed segments:
   Standing: 88 to 99 % of pictures for exactly two. 3 rounds and 12 Retries passed with 2048 eyes and the sharp view;
   not driven yet.
 
+### The per-frame memory in video memory (PERF-GT7-303)
+
+The card was about 80 % busy at only 170 to 180 W of 575 W: it waited for small reads over PCIe. GT7 keeps constants
+and instance data in a ring at 0x200000000; a frame binds about 15,000 shader buffers there, from only 168 pages of
+16 KB. `per_frame_shadow.h` keeps a copy of that ring in video memory, laid out the same, and refreshes a page once per
+upload epoch (about 500 page copies a frame). On by default in VR; `SHADGT_GT7_FRAME_COPY=0` turns it off.
+
+One run per setting, 2048 eyes, sharp view, race start, standing:
+
+| | Copy off | Copy on |
+|---|---|---|
+| Eye passes, card (diagnostics build) | 12.5 ms | 6.2 ms |
+| All passes, card (diagnostics build) | 15.5 ms | 9.0 ms |
+| Pictures/s, diagnostics build | 36 to 42 | 39 to 49 |
+| Pictures/s, release build | 41 to 46 | 45 to 56 (sampled about 10 s later in the race) |
+
+- Mode 1 (reads only) and mode 2 (GPU writes into the copy too) give the same picture rate.
+- Shader buffers without a size are kept fresh for 64 KB from their start (`SHADGT_GT7_FRAME_COPY_REACH`).
+  `SHADGT_DIAG_FRAME_COPY_POISON=1` fills what is not fresh with NaN: no visible fault in four pictures of one race start.
+- The picture rate rises less than the card time falls. The renderer's threads (recorder, Vulkan commands, binder) are at 73 to
+  78 % of a core each and wait for one another; the card is still idle for part of each frame.
+- Card time left (diagnostics build): draws into the eyes 4.7 ms, compute 2.5 ms, about 290 empty steps between barriers 1.9 ms.
+- Release build with `SHADGT_VR_HALF_RATE=1`: 2 rounds and 10 Retries passed. Not driven; night, rain and replays not tested.
+- `SHADGT_DIAG_PER_FRAME=1` (diagnostics build) counts the reads, writes and pages.
+
 PS4 Pro mode: the game turns motion blur off itself in VR (`0x1c00888` to `0x1c01aaf`), whatever the preset says.
 The eyes are full 2048x2048 targets with one sample. Pro mode is needed for them: the race's block of pictures is
 443 MiB there and 176 without. The preset's options (`SHADGT_NEO_EXTRAS=none`, `lod`, not set) make no difference
