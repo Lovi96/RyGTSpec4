@@ -46,6 +46,8 @@
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/host_shaders/vr_aa_comp.h"
+#include "video_core/host_shaders/vr_focus_aa_comp.h"
 #include "video_core/host_shaders/vr_focus_comp.h"
 #include "video_core/host_shaders/vr_panel_comp.h"
 
@@ -588,7 +590,21 @@ struct Picture {
     VmaAllocation sharp_memory{};
     VkImageView sharp_view{};
     FocusShown shown;
+    VkImageView smooth_to{};   ///< GFX-GT7-362: the picture as a storage image
+    VkImage smooth_from{};     ///< the eyes' copy the smoothing reads
+    VmaAllocation smooth_from_memory{};
+    VkImageView smooth_from_view{};
 };
+/// GFX-GT7-362 (SHADGT_VR_AA): the eyes' edges smoothed on their way to the headset; GT7 runs no
+/// anti-aliasing of its own in VR. 0 = off, 1 = on (the wide view and the sharp one).
+bool SmoothEdges() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_VR_AA");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
 struct Retired {
     VkImage image;
     VmaAllocation memory;
@@ -612,7 +628,10 @@ bool MakePicture(Picture& picture, u32 width, u32 height, u32 layers, vk::Format
     }
     if (picture.image) {
         // The last commands that wrote it may still run.
-        g_retired.push_back({picture.image, picture.memory, picture.tick});
+        g_retired.push_back({picture.image, picture.memory, picture.tick, picture.smooth_to});
+    }
+    if (picture.smooth_from) {
+        g_retired.push_back({picture.smooth_from, picture.smooth_from_memory, picture.tick, picture.smooth_from_view});
     }
     if (picture.sharp) {
         g_retired.push_back({picture.sharp, picture.sharp_memory, picture.tick, picture.sharp_view});
@@ -627,7 +646,8 @@ bool MakePicture(Picture& picture, u32 width, u32 height, u32 layers, vk::Format
         .arrayLayers = layers,
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                 (layers == 2 && format == vk::Format::eR8G8B8A8Unorm && SmoothEdges() ? VK_IMAGE_USAGE_STORAGE_BIT : 0u),
     };
     const VmaAllocationCreateInfo allocation{.usage = VMA_MEMORY_USAGE_AUTO};
     if (vmaCreateImage(g_vulkan->GetAllocator(), &info, &allocation, &picture.image, &picture.memory,
@@ -1996,6 +2016,125 @@ std::optional<FocusShown> AimSharpView() {
     return FocusShown{.x = at_x, .y = at_y, .zoom_x = across * density / sharp, .zoom_y = high * density / sharp};
 }
 
+/// GFX-GT7-362: the eyes' copy for the headset with their edges smoothed, instead of the plain blit.
+/// The eyes go first into an image of the picture's own (what the game's eye image allows is not
+/// ours to know), which vr_aa.comp reads. SmoothingReady: the pipeline and images, false: blit as
+/// before; SmoothedCopy: into the frame's command list.
+vk::PipelineLayout g_smooth_layout;
+vk::Pipeline g_smooth_pipeline;
+bool SmoothingReady(Picture& picture, u32 width, u32 height) {
+    if (!SmoothEdges() || picture.layers != 2 || picture.format != vk::Format::eR8G8B8A8Unorm) {
+        return false;
+    }
+    const vk::Device device = g_vulkan->GetDevice();
+    static vk::DescriptorSetLayout set_layout;
+    vk::PipelineLayout& layout = g_smooth_layout;
+    vk::Pipeline& pipeline = g_smooth_pipeline;
+    static bool made = false;
+    if (!made) {
+        made = true;
+        const std::array<vk::DescriptorSetLayoutBinding, 2> bindings{
+            {{0, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
+             {1, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute}}};
+        const vk::DescriptorSetLayoutCreateInfo set_info{
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = 2,
+            .pBindings = bindings.data()};
+        const vk::ShaderModule module = CompileSPV(VR_AA_COMP, device);
+        if (module && device.createDescriptorSetLayout(&set_info, nullptr, &set_layout) == vk::Result::eSuccess) {
+            const vk::PipelineLayoutCreateInfo layout_info{.setLayoutCount = 1, .pSetLayouts = &set_layout};
+            if (device.createPipelineLayout(&layout_info, nullptr, &layout) == vk::Result::eSuccess) {
+                const vk::ComputePipelineCreateInfo info{
+                    .stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = "main"},
+                    .layout = layout};
+                (void)device.createComputePipelines({}, 1, &info, nullptr, &pipeline);
+            }
+        }
+        device.destroyShaderModule(module);
+        Log(pipeline ? "the eyes' edges are smoothed" : "the eyes' smoothing could not be built");
+    }
+    if (!pipeline) {
+        return false;
+    }
+    if (!picture.smooth_from) {
+        const VkImageCreateInfo info{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = {width, height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 2,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        };
+        const VmaAllocationCreateInfo allocation{.usage = VMA_MEMORY_USAGE_AUTO};
+        if (vmaCreateImage(g_vulkan->GetAllocator(), &info, &allocation, &picture.smooth_from,
+                           &picture.smooth_from_memory, nullptr) != VK_SUCCESS) {
+            picture.smooth_from = {};
+            return false;
+        }
+        const vk::ImageViewCreateInfo from{.image = vk::Image{picture.smooth_from},
+                                           .viewType = vk::ImageViewType::e2DArray,
+                                           .format = vk::Format::eR8G8B8A8Unorm,
+                                           .subresourceRange = Range(2)};
+        const vk::ImageViewCreateInfo to{.image = vk::Image{picture.image},
+                                         .viewType = vk::ImageViewType::e2DArray,
+                                         .format = vk::Format::eR8G8B8A8Unorm,
+                                         .subresourceRange = Range(2)};
+        const auto [r1, v1] = device.createImageView(from);
+        const auto [r2, v2] = device.createImageView(to);
+        if (r1 != vk::Result::eSuccess || r2 != vk::Result::eSuccess) {
+            if (r1 == vk::Result::eSuccess) device.destroyImageView(v1);
+            if (r2 == vk::Result::eSuccess) device.destroyImageView(v2);
+            vmaDestroyImage(g_vulkan->GetAllocator(), picture.smooth_from, picture.smooth_from_memory);
+            picture.smooth_from = {};
+            return false;
+        }
+        picture.smooth_from_view = v1;
+        picture.smooth_to = v2;
+    }
+    return true;
+}
+
+void SmoothedCopy(vk::CommandBuffer commands, Picture& picture, vk::Image eyes, u32 width, u32 height) {
+    const vk::ImageMemoryBarrier2 into_copy{
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eGeneral,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = vk::Image{picture.smooth_from},
+        .subresourceRange = Range(2),
+    };
+    commands.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &into_copy});
+    const std::array<vk::Offset3D, 2> corners{
+        {{.x = 0, .y = 0, .z = 0}, {.x = s32(width), .y = s32(height), .z = 1}}};
+    const vk::ImageBlit region{.srcSubresource = Layers(2), .srcOffsets = corners,
+                               .dstSubresource = Layers(2), .dstOffsets = corners};
+    commands.blitImage(eyes, vk::ImageLayout::eGeneral, vk::Image{picture.smooth_from}, vk::ImageLayout::eGeneral,
+                       region, vk::Filter::eNearest);
+    const vk::MemoryBarrier2 copied{
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageWrite,
+    };
+    commands.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &copied});
+    const vk::DescriptorImageInfo from{.imageView = vk::ImageView{picture.smooth_from_view},
+                                       .imageLayout = vk::ImageLayout::eGeneral};
+    const vk::DescriptorImageInfo to{.imageView = vk::ImageView{picture.smooth_to},
+                                     .imageLayout = vk::ImageLayout::eGeneral};
+    const std::array<vk::WriteDescriptorSet, 2> writes{
+        {{.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &from},
+         {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &to}}};
+    commands.bindPipeline(vk::PipelineBindPoint::eCompute, g_smooth_pipeline);
+    commands.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, g_smooth_layout, 0, writes);
+    commands.dispatch((width + 7) / 8, (height + 7) / 8, 2);
+}
+
 /// Into the frame's command list: the sharp view's copy for the headset, with its soft edge.
 void CopySharpView(vk::CommandBuffer commands, Picture& picture, vk::Image wide) {
     picture.shown = {};
@@ -2017,7 +2156,7 @@ void CopySharpView(vk::CommandBuffer commands, Picture& picture, vk::Image wide)
             .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
             .bindingCount = 2,
             .pBindings = bindings.data()};
-        const vk::ShaderModule module = CompileSPV(VR_FOCUS_COMP, device);
+        const vk::ShaderModule module = SmoothEdges() ? CompileSPV(VR_FOCUS_AA_COMP, device) : CompileSPV(VR_FOCUS_COMP, device);
         if (module && device.createDescriptorSetLayout(&set_info, nullptr, &set_layout) == vk::Result::eSuccess) {
             const vk::PipelineLayoutCreateInfo layout_info{.setLayoutCount = 1, .pSetLayouts = &set_layout};
             if (device.createPipelineLayout(&layout_info, nullptr, &layout) == vk::Result::eSuccess) {
@@ -2478,7 +2617,108 @@ void LeanSideViews(Native::NearCode& code, u8* game) {
     patch(0x1c36fc5, 7, 0xe8, do_env_world);
 }
 
+/// GFX-GT7-360 (SHADGT_GT7_PS5_TEXTURES: 1 both, d distance, l limit): the course's own PS5 values instead of
+/// its PS4 ones. Distance: up to where textures are asked for in full (misc +0x16c -> +0x168, read at
+/// 0x235ed37). Limit: the finest level kept (course +0x1abc -> +0x1ac0, read at 0x239aca2 and 0x23a3d2f).
+std::atomic<u8*> g_course_misc{}, g_course_limits{};
+void Ps5Textures(Native::NearCode& code, u8* game) {
+    const char* const env = std::getenv("SHADGT_GT7_PS5_TEXTURES");
+    const bool both = env && env[0] == '1', far_on = both || (env && env[0] == 'd'),
+               limit_on = both || (env && env[0] == 'l');
+#ifndef RYGT_VR_DEV
+    if (!far_on && !limit_on) return;
+#endif
+    static constexpr std::array<u8, 8> distance{0xc5, 0xfa, 0x10, 0x80, 0x6c, 0x01, 0x00, 0x00};
+    static constexpr std::array<u8, 6> limit{0x8b, 0xb0, 0xbc, 0x1a, 0x00, 0x00};
+    if (!Matches(game, 0x235ed37, distance, "the textures' distance") ||
+        !Matches(game, 0x239aca2, limit, "the textures' limit") ||
+        !Matches(game, 0x23a3d2f, limit, "the textures' limit")) {
+        return;
+    }
+    u8* at = code.Alloc(128);
+    if (!at) return;
+    u8* const cave = at;
+    const auto put = [&](std::span<const u8> bytes) { for (u8 b : bytes) *at++ = b; };
+    const auto rel = [&](const u8* to) { const s32 d = s32(to - (at + 4)); std::memcpy(at, &d, 4); at += 4; };
+    static constexpr std::array<u8, 3> keep{0x48, 0x89, 0x05}; // mov [rip + rel], rax
+    at += 16;
+    u8* const read_distance = at;
+    put(keep), rel(cave), put(distance);
+    if (far_on) at[-4] = 0x68;
+    *at++ = 0xc3;
+    u8* const read_limit = at;
+    put(keep), rel(cave + 8), put(limit);
+    if (limit_on) at[-4] = 0xc0;
+    *at++ = 0xc3;
+    FlushInstructionCache(GetCurrentProcess(), cave, 128);
+    g_course_misc = cave, g_course_limits = cave + 8;
+    const auto patch = [&](u64 where, size_t size, const u8* to) {
+        u8* const p = game + where;
+        DWORD old = 0;
+        if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) return;
+        const s32 d = s32(to - (p + 5));
+        p[0] = 0xe8;
+        std::memcpy(p + 1, &d, 4);
+        std::memset(p + 5, 0x90, size - 5);
+        VirtualProtect(p, size, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), p, size);
+    };
+    patch(0x235ed37, 8, read_distance), patch(0x239aca2, 6, read_limit), patch(0x23a3d2f, 6, read_limit);
+    Log("textures: distance %s, limit %s", far_on ? "PS5" : "PS4", limit_on ? "PS5" : "PS4");
+}
+
+/// GFX-GT7-363 (SHADGT_VR_GAME_TAA, test): the game's own temporal anti-aliasing in VR. Its post-effect
+/// setup (from 0x1bfdd80) keeps the mode at 0 in stereo (je at 0x1bfe7e8) and clears the history
+/// flag, record +0x5f9 (and r12b, !VR, at 0x1bfdf9d); 1 undoes both, 2 also the flag +0x5fa (0x1bfdfa0);
+/// 3 the mode only (+0x5f9 = 1 takes a scaled path without the pass: 1 and 2 lose it everywhere).
+void GameTaa(u8* game) {
+    const char* const env = std::getenv("SHADGT_VR_GAME_TAA");
+    if (!env || env[0] < '1' || env[0] > '3') return;
+    static constexpr std::array<u8, 22> mode{0x80, 0x3d, 0x2d, 0x0e, 0x6e, 0x04, 0x01, 0x8a, 0x54, 0x24, 0x4c,
+                                             0x75, 0x09, 0x80, 0x3d, 0x21, 0x0e, 0x6e, 0x04, 0x00, 0x74, 0x28};
+    static constexpr std::array<u8, 6> flags{0x45, 0x20, 0xfc, 0x44, 0x20, 0xf8};
+    if (!Matches(game, 0x1bfe7d4, mode, "the anti-aliasing's mode") ||
+        !Matches(game, 0x1bfdf9d, flags, "the anti-aliasing's flags")) {
+        return;
+    }
+    const auto nops = [&](u64 where, size_t size) {
+        u8* const p = game + where;
+        DWORD old = 0;
+        if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) return;
+        std::memset(p, 0x90, size);
+        VirtualProtect(p, size, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), p, size);
+    };
+    nops(0x1bfe7e8, 2);
+    if (env[0] != '3') nops(0x1bfdf9d, 3);
+    if (env[0] == '2') nops(0x1bfdfa0, 3);
+    Log("the game's anti-aliasing is on in VR (%c)", env[0]);
+}
+
+#ifdef RYGT_VR_DEV
+/// The course's values for both consoles, whenever the course has changed.
+void LogCourseValues() {
+    u8* const a = g_course_misc.load(); u8* const b = g_course_limits.load();
+    if (!a || !b) return;
+    u8 *misc{}, *course{};
+    std::memcpy(&misc, a, 8), std::memcpy(&course, b, 8);
+    static u8 *last_misc{}, *last_course{};
+    if (!misc || !course || (misc == last_misc && course == last_course)) return;
+    last_misc = misc, last_course = course;
+    const auto f = [&](u32 o) { float v; std::memcpy(&v, misc + o, 4); return v; };
+    s32 l[2]; std::memcpy(l, course + 0x1abc, 8);
+    Log("course values: texture distance PS4 %g PS5 %g, aggressive %u, limit PS4 %d PS5 %d, VR Pro detail of PS4 %u, "
+        "detail flat %g env %g VR %g VR Pro %g, adjust %g next-gen %g %g, smooth %g, shadow VR %g %g %g %g, shadow %g %g %g %g %g %g %g %g",
+        f(0x16c), f(0x168), misc[0x170], l[0], l[1], misc[0x1a4], f(0x740), f(0x750), f(0x760), f(0x770), f(0x780),
+        f(0x784), f(0x788), f(0x134), f(0x63c), f(0x640), f(0x644), f(0x648), f(0x6ac), f(0x6b0), f(0x6b4), f(0x6b8),
+        f(0x6bc), f(0x6c0), f(0x6c4), f(0x6c8));
+}
+#endif
+
 bool MonitorPictureDue() {
+#ifdef RYGT_VR_DEV
+    LogCourseValues();
+#endif
     static const int every = [] {
         const char* const env = std::getenv("SHADGT_VR_MONITOR_EVERY");
         return env && *env ? std::atoi(env) : 1;
@@ -3246,6 +3486,8 @@ void InstallGamePatches(u8* exe_base) {
         LeanInterface(game);
         HookRaceSteps(code, exe_base, game);
         LeanSideViews(code, game);
+        Ps5Textures(code, game);
+        GameTaa(game);
     SkipPasses(code, exe_base, game);
     LeanShadowsAndProbes(code, exe_base, game);
     LeanEffects(code, exe_base, game);
@@ -3583,8 +3825,14 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
                                .srcOffsets = corners,
                                .dstSubresource = Layers(layers),
                                .dstOffsets = corners};
-    commands.blitImage(source, vk::ImageLayout::eGeneral, vk::Image{picture->image},
-                       vk::ImageLayout::eGeneral, region, vk::Filter::eNearest);
+    if (layers == 2 && SmoothingReady(*picture, width, height)) {
+        commands.Invoke([picture, source, width, height](vk::CommandBuffer list) {
+            SmoothedCopy(list, *picture, source, width, height);
+        });
+    } else {
+        commands.blitImage(source, vk::ImageLayout::eGeneral, vk::Image{picture->image},
+                           vk::ImageLayout::eGeneral, region, vk::Filter::eNearest);
+    }
     picture->shown = {};
     if (layers == 2) {
         if (const auto aim = AimSharpView()) {

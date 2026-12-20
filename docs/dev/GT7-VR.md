@@ -492,3 +492,25 @@ pixel, and leaves the draw out if none can: 131 of 564 stay. One run each at noo
 At night 614 draws were checked against their pixel counts: 488 left out, none of which lit a pixel. `SHADGT_VR_STAR_SKIP=0` draws all.
 
 Without gain: shading rates inside the sharp view (74.4 and 74.2 against 73.4).
+
+## PS5 graphics and anti-aliasing (GFX-GT7-360 to 363, 2026-12-20)
+
+What the PS4 game holds of the PS5's look, and what fits into 90. Release build, 2048 eyes, sharp view,
+Northern Isle at noon (the slowest place), one run each, pictures a second over six windows.
+
+- **No anti-aliasing in the eyes.** The game's temporal pass (pixel shader 0xcfa125dd) drew only the flat
+  1920x1080 picture before the race, never the eyes: every edge reached the headset with one sample. The
+  post-effect setup (from 0x1bfdd80) keeps the mode at 0 in stereo with a je at 0x1bfe7e8;
+  `SHADGT_VR_GAME_TAA=3` nops it, and the pass then draws on each 2048 eye (about two a frame), sized
+  for the eye by the game itself. 87.7 -> 86.7. The flag +0x5f9 must stay as the game sets it: 1 sends the
+  frame down a scaled path without the pass (values 1 and 2 of the switch, flat picture lost too).
+  Not yet seen: ghosting with a real head and gaze, and the sharp view's own history when the gaze moves.
+- `SHADGT_VR_AA=1`: an FXAA-like pass (vr_fxaa.glsl) on the wide view and in the sharp view's copy.
+  87.6 -> 87.0; with the game's TAA 86.8. Softens the stair-steps on the A-pillar against the sky.
+- PS5 values in the game file: the preset table names PS5 and Trinity but builds only the PS4 ones; ray
+  tracing has names and no code. The course's PS5 texture distance and finest level
+  (`SHADGT_GT7_PS5_TEXTURES`) equal the PS4 ones (150, -1) at Lago Maggiore. `SHADGT_ANISOTROPY=16` finds
+  no sampler below it.
+- Finer detail (`SHADGT_VR_EYE_LOD` 0.7, 0.5) 87.4 / 88.1, no visible gain, logos lost on carts at 0.5.
+  Shadow maps 2048: 87.7; 4096 with the first split twice as far: 86.8, hardly visible even at 17:30.
+  Mirrors every picture (`SHADGT_VR_MIRROR_HALF=0`): 86.6.

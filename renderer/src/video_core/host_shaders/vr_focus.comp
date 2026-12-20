@@ -6,11 +6,20 @@
 
 #version 450
 #extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 0) uniform texture2DArray sharp;
 layout(set = 0, binding = 1, rgba8) uniform writeonly image2DArray shown;
+
+#ifdef VR_AA // GFX-GT7-362: with its edges smoothed
+int layer;
+vec3 Fetch(ivec2 at) {
+    return texelFetch(sharp, ivec3(at, layer), 0).rgb;
+}
+#include "vr_fxaa.glsl"
+#endif
 
 void main() {
     const ivec3 at = ivec3(gl_GlobalInvocationID);
@@ -20,5 +29,11 @@ void main() {
     }
     const vec2 middle = abs((vec2(at.xy) + 0.5) / vec2(size.xy) * 2.0 - 1.0);
     const vec2 inside = smoothstep(0.0, 0.12, 1.0 - middle);
-    imageStore(shown, at, vec4(texelFetch(sharp, at, 0).rgb, inside.x * inside.y));
+#ifdef VR_AA
+    layer = at.z;
+    const vec3 colour = Smoothed(at.xy, size.xy);
+#else
+    const vec3 colour = texelFetch(sharp, at, 0).rgb;
+#endif
+    imageStore(shown, at, vec4(colour, inside.x * inside.y));
 }

@@ -765,6 +765,21 @@ vk::Sampler NativeRenderer::MakeSampler(const AmdGpu::Sampler& sharp,
         const float bias = std::clamp(state.LodBias() + texture_lod_bias, -max_bias, max_bias);
         state.lod_bias.Assign(u64(s64(std::round(bias * 256.0f))) & 0x3fff);
     }
+    // GFX-GT7-360 (SHADGT_ANISOTROPY=2..16): samplers the game filters anisotropically get this ratio at
+    // least; the others (interface, effects, lookups) stay as they are.
+    static const u32 least_aniso = [] {
+        const char* env = std::getenv("SHADGT_ANISOTROPY");
+        const u32 ratio = env && *env ? u32(std::strtoul(env, nullptr, 10)) : 0;
+        return ratio >= 16 ? 4u : ratio >= 8 ? 3u : ratio >= 4 ? 2u : ratio >= 2 ? 1u : 0u;
+    }();
+    if (least_aniso && !is_depth && u32(state.max_aniso.Value()) < least_aniso &&
+        (AmdGpu::IsAnisoFilter(state.xy_mag_filter) || AmdGpu::IsAnisoFilter(state.xy_min_filter))) {
+#ifdef RYGT_VR_DEV
+        static std::atomic<u32> raised{};
+        if (raised.fetch_add(1) < 8) std::fprintf(stderr, "[vr] filtering raised from %g\n", state.MaxAniso());
+#endif
+        state.max_aniso.Assign(static_cast<AmdGpu::AnisoRatio>(least_aniso));
+    }
     if (resolution_bias != 0.0f) {
         // DLSS-GT7-002: the sampler's own state carries the bias, so the pool keys on it.
         const float max_bias = r.instance.MaxSamplerLodBias();

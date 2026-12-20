@@ -4914,6 +4914,18 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         ++stats.indirect_draws;
     }
     ++s.commands;
+#ifdef RYGT_VR_DEV
+    // GFX-GT7-361 (test builds): where the game's own temporal anti-aliasing pass draws.
+    if (const Shader::Info* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        fs && (fs->pgm_hash == 0xcfa125dd || fs->pgm_hash == 0xaa3822a3)) {
+        static std::atomic<u32> seen{};
+        if (const u32 n = seen.fetch_add(1); n < 12 || n % 2000 == 0) {
+            const auto* c = targets.colors[0];
+            std::fprintf(stderr, "[vr] game AA %#x #%u frame %llu target %ux%u\n", u32(fs->pgm_hash), n,
+                         (unsigned long long)frame, c ? c->info.size.width : 0, c ? c->info.size.height : 0);
+        }
+    }
+#endif
     if (Gt7TemporalActive()) {
         NoteTemporalDraw(*pipeline, targets, b); // DLSS-GT7-001
     }
