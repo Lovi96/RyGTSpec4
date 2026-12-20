@@ -10,7 +10,7 @@ namespace RyGT
     partial class LoaderForm
     {
         static readonly string[] ProModes = { "off", "4k", "1080p", "full", "custom" };
-        const string Native4kGuide = "For native 4K, choose PS4 Pro, 1080p TV, set upscaling to Off and choose 3840 × 2160 under Display → Render resolution.";
+        static string Native4kGuide { get { return "For native 4K, choose PS4 Pro, 1080p TV, set upscaling to Off and choose 3840 × 2160 under Display " + Dark.Arrow + " Render resolution."; } }
         const string CheckerboardWarning = "PS4 Pro, 4K TV uses the game's checkerboard reconstruction. DLSS and custom render resolutions are unavailable with checkerboard on.";
         const string DlaaLabel = "DLAA (native resolution)";
         static string DlssModeGuide(int index)
@@ -25,9 +25,12 @@ namespace RyGT
         // against 55.5 native, 33.8 with DLAA (shadGT #144). The frame rate was not the card's to
         // give there, so a smaller scene bought nothing and the upscaler added its own cost.
         // Take the line out when the port stops being limited before the card.
-        const string DlssAdvice = "Not recommended for now: in our tests (GT7, RTX 4070, 4K) the game was not faster with DLSS than without, and DLAA was much slower. It can help only where the graphics card is the limit, which is not the case at the moment.";
+        // FIX-RT-168: shown under AMD FSR upscaling and frame generation on both games' pages until the
+        // FSR crashes players reported (NVIDIA cards too) are fixed.
+        const string FsrCrashAdvice = "Not recommended for now: several players report crashes with AMD FSR, on NVIDIA cards too. Leave it off until a fix is out.";
+        const string DlssAdvice ="Not recommended for now: in our tests (GT7, RTX 4070, 4K) the game was not faster with DLSS than without, and DLAA was much slower. It can help only where the graphics card is the limit, which is not the case at the moment.";
         const string DlaaGuide = "DLAA applies NVIDIA anti-aliasing at the full render resolution.";
-        const string UseDlssGuide = "Use base PS4 (or PS4 Pro on a 1080p TV), SDR and no NVIDIA frame generation for temporal DLSS (FSR 3.1 frame generation works with it). Choose the target under Display → Render resolution. Auto and Game default fit the window or display.";
+        static string UseDlssGuide { get { return "Use base PS4 (or PS4 Pro on a 1080p TV), SDR and no NVIDIA frame generation for temporal DLSS (FSR 3.1 frame generation works with it). Choose the target under Display " + Dark.Arrow + " Render resolution. Auto and Game default fit the window or display."; } }
 
         sealed class ProOption
         {

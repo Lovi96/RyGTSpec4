@@ -11,6 +11,7 @@ add_library(libkernel SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/Semaphore/src/Semaphore.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/DirectMemory/Export.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/DirectMemory/DirectMemory.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/DirectMemory/DmabufBacking.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/DirectMemory/PosixMemory.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/DirectMemory/MemoryPool.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/DirectMemory/MemoryPoolExport.cpp
@@ -232,3 +233,4 @@ if(BUILD_TESTING)
         add_test(NAME guest_directory_entries COMMAND guest_directory_entry_tests)
     endif()
 endif()
+target_include_directories(libkernel PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/Vulkan-Headers/include)

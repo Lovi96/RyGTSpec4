@@ -96,6 +96,12 @@ target_compile_features(shadgt_stored_no_pixel_test PRIVATE cxx_std_23)
 target_link_libraries(shadgt_stored_no_pixel_test PRIVATE
     GTest::gtest_main fmt::fmt Boost::headers Vulkan::Headers magic_enum::magic_enum)
 gtest_discover_tests(shadgt_stored_no_pixel_test)
+add_executable(shadgt_stored_pipeline_slack_test test_stored_pipeline_slack.cpp)
+target_include_directories(shadgt_stored_pipeline_slack_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_stored_pipeline_slack_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_stored_pipeline_slack_test PRIVATE
+    GTest::gtest_main Boost::headers Vulkan::Headers)
+gtest_discover_tests(shadgt_stored_pipeline_slack_test)
 
 add_executable(shadps4_cube_store_policy_test test_cube_store_policy.cpp)
 target_include_directories(shadps4_cube_store_policy_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -107,6 +113,11 @@ target_include_directories(shadps4_cube_view_policy_test PRIVATE ${CMAKE_SOURCE_
 target_compile_features(shadps4_cube_view_policy_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_cube_view_policy_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_cube_view_policy_test)
+add_executable(shadgt_gts_replay_play_test test_gts_replay_play.cpp)
+target_include_directories(shadgt_gts_replay_play_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_compile_features(shadgt_gts_replay_play_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_gts_replay_play_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_gts_replay_play_test)
 add_executable(shadgt_gt7_menu_layout_test test_gt7_menu_layout.cpp)
 target_include_directories(shadgt_gt7_menu_layout_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_compile_features(shadgt_gt7_menu_layout_test PRIVATE cxx_std_23)
@@ -173,6 +184,13 @@ add_executable(shadps4_kept_shadow_map_test test_kept_shadow_map.cpp)
 target_include_directories(shadps4_kept_shadow_map_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(shadps4_kept_shadow_map_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_kept_shadow_map_test)
+
+# FIX-SGT-314: the guest's occlusion queries and the predication on their results.
+add_executable(shadgt_occlusion_predication_test test_occlusion_predication.cpp)
+target_include_directories(shadgt_occlusion_predication_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_occlusion_predication_test PRIVATE cxx_std_20)
+target_link_libraries(shadgt_occlusion_predication_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_occlusion_predication_test)
 
 add_executable(shadps4_color_clear_test test_color_clear.cpp test_color_blend.cpp
     ${CMAKE_SOURCE_DIR}/src/video_core/renderer_vulkan/liverpool_to_vk.cpp
@@ -281,17 +299,63 @@ target_compile_features(shadgt_compute_ahead_test PRIVATE cxx_std_23)
 target_link_libraries(shadgt_compute_ahead_test PRIVATE GTest::gtest_main xxHash::xxhash)
 gtest_discover_tests(shadgt_compute_ahead_test)
 
-add_executable(shadps4_shader_store_policy_test test_shader_store_policy.cpp)
+add_executable(shadps4_shader_store_policy_test test_shader_store_policy.cpp
+    ${CMAKE_SOURCE_DIR}/src/video_core/shader_store_codec.cpp
+    ${CMAKE_SOURCE_DIR}/src/video_core/blob_pack.cpp) # PERF-SGT-443: versions in packs
 target_include_directories(shadps4_shader_store_policy_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(shadps4_shader_store_policy_test PRIVATE cxx_std_23)
-target_link_libraries(shadps4_shader_store_policy_test PRIVATE GTest::gtest_main)
+target_link_libraries(shadps4_shader_store_policy_test PRIVATE GTest::gtest_main shadgt::zstd xxHash::xxhash fmt::fmt)
+
+add_executable(shadgt_shader_store_codec_test test_shader_store_codec.cpp # PERF-SGT-441
+    ${CMAKE_SOURCE_DIR}/src/video_core/shader_store_codec.cpp)
+target_include_directories(shadgt_shader_store_codec_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_shader_store_codec_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_shader_store_codec_test PRIVATE GTest::gtest_main shadgt::zstd)
+gtest_discover_tests(shadgt_shader_store_codec_test)
+
+add_executable(shadgt_shader_store_prune_test test_shader_store_prune.cpp) # FIX-SGT-442
+target_include_directories(shadgt_shader_store_prune_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_shader_store_prune_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_shader_store_prune_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_shader_store_prune_test)
+
+add_executable(shadgt_blob_pack_test test_blob_pack.cpp # PERF-SGT-443
+    ${CMAKE_SOURCE_DIR}/src/video_core/blob_pack.cpp
+    ${CMAKE_SOURCE_DIR}/src/video_core/pack_dictionary.cpp
+    ${CMAKE_SOURCE_DIR}/src/video_core/shader_store_codec.cpp)
+target_include_directories(shadgt_blob_pack_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_blob_pack_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_blob_pack_test PRIVATE GTest::gtest_main xxHash::xxhash fmt::fmt shadgt::zstd)
+gtest_discover_tests(shadgt_blob_pack_test)
+
+# PERF-SGT-441: compresses an existing shader store's .spv/.meta (the game closed).
+# PERF-SGT-443: --pack moves a store's or driver cache's files into its pack.
+add_executable(shadgt_store_compress tools/store_compress.cpp
+    ${CMAKE_SOURCE_DIR}/src/video_core/shader_store_codec.cpp
+    ${CMAKE_SOURCE_DIR}/src/video_core/blob_pack.cpp
+    ${CMAKE_SOURCE_DIR}/src/video_core/pack_dictionary.cpp)
+target_include_directories(shadgt_store_compress PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_store_compress PRIVATE cxx_std_23)
+target_link_libraries(shadgt_store_compress PRIVATE shadgt::zstd xxHash::xxhash fmt::fmt)
 gtest_discover_tests(shadps4_shader_store_policy_test)
+
+add_executable(shadps4_serdes_inline_list_test test_serdes_inline_list.cpp)
+target_include_directories(shadps4_serdes_inline_list_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadps4_serdes_inline_list_test PRIVATE cxx_std_23)
+target_link_libraries(shadps4_serdes_inline_list_test PRIVATE GTest::gtest_main fmt::fmt Boost::headers)
+gtest_discover_tests(shadps4_serdes_inline_list_test)
 
 add_executable(shadps4_shader_store_readers_test test_shader_store_readers.cpp)
 target_include_directories(shadps4_shader_store_readers_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(shadps4_shader_store_readers_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_shader_store_readers_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_shader_store_readers_test)
+
+add_executable(shadgt_shader_store_names_test test_shader_store_names.cpp) # FIX-SGT-311
+target_include_directories(shadgt_shader_store_names_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_shader_store_names_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_shader_store_names_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_shader_store_names_test)
 
 if(WIN32)
     add_executable(shadps4_compile_thread_policy_test test_compile_thread_policy.cpp
@@ -379,6 +443,12 @@ target_include_directories(shadps4_driver_cache_file_test PRIVATE ${CMAKE_SOURCE
 target_compile_features(shadps4_driver_cache_file_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_driver_cache_file_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_driver_cache_file_test)
+
+add_executable(shadgt_precompile_record_test test_precompile_record.cpp) # FIX-SGT-440
+target_include_directories(shadgt_precompile_record_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_precompile_record_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_precompile_record_test PRIVATE GTest::gtest_main fmt::fmt xxHash::xxhash)
+gtest_discover_tests(shadgt_precompile_record_test)
 
 add_executable(shadps4_shared_build_map_test test_shared_build_map.cpp)
 target_include_directories(shadps4_shared_build_map_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -514,6 +584,12 @@ if(WIN32)
   target_link_libraries(shadps4_geometry_trace_test PRIVATE GTest::gtest_main)
   gtest_discover_tests(shadps4_geometry_trace_test)
 endif()
+
+add_executable(shadps4_gt7_shape_pump_test gt7_shape_pump_test.cpp)
+target_include_directories(shadps4_gt7_shape_pump_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_compile_features(shadps4_gt7_shape_pump_test PRIVATE cxx_std_23)
+target_link_libraries(shadps4_gt7_shape_pump_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadps4_gt7_shape_pump_test)
 
 add_executable(shadps4_menu_capture_compile_guard_test menu_capture_compile_guard_test.cpp)
 target_include_directories(shadps4_menu_capture_compile_guard_test PRIVATE ${CMAKE_SOURCE_DIR})
@@ -1051,3 +1127,38 @@ add_executable(gpu_memory_placement_test test_gpu_memory_placement.cpp)
 target_include_directories(gpu_memory_placement_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(gpu_memory_placement_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(gpu_memory_placement_test)
+
+# PERF-SGT-301: the cores the renderer's busiest threads get.
+add_executable(shadgt_renderer_cores_test test_renderer_cores.cpp)
+target_include_directories(shadgt_renderer_cores_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_renderer_cores_test PRIVATE cxx_std_20)
+target_link_libraries(shadgt_renderer_cores_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_renderer_cores_test)
+
+# PERF-SGT-302: the mutex whose unlock wakes a thread only when one waits.
+add_executable(shadgt_lean_mutex_test test_lean_mutex.cpp)
+target_include_directories(shadgt_lean_mutex_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_lean_mutex_test PRIVATE cxx_std_20)
+target_link_libraries(shadgt_lean_mutex_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_lean_mutex_test)
+
+# PERF-SGT-334: the keys of a range erased from a page-keyed table without walking the table.
+add_executable(shadgt_page_key_erase_test page_key_erase_test.cpp)
+target_include_directories(shadgt_page_key_erase_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_compile_features(shadgt_page_key_erase_test PRIVATE cxx_std_20)
+target_link_libraries(shadgt_page_key_erase_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_page_key_erase_test)
+
+# PERF-SGT-337: periodic work asked about at every draw reads the clock on one draw in a stride.
+add_executable(shadgt_poll_stride_test poll_stride_test.cpp)
+target_include_directories(shadgt_poll_stride_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_compile_features(shadgt_poll_stride_test PRIVATE cxx_std_20)
+target_link_libraries(shadgt_poll_stride_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_poll_stride_test)
+
+# PERF-SGT-367: a diagnostic switch is read at its first check, then checked with a load.
+add_executable(shadgt_diag_switch_test diag_switch_test.cpp)
+target_include_directories(shadgt_diag_switch_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_diag_switch_test PRIVATE cxx_std_20)
+target_link_libraries(shadgt_diag_switch_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_diag_switch_test)

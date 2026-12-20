@@ -98,7 +98,7 @@ namespace RyGT
             this.saveKeyboardPlayer = saveKeyboardPlayer;
             path = Path.Combine(root, "user", "input_config", "default.ini");
             Text = "RyGT Launcher - Controls";
-            Font = new Font("Segoe UI", 9f);
+            Font = Dark.Ui(9f);
             StartPosition = FormStartPosition.CenterParent;
             ClientSize = new Size(780, 760);
             MinimumSize = new Size(640, 480);
@@ -109,7 +109,7 @@ namespace RyGT
             var outer = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(18, 14, 18, 14) };
             outer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             Controls.Add(outer);
-            outer.Controls.Add(new Label { Text = "Button bindings", AutoSize = true, Font = new Font("Segoe UI Semibold", 16f), Margin = new Padding(0, 0, 0, 4) });
+            outer.Controls.Add(new Label { Text = "Button bindings", AutoSize = true, Font = Dark.Semibold(16f), Margin = new Padding(0, 0, 0, 4) });
 
             outer.Controls.Add(new Label
             {
@@ -134,7 +134,7 @@ namespace RyGT
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
             foreach (var heading in new[] { "PS4 control", "Controller", "Key", "Second key" })
             {
-                table.Controls.Add(new Label { Text = heading.ToUpperInvariant(), AutoSize = true, Font = new Font("Segoe UI Semibold", 8.5f), ForeColor = Dark.Heading, Tag = "heading", Margin = new Padding(0, 0, 0, 4) });
+                table.Controls.Add(new Label { Text = heading.ToUpperInvariant(), AutoSize = true, Font = Dark.Semibold(8.5f), ForeColor = Dark.Heading, Tag = "heading", Margin = new Padding(0, 0, 0, 4) });
             }
             foreach (var row in Rows)
             {

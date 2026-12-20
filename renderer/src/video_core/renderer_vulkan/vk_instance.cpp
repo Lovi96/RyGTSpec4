@@ -1,8 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdlib>
+#include <cstring>
 
 #include <array>
 #include <boost/container/static_vector.hpp>
@@ -20,6 +23,7 @@
 #include "core/libraries/kernel/process.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/gpu_markers.h"
 #include "video_core/renderer_vulkan/gpu_memory_placement.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/native_mode.h"
@@ -31,6 +35,7 @@
 #include "video_core/renderer_vulkan/vk_platform.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/ryty_dlss.h"
+#include "ryty_gpu/ryty_dlssg.h"
 #include "ryty_gpu/native/gpu_checkpoints.h"
 #include "ryty_gpu/ryty_xess.h"
 #endif
@@ -46,6 +51,12 @@ static StoreGpuFamily g_store_gpu_family{StoreGpuFamily::Other}; // AMD-312
 
 StoreGpuFamily GetStoreGpuFamily() {
     return g_store_gpu_family;
+}
+
+static bool g_radv_rdna3_or_newer{false}; // FIX-SGT-410
+
+bool IsRadvRdna3OrNewer() {
+    return g_radv_rdna3_or_newer;
 }
 
 namespace {
@@ -186,30 +197,59 @@ void HideSimulatedExtensions(std::vector<std::string>& extensions) {
 
 } // Anonymous namespace
 
-Instance::Instance(bool enable_validation, bool enable_crash_diagnostic)
-    : instance{CreateInstance(Frontend::WindowSystemType::Headless, enable_validation,
-                              enable_crash_diagnostic)},
-      physical_devices{EnumeratePhysicalDevices(instance)} {}
-
-Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
-                   bool enable_validation /*= false*/, bool enable_crash_diagnostic /*= false*/)
-    : instance{
-          CreateInstance(window.GetWindowInfo().type, enable_validation, enable_crash_diagnostic)},
-      physical_devices{EnumeratePhysicalDevices(instance)} {
-    if (enable_validation) {
-        debug_callback = CreateDebugCallback(*instance);
+// FIX-GT7-268
+vk::PhysicalDevice SelectPhysicalDevice(std::span<const vk::PhysicalDevice> physical_devices,
+                                        s32 physical_device_index, std::string_view device_uuid,
+                                        const vk::detail::DispatchLoaderDynamic& dispatch,
+                                        bool log_uuid_choice) {
+    if (physical_devices.empty()) {
+        return {};
     }
-    const std::size_t num_physical_devices = static_cast<u16>(physical_devices.size());
-    ASSERT_MSG(num_physical_devices > 0, "No physical devices found");
-    LOG_INFO(Render_Vulkan, "Found {} physical devices", num_physical_devices);
+
+    // FIX-SGT-328: the launcher saves its Vulkan device choice by deviceUUID as well as by list
+    // position. Windows can list the devices in another order in the game's process (each program
+    // has its own GPU preference), so gpu_id alone could start the game on the other GPU (RyGT #154).
+    // The UUID wins when it names a device here; else gpu_id, as before.
+    if (!device_uuid.empty()) {
+        s32 match = -1;
+        for (std::size_t i = 0; i < physical_devices.size() && match < 0; ++i) {
+            const auto id = physical_devices[i]
+                                .getProperties2<vk::PhysicalDeviceProperties2,
+                                                vk::PhysicalDeviceIDProperties>(dispatch)
+                                .get<vk::PhysicalDeviceIDProperties>();
+            std::string hex;
+            hex.reserve(2 * VK_UUID_SIZE);
+            for (const u8 byte : id.deviceUUID) {
+                constexpr char digits[] = "0123456789abcdef";
+                hex.push_back(digits[byte >> 4]);
+                hex.push_back(digits[byte & 15]);
+            }
+            if (std::equal(hex.begin(), hex.end(), device_uuid.begin(), device_uuid.end(),
+                           [](char a, char b) { return a == std::tolower(static_cast<unsigned char>(b)); })) {
+                match = static_cast<s32>(i);
+            }
+        }
+        if (match >= 0) {
+            if (log_uuid_choice && match != physical_device_index) {
+                LOG_INFO(Render_Vulkan,
+                         "FIX-SGT-328: the chosen Vulkan device is number {} here, not {}; using it",
+                         match, physical_device_index);
+            }
+            return physical_devices[match];
+        } else if (log_uuid_choice) {
+            LOG_WARNING(Render_Vulkan,
+                        "FIX-SGT-328: no Vulkan device has the chosen UUID {}; using gpu_id {}",
+                        device_uuid, physical_device_index);
+        }
+    }
 
     if (physical_device_index < 0) {
         std::vector<
             std::tuple<size_t, vk::PhysicalDeviceProperties2, vk::PhysicalDeviceMemoryProperties>>
             properties2{};
         for (auto const& physical : physical_devices) {
-            properties2.emplace_back(properties2.size(), physical.getProperties2(),
-                                     physical.getMemoryProperties());
+            properties2.emplace_back(properties2.size(), physical.getProperties2(dispatch),
+                                     physical.getMemoryProperties(dispatch));
         }
         std::sort(properties2.begin(), properties2.end(), [](const auto& left, const auto& right) {
             const vk::PhysicalDeviceProperties& left_prop = std::get<1>(left).properties;
@@ -250,14 +290,33 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
             size_t right_mem_size = get_mem(std::get<2>(right));
             return left_mem_size > right_mem_size;
         });
-        physical_device = physical_devices[std::get<0>(properties2[0])];
-    } else {
-        ASSERT_MSG(physical_device_index < num_physical_devices,
-                   "Invalid physical device index {} provided when only {} devices exist",
-                   physical_device_index, num_physical_devices);
-
-        physical_device = physical_devices[physical_device_index];
+        return physical_devices[std::get<0>(properties2[0])];
     }
+    return static_cast<std::size_t>(physical_device_index) < physical_devices.size()
+               ? physical_devices[physical_device_index]
+               : vk::PhysicalDevice{};
+}
+
+Instance::Instance(bool enable_validation, bool enable_crash_diagnostic)
+    : instance{CreateInstance(Frontend::WindowSystemType::Headless, enable_validation,
+                              enable_crash_diagnostic)},
+      physical_devices{EnumeratePhysicalDevices(instance)} {}
+
+Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
+                   bool enable_validation /*= false*/, bool enable_crash_diagnostic /*= false*/,
+                   const std::string& device_uuid /*= {}*/)
+    : instance{CreateInstance(window, enable_validation, enable_crash_diagnostic,
+                              physical_device_index, device_uuid)},
+      physical_devices{EnumeratePhysicalDevices(instance)} {
+    if (enable_validation) {
+        debug_callback = CreateDebugCallback(*instance);
+    }
+    ASSERT_MSG(!physical_devices.empty(), "No physical devices found");
+    LOG_INFO(Render_Vulkan, "Found {} physical devices", physical_devices.size());
+    physical_device = SelectPhysicalDevice(physical_devices, physical_device_index, device_uuid,
+                                           VULKAN_HPP_DEFAULT_DISPATCHER, true);
+    ASSERT_MSG(physical_device, "Invalid physical device index {} provided when only {} devices exist",
+               physical_device_index, physical_devices.size());
 
     available_extensions = GetSupportedExtensions(physical_device);
     HideSimulatedExtensions(available_extensions); // AMD-300
@@ -326,7 +385,8 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceShaderObjectFeaturesEXT,
         vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT,
         vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT,
-        vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT>();
+        vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT,
+        vk::PhysicalDeviceConditionalRenderingFeaturesEXT>();
     features = feature_chain.get().features;
     struct Maintenance11Features {
         VkStructureType sType;
@@ -411,6 +471,18 @@ bool Instance::CreateDevice() {
         LOG_WARNING(Render_Vulkan, "Extension {} unavailable.", extension);
         return false;
     };
+
+#ifdef _WIN32
+    if (HybridHdrAllowed()) {
+        add_extension("VK_KHR_external_memory_win32");
+        add_extension("VK_KHR_win32_keyed_mutex");
+#ifdef RYTY_GPU
+        if (RytyDlssG::HybridRequested()) {
+            add_extension("VK_KHR_external_semaphore_win32"); // FEAT-GT7-263
+        }
+#endif
+    }
+#endif
 
     // Required
     ASSERT_MSG(add_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME),
@@ -580,6 +652,12 @@ bool Instance::CreateDevice() {
         LOG_INFO(Render_Vulkan, "FIX-GTS-443: -1..1 depth converted in the vertex shader");
     }
     depth_clip_enable = add_extension(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+    // FIX-SGT-314: GNM's occlusion predication (SET_PREDICATION on a ZPASS count) is drawn as
+    // conditional rendering on the count of a Vulkan occlusion query.
+    conditional_rendering =
+        feature_chain.get<vk::PhysicalDeviceConditionalRenderingFeaturesEXT>()
+            .conditionalRendering &&
+        add_extension(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);
     vertex_input_dynamic_state = add_extension(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
     // SO-001: VK_EXT_shader_object. Plain pipelines (no tessellation or geometry shader) are drawn
     // with vertex and fragment shader objects and dynamic state instead of a compiled pipeline: no
@@ -923,6 +1001,54 @@ bool Instance::CreateDevice() {
     }
     // P1 (prototype): guest memory imported into Vulkan, for the GPU to read in place.
     external_memory_host = add_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    // FEAT-RT-161: SHARED_DMABUF=1 forces dma-bufs, another set value turns them off; unset, they
+    // are on when the runtime turned them on by default (under Wine, one GPU, AMD) and the device
+    // picked here is AMD and the one the runtime exports its dma-bufs from (same UUID).
+    {
+        const char* env = std::getenv("SHARED_DMABUF");
+        const bool set = env && env[0];
+        bool runtime_on = false, same_device = false;
+#ifdef _WIN32
+        if (!set) {
+            using EnabledFn = int (*)();
+            using DeviceFn = int (*)(std::uint8_t*, char*, std::uint64_t);
+            const HMODULE kernel = GetModuleHandleA("libkernel.prx");
+            const auto enabled =
+                kernel ? reinterpret_cast<EnabledFn>(GetProcAddress(kernel, "RygtDmabufEnabled"))
+                       : EnabledFn{};
+            const auto device =
+                kernel ? reinterpret_cast<DeviceFn>(GetProcAddress(kernel, "RygtDmabufDevice"))
+                       : DeviceFn{};
+            runtime_on = enabled && enabled() == 1;
+            std::uint8_t uuid[VK_UUID_SIZE]{};
+            char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE]{};
+            if (runtime_on && device && device(uuid, name, sizeof(name)) == 1) {
+                const auto ours = physical_device
+                                      .getProperties2<vk::PhysicalDeviceProperties2,
+                                                      vk::PhysicalDeviceIDProperties>()
+                                      .get<vk::PhysicalDeviceIDProperties>();
+                same_device = std::memcmp(uuid, ours.deviceUUID.data(), VK_UUID_SIZE) == 0;
+            }
+        }
+#endif
+        const bool amd = properties.vendorID == 0x1002;
+        const bool wanted = set ? env[0] == '1' : runtime_on && amd && same_device;
+        if (wanted) {
+            external_memory_dma_buf = add_extension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
+                                      add_extension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+        }
+        LOG_WARNING(Render_Vulkan, "FEAT-RT-161: dma-buf imports {} ({})",
+                    external_memory_dma_buf ? "on" : "off",
+                    set ? (env[0] == '1' ? (external_memory_dma_buf
+                                                ? "SHARED_DMABUF=1"
+                                                : "SHARED_DMABUF=1, but this device lacks the extensions")
+                                         : "SHARED_DMABUF set, not 1")
+                    : !runtime_on  ? "default: the runtime has them off (on by default only under Wine with one AMD GPU; see stderr [FEAT-RT-087])"
+                    : !amd         ? "default: this device is not AMD"
+                    : !same_device ? "default: this is not the device the runtime's dma-bufs come from"
+                    : external_memory_dma_buf ? "default under Wine with an AMD GPU"
+                                              : "default, but this device lacks the extensions");
+    }
     workgroup_memory_explicit_layout =
         add_extension(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
     if (workgroup_memory_explicit_layout) {
@@ -984,6 +1110,25 @@ bool Instance::CreateDevice() {
         }
         LOG_WARNING(Render_Vulkan, "DIAG-243: VK_EXT_device_fault {}",
                     device_fault ? "enabled" : "not available");
+    }
+    // DIAG-SGT-473: SHADGT_GPU_MARKERS=1: markers around each draw and dispatch (gpu_markers.h).
+    // On AMD the device-coherent memory feature lets the GPU write them past its caches, so a hung
+    // GPU's last writes are not left in them.
+    bool gpu_markers = false, gpu_markers_coherent = false;
+    if (GpuMarkers::Requested()) {
+        gpu_markers = add_extension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+        if (gpu_markers) {
+            const auto coherent_chain =
+                physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
+                                             vk::PhysicalDeviceCoherentMemoryFeaturesAMD>();
+            gpu_markers_coherent =
+                coherent_chain.get<vk::PhysicalDeviceCoherentMemoryFeaturesAMD>()
+                    .deviceCoherentMemory &&
+                add_extension(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
+        }
+        LOG_WARNING(Render_Vulkan, "DIAG-SGT-473: VK_AMD_buffer_marker {}{}",
+                    gpu_markers ? "enabled" : "not available: GPU markers stay off",
+                    gpu_markers_coherent ? ", with device-coherent memory" : "");
     }
     if (shader_clock) {
         shader_clock_features = feature_chain.get<vk::PhysicalDeviceShaderClockFeaturesKHR>();
@@ -1072,6 +1217,7 @@ bool Instance::CreateDevice() {
 #endif
 
     const auto family_properties = physical_device.getQueueFamilyProperties();
+
     if (family_properties.empty()) {
         LOG_CRITICAL(Render_Vulkan, "Physical device reported no queues.");
         return false;
@@ -1209,6 +1355,9 @@ bool Instance::CreateDevice() {
         },
         vk::PhysicalDeviceDepthClipControlFeaturesEXT{
             .depthClipControl = true,
+        },
+        vk::PhysicalDeviceConditionalRenderingFeaturesEXT{
+            .conditionalRendering = true, // FIX-SGT-314
         },
         vk::PhysicalDeviceDepthClipEnableFeaturesEXT{
             .depthClipEnable = true,
@@ -1348,6 +1497,9 @@ bool Instance::CreateDevice() {
     if (!depth_clip_control) {
         device_chain.unlink<vk::PhysicalDeviceDepthClipControlFeaturesEXT>();
     }
+    if (!conditional_rendering) {
+        device_chain.unlink<vk::PhysicalDeviceConditionalRenderingFeaturesEXT>();
+    }
     if (!depth_clip_enable) {
         device_chain.unlink<vk::PhysicalDeviceDepthClipEnableFeaturesEXT>();
     }
@@ -1403,6 +1555,15 @@ bool Instance::CreateDevice() {
         coverage_reduction_features.pNext = const_cast<void*>(create_info.pNext);
         create_info.pNext = &coverage_reduction_features;
     }
+    // DIAG-SGT-473: the GPU markers' memory, written past the GPU's caches (AMD).
+    vk::PhysicalDeviceCoherentMemoryFeaturesAMD coherent_memory_features{
+        .deviceCoherentMemory = true,
+    };
+    if (gpu_markers_coherent) {
+        auto& create_info = device_chain.get<vk::DeviceCreateInfo>();
+        coherent_memory_features.pNext = const_cast<void*>(create_info.pNext);
+        create_info.pNext = &coherent_memory_features;
+    }
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
     if (device_result != vk::Result::eSuccess) {
         // ryGT: on some NVIDIA driver and setup combinations the driver rejects the device once
@@ -1440,6 +1601,9 @@ bool Instance::CreateDevice() {
     }
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
+    if (gpu_markers) {
+        GpuMarkers::Setup(*this, gpu_markers_coherent); // DIAG-SGT-473
+    }
 
     // NEO-GT7-016: the sample counts the driver takes TRUNCATE for. A pipeline whose counts are
     // not listed keeps MERGE (vk_graphics_pipeline.cpp logs it).
@@ -1576,6 +1740,17 @@ void Instance::CollectDeviceParameters() {
             // its translations, so these cards keep a store of their own.
             g_store_gpu_family = StoreGpuFamily::AmdLegacy;
         }
+    } else if (driver_id == vk::DriverId::eMesaRadv) {
+        // FIX-SGT-410: Mesa's RADV (Linux, Proton) names the chip after "RADV ": NAVI3x and
+        // GFX11xx are RDNA3/3.5, NAVI4x and GFX12xx RDNA4 ("AMD Radeon RX 7900 XTX (RADV NAVI31)",
+        // "AMD Radeon 780M (RADV GFX1103_R1)").
+        if (const auto pos = model_name.find("(RADV "); pos != std::string::npos) {
+            const std::string_view chip = std::string_view{model_name}.substr(pos + 6);
+            g_radv_rdna3_or_newer = chip.starts_with("NAVI3") || chip.starts_with("NAVI4") ||
+                                    chip.starts_with("GFX11") || chip.starts_with("GFX12");
+        }
+        LOG_INFO(Render_Vulkan, "FIX-SGT-410: RADV on {}: RDNA3 or newer {}", model_name,
+                 g_radv_rdna3_or_newer);
     }
     LOG_INFO(Render_Vulkan, "GPU_Integrated: {}", IsIntegrated() ? "Yes" : "No");
     LOG_INFO(Render_Vulkan, "GPU_Vulkan_Driver: {}", driver_name);
@@ -1940,6 +2115,7 @@ void Instance::LogDeviceFault() const {
 #ifdef RYTY_GPU
     Native::GpuCheckpoints::Log(static_cast<VkQueue>(graphics_queue));
 #endif
+    GpuMarkers::Report(true); // DIAG-SGT-473: before the driver is asked anything
     const auto get_fault =
         device_fault ? reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(
                            VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(

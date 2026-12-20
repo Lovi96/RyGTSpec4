@@ -213,8 +213,9 @@ void CaptureBurst() {
         RequestScreenshotToPath(folder / fmt::format("{:03}.png", i));
     }
     // The user's ask: a frame dump of the same frames too, so they can be compared (its own folder,
-    // logs\dump-f8-...; builds with diagnostics only, as F8's).
-#ifndef NDEBUG
+    // logs\dump-f8-...; builds with diagnostics only, as F8's). DIAG-SGT-365: under F8's own gate,
+    // so a diagnostics build with NDEBUG (without the per-draw timers) dumps them too.
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
     const bool dumped = RequestDebugFrameDump(frames);
 #else
     const bool dumped = false;

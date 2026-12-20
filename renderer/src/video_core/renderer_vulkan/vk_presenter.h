@@ -143,7 +143,8 @@ public:
 private:
     Frame* GetRenderFrame();
 #ifdef RYTY_GPU
-    void PrepareHudlessReference(Frame& frame, vk::CommandBuffer cmd, vk::Format input_format);
+    void PrepareHudlessReference(Frame& frame, vk::CommandBuffer cmd, vk::Format input_format,
+                                 vk::ImageView scene_view = {}, vk::Extent2D scene_size = {});
 #endif
 
     void RecreateFrame(Frame* frame, u32 width, u32 height);

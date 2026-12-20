@@ -19,6 +19,12 @@ public:
                                 u64 address);
     ZyanStatus decodeInstruction(ZydisDecodedInstruction& inst, ZydisDecodedOperand* operands,
                                  void* data, u64 size = 15);
+    /// PERF-SGT-312: decodes the instruction without its operands, which decodeOperands adds from
+    /// the same context when needed.
+    ZyanStatus decodeInstruction(ZydisDecoderContext& context, ZydisDecodedInstruction& inst,
+                                 const void* data, u64 size = 15);
+    ZyanStatus decodeOperands(const ZydisDecoderContext& context,
+                              const ZydisDecodedInstruction& inst, ZydisDecodedOperand* operands);
 
 private:
     ZydisDecoder m_decoder;

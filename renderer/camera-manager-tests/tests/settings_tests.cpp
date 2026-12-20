@@ -87,5 +87,70 @@ int main(int argc, char** argv) {
     writer.join(); reader.join(); check(good, "UI publication and camera callback reads are consistent under concurrency");
     store.RestoreDefaults(0, View::Roof);
     check(store.Effective(999, View::Roof) == Settings{}, "global Restore Defaults preserves native FOV and zero offsets");
+    // FEAT-SGT-316: GT7's race view field of view shares the file with GT Sport's presets.
+    Store race(path.string()+".race");
+    check(race.ReadRaceFov() == RaceFov::Game && Document{}.race_fov == 100, "GT7 field of view starts at the game's own view");
+    race.SetGlobal(View::Chase, global); race.SetCar(2148, View::Roof, custom); race.SetRaceFov(125);
+    check(race.Dirty() && race.ReadRaceFov() == 125, "GT7 field of view is published and marks unsaved changes");
+    Store race_reloaded(path.string()+".race");
+    check(race.Save(error) && race_reloaded.Load(error) && race_reloaded.Read() == race.Read() && race_reloaded.ReadRaceFov() == 125 &&
+          race_reloaded.Effective(2148, View::Roof) == race.Effective(2148, View::Roof),
+          "GT7 field of view survives restart beside GT Sport presets");
+    race.SetRaceFov(10); const float low = race.ReadRaceFov(); race.SetRaceFov(900); const float high = race.ReadRaceFov();
+    race.SetRaceFov(std::numeric_limits<float>::quiet_NaN());
+    check(low == RaceFov::Min && high == RaceFov::Max && race.ReadRaceFov() == RaceFov::Game, "GT7 field of view bounded; not-a-number is the game's view");
+    auto before_gt7 = Encode(race_reloaded.Read()); before_gt7.erase("gt7");
+    Document without_gt7; without_gt7.race_fov = 70;
+    check(Decode(before_gt7, without_gt7, error) && without_gt7.race_fov == RaceFov::Game && without_gt7.cars == race_reloaded.Read().cars,
+          "a file saved before GT7's field of view loads with the game's view");
+    auto edited_gt7 = Encode(race_reloaded.Read()); edited_gt7["gt7"]["fov_percent"] = 400;
+    check(Decode(edited_gt7, without_gt7, error) && without_gt7.race_fov == RaceFov::Max, "hand-edited GT7 field of view bounded");
+    Document kept = race_reloaded.Read(), rejected = kept;
+    edited_gt7["gt7"]["fov_percent"] = "wide";
+    check(!Decode(edited_gt7, rejected, error) && rejected == kept, "malformed GT7 field of view rejects the file without partial changes");
+    edited_gt7["gt7"] = 3;
+    check(!Decode(edited_gt7, rejected, error) && rejected == kept, "malformed GT7 object rejects the file without partial changes");
+    // FEAT-GT7-259: GT7's driving cameras keep their own presets in the same file as GT Sport's.
+    const auto shared = path.string() + ".shared";
+    Store gts(shared), gt7(shared, Game::Gt7);
+    check(gts.ActiveGame() == Game::Gts && gt7.ActiveGame() == Game::Gt7 && std::string(ViewNames(Game::Gt7)[3]) == "Bonnet" &&
+          std::string(ViewNames(Game::Gts)[3]) == "Roof", "GT7 names its fourth view Bonnet; GT Sport keeps Roof");
+    Settings gts_chase; gts_chase.fov = 70; gts_chase.distance = 1; gts.SetGlobal(View::Chase, gts_chase);
+    gts.SetCar(2148, View::Chase, custom);
+    check(gts.Save(error) && gt7.Load(error) && gt7.ReadGlobal(View::Chase) == Settings{} && gt7.Effective(2148, View::Chase) == Settings{},
+          "GT7 does not take GT Sport's global or per-car presets");
+    Settings gt7_chase; gt7_chase.fov = 60; gt7_chase.height = .4f; gt7_chase.distance = -1;
+    gt7.SetGlobal(View::Chase, gt7_chase); gt7.SetCar(2148, View::Chase, custom);
+    check(gt7.Dirty() && gt7.ReadGlobal(View::Chase) == gt7_chase && gt7.Effective(0, View::Chase) == gt7_chase &&
+          gt7.Effective(2148, View::Chase) == gt7_chase && gt7.ReadCar(2148) == gts.ReadCar(2148) &&
+          gts.ReadGlobal(View::Chase) == gts_chase,
+          "GT7 applies its global presets to every car and keeps GT Sport's, per-car ones included, untouched");
+    Store gts_again(shared), gt7_again(shared, Game::Gt7);
+    check(gt7.Save(error) && gts_again.Load(error) && gt7_again.Load(error) && gt7_again.ReadGlobal(View::Chase) == gt7_chase &&
+          gts_again.ReadGlobal(View::Chase) == gts_chase && gts_again.Effective(2148, View::Chase) == gts.Effective(2148, View::Chase) &&
+          Encode(gt7_again.Read())["gt7"]["global"].contains("Roof"),
+          "GT7 and GT Sport presets survive restart side by side under the stable view keys");
+    for (unsigned i = 0; i < Keys.size(); ++i) {
+        const auto view = static_cast<View>(i); const auto limit = Limits(view, Game::Gt7);
+        Settings v; v.height = 9; v.distance = -9; gt7.SetGlobal(view, v); const auto high = gt7.ReadGlobal(view);
+        v.height = -9; v.distance = 9; gt7.SetGlobal(view, v); const auto low = gt7.ReadGlobal(view);
+        check(high.height == limit.height_max && high.distance == limit.distance_min && low.height == limit.height_min &&
+              low.distance == limit.distance_max, "GT7 camera height and distance bounded by GT7's limits");
+    }
+    check(Limits(View::Bumper, Game::Gt7).height_min > Limits(View::Bumper).height_min &&
+          Limits(View::Bumper, Game::Gt7).distance_max == 0, "GT7's bumper view stays near the road and does not move along the car");
+    auto hand_gt7 = Encode(gt7_again.Read()); hand_gt7["gt7"]["global"]["Bumper"]["height"] = -4;
+    hand_gt7["gt7"]["global"].erase("Cockpit");
+    Document hand_doc;
+    check(Decode(hand_gt7, hand_doc, error) && hand_doc.gt7_global[2].height == Limits(View::Bumper, Game::Gt7).height_min &&
+          hand_doc.gt7_global[0] == Settings{} && hand_doc.global[1] == gts_chase,
+          "hand-edited GT7 presets bounded by GT7's limits; a missing view keeps the game's camera");
+    auto older = Encode(gt7_again.Read()); older["gt7"].erase("global");
+    check(Decode(older, hand_doc, error) && hand_doc.gt7_global == std::array<Settings, 4>{} && hand_doc.race_fov == gt7_again.ReadRaceFov(),
+          "a file saved before GT7's driving cameras loads with the game's cameras");
+    Document gt7_kept = gt7_again.Read(), gt7_rejected = gt7_kept;
+    older["gt7"]["global"] = "wide";
+    check(!Decode(older, gt7_rejected, error) && gt7_rejected == gt7_kept, "malformed GT7 driving cameras reject the file without partial changes");
+    std::filesystem::remove(shared);
     return errors ? 1 : 0;
 }

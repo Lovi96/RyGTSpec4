@@ -203,6 +203,7 @@ inline bool IsMsaaView(AmdGpu::ImageType type) {
 
 /// FIX-SGT-193: the program of the compute pipeline the recorder bound last (0 before any), for
 /// the GPU-thread fault line (DIAG-049): a crash in the driver's bind names its program.
+/// PERF-SGT-356: set and read in diagnostics builds only.
 inline std::atomic<u64>& LastComputeBindProgram() {
     static std::atomic<u64> program{};
     return program;

@@ -275,7 +275,7 @@ void RegisterPipelineData(const GraphicsPipelineKey& key, u64 hash,
 
 // FEAT-GTS-470: what RegisterPipelineData stores, written at once (not through the store's
 // queue), so a listing right after it sees the file.
-bool WriteStoredGraphicsPipeline(const std::filesystem::path& file, const GraphicsPipelineKey& key,
+bool WriteStoredGraphicsPipeline(const std::string& name, const GraphicsPipelineKey& key,
                                  GraphicsPipeline::SerializationSupport& sdata) {
     Serialization::Archive ar{};
     Serialization::Writer pldata{ar};
@@ -283,17 +283,9 @@ bool WriteStoredGraphicsPipeline(const std::filesystem::path& file, const Graphi
     pldata.Write(u32{0}); // graphics
     key.Serialize(ar);
     sdata.Serialize(ar);
-    const auto bytes = ar.TakeOff();
-    auto temp = file;
-    temp += ".tmp";
-    {
-        std::ofstream out{temp, std::ios::binary | std::ios::trunc};
-        out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
-        if (!out) return false;
-    }
-    std::error_code ec;
-    std::filesystem::rename(temp, file, ec);
-    return !ec;
+    auto bytes = ar.TakeOff();
+    return Storage::DataBase::Instance().Save(Storage::BlobType::PipelineKey, name,
+                                              std::vector<u8>(bytes.begin(), bytes.end()), true);
 }
 
 static bool DecodeShaderMetaName(std::vector<u8>&& blob, u64& pgm_hash, size_t& perm_idx) {
@@ -366,6 +358,7 @@ bool LoadStoredGraphicsPipeline(std::vector<u8>&& blob, GraphicsPipelineKey& key
     }
 }
 
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
 namespace {
 // SHD-006 census: how many new translations one made before any draw, from a program's code and
 // registers alone, would have matched: null sharps (2D/array float textures, unstrided raw
@@ -477,12 +470,15 @@ void CountTranslation(const Shader::Info& info, const Shader::StageSpecializatio
     }
 }
 } // namespace
+#endif
 
 bool RegisterShaderMeta(const Shader::Info& info,
                         const std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
                         const Shader::StageSpecialization& spec, size_t perm_hash,
                         size_t perm_idx, bool now) {
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     CountTranslation(info, spec); // SHD-006
+#endif
     if (!Storage::DataBase::Instance().IsOpened()) {
         return false;
     }
@@ -652,9 +648,9 @@ bool GraphicsPipelineKey::Deserialize(Serialization::Archive& ar) {
 void GraphicsPipeline::SerializationSupport::Serialize(Serialization::Archive& ar) const {
     Serialization::Writer sdata{ar};
 
-    sdata.Write(&vertex_attributes, sizeof(vertex_attributes));
-    sdata.Write(&vertex_bindings, sizeof(vertex_bindings));
-    sdata.Write(&divisors, sizeof(divisors));
+    sdata.WriteInlineList(vertex_attributes);
+    sdata.WriteInlineList(vertex_bindings);
+    sdata.WriteInlineList(divisors);
     sdata.Write(multisampling);
     sdata.Write(tcs);
     sdata.Write(tes);
@@ -874,14 +870,15 @@ bool StageSpecialization::Deserialize(Serialization::Archive& ar) {
 
 #include <filesystem>
 #include <fstream>
+#include "video_core/shader_store_codec.h"
 extern "C" __declspec(dllexport) int RytyTraceTessMeta(const char* directory, const char* destination) {
     try {
         std::string result="["; unsigned count=0;
-        for(const auto& path:std::filesystem::directory_iterator(directory)) {
-            if(path.path().extension()!=".meta")continue;
-            std::ifstream file(path.path(),std::ios::binary);
-            std::vector<u8> bytes((std::istreambuf_iterator<char>(file)),{});
-            if(bytes.size()>16*1024*1024)continue;
+        const Storage::StoreReader reader{directory}; // PERF-SGT-443: packed or in files
+        for(const auto& [name,time]:reader.List("",".meta")) {
+            const std::filesystem::path path{name};
+            std::vector<u8> bytes;
+            if(!reader.Read(name,bytes)||bytes.size()>16*1024*1024)continue; // PERF-SGT-441
             const u64 hashes[]={0xf8543343ull,0xeae56230ull};bool found=false;
             for(auto hash:hashes)for(size_t i=0;i+8<=bytes.size();++i){u64 value;std::memcpy(&value,bytes.data()+i,8);if(value==hash){found=true;break;}}
             if(!found)continue;
@@ -890,10 +887,10 @@ extern "C" __declspec(dllexport) int RytyTraceTessMeta(const char* directory, co
             if(info.pgm_hash!=hashes[0]&&info.pgm_hash!=hashes[1])continue;
             if(count++)result+=",";
             const auto stride=info.sw_stage==Shader::SwStage::TessellationEval?spec.runtime_info.sw.tes.hs_output_cp_stride:spec.runtime_info.sw.tcs.hs_output_cp_stride;
-            result+=fmt::format(R"({{"file":"{}","hash":{},"stage":{},"stride":{},"pointer_register":{},"descriptor_dword":{},"flat_dwords":{},"buffers":[)",path.path().filename().string(),info.pgm_hash,u32(info.sw_stage),stride,u32(info.tess_consts_ptr_base),info.tess_consts_dword_offset,info.flattened_ud_buf.size());
+            result+=fmt::format(R"({{"file":"{}","hash":{},"stage":{},"stride":{},"pointer_register":{},"descriptor_dword":{},"flat_dwords":{},"buffers":[)",name,info.pgm_hash,u32(info.sw_stage),stride,u32(info.tess_consts_ptr_base),info.tess_consts_dword_offset,info.flattened_ud_buf.size());
             unsigned n=0;for(const auto& buffer:info.buffers){if(buffer.IsSpecial())continue;const auto sharp=buffer.GetSharp(info);std::array<u32,4> raw{};std::memcpy(raw.data(),&sharp,16);if(n++)result+=",";result+=fmt::format(R"({{"address":{},"stride":{},"records":{},"words":[{},{},{},{}]}})",u64(sharp.base_address),u32(sharp.stride),u32(sharp.num_records),raw[0],raw[1],raw[2],raw[3]);}
             result+="]}";
-            auto bin=std::filesystem::path(destination).parent_path()/(path.path().filename().string()+".flat");std::ofstream flat(bin,std::ios::binary);flat.write(reinterpret_cast<const char*>(info.flattened_ud_buf.data()),info.flattened_ud_buf.size()*4);
+            auto bin=std::filesystem::path(destination).parent_path()/(name+".flat");std::ofstream flat(bin,std::ios::binary);flat.write(reinterpret_cast<const char*>(info.flattened_ud_buf.data()),info.flattened_ud_buf.size()*4);
         }
         result+="]";std::ofstream report(destination);report<<result;return count;
     }catch(...){return -1;}

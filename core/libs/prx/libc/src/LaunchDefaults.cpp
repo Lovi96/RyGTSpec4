@@ -144,9 +144,10 @@ void Apply() {
     SetIfMissing("RYGT_DRIVER_CACHE_MAX_MB", std::to_string(cacheMb));
     // FIX-RT-037: the launcher's "AMD graphics fix" is gone; a saved amd_graphics_fix=true no longer
     // sets RYGT_AMD_SINGLE_SAMPLE_BARYCENTRIC (the renderer's default, off, applies).
-    SetIfMissing("RYGT_DLSSG_FRAMES", std::to_string(Clamp(Setting(config, "dlssg_frames"), 1, 1, 5)));
+    // FIX-GT7-269
+    SetIfMissing("SHADGT_DLSSG_FRAMES", std::to_string(Clamp(Setting(config, "dlssg_frames"), 1, 1, 5)));
     const std::string quality = Setting(config, "upscale_quality");
-    SetIfMissing("RYGT_UPSCALE_QUALITY", quality.empty() ? "auto" : quality);
+    SetIfMissing("SHADGT_UPSCALE_QUALITY", quality.empty() ? "auto" : quality);
     const std::string bias = Setting(config, "texture_lod_bias");
     SetIfMissing("RYGT_TEXTURE_LOD_BIAS", bias.empty() ? "0" : bias);
     // FEAT-RT-032: the game language (General.system_language, a PS4 language id).

@@ -19,6 +19,9 @@
 #include "ryty_gpu/native/memory_range_runs.h"
 #include "ryty_gpu/native/epoch_lookup_memo.h"
 #include <string>
+#include <unordered_map>
+#include <vector>
+#include <mutex>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -58,8 +61,13 @@ bool TrackParallelDirect() noexcept {
 using MapAliasFn = void* (*)(std::uintptr_t, std::size_t);
 using UnmapAliasFn = void (*)(void*);
 
+std::atomic<bool> g_dmabuf_marker_alias{false};
+void* DmabufMarkerAlias(std::uintptr_t address, std::size_t bytes);
+void DmabufMarkerUnalias(void*) {}
+
 MapAliasFn MapAlias() {
 #ifdef _WIN32
+    if (g_dmabuf_marker_alias.load(std::memory_order_relaxed)) return &DmabufMarkerAlias;
     const auto& protocol = Vulkan::SnapshotLease::BackingProtocol::Get();
     // Alias bridge capability is distinct from snapshot admission. A cold
     // driver prerequisite must not permanently select the legacy alias that
@@ -78,12 +86,274 @@ MapAliasFn MapAlias() {
 
 UnmapAliasFn UnmapAlias() {
 #ifdef _WIN32
+    if (g_dmabuf_marker_alias.load(std::memory_order_relaxed)) return &DmabufMarkerUnalias;
     static const auto fn = [] {
         HMODULE libc = GetModuleHandleA("libc.prx");
         return libc ? reinterpret_cast<UnmapAliasFn>(GetProcAddress(libc, "674-w6lwWXI"))
                     : nullptr;
     }();
     return fn;
+#else
+    return nullptr;
+#endif
+}
+
+struct DmabufImport {
+    VkDeviceMemory memory;
+    VkDeviceSize offset;
+    u32 type_index;
+    VkBuffer buffer;
+    std::vector<std::shared_ptr<void>> keep;
+};
+
+#ifdef _WIN32
+using DmabufRunFn = int (*)(std::uintptr_t, std::uint64_t, int*, std::uint64_t*, std::uint64_t*,
+                            std::uint64_t*, std::uint64_t*);
+DmabufRunFn DmabufRun() {
+    static const DmabufRunFn fn = [] {
+        const HMODULE kernel = GetModuleHandleA("libkernel.prx");
+        using EnabledFn = int (*)();
+        const auto enabled =
+            kernel ? reinterpret_cast<EnabledFn>(GetProcAddress(kernel, "RygtDmabufEnabled"))
+                   : EnabledFn{};
+        const auto run =
+            kernel ? reinterpret_cast<DmabufRunFn>(GetProcAddress(kernel, "RygtDmabufRun"))
+                   : DmabufRunFn{};
+        const bool on = enabled && run && enabled() == 1;
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-295: runtime {}",
+                    !enabled || !run ? "has no dma-buf support"
+                                     : (on ? "backs direct memory with dma-bufs"
+                                           : "dma-bufs off (see stderr [FEAT-RT-087])"));
+        return on ? run : DmabufRunFn{};
+    }();
+    return fn;
+}
+#endif
+
+bool DmabufActive(const Vulkan::Instance& instance) {
+#ifdef _WIN32
+    return instance.IsExternalMemoryDmaBufSupported() && DmabufRun() != nullptr;
+#else
+    return false;
+#endif
+}
+
+constexpr VkBufferUsageFlags DmabufBufferUsage =
+    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+    VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+
+std::optional<DmabufImport> ImportDmabuf(const Vulkan::Instance& instance, VAddr base, u64 size) {
+#ifdef _WIN32
+    if (!DmabufActive(instance)) return std::nullopt;
+    static std::atomic<u32> logged{};
+    const auto warn = [&](const char* why, int code) -> std::optional<DmabufImport> {
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 48) {
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-295: {:#x}+{:#x} not imported: {} ({})", base, size,
+                        why, code);
+        }
+        return std::nullopt;
+    };
+    const auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
+    const VkDevice device = instance.GetDevice();
+    struct Imported {
+        VkDevice device;
+        VkDeviceMemory memory;
+        u32 type_index;
+        Imported(VkDevice device_, VkDeviceMemory memory_, u32 type_index_)
+            : device{device_}, memory{memory_}, type_index{type_index_} {}
+        Imported(const Imported&) = delete;
+        Imported& operator=(const Imported&) = delete;
+        ~Imported() { VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(device, memory, nullptr); }
+    };
+    static std::mutex cache_mutex;
+    static std::unordered_map<u64, std::weak_ptr<Imported>> cache;
+    const auto backing_memory = [&](VAddr at, u64 id,
+                                    u64 backing_size) -> std::shared_ptr<Imported> {
+        std::scoped_lock lock{cache_mutex};
+        if (const auto it = cache.find(id); it != cache.end()) {
+            if (auto alive = it->second.lock()) return alive;
+            cache.erase(it);
+        }
+        if (cache.size() > 256) std::erase_if(cache, [](const auto& e) { return e.second.expired(); });
+        int fd = -1;
+        std::uint64_t offset = 0, bsize = 0, bid = 0, run = 0;
+        if (DmabufRun()(at, 1, &fd, &offset, &bsize, &bid, &run) != 1 || bid != id || fd < 0) {
+            return nullptr;
+        }
+        const auto get_fd_props = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
+            d.vkGetDeviceProcAddr(device, "vkGetMemoryFdPropertiesKHR"));
+        VkMemoryFdPropertiesKHR fd_props{VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+        if (!get_fd_props ||
+            get_fd_props(device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fd_props) !=
+                VK_SUCCESS ||
+            fd_props.memoryTypeBits == 0) {
+            return nullptr;
+        }
+        const auto& mem_props = instance.GetMemoryProperties();
+        u32 type_index = static_cast<u32>(std::countr_zero(fd_props.memoryTypeBits));
+        for (u32 i = 0; i < mem_props.memoryTypeCount; ++i) {
+            const auto flags = mem_props.memoryTypes[i].propertyFlags;
+            if ((fd_props.memoryTypeBits & (1u << i)) &&
+                (flags & vk::MemoryPropertyFlagBits::eHostCached) &&
+                !(flags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+                type_index = i;
+                break;
+            }
+        }
+        VkMemoryAllocateFlagsInfo flags_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr,
+                                             VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
+        VkImportMemoryFdInfoKHR import{VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, &flags_info,
+                                       VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd};
+        VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import, backing_size,
+                                  type_index};
+        VkDeviceMemory memory{};
+        if (const VkResult r = d.vkAllocateMemory(device, &info, nullptr, &memory);
+            r != VK_SUCCESS) {
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-295: backing {} import refused ({})", id,
+                        static_cast<int>(r));
+            return nullptr;
+        }
+        auto made = std::make_shared<Imported>(device, memory, type_index);
+        cache[id] = made;
+        static std::atomic<u32> imports_logged{};
+        if (imports_logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-295: backing {} imported ({:#x} bytes, {} cached)",
+                        id, backing_size, cache.size());
+        }
+        return made;
+    };
+
+    struct Run {
+        u64 begin, bytes, id, offset, backing_size;
+    };
+    std::vector<Run> runs;
+    for (VAddr cursor = base; cursor < base + size;) {
+        std::uint64_t offset = 0, bsize = 0, id = 0, run = 0;
+        const int r = DmabufRun()(cursor, base + size - cursor, nullptr, &offset, &bsize, &id, &run);
+        if (r != 1 || run == 0) {
+            return warn(r == -2 ? "pagefile-backed" : (r == -1 ? "not direct memory" : "no run"),
+                        r);
+        }
+        runs.push_back({cursor - base, run, id, offset, bsize});
+        cursor += run;
+        if (runs.size() > 4096) return warn("too many runs", static_cast<int>(runs.size()));
+    }
+    static std::atomic<u32> made{};
+    static std::atomic<u64> made_bytes{};
+    const auto note = [&](const char* kind) {
+        const u64 bytes = made_bytes.fetch_add(size, std::memory_order_relaxed) + size;
+        if (const u32 n = made.fetch_add(1, std::memory_order_relaxed) + 1;
+            n <= 16 || (n & (n - 1)) == 0) {
+            LOG_WARNING(Render_Vulkan,
+                        "FEAT-SGT-295: import {}: {:#x}+{:#x} {} ({} runs, first in backing {} at "
+                        "+{:#x}), {} MiB so far",
+                        n, base, size, kind, runs.size(), runs[0].id, runs[0].offset, bytes >> 20);
+        }
+    };
+    if (runs.size() == 1) {
+        const auto imported = backing_memory(base, runs[0].id, runs[0].backing_size);
+        if (!imported) return warn("backing import failed", 0);
+        note("bound");
+        return DmabufImport{imported->memory, runs[0].offset, imported->type_index, VK_NULL_HANDLE,
+                            {imported}};
+    }
+
+    VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+                                              nullptr,
+                                              VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+    VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external,
+                                   VK_BUFFER_CREATE_SPARSE_BINDING_BIT};
+    buffer_info.size = size;
+    buffer_info.usage = DmabufBufferUsage;
+    VkBuffer buffer{};
+    if (const VkResult r = d.vkCreateBuffer(device, &buffer_info, nullptr, &buffer);
+        r != VK_SUCCESS) {
+        return warn("sparse buffer failed", static_cast<int>(r));
+    }
+    VkMemoryRequirements req{};
+    d.vkGetBufferMemoryRequirements(device, buffer, &req);
+    std::vector<VkSparseMemoryBind> binds;
+    u32 type_index = 0;
+    std::vector<std::shared_ptr<void>> keep;
+    for (const auto& run : runs) {
+        const bool last = &run == &runs.back();
+        if ((run.begin % req.alignment) || (run.offset % req.alignment) ||
+            (!last && (run.bytes % req.alignment))) {
+            d.vkDestroyBuffer(device, buffer, nullptr);
+            return warn("runs not aligned for sparse binding", static_cast<int>(req.alignment));
+        }
+        const auto imported = backing_memory(base + run.begin, run.id, run.backing_size);
+        if (!imported) {
+            d.vkDestroyBuffer(device, buffer, nullptr);
+            return warn("backing import failed", 0);
+        }
+        type_index = imported->type_index;
+        keep.push_back(imported);
+        const u64 bytes = run.bytes;
+        binds.push_back({run.begin, bytes, imported->memory, run.offset, 0});
+    }
+    VkSparseBufferMemoryBindInfo buffer_bind{buffer, static_cast<u32>(binds.size()), binds.data()};
+    VkBindSparseInfo bind_info{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+    bind_info.bufferBindCount = 1;
+    bind_info.pBufferBinds = &buffer_bind;
+    VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence{};
+    d.vkCreateFence(device, &fence_info, nullptr, &fence);
+    VkResult bound;
+    {
+        std::scoped_lock queue_lock{Vulkan::Scheduler::submit_mutex};
+        bound = d.vkQueueBindSparse(instance.GetGraphicsQueue(), 1, &bind_info, fence);
+    }
+    if (bound == VK_SUCCESS) bound = d.vkWaitForFences(device, 1, &fence, VK_TRUE, ~u64{0});
+    d.vkDestroyFence(device, fence, nullptr);
+    if (bound != VK_SUCCESS) {
+        d.vkDestroyBuffer(device, buffer, nullptr);
+        return warn("sparse bind failed", static_cast<int>(bound));
+    }
+    note("sparse");
+    return DmabufImport{VK_NULL_HANDLE, 0, type_index, buffer, std::move(keep)};
+#else
+    return std::nullopt;
+#endif
+}
+
+void LogDmabufDevice(const Vulkan::Instance& instance) {
+#ifdef _WIN32
+    using DeviceFn = int (*)(std::uint8_t*, char*, std::uint64_t);
+    const HMODULE kernel = GetModuleHandleA("libkernel.prx");
+    const auto device =
+        kernel ? reinterpret_cast<DeviceFn>(GetProcAddress(kernel, "RygtDmabufDevice")) : DeviceFn{};
+    std::uint8_t uuid[VK_UUID_SIZE]{};
+    char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE]{};
+    if (!device || device(uuid, name, sizeof(name)) != 1) return;
+    const auto ours = instance.GetPhysicalDevice()
+                          .getProperties2<vk::PhysicalDeviceProperties2,
+                                          vk::PhysicalDeviceIDProperties>();
+    const auto& id = ours.get<vk::PhysicalDeviceIDProperties>();
+    if (std::memcmp(uuid, id.deviceUUID.data(), VK_UUID_SIZE) != 0) {
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-295: the runtime's dma-bufs come from {} but the renderer uses {}",
+                    name,
+                    ours.get<vk::PhysicalDeviceProperties2>().properties.deviceName.data());
+    }
+#endif
+}
+
+void* DmabufMarkerAlias(std::uintptr_t address, std::size_t bytes) {
+#ifdef _WIN32
+    const auto run_fn = DmabufRun();
+    if (!run_fn || bytes == 0) return nullptr;
+    for (std::uintptr_t cursor = address; cursor < address + bytes;) {
+        std::uint64_t offset = 0, bsize = 0, id = 0, run = 0;
+        if (run_fn(cursor, address + bytes - cursor, nullptr, &offset, &bsize, &id, &run) != 1 ||
+            run == 0) {
+            return nullptr;
+        }
+        cursor += run;
+    }
+    return reinterpret_cast<void*>(address);
 #else
     return nullptr;
 #endif
@@ -97,6 +367,10 @@ bool ParallelDirectViewsCoherent(const DirectMemory* owner, std::span<const std:
 
 bool ParallelDirectViewCoherent(const DirectMemory* owner, std::uint64_t base, std::uint64_t size) noexcept {
     return TrackParallelDirect() && direct_coherence.Covers(owner,base,size);
+}
+
+u64 DirectMemory::ImportedViewEpoch() {
+    return imported_view_epoch.load(std::memory_order_acquire);
 }
 
 DirectMemory::DirectMemory(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_)
@@ -124,6 +398,13 @@ DirectMemory::DirectMemory(const Vulkan::Instance& instance_, Vulkan::Scheduler&
         SetThreadPriorityBoost(GetCurrentThread(), TRUE);
 #endif
     });
+    if (DmabufActive(instance)) {
+        const char* keep = std::getenv("RYGT_DMABUF_ALIAS");
+        g_dmabuf_marker_alias = !(keep && keep[0] == '1');
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-295: imports {} alias views",
+                    g_dmabuf_marker_alias ? "make no" : "keep real");
+        LogDmabufDevice(instance);
+    }
     LOG_WARNING(Render_Vulkan, "D1: direct memory on (page table L1 at {:#x})",
                 l1->BufferDeviceAddress());
 }
@@ -316,6 +597,7 @@ VkResult DirectMemory::ForcedImportResult() {
 
 void DirectMemory::NoteImportRefused(VkResult result) {
     if (!UnderWine() && ForcedImportResult() == VK_SUCCESS) return; // FIX-SGT-274
+    if (DmabufActive(instance)) return;
     const u64 made = imports_made.load(std::memory_order_relaxed);
     if (imports_refusals_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
         LOG_WARNING(Render_Vulkan,
@@ -377,7 +659,9 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
     const auto unmap_alias = UnmapAlias();
     if (!map_alias || !unmap_alias) return refuse("no GuestArenaMapAlias");
     // 64 KiB-aligned bounds first; the exact pages when those reach unmapped memory.
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     const auto started = std::chrono::steady_clock::now();
+#endif
     VAddr base = address & ~(Granularity - 1);
     VAddr end = (want_end + Granularity - 1) & ~(Granularity - 1);
     if (end - base > MaxSpan) return refuse("over 1 GiB");
@@ -479,6 +763,24 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
     }
     const auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
     const VkDevice device = instance.GetDevice();
+    VkDeviceMemory memory{};
+    VkDeviceSize bind_offset = 0;
+    VkDeviceMemory bind_memory{};
+    std::vector<std::shared_ptr<void>> dmabuf_keep;
+    VkBuffer premade{};
+    VkExternalMemoryHandleTypeFlags handle_type =
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    if (const auto shared = ImportDmabuf(instance, base, end - base)) {
+        bind_memory = shared->memory;
+        dmabuf_keep = shared->keep;
+        premade = shared->buffer;
+        bind_offset = shared->offset;
+        handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    } else if (DmabufActive(instance)) {
+        unmap_alias(alias);
+        span_refused[base] = {end, now};
+        return refuse("not in one GPU-shared backing (FEAT-SGT-295)");
+    } else {
     VkMemoryHostPointerPropertiesEXT ptr_props{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     if (d.vkGetMemoryHostPointerPropertiesEXT(device,
                                               VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
@@ -504,7 +806,6 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
     }
     VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import, end - base,
                               memory_type_index};
-    VkDeviceMemory memory{};
     const VkResult forced = ForcedImportResult(); // FIX-SGT-258
     const VkResult allocated = forced != VK_SUCCESS
                                    ? forced
@@ -514,10 +815,10 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
         NoteImportRefused(allocated); // FIX-SGT-254
         return refuse("import refused");
     }
+    }
     imports_made.fetch_add(1, std::memory_order_relaxed);
     VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
-                                              nullptr,
-                                              VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+                                              nullptr, handle_type};
     VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external};
     buffer_info.size = end - base;
     buffer_info.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
@@ -525,8 +826,11 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                         VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     VkBuffer buffer{};
-    if (d.vkCreateBuffer(device, &buffer_info, nullptr, &buffer) != VK_SUCCESS ||
-        d.vkBindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS) {
+    if (premade) {
+        buffer = premade;
+    } else if (d.vkCreateBuffer(device, &buffer_info, nullptr, &buffer) != VK_SUCCESS ||
+        d.vkBindBufferMemory(device, buffer, bind_memory ? bind_memory : memory, bind_offset) !=
+            VK_SUCCESS) {
         if (buffer) d.vkDestroyBuffer(device, buffer, nullptr);
         d.vkFreeMemory(device, memory, nullptr);
         unmap_alias(alias);
@@ -541,8 +845,10 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
     try {
         wrapper = std::make_shared<Buffer>(instance, base, end - base, vk::Buffer{buffer});
         lease = std::make_shared<ImportedViewLease>(
-            [device, unmap_alias, memory, alias, owned = wrapper]() mutable {
+            [device, unmap_alias, memory, alias, owned = wrapper,
+             keep = dmabuf_keep]() mutable {
                 owned.reset();
+                keep.clear();
                 VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(device, memory, nullptr);
                 unmap_alias(alias);
             });
@@ -571,6 +877,7 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
         }
         return refuse("could not retain the span view");
     }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     const auto took_ms = std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - started).count();
     static std::atomic<u32> made{};
@@ -579,6 +886,7 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
                     "over a listed in-place range, imported in {:.1f} ms ({} span views)", base,
                     end - base, address, size, took_ms, span_views.size());
     }
+#endif
     const View& made_view = made_it->second;
     return std::make_pair(static_cast<const Buffer*>(made_view.wrapper.get()), address - base);
 #else
@@ -713,10 +1021,14 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
             ((end - base) & (PageSize - 1)) == 0) {
             failed.emplace(base, end);
         }
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         if (++failed_count <= 40) {
             LOG_WARNING(Render_Vulkan, "D1: view {:#x}+{:#x} not imported: {}", base, end - base,
                         why);
         }
+#else
+        ++failed_count;
+#endif
         return false;
     };
     if (end <= base || end > ImportedPageCoverage<>::Limit ||
@@ -749,9 +1061,39 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
     }
     const auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
     const VkDevice device = instance.GetDevice();
+    const auto& mem_props = instance.GetMemoryProperties();
+    VkDeviceMemory memory{};
+    u32 memory_type_index = 0;
+    VkDeviceSize bind_offset = 0;
+    VkDeviceMemory bind_memory{};
+    std::vector<std::shared_ptr<void>> dmabuf_keep;
+    VkBuffer premade{};
+    VkExternalMemoryHandleTypeFlags handle_type =
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    trace.Next(2);
+    auto shared = ImportDmabuf(instance, base, end - base);
+    if (!shared && DmabufActive(instance) &&
+        (base != unwidened_base || end != unwidened_end)) {
+        UnmapAlias()(alias);
+        base = unwidened_base;
+        end = unwidened_end;
+        alias = map_alias(base, end - base);
+        if (!alias) return fail("no alias (not shared memory)");
+        shared = ImportDmabuf(instance, base, end - base);
+    }
+    if (shared) {
+        bind_memory = shared->memory;
+        dmabuf_keep = shared->keep;
+        premade = shared->buffer;
+        memory_type_index = shared->type_index;
+        bind_offset = shared->offset;
+        handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    } else if (DmabufActive(instance)) {
+        UnmapAlias()(alias);
+        return fail("not in one GPU-shared backing (FEAT-SGT-295)");
+    } else {
     VkMemoryHostPointerPropertiesEXT ptr_props{
         VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
-    trace.Next(2);
     if (d.vkGetMemoryHostPointerPropertiesEXT(device,
                                               VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
                                               alias, &ptr_props) != VK_SUCCESS ||
@@ -765,9 +1107,8 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
                                             &flags_info,
                                             VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
                                             alias};
-    u32 memory_type_index = static_cast<u32>(std::countr_zero(ptr_props.memoryTypeBits));
+    memory_type_index = static_cast<u32>(std::countr_zero(ptr_props.memoryTypeBits));
     // FIX-188: Intel Arc (#65) imports into cached host memory (uncached stalls the CPU).
-    const auto& mem_props = instance.GetMemoryProperties();
     for (u32 i = 0; instance.IsIntel() && i < mem_props.memoryTypeCount; ++i) {
         if ((ptr_props.memoryTypeBits & (1u << i)) &&
             (mem_props.memoryTypes[i].propertyFlags & vk::MemoryPropertyFlagBits::eHostCached)) {
@@ -777,7 +1118,6 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
     }
     VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import, end - base,
                               memory_type_index};
-    VkDeviceMemory memory{};
     trace.Next(3);
     if (const VkResult forced = ForcedImportResult(), // FIX-SGT-258
         r = forced != VK_SUCCESS ? forced : d.vkAllocateMemory(device, &info, nullptr, &memory);
@@ -786,10 +1126,10 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
         NoteImportRefused(r); // FIX-SGT-254
         return fail("import refused");
     }
+    }
     imports_made.fetch_add(1, std::memory_order_relaxed);
     VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
-                                              nullptr,
-                                              VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+                                              nullptr, handle_type};
     VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external};
     buffer_info.size = end - base;
     buffer_info.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
@@ -799,8 +1139,11 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
                         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT; // NAT-100: dispatch arguments
     VkBuffer buffer{};
     trace.Next(4);
-    if (d.vkCreateBuffer(device, &buffer_info, nullptr, &buffer) != VK_SUCCESS ||
-        d.vkBindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS) {
+    if (premade) {
+        buffer = premade;
+    } else if (d.vkCreateBuffer(device, &buffer_info, nullptr, &buffer) != VK_SUCCESS ||
+        d.vkBindBufferMemory(device, buffer, bind_memory ? bind_memory : memory, bind_offset) !=
+            VK_SUCCESS) {
         if (buffer) {
             d.vkDestroyBuffer(device, buffer, nullptr);
         }
@@ -826,8 +1169,10 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
     try {
         wrapper = std::make_shared<Buffer>(instance, base, end - base, vk::Buffer{buffer});
         lease = std::make_shared<ImportedViewLease>(
-            [vk_device, unmap_alias, memory, alias, owned = wrapper]() mutable {
+            [vk_device, unmap_alias, memory, alias, owned = wrapper,
+             keep = dmabuf_keep]() mutable {
                 owned.reset();
+                keep.clear();
                 VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(vk_device, memory, nullptr);
                 unmap_alias(alias);
             });
@@ -857,10 +1202,12 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
     imported_view_epoch.fetch_add(1, std::memory_order_acq_rel);
     imported_bytes += end - base;
     imported_coverage.Publish(base, end); // publish only the completed view and page table
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     if (views.size() <= 20 || views.size() % 100 == 0) {
         LOG_WARNING(Render_Vulkan, "D1: imported view {:#x}+{:#x} ({} views, {} MiB)", base,
                     end - base, views.size(), imported_bytes.load() >> 20);
     }
+#endif
     return true;
 #else
     return false;
@@ -965,6 +1312,23 @@ bool DirectMemory::TryForEachPart(
     return true;
 }
 
+// PERF-SGT-300 (SHADGT_WARM_SKIP_REFUSED=0: off): the mirror worker warms a mirror's range before
+// copying it. A range in an allocation over 4 MiB was looked over with VirtualQuery up to 4 MiB
+// (one call per run of equal page protections, each one scanning Wine's page table under its
+// global virtual memory lock) and then left to the normal path, but nothing remembered it: the
+// mirror stayed unready and the same walk ran again at every frame. In about two of five GT7
+// replay passes under Proton, that thread spent 0.1-0.2 of a core in Wine's page table on the
+// pre-replay screen or in the replay, and that part ran slower: 49-51 FPS instead of 54-60 on
+// the screen, 34-39 instead of 39-45 in the replay. Such an allocation is now skipped until the
+// guest mappings change.
+static bool WarmSkipsRefused() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_WARM_SKIP_REFUSED");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
 void DirectMemory::WarmImported(VAddr address, u64 size) {
     // Speculative preparation must not wait behind another worker or the recorder.
     // Bound both driver calls and time spent holding the shared view mutex. Large
@@ -986,9 +1350,19 @@ void DirectMemory::WarmImported(VAddr address, u64 size) {
         failed.clear();
         failed_generation = mapping_generation;
     }
+    if (warm_refused_generation != mapping_generation) {
+        warm_refused.clear();
+        warm_refused_generation = mapping_generation;
+    }
 #endif
     const VAddr end = address + size;
     const auto started = std::chrono::steady_clock::now();
+    const bool remember_declines = DmabufActive(instance);
+    static std::unordered_map<VAddr, std::chrono::steady_clock::time_point> warm_declined;
+    if (warm_declined.size() > 65536) warm_declined.clear();
+    const auto decline = [&](VAddr at) {
+        if (remember_declines) warm_declined[at] = started + std::chrono::seconds(5);
+    };
     u32 imported = 0;
     for (VAddr page = address & ~(PageSize - 1); page < end;) {
         const auto failure = failed.upper_bound(page);
@@ -1007,12 +1381,31 @@ void DirectMemory::WarmImported(VAddr address, u64 size) {
             std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(1)) {
             return;
         }
+        if (const auto declined = remember_declines ? warm_declined.find(page) : warm_declined.end();
+            declined != warm_declined.end()) {
+            if (started < declined->second) return;
+            warm_declined.erase(declined);
+        }
+        if (WarmSkipsRefused()) {
+            const auto refused = warm_refused.upper_bound(page);
+            if (refused != warm_refused.begin() && page < std::prev(refused)->second) {
+                return;
+            }
+        }
         const VAddr base = GuestViewBase(page);
         const VAddr view_end = base ? GuestViewEnd(base, MaxWarmViewBytes) : 0;
         if (!base || view_end <= page || view_end - base > MaxWarmViewBytes) {
+            decline(page);
+            // PERF-SGT-300: the next visit stops here at once (a page past the view as well).
+            if (base && view_end > page) {
+                warm_refused[base] = view_end;
+            } else {
+                warm_refused[page] = page + PageSize;
+            }
             return;
         }
         if (!ImportView(page, end)) {
+            decline(page);
             return;
         }
         ++imported;
@@ -1099,12 +1492,15 @@ void DirectMemory::OnUnmap(VAddr address, u64 size) {
     auto invalidate_coverage = imported_coverage.Invalidate();
     const VAddr end = address + size;
     if (TrackParallelDirect()) direct_coherence.Remove(this,address,end);
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     const u64 tick = scheduler.CurrentTick();
+#endif
     OnUnmapImportedViews(views, address, end, held_native_releases, hold_native_releases,
         [&](View& view) {
         imported_coverage.Clear(view.begin, view.end);
         UnmapPages(view.begin, view.end);
         imported_bytes -= view.end - view.begin;
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         // DIAG-132: views dropped while GPU work may still read them.
         static std::atomic<u32> dropped{};
         if (const u32 n = ++dropped; n <= 40 || n % 100 == 0) {
@@ -1114,6 +1510,7 @@ void DirectMemory::OnUnmap(VAddr address, u64 size) {
                         view.begin, view.end - view.begin, address, size, tick,
                         scheduler.CurrentTick(), n);
         }
+#endif
         }, [&](auto& held) { RetireLeasesAfterSplice(held, scheduler.CurrentTick()); });
     // FIX-SGT-014: span views over the unmapped memory go the same way (leased until the GPU
     // work recorded so far is done).

@@ -411,6 +411,7 @@ FrontendHandle TranslateProgramFront(const std::span<const u32>& code, Pools& po
 #endif
     FrontendHandle state{new FrontendState(info, pools, runtime_info, device_profile)};
     auto& profile = state->profile;
+#ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     if (runtime_info.sw_stage == SwStage::TessellationControl) { // FIX-227 (diagnosis)
         static int logged = 0;
         if (logged++ < 10) {
@@ -420,6 +421,7 @@ FrontendHandle TranslateProgramFront(const std::span<const u32>& code, Pools& po
                         runtime_info.sw.tcs.num_input_control_points);
         }
     }
+#endif
     // AMD explicit interpolation and KHR per-vertex arrays are alternative ABIs.
     // Both extensions may be enabled on the device, but a shader must select one.
     if (profile.supports_amd_shader_explicit_vertex_parameter) {

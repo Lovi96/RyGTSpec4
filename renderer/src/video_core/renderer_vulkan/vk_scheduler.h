@@ -511,6 +511,7 @@ public:
     void DeferOperation(Common::UniqueFunction<void>&& func) {
         std::unique_lock lk(pending_ops_mutex);
         pending_ops.emplace(std::move(func), CurrentTick());
+        has_pending_ops.store(true, std::memory_order_release); // PERF-SGT-469
     }
 
     /// FIX-SGT-275: operations still waiting for the GPU (logged with pipeline retirement).
@@ -590,6 +591,8 @@ private:
         u64 gpu_tick;
     };
     std::queue<PendingOp> pending_ops;
+    // PERF-SGT-469
+    std::atomic<bool> has_pending_ops{false};
     std::recursive_mutex pending_ops_mutex;
     std::queue<PendingOp> priority_pending_ops;
     std::mutex priority_pending_ops_mutex;

@@ -71,6 +71,7 @@ VideoOutDriver::~VideoOutDriver() {
 }
 
 int VideoOutDriver::Open(const ServiceThreadParams* params) {
+    std::scoped_lock lock{mutex};
     if (main_port.is_open) {
         return ORBIS_VIDEO_OUT_ERROR_RESOURCE_BUSY;
     }
@@ -82,8 +83,6 @@ int VideoOutDriver::Open(const ServiceThreadParams* params) {
 void VideoOutDriver::Close(s32 handle) {
     std::scoped_lock lock{mutex};
 
-    // Mark as closed
-    main_port.is_open = false;
     main_port.flip_rate.store(0, std::memory_order_relaxed);
     main_port.prev_index = -1;
 
@@ -95,7 +94,6 @@ void VideoOutDriver::Close(s32 handle) {
 #endif
     std::memset(main_port.buffer_labels.data(), 0, sizeof(main_port.buffer_labels));
     std::memset(main_port.groups.data(), 0, sizeof(main_port.groups));
-    std::memset(&main_port.vblank_status, 0, sizeof(main_port.vblank_status));
     main_port.flip_status = FlipStatus{};
 
     // Re-initialize buffers
@@ -113,6 +111,12 @@ void VideoOutDriver::Close(s32 handle) {
         }
     }
     main_port.flip_events.clear();
+    // FIX-GT7-271: driver mutex -> vblank mutex -> kernel queue. The clock never
+    // takes the driver mutex, including when the port closes during a pause.
+    std::scoped_lock vblank_lock{main_port.vblank_mutex};
+    main_port.is_open = false;
+    main_port.vblank_status = {};
+    main_port.vblank_cv.notify_all();
     for (auto event : main_port.vblank_events) {
         auto equeue = Kernel::GetEqueue(event);
         if (equeue != nullptr) {
@@ -601,6 +605,18 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
     request_cv.notify_one();
 }
 
+// FIX-GT7-139: bound catch-up after a host stall to six vblank periods on either clock.
+static void LimitVblankCatchUp(std::chrono::steady_clock::time_point& deadline,
+                               std::chrono::nanoseconds period) {
+    static const bool limit = [] {
+        const char* env = std::getenv("SHADGT_VBLANK_CATCHUP");
+        return !(env && env[0] == '0');
+    }();
+    if (limit) {
+        deadline = std::max(deadline, std::chrono::steady_clock::now() - period * 6);
+    }
+}
+
 void VideoOutDriver::PresentThread(std::stop_token token) {
     const std::chrono::nanoseconds vblank_period(1000000000 /
                                                  EmulatorSettings.GetVblankFrequency());
@@ -633,6 +649,21 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     }();
     const auto tick_period = vblank_period / ticks_per_vblank;
     u32 tick = 0;
+
+    // FIX-GT7-271: FSR can block Present for two refreshes. GT7 still expects a guest
+    // vblank every refresh. Keep the 30 fps race lock on the existing pacing path.
+    const bool independent = Common::IsGt7() && EmulatorSettings.IsFrameGenEnabled() &&
+                             !EmulatorSettings.IsDlssgEnabled() &&
+                             EmulatorSettings.GetVblankFrequency() == 60 &&
+                             (FpsLock() == 0 || FpsLock() >= 60);
+    // Local ownership stops and joins the clock before this thread returns, outside all locks.
+    std::jthread guest_clock;
+    if (independent) {
+        guest_clock = std::jthread([this, vblank_period](std::stop_token stop) {
+            VblankThread(stop, vblank_period);
+        });
+    }
+    u64 present_vblank = 0;
 
     Common::SetCurrentThreadName("shadGT:PresentThread");
     Common::SetCurrentThreadRealtime(tick_period);
@@ -756,24 +787,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         if (token.stop_requested()) {
             break;
         }
-        // FIX-GT7-139: the ticks keep an absolute schedule, so time a late tick lost is made up;
-        // but at most MaxCatchUp vblank periods of it. A longer stall (a present or driver hitch,
-        // a flip blocked behind a compile hold) is not made up, so no burst of vblanks tells the
-        // game that time passed while the emulator, not the game, was stuck.
-        // SHADGT_VBLANK_CATCHUP=0: every missed tick is made up, as before.
-        {
-            static const bool catch_up_limit = [] {
-                const char* env = std::getenv("SHADGT_VBLANK_CATCHUP");
-                return !(env && env[0] == '0');
-            }();
-            constexpr int MaxCatchUp = 6; // ~100 ms at 60 Hz: a 3-vblank frame at 20 fps and more
-            if (catch_up_limit) {
-                const auto max_behind = vblank_period * MaxCatchUp;
-                if (const auto now_tick = Clock::now(); now_tick - next_tick > max_behind) {
-                    next_tick = now_tick - max_behind;
-                }
-            }
-        }
+        LimitVblankCatchUp(next_tick, vblank_period);
         const bool overdue = Clock::now() > next_tick;
         next_tick += tick_period;
 
@@ -809,7 +823,6 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         }
 
         // Check if it's time to take a request.
-        auto& vblank_status = main_port.vblank_status;
         const int flip_rate = current_flip_rate();
         const bool vblank_tick = tick++ % ticks_per_vblank == 0;
         if (!vblank_tick) {
@@ -828,7 +841,16 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             }
             continue;
         }
-        if (vblank_status.count % (flip_rate + 1) == 0) {
+        // A blocked present can span multiple guest ticks. Keep flip eligibility
+        // on the present schedule so a skipped tick cannot starve alternate flips.
+        u64 count;
+        if (independent) {
+            count = present_vblank++;
+        } else {
+            std::scoped_lock lock{main_port.vblank_mutex};
+            count = main_port.vblank_status.count;
+        }
+        if (count % (flip_rate + 1) == 0) {
 #ifndef NDEBUG
             const auto tick_start = Clock::now();
             size_t queued_flips = 0; // DIAG-GT7-007
@@ -864,31 +886,53 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             }
         }
 
-        {
-            // Needs lock here as can be concurrently read by `sceVideoOutGetVblankStatus`
-            std::scoped_lock lock{main_port.vo_mutex};
-
-            // Trigger flip events for the port
-            for (auto event : main_port.vblank_events) {
-                auto equeue = Kernel::GetEqueue(event);
-                if (equeue != nullptr) {
-                    equeue->TriggerEvent(
-                        static_cast<u64>(OrbisVideoOutInternalEventId::Vblank),
-                        Kernel::OrbisKernelEvent::Filter::VideoOut,
-                        reinterpret_cast<void*>(
-                            static_cast<u64>(OrbisVideoOutInternalEventId::Vblank) |
-                            (vblank_status.count << 16)));
-                }
-            }
-
-            // Update vblank status
-            vblank_status.count++;
-            vblank_status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
-            vblank_status.tsc = Libraries::Kernel::sceKernelReadTsc();
-            main_port.vblank_cv.notify_all();
+        if (!independent) {
+            DeliverVblank();
         }
-
     }
+}
+
+void VideoOutDriver::VblankThread(std::stop_token token, std::chrono::nanoseconds period) {
+    Common::SetCurrentThreadName("shadGT:VblankThread");
+    Common::SetCurrentThreadRealtime(period);
+    using Clock = std::chrono::steady_clock;
+    auto next = Clock::now();
+    while (!token.stop_requested()) {
+        if (const auto now = Clock::now(); now < next) {
+            Common::AccurateSleep(next - now, nullptr, false);
+        }
+        if (token.stop_requested()) {
+            break;
+        }
+        // Advance the deadline even when paused. Never replay paused time on resume.
+        LimitVblankCatchUp(next, period);
+        next += period;
+        if (!DebugState.IsGuestThreadsPaused() && !Common::GuestClock::IsPaused()) {
+            DeliverVblank();
+        }
+    }
+}
+
+void VideoOutDriver::DeliverVblank() {
+    std::scoped_lock lock{main_port.vblank_mutex};
+    auto& vblank_status = main_port.vblank_status;
+    for (auto event : main_port.vblank_events) {
+        auto equeue = Kernel::GetEqueue(event);
+        if (equeue != nullptr) {
+            equeue->TriggerEvent(
+                static_cast<u64>(OrbisVideoOutInternalEventId::Vblank),
+                Kernel::OrbisKernelEvent::Filter::VideoOut,
+                reinterpret_cast<void*>(
+                    static_cast<u64>(OrbisVideoOutInternalEventId::Vblank) |
+                    (vblank_status.count << 16)));
+        }
+    }
+
+    // Update vblank status
+    vblank_status.count++;
+    vblank_status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
+    vblank_status.tsc = Libraries::Kernel::sceKernelReadTsc();
+    main_port.vblank_cv.notify_all();
 }
 
 } // namespace Libraries::VideoOut

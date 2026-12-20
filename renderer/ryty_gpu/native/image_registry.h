@@ -23,6 +23,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/lean_mutex.h"
 #include "common/types.h"
 #include "ryty_gpu/native/recent_fills.h"
 #include "ryty_gpu/native/rhi/rhi.h"
@@ -92,6 +93,8 @@ struct SourceLink {
 
 class ImageEntry {
 public:
+    // PERF-SGT-466
+    mutable std::array<u64, 3> stream_epochs{};
     VideoCore::ImageInfo info;
     std::unique_ptr<Rhi::Image> image;
     /// PERF-314: a write-back's re-tiling buffers (linear and tiled scratch, tiling parameters),
@@ -109,7 +112,7 @@ public:
     /// NAT-104: render targets a texture's picture is made of: crops of a bigger target at
     /// the same address (the frosted-glass blur), or its mips and layers drawn one by one
     /// (environment cube maps). The renderer copies their newer pictures in before a read.
-    std::mutex sources_mutex;
+    Common::LeanMutex sources_mutex; // PERF-SGT-302: taken at every draw
     std::vector<SourceLink> sources;
     /// NAT-111: on a render target, the textures made of it (guarded by its sources_mutex).
     std::vector<ImageEntry*> dependents;
@@ -488,7 +491,9 @@ public:
     /// PERF-GT7-045: scratch memory for downloads of up to `bytes` recorded into `batch`.
     bool BeginDownloads(DownloadBatch& batch, u64 bytes, u64 alignment);
     /// PERF-GT7-045: tiles the downloads recorded into `batch` and copies them to their buffers.
-    void FinishDownloads(Rhi::CommandList& list, DownloadBatch& batch);
+    /// PERF-SGT-449: closing_barrier false leaves out the barrier after the copies into guest
+    /// memory, for a caller that records a wider one (all writes, to transfer and host) next.
+    void FinishDownloads(Rhi::CommandList& list, DownloadBatch& batch, bool closing_barrier = true);
 
     struct Stats {
         std::atomic<u64> lookups, hits, created_textures, created_targets, uploads, upload_bytes;
@@ -584,7 +589,7 @@ private:
         VAddr end = 0;
         u8 kind = 0; ///< DIAG-GTS-401: 1 a picture made, 2 pictures evicted, 3 a picture reused
     };
-    std::mutex changes_mutex;
+    Common::LeanMutex changes_mutex; // PERF-SGT-302: taken at every draw
     std::array<Change, 1024> changes{};
     u64 change_count = 0;
     /// Logs the ranges, then moves the generation on.

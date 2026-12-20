@@ -12,8 +12,13 @@ line (a few libraries, such as `libSceMbus`, also answer for functions of other 
 library that exports only `ryty_stub_none`: the game loads it but calls nothing in it.
 
 The lists were recovered from the placeholder binaries in the former October 25 (GT Sport) and October 31
-(GT7) runtime archives, whose source had not been kept. `libMozaSDK-PS4`, `libSceAppContentUtil` and
-`libSceVideoRecording` are GT7-only and empty.
+(GT7) runtime archives, whose source had not been kept. `libSceAppContentUtil` and `libSceVideoRecording`
+are GT7-only and empty.
+
+FEAT-GT7-275: `libMozaSDK-PS4` retains the old entry point and handles the 44 MOZA imports
+of GT7 1.73. It reports the SDK version and initializes a 35-byte telemetry packet with four
+quiet NaNs and 19 unset bytes. No hardware is accessed. Force feedback and wheel input through
+this library are unsupported.
 
 FEAT-GTS-291: both games' packages ship the one `libSceMbus.prx` built here, so both games can share one
 runtime folder. GT7's package used to take `runtime/gt7`'s catch-all stub instead, which differed in two

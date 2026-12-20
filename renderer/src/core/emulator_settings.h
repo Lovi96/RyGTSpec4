@@ -504,6 +504,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(GPUSettings, window_width, window_height, int
 // -------------------------------
 struct VulkanSettings {
     Setting<s32> gpu_id{-1};
+    // FIX-SGT-328: the launcher's chosen device by its Vulkan deviceUUID (32 hex digits). The list
+    // position in gpu_id can differ between the launcher's and the game's process (RyGT #154).
+    Setting<std::string> device_uuid{""};
     Setting<bool> renderdoc_enabled{false};
     Setting<bool> vkvalidation_enabled{false};
     Setting<bool> vkvalidation_core_enabled{true};
@@ -518,6 +521,7 @@ struct VulkanSettings {
     std::vector<OverrideItem> GetOverrideableFields() const {
         return std::vector<OverrideItem>{
             make_override<VulkanSettings>("gpu_id", &VulkanSettings::gpu_id),
+            make_override<VulkanSettings>("device_uuid", &VulkanSettings::device_uuid),
             make_override<VulkanSettings>("renderdoc_enabled", &VulkanSettings::renderdoc_enabled),
             make_override<VulkanSettings>("vkvalidation_enabled",
                                           &VulkanSettings::vkvalidation_enabled),
@@ -538,7 +542,7 @@ struct VulkanSettings {
         };
     }
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(VulkanSettings, gpu_id, renderdoc_enabled, vkvalidation_enabled,
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(VulkanSettings, gpu_id, device_uuid, renderdoc_enabled, vkvalidation_enabled,
                                    vkvalidation_core_enabled, vkvalidation_sync_enabled,
                                    vkvalidation_gpu_enabled, vkcrash_diagnostic_enabled,
                                    vkhost_markers, vkguest_markers, pipeline_cache_enabled,
@@ -813,6 +817,7 @@ public:
 
     // Vulkan settings
     SETTING_FORWARD(m_vulkan, GpuId, gpu_id)
+    SETTING_FORWARD(m_vulkan, DeviceUuid, device_uuid)
     SETTING_FORWARD_BOOL(m_vulkan, RenderdocEnabled, renderdoc_enabled)
     SETTING_FORWARD_BOOL(m_vulkan, VkValidationEnabled, vkvalidation_enabled)
     SETTING_FORWARD_BOOL(m_vulkan, VkValidationCoreEnabled, vkvalidation_core_enabled)

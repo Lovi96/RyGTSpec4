@@ -9,6 +9,8 @@
 // experiments (RVA in GTSport.exe: eboot.bin address + 0x10000).
 
 #include "common/game_title.h"
+#include "ryty_gpu/native/gt7_shape_pump.h" // PERF-GT7-260
+#include "ryty_gpu/gts_replay_play.h"
 #include "ryty_gpu/ryty_pro_mode.h"
 #include "common/scope_exit.h"
 #include "ryty_gpu/gt7_car_sign.h"
@@ -1741,6 +1743,19 @@ std::atomic<bool> g_race_signal{false}; ///< GAME-006: a hook reads the start by
 /// FIX-SGT-241: for how many of the race module's frames in a row the race has been running.
 std::atomic<u32> g_race_running_frames{0};
 std::atomic<u64> g_race_signal_ms{0};
+// FIX-GTS-531: a GT Sport replay plays (see GtsOrgRaceHook), and for how many of the race module's
+// frames in a row its time has been running.
+std::atomic<bool> g_replay_playing{false};
+GtsReplayPlay::Counter g_replay_frames; ///< the hook's thread only
+
+// FIX-GTS-531: SHADGT_REPLAY_PLAY=0 leaves a playing replay out of play, as before.
+bool ReplayPlayOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_REPLAY_PLAY");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
 
 bool RaceStartSignalOn() {
     static const bool on = [] {
@@ -1766,6 +1781,9 @@ void StartRaceSignal() {
                 g_race_running.exchange(false, std::memory_order_relaxed)) {
                 std::fprintf(stderr, "[patch] GAME-006: the race module has not run for five "
                                      "seconds: race not running\n");
+            }
+            if (last != 0 && GetTickCount64() - last > 5000) {
+                g_replay_playing.store(false, std::memory_order_relaxed); // FIX-GTS-531
             }
         }
     }).detach();
@@ -1810,6 +1828,8 @@ const u8* Readable(const u8* p, size_t size, ReadCheck& check) {
 struct RaceTrace {
     int gate = -1, requested = -1, started = -1, phase = -1, type = -1, number = -1;
     int paused = -1, grid_wait = -1, demo = -1;
+    int frozen = -1; ///< FIX-GTS-531 (GT Sport): the race's time stands still
+    int ready = -1;  ///< PERF-GT7-260 (GT7): the session's scene can be shown
     bool operator==(const RaceTrace&) const = default;
 };
 // SHADGT_RACE_TRACE=1: the trace below (off by default).
@@ -1832,13 +1852,145 @@ void NoteRaceTrace(const char* game, const RaceTrace& t, bool running) {
     GetLocalTime(&now);
     std::fprintf(stderr,
                  "[patch] GAME-006 trace %02d:%02d:%02d.%03d %s: gate %d requested %d started %d "
-                 "phase %d type %d race %d paused %d grid wait %d demo %d -> %s\n",
+                 "phase %d type %d race %d paused %d grid wait %d demo %d frozen %d ready %d -> %s\n",
                  now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, game, t.gate, t.requested,
-                 t.started, t.phase, t.type, t.number, t.paused, t.grid_wait, t.demo,
-                 running ? "running" : "not running");
+                 t.started, t.phase, t.type, t.number, t.paused, t.grid_wait, t.demo, t.frozen,
+                 t.ready, running ? "running" : "not running");
 }
 
+// PERF-GT7-260: a GT7 session waits for its scene. The race's context P keeps a byte the game
+// sets when the scene can be shown (P+0xca; its race code logs "render ready ON" as it sets it,
+// PS4 address 0x1ee71c0, GT7 1.71), and the session's phase (P+0x118) is 0 from the session's
+// start until the frame after that. Read by GT7's race module hook, each frame it runs.
+std::atomic<bool> g_gt7_render_wait{false};
+std::atomic<u64> g_gt7_render_wait_since_ms{0};
+std::atomic<u32> g_gt7_shape_pump_rounds{0};
+
+void NoteGt7RenderWait(bool waiting) {
+    if (g_gt7_render_wait.load(std::memory_order_relaxed) == waiting) {
+        return;
+    }
+    const u64 tick = GetTickCount64();
+    const u64 since = g_gt7_render_wait_since_ms.exchange(tick, std::memory_order_relaxed);
+    g_gt7_render_wait.store(waiting, std::memory_order_relaxed);
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    if (waiting) {
+        g_gt7_shape_pump_rounds.store(0, std::memory_order_relaxed);
+        std::fprintf(stderr, "[patch] PERF-GT7-260 %02d:%02d:%02d.%03d GT7's session waits for "
+                             "its scene\n", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+    } else {
+        std::fprintf(stderr, "[patch] PERF-GT7-260 %02d:%02d:%02d.%03d GT7's scene is ready after "
+                             "%llu ms, %u extra loader rounds\n", now.wHour, now.wMinute,
+                     now.wSecond, now.wMilliseconds, static_cast<unsigned long long>(tick - since),
+                     g_gt7_shape_pump_rounds.load(std::memory_order_relaxed));
+    }
+}
+
+bool Gt7RenderWaitNow() {
+    if (!g_gt7_render_wait.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const u64 now = GetTickCount64();
+    return Native::RenderWaitNow(true, now - g_gt7_org_race_ms.load(std::memory_order_relaxed),
+                                 now - g_gt7_render_wait_since_ms.load(std::memory_order_relaxed));
+}
+
+// PERF-GT7-260 (gt7_shape_pump.h): the course update's one call of the shape loaders' pump
+// (shape_streaming::ShapeStreamingWork, GT7 1.71, PS4 addresses: the update is 0x26980c0, its
+// call of the pump at 0x269874e, the pump 0x2698fb0). The work W keeps its four loaders' active
+// flags at W+0x170..0x173, their pointers at W+0x178 + 0x18 * n, and the count of requests not
+// started yet at W+0xd8; a loader L keeps its file stream at L+0x48, which a read in flight takes
+// away and its last step, on a worker thread, gives back, and a busy flag at L+0x28 from the
+// read's start until the pump has finished it. The pump starts one chunk on each loader
+// that has its stream. The update holds the work's own lock around the call and the workers take
+// another one, so running the pump again here is what the next frame's update would do.
+constexpr u64 kGt7ShapePumpCall = 0x269874e;
+constexpr u64 kGt7ShapePump = 0x2698fb0;
+using ShapePumpFn = void(PS4_SYSV_ABI*)(void*);
+ShapePumpFn g_gt7_shape_pump = nullptr;
+u32 g_gt7_shape_pump_budget_ms = 0;
+
+// What the pump would find: a loader it can serve (active, with its stream), and a loader whose
+// read is not finished (its busy flag at L+0x28, which the pump clears once the read is done).
+struct Gt7ShapeLoaders {
+    bool has_stream = false;
+    bool in_flight = false;
+};
+Gt7ShapeLoaders ReadGt7ShapeLoaders(const u8* work) {
+    Gt7ShapeLoaders loaders;
+    for (u32 n = 0; n < 4; ++n) {
+        const u8* const loader = *reinterpret_cast<u8* const*>(work + 0x178 + 0x18 * n);
+        if (work[0x170 + n] == 0 || !loader) {
+            continue;
+        }
+        loaders.has_stream |= *reinterpret_cast<const u64*>(loader + 0x48) != 0;
+        loaders.in_flight |= loader[0x28] != 0;
+    }
+    return loaders;
+}
+
+void PS4_SYSV_ABI Gt7ShapePumpHook(void* self) {
+    g_gt7_shape_pump(self);
+    if (!Gt7RenderWaitNow()) {
+        return;
+    }
+    const u8* const work = static_cast<const u8*>(self);
+    const auto begin = std::chrono::steady_clock::now();
+    u32 rounds = 0;
+    for (;;) {
+        u32 active = 0, pending = 0;
+        std::memcpy(&active, work + 0x170, sizeof(active));
+        std::memcpy(&pending, work + 0xd8, sizeof(pending));
+        const Gt7ShapeLoaders loaders = ReadGt7ShapeLoaders(work);
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - begin);
+        if (!Native::ShapePumpAgain(active, pending, loaders.in_flight,
+                                    static_cast<u64>(elapsed.count()), g_gt7_shape_pump_budget_ms)) {
+            break;
+        }
+        // The workers finish the reads: this thread only waits for a loader to come free.
+        SwitchToThread();
+        if (ReadGt7ShapeLoaders(work).has_stream) {
+            g_gt7_shape_pump(self);
+            ++rounds;
+        }
+    }
+    if (rounds != 0) {
+        g_gt7_shape_pump_rounds.fetch_add(rounds, std::memory_order_relaxed);
+    }
+}
+
+void InstallGt7ShapePump(u8* base) {
+    if (!Common::IsGt7()) {
+        return;
+    }
+    g_gt7_shape_pump_budget_ms = Native::ShapePumpBudgetMs(std::getenv("SHADGT_GT7_SHAPE_PUMP_MS"));
+    if (g_gt7_shape_pump_budget_ms == 0) {
+        std::fprintf(stderr, "[patch] PERF-GT7-260: off (SHADGT_GT7_SHAPE_PUMP_MS=0)\n");
+        return;
+    }
+    if (!g_gt7_race_hook_installed.load(std::memory_order_relaxed) || !RaceStartSignalOn()) {
+        std::fprintf(stderr, "[patch] PERF-GT7-260: not applied, it needs GT7's race module hook "
+                             "(GAME-002 and GAME-006)\n");
+        return;
+    }
+    u8* const stub = AllocNear(base);
+    if (!stub) {
+        std::fprintf(stderr, "[patch] PERF-GT7-260: no memory near the game's code for the hook\n");
+        return;
+    }
+    g_gt7_shape_pump = reinterpret_cast<ShapePumpFn>(base + kGt7ShapePump + kTextRvaShift);
+    RedirectCall(base, stub, kGt7ShapePumpCall, kGt7ShapePump,
+                 reinterpret_cast<void*>(&Gt7ShapePumpHook), "PERF-GT7-260 (shape loaders' pump)");
+}
+
+std::atomic<bool> g_gt7_race_session_entered{false}; // FIX-GT7-274
+
 void NoteGt7Race(bool race, const char* why) {
+    if (!race) {
+        g_gt7_race_session_entered.store(false, std::memory_order_release);
+    }
     if (g_in_race.exchange(race) == race) {
         return;
     }
@@ -1871,6 +2023,7 @@ void PS4_SYSV_ABI Gt7OrgRaceHook(void* self) {
         t.started = gate[0x75];
         t.phase = gate[0x118];
         t.number = int(*reinterpret_cast<const u32*>(gate + 0x11c));
+        t.ready = gate[0xca];
         bool online = false;
         if (const u8* r = Readable(holder, 0x5a8, holder_check)) {
             online = *reinterpret_cast<const u64*>(r + 0x5a0) != 0;
@@ -1894,6 +2047,10 @@ void PS4_SYSV_ABI Gt7OrgRaceHook(void* self) {
         const bool running = open && (t.requested != 0 || t.started != 0) && t.type != 3 && !paused;
         NoteRaceTrace("GT7", t, running);
         NoteRaceRunning(running, "GT7");
+        if (open && (t.phase != 3 || t.ready != 0)) {
+            g_gt7_race_session_entered.store(true, std::memory_order_release); // FIX-GT7-274
+        }
+        NoteGt7RenderWait(open && t.phase == 0 && t.ready == 0); // PERF-GT7-260
     }
     g_gt7_org_race(self);
 }
@@ -1960,6 +2117,38 @@ void InstallGt7RaceSignal(u8* base) {
     if (RaceStartSignalOn()) StartRaceSignal(); // GAME-006
 }
 
+// FIX-GTS-531: a GT Sport replay never requests a start, so GAME-006 never counted it as running
+// and the renderer kept it out of play (FIX-GTS-516): each draw waited for its new pipeline
+// without a deadline. Once a replay's cars move it asks for some 2,000 pipelines at once, made
+// from the driver's cache files or built when the caches lack them (a first replay, a new car or
+// circuit, a new driver), and each was waited for one draw at a time: the replay stopped for
+// 8-17 s at 0-20 fps under Proton (Tokyo Expressway, 20 cars, 12-04). A replay plays in the
+// race's own session (P+0x68 open, phase 3: no live session; not the pre-race screen's race
+// type 3) with no start requested or made, while the race's clock runs: Impl+0x7438, set each
+// frame by the race's update when no view's time scale is above 0 or the replay is paused
+// (0x140648a1e, GT Sport 1.69), is 1 through the replay's loading and its opening shots (some
+// 15 s drawn before the start, which waited for a few one-off pictures only: 51 ms in 13 s),
+// 0 once the clock runs (seen in play, 12-04). The rule and its count are in gts_replay_play.h.
+void NoteReplayPlaying(const RaceTrace& t) {
+    const bool time_runs =
+        ReplayPlayOn() && GtsReplayPlay::TimeRuns({.gate = t.gate,
+                                                   .requested = t.requested,
+                                                   .started = t.started,
+                                                   .phase = t.phase,
+                                                   .type = t.type,
+                                                   .paused = t.paused,
+                                                   .frozen = t.frozen});
+    const bool playing = g_replay_frames.Note(time_runs);
+    if (g_replay_playing.exchange(playing, std::memory_order_relaxed) == playing) {
+        return;
+    }
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    std::fprintf(stderr, "[patch] FIX-GTS-531 %02d:%02d:%02d.%03d GT Sport replay %s\n", now.wHour,
+                 now.wMinute, now.wSecond, now.wMilliseconds,
+                 playing ? "plays: in play" : "stopped or loading");
+}
+
 // GAME-006 (GT Sport): org_race's std::function body is a lambda that loads Impl = [self+8] and
 // jumps to the module (0x14060f510: mov rdi, [rdi+8]; jmp 0x1406486a0 in Ghidra). Its first five
 // bytes become a jump to a stub that jumps to GtsOrgRaceHook, which reads R = [Impl+0x25b0],
@@ -1998,9 +2187,12 @@ u64 PS4_SYSV_ABI GtsOrgRaceHook(void* self) {
         }
         if (RaceTraceOn()) t.demo = impl[0x82e50]; // the script's demo mode, for the trace only
         running = t.gate && (t.requested != 0 || t.started != 0) && t.type != 3 && t.paused == 0;
+        static ReadCheck frozen_check;
+        if (const u8* f = Readable(impl + 0x7438, 1, frozen_check)) t.frozen = f[0];
     }
     NoteRaceTrace("GT Sport", t, running);
     NoteRaceRunning(running, "GT Sport");
+    NoteReplayPlaying(t);
     return g_gts_org_race_body(impl);
 }
 
@@ -3628,6 +3820,36 @@ void InstallRetailBuild(u8* base) {
     // lea rdi, [rip+0xdd6595] ("VersionBuild") -> lea rdi, [rip+0xdd65a2] ("no-build")
     Apply(base, Patch{0x10c552d, {0x48, 0x8d, 0x3d, 0x95, 0x65, 0xdd, 0x00},
                       {0x48, 0x8d, 0x3d, 0xa2, 0x65, 0xdd, 0x00}, "GTS-012 retail build (VersionBuild)"});
+    // FIX-GT7-300, 1.73: the lookup is inlined in five places, so the value itself ("debug", eboot 0x5cfc750,
+    // 32 bytes before the next field) becomes "release", as 1.71's eboot ships it. Without this
+    // 1.73 shows the in-race "Detailed Settings (Debug Only)" and sky debug menus, the reward
+    // debug toasts and the placeholder text in the Cafe menu books.
+    Apply(base, Patch{0x5d0c750, {0x64, 0x65, 0x62, 0x75, 0x67, 0x00, 0x00, 0x00},
+                      {0x72, 0x65, 0x6c, 0x65, 0x61, 0x73, 0x65, 0x00},
+                      "GTS-012 retail build (1.73 VersionBuild)"});
+}
+
+// FEAT-GT7-301, 1.73 only, opt-in: the game's Settings > Debug tab (add tickets, cars and so on),
+// which 1.71 showed with the patch's former "Debug Settings" group (eboot 0x157b9b0 -> xor eax,
+// eax; ret). The Adhoc bindings IsDebugSettingEnable (eboot 0x252ca0) and IsDebugSettingAvailable
+// (0x267d40) answer true; with the retail build (GTS-012) the in-race debug menus stay hidden.
+// SHADGT_DEBUG_SETTINGS=1: on.
+void InstallDebugSettingsTab(u8* base) {
+    if (const char* env = std::getenv("SHADGT_DEBUG_SETTINGS"); !(env && env[0] == '1')) {
+        return;
+    }
+    // Checked up to the call: push rbp; mov rbp, rsp; push rbx; push rax; mov rbx, rdi;
+    // mov rdi, [rsi]; call <impl>. The first 6 bytes become *out = 1; mov al, 1; ret.
+    const auto patch = [base](u64 rva, std::vector<u8> call, const char* name) {
+        std::vector<u8> original{0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48, 0x89, 0xfb, 0x48, 0x8b, 0x3e};
+        original.insert(original.end(), call.begin(), call.end());
+        std::vector<u8> yes = original;
+        const u8 head[] = {0xc6, 0x07, 0x01, 0xb0, 0x01, 0xc3};
+        std::copy(std::begin(head), std::end(head), yes.begin());
+        Apply(base, Patch{rva, original, yes, name});
+    };
+    patch(0x262ca0, {0xe8, 0x2f, 0xb7, 0x6e, 0x03}, "1.73 Settings debug tab (IsDebugSettingEnable)");
+    patch(0x277d40, {0xe8, 0x7f, 0x7d, 0x68, 0x03}, "1.73 Settings debug tab (IsDebugSettingAvailable)");
 }
 
 // PERF-GT7-113: GT7's file cipher. The game decrypts what it reads (ChaCha20: 20 rounds, a 32-bit
@@ -4373,6 +4595,32 @@ void Install(u8* base) {
 
 } // namespace GtsProOptions
 
+// NEO-GTS-532: GT Sport's own Pro output option (its first-start question and the Screen setting:
+// prioritise quality or frame rate) switched the output the launcher chose. On a "1080p TV" its
+// quality choice (GameOptionLocal::Pro2K_OutputMode, "4K_Downsample") turns the 4K byte on after
+// the save loads: 3200x1800 checkerboard pictures brought down to 1080p, and the game's 4K rules,
+// such as replays at 30 fps (a frame every two vblanks, seen in play 12-04). The launcher's Pro
+// mode is the TV now: the option's one setter (0x1418454b0 in Ghidra, GT Sport 1.69: it asks the
+// flip thread to switch the output, applied at 0x141c6e9c0) returns at once, so the output stays
+// the one the video port gave at start (ryty_pro_mode.h). Not in the base mode (the setter does
+// nothing there). SHADGT_NEO_OUTPUT_LOCK=0: the game's option switches the output, as on a PS4 Pro.
+void InstallGtsProOutputLock(u8* base) {
+    if (Common::IsGt7() || Ryty::GetProMode() == Ryty::ProMode::Base) {
+        return;
+    }
+    const char* env = std::getenv("SHADGT_NEO_OUTPUT_LOCK");
+    if (env && env[0] == '0') {
+        std::fprintf(stderr, "[patch] NEO-GTS-532: off (SHADGT_NEO_OUTPUT_LOCK=0), the game's "
+                             "Pro output option applies\n");
+        return;
+    }
+    // cmp byte [Pro], 0 -> ret; the rest of the instruction is never reached.
+    Apply(base, Patch{0x18454b0, {0x80, 0x3d, 0xbb, 0x40, 0x98, 0x01, 0x00},
+                      {0xc3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90},
+                      "NEO-GTS-532 the launcher's TV keeps the Pro output (the game's quality or "
+                      "frame-rate option no longer switches it)"});
+}
+
 // FIX-GT7-201 (RyGT #83): GT7 crashed mid-race on Windows 11 kernels that drop AVX state from an
 // exception's context (FIX-SGT-194, JDK-8365196). Four frame-job producers (two per function, at
 // GT7.exe+0x220f22b, +0x220f522, +0x239b2eb, +0x239b54b) copy a 48-byte block from their frame
@@ -4913,6 +5161,16 @@ bool TrackRequested() {
     if (!Vulkan::RytyGtsInRace()) {
         return WideMenusOn();
     }
+    // FIX-GT7-274: org_race's gate opens while the Race Difficulty Selection menu is still
+    // fading out (~3 s before GT7 opens a track session). Switching to the reduced track
+    // layout before a session starts clears RytyGt7NativeDlssMenu() mid-menu, allowing
+    // scale_guest_display to zoom the still-visible menu until it fades to black.
+    // Hold the menu layout until a session opens (phase != 3 or scene ready), latched
+    // until org_race's gate closes so pre-race -> race and Retry stay on the track layout.
+    if (!WideMenusOn() && Vulkan::RytyRaceStartSignal() &&
+        !g_gt7_race_session_entered.load(std::memory_order_acquire)) {
+        return false;
+    }
     if (!dlss_layout && !native_dlaa && InterfaceLayoutOn() && Vulkan::RytyRaceStartSignal()) {
         if (!Vulkan::RytyRaceRunning()) {
             return false;
@@ -5178,6 +5436,179 @@ void Install(u8* base) {
 }
 } // namespace Gt7NativeMenu
 
+// FEAT-SGT-476: GT7's real-time shadow range. The scene setup (1.71 eboot 0x1c3563c, 1.73
+// 0x1a4dbfa, the same code) reads the course's EnvironmentSetting RealtimeShadowSetting (general,
+// or onboard in a cockpit view): shadowFar into xmm10, firstSplitDistance into xmm9 and
+// maxShadowFar (general only, 0 = no limit) is already in xmm11. Past shadowFar the ground only
+// gets the whole-circuit shadow map, which is far coarser than the cascades. Those six
+// position-independent loads (30 bytes, nothing branches into them) move to a stub that also
+// scales the three distances. The cascades split the range by firstSplitDistance / shadowFar,
+// so a larger first split carries the sharp shadows further out (tested: far x0.25 in a chase
+// view, whose camera far stays, moved the blurry line well ahead of the car).
+// SHADGT_GT7_SHADOW_RANGE=<first split scale> (the Graphics page's "Shadow distance": 2 or 4) or
+// far=<scale>,split=<scale>; unset or 1: off.
+namespace Gt7ShadowRange {
+constexpr u8 kLoads[30] = {
+    0xc4, 0x41, 0x7a, 0x10, 0x08,                   // vmovss xmm9, [r8]
+    0xc5, 0x7a, 0x10, 0x17,                         // vmovss xmm10, [rdi]
+    0x49, 0x8d, 0x8a, 0x20, 0xff, 0xff, 0xff,       // lea rcx, [r10 - 0xe0]
+    0x4c, 0x8b, 0x6d, 0x30,                         // mov r13, [rbp + 0x30]
+    0x44, 0x8b, 0x93, 0xcc, 0x06, 0x00, 0x00,       // mov r10d, [rbx + 0x6cc]
+    0x44, 0x8b, 0x1e,                               // mov r11d, [rsi]
+};
+// The caller's camera parameters can bring their own far distance (+4, 0 = none), which then
+// replaces shadowFar; scaling shadowFar alone changed nothing in a chase view. That load, with
+// the move after it, gets the same scale.
+constexpr u8 kOverride[9] = {
+    0xc4, 0xc1, 0x7a, 0x10, 0x45, 0x04, // vmovss xmm0, [r13 + 4]
+    0x49, 0x89, 0xf5,                   // mov r13, rsi
+};
+struct Sites {
+    u32 loads;
+    u32 override;
+};
+constexpr Sites kSites[] = {{0x1c4563c, 0x1c4581f} /* 1.71 */, {0x1a5dbfa, 0x1a5dddd} /* 1.73 */};
+
+void Install(u8* base) {
+    if (!Common::IsGt7()) return;
+    const char* env = std::getenv("SHADGT_GT7_SHADOW_RANGE");
+    if (!env || !*env) return;
+    float far_scale = 1.0f;
+    float split_scale = 1.0f;
+    const std::string text{env};
+    for (size_t start = 0; start < text.size();) {
+        const size_t end = std::min(text.find(',', start), text.size());
+        const std::string item = text.substr(start, end - start);
+        if (item.rfind("far=", 0) == 0) far_scale = std::strtof(item.c_str() + 4, nullptr);
+        else if (item.rfind("split=", 0) == 0) split_scale = std::strtof(item.c_str() + 6, nullptr);
+        else split_scale = std::strtof(item.c_str(), nullptr);
+        start = end + 1;
+    }
+    const auto valid = [](float v) { return v >= 0.25f && v <= 16.0f; };
+    if (!valid(far_scale) || !valid(split_scale)) {
+        std::fprintf(stderr, "[patch] GT7 shadow range: '%s' is out of range (0.25-16), not applied\n", env);
+        return;
+    }
+    if (far_scale == 1.0f && split_scale == 1.0f) return;
+    const auto matches = [base](u32 rva, const u8* bytes, size_t size) {
+        return ReadableRange(base + rva, size) && std::memcmp(base + rva, bytes, size) == 0;
+    };
+    for (const Sites& site : kSites) {
+        if (!matches(site.loads, kLoads, sizeof(kLoads)) ||
+            !matches(site.override, kOverride, sizeof(kOverride))) {
+            continue;
+        }
+        Native::NearCode near_code{base};
+        u8* memory = near_code.Alloc(192);
+        if (!memory) return;
+        u8* const override_stub = memory + 128;
+        if (std::abs(memory - (base + site.loads)) > INT32_MAX - 256 ||
+            std::abs(memory - (base + site.override)) > INT32_MAX - 256) {
+            return;
+        }
+        Xbyak::CodeGenerator code(128, memory);
+        Xbyak::Label far_value, split_value;
+        code.db(kLoads, sizeof(kLoads));
+        code.vmulss(code.xmm10, code.xmm10, code.ptr[code.rip + far_value]);
+        code.vmulss(code.xmm11, code.xmm11, code.ptr[code.rip + far_value]);
+        code.vmulss(code.xmm9, code.xmm9, code.ptr[code.rip + split_value]);
+        code.jmp(base + site.loads + sizeof(kLoads), Xbyak::CodeGenerator::T_NEAR);
+        code.L(far_value);
+        code.dd(std::bit_cast<u32>(far_scale));
+        code.L(split_value);
+        code.dd(std::bit_cast<u32>(split_scale));
+        // 0 (no override) stays 0; the vucomiss after it sets the flags again.
+        Xbyak::CodeGenerator over(64, override_stub);
+        over.db(kOverride, sizeof(kOverride));
+        over.vmulss(over.xmm0, over.xmm0, over.ptr[over.rip + far_value.getAddress()]);
+        over.jmp(base + site.override + sizeof(kOverride), Xbyak::CodeGenerator::T_NEAR);
+        FlushInstructionCache(GetCurrentProcess(), memory, 192);
+        const auto jump_to = [base](u32 rva, size_t size, const u8* target) {
+            std::vector<u8> jump(size, 0x90);
+            jump[0] = 0xe9;
+            const s32 rel = static_cast<s32>(target - (base + rva + 5));
+            std::memcpy(jump.data() + 1, &rel, 4);
+            return jump;
+        };
+        const Patch loads{site.loads, {std::begin(kLoads), std::end(kLoads)},
+                          jump_to(site.loads, sizeof(kLoads), memory),
+                          "FEAT-SGT-476 GT7 shadow range"};
+        const Patch override{site.override, {std::begin(kOverride), std::end(kOverride)},
+                             jump_to(site.override, sizeof(kOverride), override_stub),
+                             "FEAT-SGT-476 GT7 shadow range (camera far)"};
+        if (Apply(base, loads) && Apply(base, override)) {
+            std::fprintf(stderr, "[patch] GT7 shadow range: far x%g, first split x%g\n", far_scale,
+                         split_scale);
+        }
+        return;
+    }
+    std::fprintf(stderr, "[patch] GT7 shadow range: unsupported executable, not applied\n");
+}
+} // namespace Gt7ShadowRange
+
+// FEAT-SGT-477: GT7's real-time shadow cascades at 2048, 4096 or 8192 texels instead of 1024
+// (8192: about 1 GB in all, experimental; 4096 tested in races). The
+// render-target setup (1.71 eboot 0x27baee3, 1.73 0x2518eb3) describes the cascade array as
+// 1024x1024, four layers (movabs rax, 0x40000000400); the shadow pass and the shaders take the
+// size from that target. Its pool (base mode mov eax, Pro mode mov ecx, set before the targets are
+// made) grows by the extra bytes. Runs after the launcher's SHADGT_PATCH, which may have resized
+// the same pools for the scene, and adds to whatever value is there.
+// SHADGT_GT7_SHADOW_MAP_SIZE=2048|4096|8192 (the Graphics page's "Shadow resolution"); unset: 1024.
+namespace Gt7ShadowMapSize {
+struct Sites {
+    u32 target; // movabs rax, 0x40000000400
+    u32 pool;   // mov eax, imm32
+    u32 pro;    // mov ecx, imm32
+};
+constexpr Sites kSites[] = {{0x27caee3, 0x27caa03, 0x27ca9f2} /* 1.71 */,
+                            {0x2528eb3, 0x25289d3, 0x25289c2} /* 1.73 */};
+
+void Install(u8* base) {
+    if (!Common::IsGt7()) return;
+    const char* env = std::getenv("SHADGT_GT7_SHADOW_MAP_SIZE");
+    if (!env || !*env) return;
+    const u32 size = static_cast<u32>(std::strtoul(env, nullptr, 10));
+    if (size == 1024) return;
+    if (size != 2048 && size != 4096 && size != 8192) {
+        std::fprintf(stderr, "[patch] GT7 shadow map size: '%s' is not 2048, 4096 or 8192, not applied\n", env);
+        return;
+    }
+    const std::vector<u8> original{0x48, 0xb8, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00};
+    for (const Sites& site : kSites) {
+        if (!ReadableRange(base + site.target, original.size()) ||
+            std::memcmp(base + site.target, original.data(), original.size()) != 0 ||
+            !ReadableRange(base + site.pool, 5) || base[site.pool] != 0xb8 ||
+            !ReadableRange(base + site.pro, 5) || base[site.pro] != 0xb9) {
+            continue;
+        }
+        // Four 32-bit depth layers.
+        const u64 extra = (u64{size} * size - 1024u * 1024u) * 4 * 4;
+        const auto grow = [&](u32 rva, const char* name) {
+            u32 value;
+            std::memcpy(&value, base + rva + 1, 4);
+            if (u64{value} + extra > 0xffffffffull) return false;
+            std::vector<u8> before{base + rva, base + rva + 5};
+            std::vector<u8> after = before;
+            const u32 grown = static_cast<u32>(value + extra);
+            std::memcpy(after.data() + 1, &grown, 4);
+            return Apply(base, Patch{rva, before, after, name});
+        };
+        std::vector<u8> replacement = original;
+        std::memcpy(replacement.data() + 2, &size, 4);
+        std::memcpy(replacement.data() + 6, &size, 4);
+        if (grow(site.pool, "FEAT-SGT-477 GT7 render target pool") &&
+            grow(site.pro, "FEAT-SGT-477 GT7 render target pool (Pro)") &&
+            Apply(base, Patch{site.target, original, replacement,
+                              "FEAT-SGT-477 GT7 shadow cascades"})) {
+            std::fprintf(stderr, "[patch] GT7 shadow cascades: %ux%u, pools +%llu MB\n", size,
+                         size, static_cast<unsigned long long>(extra >> 20));
+        }
+        return;
+    }
+    std::fprintf(stderr, "[patch] GT7 shadow map size: unsupported executable, not applied\n");
+}
+} // namespace Gt7ShadowMapSize
+
 void RytyApplyGamePatches() {
     Gt7CarSign::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallPhotoExport();
@@ -5185,18 +5616,21 @@ void RytyApplyGamePatches() {
     InstallPhotoCaptureWatch(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FIX-SGT-049
     InstallFileShareDelete();
     InstallRetailBuild(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
+    InstallDebugSettingsTab(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallExperimentalSceneViewport(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMenuSnapshotSessionGuard(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallIdleKeyboardClose(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     Gt7HdrStatus::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     Gt7Presets::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // NEO-GT7-014
     GtsProOptions::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // NEO-GTS-506
+    InstallGtsProOutputLock(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // NEO-GTS-532
     InstallWideCamera(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallTriggerTelemetry(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallTriggerTelemetryGt7(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallUi4kImages(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMirrorHalfRate(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMotionBlurOption(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
+    Gt7ShadowRange::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-SGT-476
     InstallUi4kImagesGt7(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // DLSS-GT7-005
     if (!WetReflectionsWanted()) {
         // jne (reflect when wet) -> two nops
@@ -5208,6 +5642,7 @@ void RytyApplyGamePatches() {
     InstallScriptPatches(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallGt7ScriptDump(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // DIAG-GT7-043
     InstallGt7RaceSignal(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-002
+    InstallGt7ShapePump(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));  // PERF-GT7-260
     InstallGtsRaceStartSignal(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-006
     InstallGt7CpuOcclusion(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-003
     InstallGt7JobIdle(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));      // GAME-008
@@ -5225,6 +5660,7 @@ void RytyApplyGamePatches() {
     ApplyEnvironmentPatches(base);
     Gt7NativeMenu::Install(base);
     InstallWideSceneAllocation(base); // WIDE-001: after the launcher's scene size
+    Gt7ShadowMapSize::Install(base);  // FEAT-SGT-477: after the launcher's pool sizes
 }
 
 namespace Vulkan {
@@ -5261,6 +5697,10 @@ bool RytyRaceRunning() {
 }
 bool RytyRaceStartSignal() {
     return RaceStartSignalOn() && g_race_signal.load(std::memory_order_relaxed);
+}
+// FIX-GTS-531: a GT Sport replay plays (its time runs).
+bool RytyReplayPlaying() {
+    return g_replay_playing.load(std::memory_order_relaxed);
 }
 bool RytyGt7RaceHookInstalled() {
     return g_gt7_race_hook_installed.load(std::memory_order_relaxed);

@@ -181,7 +181,7 @@ namespace RyGT
             g.TranslateTransform((Width - 400 * scale) / 2, 0);
             g.ScaleTransform(scale, scale);
             using (var text = new SolidBrush(Dark.Text))
-            using (var font = new Font("Segoe UI", 9f))
+            using (var font = Dark.Ui(9f))
             {
                 var format = new StringFormat { Alignment = StringAlignment.Center };
                 g.DrawString(Caption, font, text, new RectangleF(0, 236, 400, 24), format);
@@ -356,7 +356,7 @@ namespace RyGT
         {
             using (var fill = new SolidBrush(fade(pressed ? (colours ? colour : On) : Off))) g.FillEllipse(fill, x - 12, y - 12, 24, 24);
             using (var pen = new Pen(fade(Edge))) g.DrawEllipse(pen, x - 12, y - 12, 24, 24);
-            using (var font = new Font("Segoe UI", 9.5f, FontStyle.Bold))
+            using (var font = Dark.Ui(9.5f, FontStyle.Bold))
             using (var text = new SolidBrush(fade(pressed ? Color.White : (colours ? colour : Symbol))))
             {
                 var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
@@ -469,7 +469,7 @@ namespace RyGT
             for (int i = 0; i < Players; ++i) chosen[i] = i < parts.Length ? parts[i].Trim() : "";
 
             Text = "RyGT Launcher - Controller ports";
-            Font = new Font("Segoe UI", 9f);
+            Font = Dark.Ui(9f);
             StartPosition = FormStartPosition.CenterParent;
             ClientSize = new Size(900, 540);
             MinimumSize = new Size(760, 420);
@@ -484,7 +484,7 @@ namespace RyGT
             outer.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             outer.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             Controls.Add(outer);
-            var heading = new Label { Text = "Controller ports", AutoSize = true, Font = new Font("Segoe UI Semibold", 16f), Margin = new Padding(0, 0, 0, 4) };
+            var heading = new Label { Text = "Controller ports", AutoSize = true, Font = Dark.Semibold(16f), Margin = new Padding(0, 0, 0, 4) };
             outer.Controls.Add(heading, 0, 0);
             outer.SetColumnSpan(heading, 2);
 
@@ -506,7 +506,7 @@ namespace RyGT
             for (int i = 0; i < Players; ++i)
             {
                 int player = i;
-                table.Controls.Add(new Label { Text = "Player " + (i + 1), AutoSize = true, Margin = new Padding(0, 9, 10, 0), Font = new Font("Segoe UI Semibold", 9.5f) }, 0, i * 3);
+                table.Controls.Add(new Label { Text = "Player " + (i + 1), AutoSize = true, Margin = new Padding(0, 9, 10, 0), Font = Dark.Semibold(9.5f) }, 0, i * 3);
                 var nameRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 4, 0, 0) };
                 nameRow.Controls.Add(new Label { Text = "Name", AutoSize = true, Margin = new Padding(0, 4, 8, 0) });
                 names[i] = new TextBox { Width = 130, BorderStyle = BorderStyle.FixedSingle, MaxLength = MaxNameBytes,

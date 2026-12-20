@@ -32,6 +32,7 @@
 #include <tsl/robin_map.h>
 #include <tsl/robin_set.h>
 #include "common/fast_hash.h"
+#include "ryty_gpu/native/poll_stride.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/specialization.h"
@@ -384,10 +385,14 @@ private:
     bool InstallPrewarmRecord(PrewarmRecord& record);
     void PrewarmRead(std::stop_token stop);
     /// FIX-SGT-255: what a finished splash precompile built, so a later start with the same
-    /// renderer, driver, store and switches builds only what is new (see the .cpp).
+    /// driver, store and switches builds only what is new; a new renderer alone doesn't count
+    /// (PERF-SGT-307; see the .cpp).
     std::string PrecompiledFingerprint();
     void LoadPrecompiled();
     void SavePrecompiled();
+    /// FIX-SGT-440: the record of the builds finished so far, written while a precompile runs.
+    void PrecompiledProgressSaver(std::stop_token stop);
+    bool WritePrecompiled(const std::unordered_set<std::string>& names, bool partial);
     /// FEAT-GTS-470: other GPU families' stored pipelines made this GPU's (see the .cpp).
     void ImportForeignPipelines(std::stop_token stop);
     /// FEAT-GTS-471: this GPU's stored pipelines as the manifest's recipe file (see the .cpp).
@@ -717,6 +722,9 @@ private:
     } catch_up;
     tsl::robin_map<GraphicsPipelineKey, std::shared_ptr<PipelineBuild>> pending_builds;
     std::chrono::steady_clock::time_point stale_ahead_checked{};
+    // PERF-SGT-337: GetGraphicsPipeline's two clock reads, on one draw in a stride.
+    Native::PollStride catch_up_poll{Native::ClockPollDraws()};
+    Native::PollStride stale_ahead_poll{Native::ClockPollDraws()};
     // PERF-038: stored pipelines built in the background (opt-in, SHADGT_PREWARM=1).
     bool prewarm_enabled{};
     std::mutex prewarm_mutex;
@@ -734,6 +742,14 @@ private:
     bool precompiled_on{};       // the record is used and written this start
     bool precompiled_save{};     // this start's reader read every stored pipeline it listed
     std::atomic<bool> precompiled_saved{};
+    /// FIX-SGT-440: names whose build finished (or an earlier record named), not yet taken by
+    /// PrecompiledProgressSaver (precompiled_mutex); set once LoadPrecompiled has run.
+    std::vector<std::string> precompiled_built;
+    std::atomic<bool> precompiled_loaded{};
+    std::filesystem::path precompiled_path; // this store's and fingerprint's record (LoadPrecompiled)
+    std::string precompiled_fingerprint;
+    std::mutex precompiled_write_mutex;
+    std::jthread precompiled_saver;
     /// FIX-GTS-468: stored pipelines the workers finished building. The command thread moves
     /// them from pending_builds into graphics_pipelines (AdoptPrewarmed), where the retention
     /// trim can release the ones no draw uses; left in pending_builds they were never released.
@@ -772,6 +788,9 @@ private:
     /// nothing uses them; a draw lists them from the store again (GetProgram).
     std::vector<u64> prewarm_programs;
     void ReleasePrewarmModules();
+    /// FIX-SGT-396: pipelines or builds went since the last release of idle store-read modules.
+    bool stored_modules_dirty{};
+    void ReleaseIdleStoredModules();
     /// PERF-076: new graphics pipelines build in the background while their draws are skipped.
     static bool AsyncPipelines();
     static bool WritesMemory(const std::array<const Shader::Info*, MaxShaderStages>& infos);
@@ -854,6 +873,8 @@ private:
         std::atomic<bool> done{};
         std::mutex mutex;
         std::condition_variable cv;
+        /// FIX-SGT-411: a shader the store lacked, queued or being translated.
+        NewShaderWork new_shader_work;
     };
     class TranslateWorkers;
     bool AsyncTranslation() const;

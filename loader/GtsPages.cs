@@ -272,7 +272,7 @@ namespace RyGT
                 dlss.Text = dlssInstalled ? "Upscale with NVIDIA DLSS (RTX cards; instead of FSR)"
                                           : "Upscale with NVIDIA DLSS (add the DLSS files first)";
                 dlss.Enabled = dlssInstalled;
-                dlssg.Text = dlssgInstalled ? "DLSS frame generation: about 2x the frames (RTX 40+)"
+                dlssg.Text = dlssgInstalled ? "DLSS frame generation: about 2x the frames (RTX 40+; RTX 20/30 with MFG-Unlocker in the dlss folder)"
                                             : "DLSS frame generation (add the DLSS files first)";
                 dlssg.Enabled = dlssgInstalled;
             };
@@ -473,10 +473,16 @@ namespace RyGT
             dlssAdvice.ForeColor = Dark.AccentText;
             dlssAdvice.Visible = false;
             upscaling.Controls.Add(dlssAdvice);
+            // FIX-RT-168: an accent line while an AMD FSR upscaler is the method, until the FSR crashes are fixed.
+            var fsrAdvice = Hint(FsrCrashAdvice);
+            fsrAdvice.ForeColor = Dark.AccentText;
+            fsrAdvice.Visible = false;
+            upscaling.Controls.Add(fsrAdvice);
             bool fillingQuality = false;
             Action updateQualityGuide = delegate {
                 dlssAdvice.Text = upscaler.SelectedIndex == 4 ? DlssAdvice : "";
                 dlssAdvice.Visible = upscaler.SelectedIndex == 4;
+                fsrAdvice.Visible = upscaler.SelectedIndex >= 1 && upscaler.SelectedIndex <= 3;
                 if (quality.SelectedIndex < 0) return;
                 qualityGuide.Text = upscaler.SelectedIndex == 4
                     ? UseDlssGuide + " " + DlssModeGuide(quality.SelectedIndex)
@@ -537,9 +543,14 @@ namespace RyGT
                 dlssg.Checked = frames.SelectedIndex == 2;
             };
             row(frameGen, "Method", frames);
+            // FIX-RT-168: the FSR crash advice while AMD FSR frame generation is the method.
+            var fsrFramesAdvice = Hint(FsrCrashAdvice);
+            fsrFramesAdvice.ForeColor = Dark.AccentText;
+            frameGen.Controls.Add(fsrFramesAdvice);
             Action updateAntiLag = delegate
             {
                 bool generated = frames.SelectedIndex != 0;
+                fsrFramesAdvice.Visible = frames.SelectedIndex == 1;
                 antiLag.Enabled = !generated;
                 antiLag.Text = generated ? "AMD Anti-Lag (off while frame generation is on)"
                                          : "AMD Anti-Lag: lower input lag (AMD GPUs)";
@@ -612,7 +623,8 @@ namespace RyGT
             var section = config.TryGetValue("Vulkan", out found) ? found as Dictionary<string, object> : null;
             if (section == null) { section = new Dictionary<string, object>(); config["Vulkan"] = section; }
             section["gpu_id"] = device.Index;
-            // Extra identity fields are launcher-owned; the renderer consumes gpu_id.
+            // FIX-SGT-328: the renderer picks the device by device_uuid when it names one in the
+            // game's process (the list order can differ there), else by gpu_id.
             section["device_uuid"] = device.Index < 0 ? "" : device.Uuid;
             section["device_name"] = device.Index < 0 ? "" : device.Name;
             Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath));
@@ -1167,7 +1179,7 @@ namespace RyGT
                                    !ReadSetting("GPU", "framegen_enabled", false) &&
                                    !ReadSetting("GPU", "dlssg_enabled", false);
                     StartGameGts(root, settings.HddStreaming, experimentalSceneSize, antiLag,
-                              ReadSetting("GPU", "shader_pretranslate", true), CustomEnvironment.Copy(settings.Env),
+                              ReadSetting("GPU", "shader_pretranslate", false), CustomEnvironment.Copy(settings.Env),
                               ReportStartFailure);
                     status.Text = "GT Sport is starting. Logs: logs\\stdout.log and logs\\stderr.log.";
                 }));
@@ -1220,16 +1232,15 @@ namespace RyGT
                     // a record (shaders\<serial>.manifest) and its code (shaders\<serial>.capture, this
                     // PC's only); at start, the ones the shader store lacks (after a renderer update)
                     // are translated again in the background.
-                    // FEAT-GTS-285: on by default (the renderer's default too), so unchecked turns
-                    // it off.
+                    // FIX-RT-157: off unless checked, as GT7's: the renderer records only with
+                    // SHADGT_MANIFEST_RECORD=1 (FIX-SGT-364), and recording costs play time. Unchecked
+                    // sets neither, so the renderer's defaults hold: pre-translation of the manifests
+                    // there are stays on, recording off (FEAT-GTS-285 had the option on, and unchecked
+                    // turned pre-translation off).
                     if (shaderPretranslate)
                     {
                         start.EnvironmentVariables["SHADGT_MANIFEST_RECORD"] = "1";
                         start.EnvironmentVariables["SHADGT_MANIFEST_PRETRANSLATE"] = "1";
-                    }
-                    else
-                    {
-                        start.EnvironmentVariables["SHADGT_MANIFEST_PRETRANSLATE"] = "0";
                     }
                     // FEAT-GTS-433: the user's list last, so it wins. FIX-RT-063: each one is logged by
                     // name and value, so a bug report's setup.log shows them.

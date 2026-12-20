@@ -17,6 +17,9 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include "common/assert.h"
+#include "common/diagnostics.h"
+
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
 #include <intrin.h>
 #endif
@@ -100,12 +103,13 @@ inline constexpr std::array<const char*, SiteCount> kName{
 };
 
 #ifdef SHADGT_DIAGNOSTICS
+// PERF-SGT-367: checked by every scope (Common::DiagSwitch).
+inline constinit Common::DiagSwitch g_enabled{[] {
+    const char* env = std::getenv("SHADGT_DIAG_ORDERED_FRACTION");
+    return env && env[0] == '1';
+}};
 inline bool Enabled() {
-    static const bool on = [] {
-        const char* env = std::getenv("SHADGT_DIAG_ORDERED_FRACTION");
-        return env && env[0] == '1';
-    }();
-    return on;
+    return g_enabled.On();
 }
 #else
 inline constexpr bool Enabled() {
@@ -235,9 +239,23 @@ inline Stack& LocalStack() {
 class Scope {
 public:
     explicit Scope(Site site) {
-        if (!Enabled()) {
-            return;
+        if (Enabled()) [[unlikely]] {
+            Begin(site);
         }
+    }
+    ~Scope() {
+        if (active) [[unlikely]] {
+            End();
+        }
+    }
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+
+private:
+    // PERF-SGT-367: out of line, so that while the measure is off a scope is a load and a branch
+    // where it is made. Its constructor had become too large to inline: a diagnostics build paid
+    // a call for each scope (1.9 % of the recorder thread in a GT7 replay, with the measure off).
+    SHAD_NO_INLINE void Begin(Site site) {
         Stack& stack = LocalStack();
         if (stack.depth >= stack.frames.size()) {
             return;
@@ -255,10 +273,7 @@ public:
         stack.frames[stack.depth++] = {Ticks(), 0, site, kind};
         active = true;
     }
-    ~Scope() {
-        if (!active) {
-            return;
-        }
+    SHAD_NO_INLINE void End() {
         Stack& stack = LocalStack();
         const StackFrame frame = stack.frames[--stack.depth];
         const std::uint64_t elapsed = Ticks() - frame.start;
@@ -276,10 +291,7 @@ public:
             stack.frames[stack.depth - 1].children += elapsed;
         }
     }
-    Scope(const Scope&) = delete;
-    Scope& operator=(const Scope&) = delete;
 
-private:
     bool active = false;
 };
 #else

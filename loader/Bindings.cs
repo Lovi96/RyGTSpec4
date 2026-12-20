@@ -7,7 +7,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Text;
 
 namespace RyGT
@@ -93,74 +92,29 @@ namespace RyGT
         /// Deadzones, 1 (almost none) to 127: the sticks' and the triggers'.
         public int LeftDeadzone = 5, RightDeadzone = 5, L2Deadzone = 1, R2Deadzone = 1;
 
-        readonly string root;
         readonly string path;
         bool backedUp;
 
-        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        static extern IntPtr LoadLibraryEx(string file, IntPtr reserved, uint loadFlags);
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
-        static extern IntPtr GetProcAddress(IntPtr module, string name);
-
-        [DllImport("kernel32.dll")]
-        static extern bool FreeLibrary(IntPtr module);
-
-        delegate int DefaultConfigFn(IntPtr buffer, int size);
-
-        /// The bindings in `root`'s bindings file (made from shadGT's defaults when there is none yet).
-        public Bindings(string root) : this(root, false)
+        /// The bindings in `root`'s bindings file, or shadGT's defaults when there is none yet.
+        public Bindings(string root)
         {
+            path = Path.Combine(root, "user", "input_config", "default.ini");
+            Load(File.Exists(path) ? File.ReadAllLines(path) : null);
         }
 
-        Bindings(string root, bool defaults)
+        /// shadGT's defaults (Rows and DefaultKeys), never saved.
+        /// FIX-RT-153: they no longer come from the renderer. The launcher loaded libs\libSceVideoOut.prx
+        /// for its ryty_get_default_input_config export, which no RyGT renderer has, and freed it again;
+        /// under Wine 11 that also frees MMDevAPI, whose unload aborts the launcher when it never played
+        /// audio (exit code 3). The Controls page did it at each refresh.
+        Bindings()
         {
-            this.root = root;
-            path = Path.Combine(root, "user", "input_config", "default.ini");
-            if (defaults) { LoadDefaults(); return; }
-            if (!File.Exists(path)) WriteDefaultConfig();
-            Load(File.Exists(path) ? File.ReadAllLines(path) : null);
+            Load(null);
         }
 
         public static Row RowOf(string output)
         {
             return Rows.FirstOrDefault(r => r.Output == output);
-        }
-
-        /// The default config text from the deployed shadGT library, or null when the library
-        /// or its ryty_get_default_input_config export is unavailable (older builds), in which
-        /// case the hardcoded DefaultKeys apply.
-        static string GetDefaultConfigFromLibrary(string root)
-        {
-            var prx = Path.Combine(root, "libs", "libSceVideoOut.prx");
-            if (!File.Exists(prx)) return null;
-            IntPtr module = IntPtr.Zero;
-            try
-            {
-                module = LoadLibraryEx(prx, IntPtr.Zero, 0);
-                if (module == IntPtr.Zero) return null;
-                IntPtr proc = GetProcAddress(module, "ryty_get_default_input_config");
-                if (proc == IntPtr.Zero) return null;
-                var fn = (DefaultConfigFn)Marshal.GetDelegateForFunctionPointer(proc, typeof(DefaultConfigFn));
-                int required = -fn(IntPtr.Zero, 0);
-                if (required <= 1) return null;
-                IntPtr buffer = Marshal.AllocHGlobal(required);
-                try
-                {
-                    if (fn(buffer, required) != required) return null;
-                    var bytes = new byte[required - 1];
-                    Marshal.Copy(buffer, bytes, 0, required - 1);
-                    return Encoding.ASCII.GetString(bytes);
-                }
-                finally
-                {
-                    Marshal.FreeHGlobal(buffer);
-                }
-            }
-            finally
-            {
-                if (module != IntPtr.Zero) FreeLibrary(module);
-            }
         }
 
         /// A binding line, "output[:player] = input[:controller]" with # comments, split apart.
@@ -192,32 +146,16 @@ namespace RyGT
             return MouseInputs.Contains(input);
         }
 
-        /// Creates the bindings file from shadGT's defaults when it doesn't exist yet.
-        void WriteDefaultConfig()
-        {
-            var text = GetDefaultConfigFromLibrary(root);
-            if (text == null) return;
-            Directory.CreateDirectory(Path.GetDirectoryName(path));
-            File.WriteAllText(path, text, new UTF8Encoding(false));
-        }
-
-        /// shadGT's defaults (from its library when it has them).
-        void LoadDefaults()
-        {
-            var text = GetDefaultConfigFromLibrary(root);
-            Load(text != null ? text.Split('\n') : null);
-        }
-
         /// Every binding back to shadGT's defaults (not saved yet).
         public void RestoreDefaults()
         {
-            LoadDefaults();
+            Load(null);
         }
 
         /// One control back to its default (not saved yet).
         public void Reset(string output)
         {
-            var defaults = new Bindings(root, true);
+            var defaults = new Bindings();
             string pad;
             if (defaults.Pad.TryGetValue(output, out pad)) Pad[output] = pad; else Pad.Remove(output);
             List<string> keys;
@@ -227,7 +165,7 @@ namespace RyGT
         /// Whether a control is as it is by default.
         public bool IsDefault(string output)
         {
-            var defaults = new Bindings(root, true);
+            var defaults = new Bindings();
             string a, b;
             Pad.TryGetValue(output, out a);
             defaults.Pad.TryGetValue(output, out b);

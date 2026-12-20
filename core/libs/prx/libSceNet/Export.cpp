@@ -1281,6 +1281,56 @@ void install_game_log() {
     });
 }
 
+// PERF-GT7-261: GT7 1.71's online client (Vegas) makes a failed request again, up to five times,
+// and sleeps 0.1 to 0.85 s before each new attempt (pdistd/retry/detail.h, compiled into five
+// functions: Client::Impl::signIn at ELF 0x2d4be00, 0x2d51930, 0x2d53610, 0x2d55ef0 and
+// 0x30f1b00). Without RyGT online every host lookup fails at once (sceNetResolverStartNtoa), so a
+// request costs its sleeps alone, 1.6 to 1.8 s, and the game makes three to five rounds of them
+// while it starts and at each return to the world map. Each loop jumps over its sleep when the
+// delay is zero ("jle rel32"); here that jump is taken always ("nop; jmp rel32", same target), so
+// the five attempts fail one after the other. Only without RyGT online, and only where version
+// 1.71 has these instructions. RYGT_GT7_RETRY_WAIT=1 keeps the game's waits.
+struct RetryWait {
+    std::uintptr_t elf_address;  // of the "jle rel32" over the sleep
+    unsigned char target[4];     // its rel32
+};
+constexpr RetryWait kRetryWaits[] = {
+    {0x2d4c80b, {0x0c, 0xf8, 0xff, 0xff}}, {0x2d51d8a, {0x74, 0xfd, 0xff, 0xff}}, {0x2d53ba7, {0xa7, 0xfb, 0xff, 0xff}},
+    {0x2d56980, {0x7c, 0xf7, 0xff, 0xff}}, {0x30f21f3, {0x05, 0xfb, 0xff, 0xff}},
+};
+
+bool readable_code(const unsigned char* code, std::size_t size) {
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(code, &info, sizeof(info)) || info.State != MEM_COMMIT) return false;
+    return code + size <= static_cast<const unsigned char*>(info.BaseAddress) + info.RegionSize;
+}
+
+void skip_offline_retry_waits() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (RyGTOnline::Enabled()) return;
+        const char* keep = std::getenv("RYGT_GT7_RETRY_WAIT");
+        if (keep && keep[0] == '1') return;
+        auto* const image = reinterpret_cast<unsigned char*>(GetModuleHandleA(nullptr)) + 0x10000;
+        int skipped = 0;
+        for (const RetryWait& wait : kRetryWaits) {
+            unsigned char* const code = image + wait.elf_address;
+            if (!readable_code(code, 6) || code[0] != 0x0f || code[1] != 0x8e || std::memcmp(code + 2, wait.target, 4) != 0)
+                continue;
+            const unsigned char always[2] = {0x90, 0xe9};
+            DWORD old = 0;
+            if (!VirtualProtect(code, sizeof(always), PAGE_EXECUTE_READWRITE, &old)) continue;
+            std::memcpy(code, always, sizeof(always));
+            VirtualProtect(code, sizeof(always), old, &old);
+            FlushInstructionCache(GetCurrentProcess(), code, sizeof(always));
+            ++skipped;
+        }
+        if (skipped != 0)
+            std::fprintf(stderr, "[patch] PERF-GT7-261: without RyGT online, GT7's failed requests are made again at once (%d of %d places)\n",
+                skipped, static_cast<int>(std::size(kRetryWaits)));
+    });
+}
+
 // Install as early as possible, so the log covers the boot: this library loads before the game
 // starts, but the hook needs RyGT's libc, which may load after it.
 struct EarlyGameLog {
@@ -1294,11 +1344,13 @@ struct EarlyGameLog {
 } g_early_game_log;
 #else
 void install_game_log() {}
+void skip_offline_retry_waits() {}
 #endif
 
 int APS5_VABI sceNetInit_nid_postfix(void) {
     std::lock_guard<std::mutex> lk(g_mutex);
     install_game_log();
+    skip_offline_retry_waits();
     g_net_inited = true;
     return 0;
 }
@@ -2302,6 +2354,7 @@ int APS5_VABI sceNetResolverStartNtoa(int rid, const char* hostname, void* addr,
     const bool polyphony = name.find('{') != std::string::npos || name.find("gran-turismo.com") != std::string::npos ||
         name.find("granturismo-online.net") != std::string::npos;
     if (!RyGTOnline::Enabled()) {
+        skip_offline_retry_waits();  // PERF-GT7-261
         *errno_slot() = NET_ENOENT;
         return NET_ERROR_RESOLVER_ENODNS;
     }

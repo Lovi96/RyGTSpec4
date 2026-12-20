@@ -7,7 +7,6 @@
 #include <chrono>
 #include <thread>
 
-#include "GameSerial.hpp"
 #include "SceTypes.hpp"
 #include "prx//libc/include/General.hpp"
 #include "prx/libScePad/include/Pad.hpp"
@@ -345,13 +344,11 @@ int APS5_VABI scePadReadStateExt(int handle, PadData* data) {
   data->device_unique_data[10] = 0xff;
  }
  if (Pad::Wheel().IsFanatec()) {
-  // A Fanatec base reports its wheel in the pad data's device-unique block, which the game's
-  // Fanatec port reads in a race (GT Sport: eboot 0x1c38174): steering (16 bits, centre 0x8000),
-  // then accelerator and brake (16 bits, released at 0xffff, with a deadzone of 3276 at that end)
-  // and the H-shifter gear (byte 8, one bit per gear, 0 in neutral). FEAT-RT-057: GT Sport keeps
-  // its handbrake in byte 7 and clutch in byte 10; GT7 reads them the other way round, so the
-  // order is chosen per game. Both bytes are released at 0xff and pulled at 0x00.
-  // FEAT-RT-057: Pad::Gear*Mask maps gear actions to bits.
+  // A Fanatec base reports its wheel in the pad data's device-unique block, which GT Sport's
+  // Fanatec port reads in a race (eboot 0x1c38174): steering (16 bits, centre 0x8000), then
+  // accelerator and brake (16 bits, released at 0xffff, with a deadzone of 3276 at that end),
+  // clutch (byte 7) and handbrake (byte 10) released at 0xff, and the H-shifter gear (byte 8,
+  // one bit per gear, 0 in neutral). FIX-RT-085: clutch on byte 7, not byte 10.
   const auto pedal = [](std::uint16_t value) {
    return static_cast<std::uint16_t>(0xffff - std::min<std::uint32_t>(0xffff, 3276u + static_cast<std::uint32_t>(value) * 62259u / 65535u));
   };
@@ -362,13 +359,11 @@ int APS5_VABI scePadReadStateExt(int handle, PadData* data) {
   std::memcpy(data->device_unique_data + 0, &steering, 2);
   std::memcpy(data->device_unique_data + 2, &accelerator, 2);
   std::memcpy(data->device_unique_data + 4, &brake, 2);
-  // FEAT-RT-057: the strongest joystick/published source wins; the two bytes differ per game.
+  // FEAT-RT-057: the strongest joystick/published source wins.
   const std::uint16_t handbrake = std::max(wheel.handbrake, Pad::ReadHandbrake());
-  const auto clutchByte = static_cast<std::uint8_t>(0xff - (wheel.clutch >> 8));
-  const auto handbrakeByte = static_cast<std::uint8_t>(0xff - (handbrake >> 8));
-  data->device_unique_data[7] = GameSerial::RunningGt7() ? clutchByte : handbrakeByte;
-  data->device_unique_data[8] = wheel.gear; // FEAT-RT-057: 0 is neutral
-  data->device_unique_data[10] = GameSerial::RunningGt7() ? handbrakeByte : clutchByte;
+  data->device_unique_data[7] = static_cast<std::uint8_t>(0xff - (wheel.clutch >> 8));
+  data->device_unique_data[8] = wheel.gear; // 0 is neutral
+  data->device_unique_data[10] = static_cast<std::uint8_t>(0xff - (handbrake >> 8));
  }
  data->orientation_w = 1.0f;
  data->acceleration_y = 1.0f;

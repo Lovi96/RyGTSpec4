@@ -1,4 +1,5 @@
 #include "ryty_gpu/ryty_camera_runtime.cpp"
+#include "runtime_stubs.h"
 #include <cstdio>
 namespace Ryty::Camera { bool overlay_visible{}; bool OverlayOpen() { return overlay_visible; } }
 using namespace Ryty::Camera;

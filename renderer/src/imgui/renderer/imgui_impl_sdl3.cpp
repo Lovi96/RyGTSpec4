@@ -8,6 +8,7 @@
 #include <chrono>
 #include <vector>
 #include <imgui.h>
+#include "common/game_title.h"
 #include "common/logging/log.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
@@ -715,9 +716,11 @@ static void UpdateMouseData() {
         if (io.WantSetMousePos)
             SDL_WarpMouseInWindow(bd->window, io.MousePos.x, io.MousePos.y);
 
-        // (Optional) Fallback to provide mouse position when focused (SDL_EVENT_MOUSE_MOTION
-        // already provides this when hovered or captured)
-        if (bd->mouse_buttons_down == 0) {
+        // FIX-GT7-286: while the overlay draws its cursor, keep the position from SDL
+        // motion events in this window. The global fallback can overwrite it between clicks.
+        const bool use_motion = io.MouseDrawCursor && Common::IsGt7() &&
+                                SDL_GetMouseFocus() == bd->window;
+        if (bd->mouse_buttons_down == 0 && !use_motion) {
             // Single-viewport mode: mouse position in client window coordinates (io.MousePos is
             // (0,0) when the mouse is on the upper-left corner of the app window)
             float mouse_x_global, mouse_y_global;

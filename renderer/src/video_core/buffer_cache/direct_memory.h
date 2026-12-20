@@ -13,6 +13,7 @@
 #include <mutex>
 #include <vector>
 
+#include "common/lean_mutex.h"
 #include "common/types.h"
 #include "video_core/buffer_cache/imported_page_coverage.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -59,6 +60,8 @@ public:
     /// Imports the views covering [address, address + size) not imported yet. True when every
     /// page of the range is now mapped for the GPU.
     bool EnsureImported(VAddr address, u64 size);
+    /// PERF-SGT-457: moves on whenever an imported view is made or dropped.
+    static u64 ImportedViewEpoch();
     /// FIX-SGT-254 (RyGT #148): true once the driver has refused host-memory imports for good
     /// (Wine/Proton with RADV: guest memory is file-backed there, and only anonymous memory
     /// imports). No import is tried after that, and the renderer copies guest memory instead.
@@ -71,6 +74,8 @@ public:
 
     /// Best-effort worker warm-up: never waits for the view mutex, imports at most
     /// eight small views per visit, and does not run pending-release callbacks.
+    /// PERF-SGT-300: an allocation found too large to warm is not looked at again until the
+    /// guest mappings change.
     void WarmImported(VAddr address, u64 size);
 
     /// D6: the imported buffer holding the whole range and the range's offset in it, when one
@@ -173,7 +178,7 @@ private:
 
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;
-    mutable std::mutex mutex;
+    mutable Common::LeanMutex mutex; // PERF-SGT-302: taken at every draw
     ImportedPageCoverage<> imported_coverage;
     std::map<VAddr, View> views; // by begin
     // FIX-SGT-014: by begin; may overlap `views` and each other. PERF-SGT-257: a multimap, so a
@@ -185,6 +190,10 @@ private:
     std::vector<std::shared_ptr<void>> held_native_releases;
     std::map<VAddr, VAddr> failed; // failed view base -> committed end; invalidated on unmap
     u64 failed_generation{};
+    /// PERF-SGT-300: allocations WarmImported leaves to the normal path (begin -> end looked at),
+    /// with the mapping generation they were found in.
+    std::map<VAddr, VAddr> warm_refused;
+    u64 warm_refused_generation{};
     std::unique_ptr<Buffer> l1;
     std::unique_ptr<Buffer> l2_pool;
     std::unique_ptr<Buffer> zero_page;

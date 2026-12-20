@@ -59,7 +59,8 @@ public:
     }
     bool Capture(u64 frame, GtsSceneImage color, GtsSceneImage depth,
                  GtsSceneImage motion, GtsSceneImage resolved,
-                 const std::array<float, 28>& constants);
+                 const std::array<float, 28>& constants,
+                 bool fg_only = false);
     bool HasScene(u64 frame, u64 resolvedUid) const;
     bool CopyFrameGenerationInputs(u64 frame, RytyFrameGen::SceneSnapshot& snapshot,
                                    bool native_hudless = false);
@@ -118,6 +119,8 @@ private:
     u64 sceneFrame{~u64{}}, sceneUid{}, displayUid{}, outputFrame{~u64{}};
     float jitterX{}, jitterY{}, frameTimeMs{1000.f / 60};
     float motionScaleX{}, motionScaleY{};
+    Ryty::Camera::SceneCamera scene_camera{};
+    bool camera_cut{};
     bool reset{true}, supportedDisplay{}, nativeDirty{};
     std::atomic_bool failed{};
     bool useFsr{}; // FSR-200: the scene goes to FSR instead of DLSS

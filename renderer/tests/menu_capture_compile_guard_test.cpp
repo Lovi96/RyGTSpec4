@@ -30,6 +30,24 @@ TEST(MenuCompilePolicy, KeepGoingMenusRequireVerifiedIdleCaptureHooks) {
     }
 }
 
+// FIX-SGT-331: keep going skips a depth-only draw out of races as it does in them; each side's
+// switch brings its wait back without the other's, and the other modes always wait.
+TEST(MenuCompilePolicy, KeepGoingSkipsDepthOnlyDrawsUnlessItsSideWaits) {
+    for (const bool in_race : {false, true}) {
+        for (const bool race_wait : {false, true}) {
+            for (const bool menu_wait : {false, true}) {
+                for (const unsigned mode : {0u, 1u}) {
+                    EXPECT_TRUE(Native::DepthOnlyDrawWaits(mode, in_race, race_wait, menu_wait));
+                }
+                EXPECT_EQ(Native::DepthOnlyDrawWaits(2, in_race, race_wait, menu_wait),
+                          in_race ? race_wait : menu_wait);
+            }
+        }
+    }
+    static_assert(!Native::DepthOnlyDrawWaits(2, false, false, false));
+    static_assert(Native::DepthOnlyDrawWaits(2, true, true, false));
+}
+
 // FIX-SGT-049: while GT Sport renders a photo every draw waits, in every mode and state.
 TEST(MenuCompilePolicy, PhotoCaptureAlwaysWaits) {
     for (unsigned mode = 0; mode != 3; ++mode) {

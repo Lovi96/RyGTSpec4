@@ -8,6 +8,7 @@
 #include <chrono>
 #include <functional>
 #include <thread>
+#include "common/renderer_cores.h"
 #include "common/types.h"
 
 namespace Common {
@@ -96,6 +97,14 @@ bool CompileThreadsLow();
 /// same thread.
 void BeginForegroundCompile();
 void EndForegroundCompile();
+
+/// PERF-SGT-301: where Windows' CPU sets are missing (Wine, Proton), gives the calling thread a
+/// physical core of its own (both hardware threads) by affinity, when the CPU has SMT, one kind of
+/// core and enough cores left for the game. SHADGT_RENDERER_CORES=0 turns it off. Once, at the
+/// start of the thread.
+void ClaimRendererCore(RendererCore role);
+/// PERF-SGT-301: moves this process's other threads off the cores ClaimRendererCore gave.
+void KeepOffRendererCores();
 
 void SetThreadName(void* thread, const char* name);
 
