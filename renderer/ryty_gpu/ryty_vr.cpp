@@ -3325,6 +3325,55 @@ bool SkipMirrorDraw(u32 width, u32 height) {
     return skip;
 }
 
+bool SkipStars(u64 vertex_shader, const u32* user_data, u32 first, u32 count) {
+    constexpr u64 kStars = 0xc5f3bdff; // the vertex stage: reads a star, turns and projects it
+    static const bool wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_STAR_SKIP");
+        return !(env && env[0] == '0');
+    }();
+    if (vertex_shader != kStars || !wanted || !InStereo()) {
+        return false;
+    }
+    const auto pointer = [&](const u32* words) {
+        return (u64{words[1] & 0xfff} << 32) | words[0];
+    };
+    const u64 view_at = pointer(user_data), list_at = pointer(user_data + 2);
+    if (view_at == 0 || list_at == 0) {
+        return false;
+    }
+    u32 list[11];
+    std::memcpy(list, reinterpret_cast<const void*>(list_at), sizeof(list));
+    const u32 stride = (list[1] >> 16) & 0x3fff, stars = list[2];
+    if (list[10] != 0 || stride != 16 || u64{first} + count > stars) {
+        return false; // the other kind, given by its place: always drawn
+    }
+    const float* const view = reinterpret_cast<const float*>(view_at);
+    const float* const matrix = view + 0x3da; // a star's direction, four floats a row, to the picture
+    const float far_away = view[0x42d] * view[0x149];
+    // Half the widest quad the shaders make of a star, in the picture's units.
+    const float edge = 1.0f + std::max(view[0x433], std::sqrt(std::max(view[0x12f], 0.0f)) * view[0x43c]) *
+                                  std::max(view[0x156], view[0x157]);
+    if (!(edge >= 1.0f && edge < 2.0f)) {
+        return false;
+    }
+    constexpr float kHorizon = -0.05f; // three degrees under it: the ground is in front
+    const float* star = reinterpret_cast<const float*>(pointer(list)) + u64{first} * 4;
+    for (u32 i = 0; i < count; ++i, star += 4) {
+        const float up = star[0] * view[0x3fb] + star[1] * view[0x3ff] + star[2] * view[0x403];
+        if (up < kHorizon) {
+            continue;
+        }
+        const float x = star[0] * far_away, y = star[1] * far_away, z = star[2] * far_away;
+        const auto at = [&](u32 k) { return x * matrix[k] + y * matrix[4 + k] + z * matrix[8 + k] + matrix[12 + k]; };
+        const float reach = at(3) * edge;
+        // Written so that anything that is not a number counts as seen.
+        if (!(reach <= 0.0f || std::abs(at(0)) > reach || std::abs(at(1)) > reach)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 #ifdef RYGT_VR_DEV
 bool SkipGlowDraw(u32 width, u32 height, u64 colour, u64 depth, u32 blend, u32 depth_control, u64 shader, u32 count) {
     // Command processor's thread only.

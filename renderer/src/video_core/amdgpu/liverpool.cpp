@@ -882,6 +882,12 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         if (Vulkan::RytyVr::SkipMirrorDraw(target.width, target.height)) {
             return;
         }
+        if (regs.primitive_type == PrimitiveType::PatchPrimitive && regs.stage_enable.hs_en &&
+            regs.ls_hs_config.hs_input_control_points == 1 && Vulkan::RytyVr::InStereo() &&
+            Vulkan::RytyVr::SkipStars(SearchBinaryInfo(regs.ls_program.Address<const u32*>()).shader_hash,
+                                      regs.ls_program.user_data.data(), regs.index_offset, regs.num_indices)) {
+            return; // PERF-GT7-332
+        }
 #ifdef RYGT_VR_DEV
         if (regs.primitive_type == PrimitiveType::PatchPrimitive && regs.stage_enable.hs_en &&
             regs.ls_hs_config.hs_input_control_points == 1 && std::popcount(regs.color_target_mask.raw) <= 4 &&

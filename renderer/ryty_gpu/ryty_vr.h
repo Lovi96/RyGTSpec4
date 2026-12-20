@@ -66,6 +66,10 @@ void FrameEndOnGpu();
 /// anything on a draw, with the size of its target; true: leave the draw out, the mirrors keep their
 /// picture.
 bool SkipMirrorDraw(u32 width, u32 height);
+/// The game draws the night sky's 123160 stars at any hour, by day too, a few stars a draw: some 280 draws for
+/// each eye, most of them behind the viewer or under the ground. True: none of this draw's stars can be seen
+/// (SHADGT_VR_STAR_SKIP=0 draws them all, PERF-GT7-332). user_data: the vertex stage's, first: its first star.
+bool SkipStars(u64 vertex_shader, const u32* user_data, u32 first, u32 count);
 /// The game draws both eyes for the headset now: a race, not the menus. From any thread.
 bool InStereo();
 #ifdef RYGT_VR_DEV
@@ -117,6 +121,9 @@ inline bool SkipMirrorDraw(u32, u32) {
     return false;
 }
 inline bool InStereo() {
+    return false;
+}
+inline bool SkipStars(u64, const u32*, u32, u32) {
     return false;
 }
 inline bool SkipGlowDraw(u32, u32, u64, u64, u32, u32, u64, u32) {
