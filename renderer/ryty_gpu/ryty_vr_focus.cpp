@@ -114,6 +114,7 @@ struct List {
     u64 sequence = 0;
     std::map<std::pair<u32, u64>, std::pair<u64, Shared>> state;
     Pass pass;
+    u32 measured = ~0u, measured_draws = 0; ///< "passstats"
     std::vector<VkViewport> viewports; ///< the wide view's, last set
     std::vector<VkRect2D> scissors;
     Step step{};
@@ -975,6 +976,86 @@ void CountFrame(bool wanted) {
     g_counted.clear();
     g_count = ++frames <= 4;
 }
+// --- What each pass costs and gets through ("passstats"), one frame: the wide one and its twin apart ----------
+struct Measured {
+    std::string name;
+    u32 draws{};
+};
+constexpr u32 MeasuredMost = 1024;
+std::atomic<bool> g_measure{};
+std::mutex g_measure_mutex;
+std::vector<Measured> g_measured;
+VkQueryPool g_measure_stats{}, g_measure_times{};
+int g_measure_wait = 0;
+// Outside a pass. ~0: not measured.
+u32 MeasureBegin(VkCommandBuffer cmd, std::string name) {
+    if (!g_measure.load(std::memory_order_relaxed)) return ~0u;
+    u32 at;
+    {
+        std::scoped_lock lock{g_measure_mutex};
+        at = static_cast<u32>(g_measured.size());
+        if (at >= MeasuredMost) return ~0u;
+        g_measured.push_back({std::move(name)});
+    }
+    Real.vkCmdResetQueryPool(cmd, g_measure_stats, at, 1);
+    Real.vkCmdResetQueryPool(cmd, g_measure_times, at * 2, 2);
+    Real.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_measure_times, at * 2);
+    Real.vkCmdBeginQuery(cmd, g_measure_stats, at, 0);
+    return at;
+}
+void MeasureEnd(VkCommandBuffer cmd, u32 at, u32 draws) {
+    if (at == ~0u) return;
+    Real.vkCmdEndQuery(cmd, g_measure_stats, at);
+    Real.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_measure_times, at * 2 + 1);
+    std::scoped_lock lock{g_measure_mutex};
+    g_measured[at].draws = draws;
+}
+void MeasureFrame(bool wanted) {
+    static bool before = false;
+    const bool start = wanted && !std::exchange(before, wanted);
+    if (g_measure) {
+        g_measure = false;
+        g_measure_wait = 60; // until the card is surely done with it
+    } else if (g_measure_wait > 0 && --g_measure_wait == 0) {
+        std::scoped_lock lock{g_measure_mutex};
+        for (u32 i = 0; i < g_measured.size(); ++i) {
+            u64 s[8]{}, t[2]{};
+            if (Real.vkGetQueryPoolResults(g_device, g_measure_stats, i, 1, sizeof(s), s, sizeof(s),
+                                           VK_QUERY_RESULT_64_BIT) != VK_SUCCESS ||
+                Real.vkGetQueryPoolResults(g_device, g_measure_times, i * 2, 2, sizeof(t), t, sizeof(u64),
+                                           VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+                continue;
+            }
+            std::fprintf(stderr,
+                         "[pass] %u %s draws %u us %.1f prims %llu vs %llu gs %llu clipin %llu clipout %llu fs %llu "
+                         "patches %llu tes %llu\n",
+                         i, g_measured[i].name.c_str(), g_measured[i].draws, double(t[1] - t[0]) / 1000.0, s[0], s[1],
+                         s[2], s[3], s[4], s[5], s[6], s[7]);
+        }
+        std::fprintf(stderr, "[pass] end %zu\n", g_measured.size());
+        g_measured.clear();
+    } else if (start) {
+        if (!g_measure_stats) {
+            VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            info.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+            info.queryCount = MeasuredMost;
+            info.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |
+                                      VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
+                                      VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT |
+                                      VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
+                                      VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT |
+                                      VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
+                                      VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT |
+                                      VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT;
+            if (Real.vkCreateQueryPool(g_device, &info, nullptr, &g_measure_stats) != VK_SUCCESS) return;
+            info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            info.queryCount = MeasuredMost * 2;
+            info.pipelineStatistics = 0;
+            if (Real.vkCreateQueryPool(g_device, &info, nullptr, &g_measure_times) != VK_SUCCESS) return;
+        }
+        g_measure = true;
+    }
+}
 #endif
 template <auto Member>
 struct DrawHook;
@@ -984,6 +1065,7 @@ struct DrawHook<Member> {
         (Real.*Member)(cmd, args...);
 #ifdef RYGT_VR_DEV
         if (g_count.load(std::memory_order_relaxed)) CountWork(true);
+        if (g_measure.load(std::memory_order_relaxed)) ++ListOf(cmd).measured_draws;
         if (Tracked(cmd)) TraceDraw(cmd);
 #endif
         if (!Tracked(cmd)) return;
@@ -1006,6 +1088,18 @@ void Drawing() {
 }
 
 void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info) {
+#ifdef RYGT_VR_DEV
+    if (g_measure.load(std::memory_order_relaxed)) {
+        List& list = ListOf(cmd);
+        list.measured_draws = 0;
+        list.measured = MeasureBegin(
+            cmd, "wide " + std::to_string(info->renderArea.extent.width) + "x" +
+                     std::to_string(info->renderArea.extent.height) + "x" + std::to_string(info->layerCount) + " c" +
+                     std::to_string(info->colorAttachmentCount) +
+                     (info->pDepthAttachment && info->pDepthAttachment->imageView ? "d" : "") +
+                     (info->pNext ? "n" : ""));
+    }
+#endif
     Real.vkCmdBeginRendering(cmd, info);
 #ifdef RYGT_VR_DEV
     if (g_count.load(std::memory_order_relaxed)) {
@@ -1049,6 +1143,13 @@ void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info)
 
 void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
     Real.vkCmdEndRendering(cmd);
+#ifdef RYGT_VR_DEV
+    u32 number_wide = ~0u;
+    if (List& list = ListOf(cmd); list.measured != ~0u) {
+        number_wide = std::exchange(list.measured, ~0u);
+        MeasureEnd(cmd, number_wide, list.measured_draws);
+    }
+#endif
     if (!Tracked(cmd)) return;
     List& list = ListOf(cmd);
     Pass& pass = list.pass;
@@ -1080,9 +1181,15 @@ void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
     info.pColorAttachments = pass.colors.data();
     info.pDepthAttachment = pass.info.pDepthAttachment ? &pass.depth : nullptr;
     info.pStencilAttachment = pass.info.pStencilAttachment ? &pass.stencil : nullptr;
+#ifdef RYGT_VR_DEV
+    const u32 measured = number_wide == ~0u ? ~0u : MeasureBegin(cmd, "sharp-of " + std::to_string(number_wide));
+#endif
     Real.vkCmdBeginRendering(cmd, &info);
     for (const Shared& command : pass.commands) (*command)(cmd);
     Real.vkCmdEndRendering(cmd);
+#ifdef RYGT_VR_DEV
+    MeasureEnd(cmd, measured, pass.draws);
+#endif
     {
         std::scoped_lock images{g_images_mutex};
         for (u32 i = 0; i < pass.info.colorAttachmentCount; ++i) {
@@ -1377,6 +1484,7 @@ void FocusFlip(bool eyes) {
     logged = log;
     g_compute = g_word("twincs");
     CountFrame(g_word("passcount"));
+    MeasureFrame(g_word("passstats"));
 #endif
     if (on && !g_on) g_since = g_flips.load();
     g_on = on;
