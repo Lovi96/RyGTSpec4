@@ -922,8 +922,13 @@ private:
             return;
         }
         if (reported.time_since_epoch().count() != 0) {
-            Log("%s: %.1f pictures/s from the game, %.1f frames/s in the headset",
-                show_eyes ? "stereo" : "flat", double(taken) / seconds, double(frames) / seconds);
+            char stars[96]{};
+            if (const StarCounts counts = TakeStarCounts(); counts.asked != 0 && taken != 0) {
+                std::snprintf(stars, sizeof(stars), ", sharp view without %.1f of %.1f star draws a picture",
+                              double(counts.left_out) / double(taken), double(counts.asked) / double(taken));
+            }
+            Log("%s: %.1f pictures/s from the game, %.1f frames/s in the headset%s",
+                show_eyes ? "stereo" : "flat", double(taken) / seconds, double(frames) / seconds, stars);
             if (show_eyes) {
                 Log("pictures shown for 1, 2, 3 and more refreshes: %u %u %u %u", holds[0], holds[1], holds[2],
                     holds[3]);
@@ -3325,7 +3330,8 @@ bool SkipMirrorDraw(u32 width, u32 height) {
     return skip;
 }
 
-bool SkipStars(u64 vertex_shader, const u32* user_data, u32 first, u32 count) {
+bool SkipStars(u64 vertex_shader, const u32* user_data, u32 first, u32 count, StarBox& seen) {
+    seen = {};
     constexpr u64 kStars = 0xc5f3bdff; // the vertex stage: reads a star, turns and projects it
     static const bool wanted = [] {
         const char* const env = std::getenv("SHADGT_VR_STAR_SKIP");
@@ -3334,6 +3340,11 @@ bool SkipStars(u64 vertex_shader, const u32* user_data, u32 first, u32 count) {
     if (vertex_shader != kStars || !wanted || !InStereo()) {
         return false;
     }
+    static const bool sharp = [] {
+        const char* const env = std::getenv("SHADGT_VR_STAR_SKIP_SHARP");
+        return !(env && env[0] == '0') && FocusWanted();
+    }();
+    StarBox box;
     const auto pointer = [&](const u32* words) {
         return (u64{words[1] & 0xfff} << 32) | words[0];
     };
@@ -3368,10 +3379,21 @@ bool SkipStars(u64 vertex_shader, const u32* user_data, u32 first, u32 count) {
         const float reach = at(3) * edge;
         // Written so that anything that is not a number counts as seen.
         if (!(reach <= 0.0f || std::abs(at(0)) > reach || std::abs(at(1)) > reach)) {
-            return false;
+            if (!sharp) {
+                return false;
+            }
+            const float across = at(0) / at(3), up_there = at(1) / at(3), half = edge - 1.0f;
+            if (!(std::abs(across) <= 4.0f && std::abs(up_there) <= 4.0f)) {
+                return false; // not a number: no box, drawn everywhere
+            }
+            const StarBox one{across - half, across + half, up_there - half, up_there + half, true};
+            box = !box.known ? one
+                             : StarBox{std::min(box.left, one.left), std::max(box.right, one.right),
+                                       std::min(box.low, one.low), std::max(box.high, one.high), true};
         }
     }
-    return true;
+    seen = box;
+    return !box.known;
 }
 
 #ifdef RYGT_VR_DEV

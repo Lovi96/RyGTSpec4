@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's command lists, rendering passes, barriers and GPU timing, moved from vk_rasterizer_native.cpp.
+#include <unordered_map>
 #include <atomic>
 
 #include "ryty_gpu/ryty_vr.h"
@@ -966,16 +967,82 @@ void NativeRenderer::FlushOcclusion() {
         }
     };
     using Fill = OcclusionQueryBook::Fill;
-    runs([](const auto& f) { return f.fill == Fill::Query; },
-         [&](u32 first, u32 count) {
-             cmd.copyQueryPoolResults(o.pool, first, count, words, u64(first) * sizeof(u32),
-                                      sizeof(u32), vk::QueryResultFlagBits::eWait);
-         });
+    const int mode = OcclusionMode(); // PERF-GT7-351
+    if (mode == 3) {
+        runs([](const auto&) { return true; }, [&](u32 first, u32 count) {
+            cmd.fillBuffer(words, u64(first) * sizeof(u32), u64(count) * sizeof(u32), 1);
+        });
+    } else if (mode == 1) {
+        const auto counted = [](const auto& f) { return f.fill == Fill::Query; };
+        runs(counted, [&](u32 first, u32 count) { // a count that is not there is left at 1: drawn
+            cmd.fillBuffer(words, u64(first) * sizeof(u32), u64(count) * sizeof(u32), 1);
+        });
+        // Before every command, not only before copies: else the copy reads the counts too early
+        // (24,864 of 25,000 were not there; with this 36 of 25,000).
+        barrier(vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eMemoryWrite,
+                vk::PipelineStageFlagBits2::eAllCommands,
+                vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
+        runs(counted, [&](u32 first, u32 count) {
+            cmd.copyQueryPoolResults(o.pool, first, count, words, u64(first) * sizeof(u32),
+                                     sizeof(u32), vk::QueryResultFlags{});
+        });
+#ifdef RYGT_VR_DEV
+        // SHADGT_OCCLUSION_CHECK=1: are the counts there without the wait, right away and one flush later?
+        static const bool check = std::getenv("SHADGT_OCCLUSION_CHECK") != nullptr;
+        if (check) {
+            constexpr u32 Slots = OcclusionPredication::Slots;
+            static const auto told = device->CreateBuffer({.size = Slots * 4 * sizeof(u32),
+                                                           .usage = Native::Rhi::BufferUsageTransferDst,
+                                                           .memory = Native::Rhi::MemoryKind::Readback,
+                                                           .name = "occlusion check"});
+            static std::array<std::array<bool, Slots>, 2> asked{};
+            static std::array<std::array<u64, 3>, 2> sums{}; // not there, hidden, visible
+            const auto* const seen = static_cast<const volatile u32*>(static_cast<const void*>(told->Mapped()));
+            const auto ask = [&](u32 round, u32 first, u32 count) {
+                for (u32 slot = first; slot < first + count; ++slot) { // its answer of a turn of the slots ago
+                    const u32 at = (round * Slots + slot) * 2;
+                    if (asked[round][slot]) ++sums[round][seen[at + 1] == 0 ? 0 : seen[at] == 0 ? 1 : 2];
+                    asked[round][slot] = true;
+                    const auto& n = sums[round];
+                    if (const u64 all = n[0] + n[1] + n[2]; all != 0 && all % 5000 == 0) {
+                        LOG_WARNING(Render_Vulkan, "PERF-GT7-351: {}: {} counts: {} hidden, {} visible, {} not there",
+                                    round ? "a flush later" : "right away", all, n[1], n[2], n[0]);
+                    }
+                }
+                cmd.copyQueryPoolResults(o.pool, first, count,
+                                         vk::Buffer{Handle<VkBuffer_T>(told->NativeHandle())},
+                                         u64(round * Slots + first) * 2 * sizeof(u32), 2 * sizeof(u32),
+                                         vk::QueryResultFlagBits::eWithAvailability);
+            };
+            runs(counted, [&](u32 first, u32 count) { ask(0, first, count); });
+            for (const u32 slot : o.resets) ask(1, slot, 1);
+        }
+#endif
+    } else {
+        runs([](const auto& f) { return f.fill == Fill::Query; },
+             [&](u32 first, u32 count) {
+                 cmd.copyQueryPoolResults(o.pool, first, count, words, u64(first) * sizeof(u32),
+                                          sizeof(u32), vk::QueryResultFlagBits::eWait);
+             });
+    }
     runs([](const auto& f) { return f.fill == Fill::Visible; }, [&](u32 first, u32 count) {
         cmd.fillBuffer(words, u64(first) * sizeof(u32), u64(count) * sizeof(u32), 1);
     });
-    runs([](const auto& f) { return f.reset; },
-         [&](u32 first, u32 count) { cmd.resetQueryPool(o.pool, first, count); });
+    if (mode == 1) { // the ones of the flush before: without the wait a reset may overtake the copy
+        for (size_t i = 0; i < o.resets.size();) {
+            size_t end = i + 1;
+            while (end < o.resets.size() && o.resets[end] == o.resets[end - 1] + 1) ++end;
+            cmd.resetQueryPool(o.pool, o.resets[i], u32(end - i));
+            i = end;
+        }
+        o.resets.clear();
+        for (const auto& f : o.flushes) {
+            if (f.reset) o.resets.push_back(f.slot);
+        }
+    } else if (mode != 3) {
+        runs([](const auto& f) { return f.reset; },
+             [&](u32 first, u32 count) { cmd.resetQueryPool(o.pool, first, count); });
+    }
     barrier(vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
             vk::PipelineStageFlagBits2::eConditionalRenderingEXT,
             vk::AccessFlagBits2::eConditionalRenderingReadEXT);
@@ -1147,8 +1214,13 @@ void NativeRenderer::GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> 
     const bool repeat = skip_repeats && images.empty() && ring && s.full_barrier_ring == ring &&
                         s.full_barrier_mark == ring->Recorded();
     if (!repeat) {
+        // PERF-GT7-342: the ring's list between graphics lists does not wait for what they draw. What it
+        // needs of them it waits for by semaphore (async_wait), as on a queue of its own.
+        const bool beside = in_async && async_same_queue;
         const vk::MemoryBarrier2 barrier{
-            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcStageMask = beside ? vk::PipelineStageFlagBits2::eComputeShader |
+                                         vk::PipelineStageFlagBits2::eAllTransfer
+                                   : vk::PipelineStageFlags2{vk::PipelineStageFlagBits2::eAllCommands},
             .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
             .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
             .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,

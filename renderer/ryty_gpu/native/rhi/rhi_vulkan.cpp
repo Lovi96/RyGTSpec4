@@ -1432,7 +1432,7 @@ std::unique_ptr<Image> VulkanDevice::CreateImage(const ImageDesc& desc) {
     if (desc.dim == ImageDim::D3) flags |= vk::ImageCreateFlagBits::e2DArrayCompatible;
     // PERF-GT7-318: small pictures may be read on the compute queue as well.
     const std::array families{ctx.queue_family, ctx.compute_family};
-    const bool shared = ctx.compute_family != ~0u && desc.samples <= 1 && desc.width <= 256 &&
+    const bool shared = ctx.compute_family != ~0u && ctx.compute_family != ctx.queue_family && desc.samples <= 1 && desc.width <= 256 &&
                         desc.height <= 256;
     const VkImageCreateInfo image_ci = static_cast<VkImageCreateInfo>(vk::ImageCreateInfo{
         .flags = flags,

@@ -445,15 +445,27 @@ the graphics still uses, or uses the global counters. `SHADGT_ASYNC_QUEUES` (bit
 `SHADGT_GT7_MESH_COPY=1`: the shadow passes and one scenery pass read a mesh of 12,078 triangles from main memory every time.
 With the copy the passes of one frame take 6.1 instead of 8.0 ms, but the picture rate moves by less than two runs differ.
 
-### The queue hangs the card at night: leave it off (PERF-GT7-332 to 335, 2026-12-20)
+### The hang in dark races, solved (PERF-GT7-351, 2026-12-20)
 
-Driving at noon the queue gives 4 to 5 pictures a second (81.2 and 78.8 with it, 75.9 and 75.5 without, in turn). At night every
-drive with it has ended in a lost device within about a minute and a half. Daytime drives survived, but none was longer than about
-100 seconds. `SHADGT_GPU_MARKERS=1` shows what hangs: a list on the compute queue that was submitted, waits for nothing any more
-and never starts its first dispatch. The cause is not known. None of these changed it: waits done by the CPU, finished waits left
-out, empty submissions to wake the queue, another queue of the family, each of the ring's programs kept off it in turn, no stars,
-without late completion, without the other speed switches, releases and reuse held back by 100 to 300 submissions.
-A second queue of the graphics family hangs too, and brings no speed (75.6, 76.0).
+With the queue every dark race (night, dawn) lost the card within about two minutes: a list on the compute queue was
+submitted, waited for nothing any more and its first dispatch never started, with the card idle (5 % load). Daylight races ran.
+
+Cause: GT7 tests each headlight with a point in an occlusion query and hides its glare by the count (FIX-SGT-314). The
+counts were copied with `VK_QUERY_RESULT_WAIT_BIT`. With that copy and no conditional rendering the card still hung; with
+neither queries nor that wait it did not. Why the driver hangs on it is not known.
+
+Now, with the queue on, the counts are copied without the wait, behind a full barrier; a count that is not there draws the
+glare; the queries are reset one flush later. The barrier must reach all commands: with copies only as its second half 24,864 of
+25,000 counts were not there, with all commands 14. `SHADGT_OCCLUSION_MODE`: 0 with the wait (default without the queue), 1
+without (default with it), 2 and 3 for tests. `SHADGT_OCCLUSION_CHECK=1` in test builds counts what is there.
+
+Release build, driving, pictures per second, one run each: Northern Isle night 81.6 (without the queue 76.2), noon 77.6 (74.4),
+Lago Maggiore dawn 81.0. Not tested with the queue: rain, replays, long sessions.
+
+`SHADGT_VR_PARTICLE_QUEUE=4` (the same lists on the graphics queue) with `SHADGT_HOLD_LISTS=2|3` is there for tests: 73.7 to 75.8
+at noon against 72.0, less than the queue gives. It hung the same way before this fix and was not tried again since.
+
+Stars outside the sharp window are left out of the sharp view (`SHADGT_VR_STAR_SKIP_SHARP`, on): 0.06 to 0.12 ms a frame.
 
 ## Judged by driving, and the stars (PERF-GT7-332, 2026-12-20)
 

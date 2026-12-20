@@ -33,6 +33,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_focus.h"
 
 namespace Vulkan::RytyVr {
@@ -463,6 +464,24 @@ VkRect2D Moved(const VkRect2D& r) {
     const s32 x1 = edge(s64{r.offset.x} + r.extent.width, a.x, a.zoom_x);
     const s32 y1 = edge(s64{r.offset.y} + r.extent.height, a.y, a.zoom_y);
     return {{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}};
+}
+
+// PERF-GT7-336
+thread_local StarBox t_next_stars; // of the next draw this thread replays
+std::atomic<u64> g_star_draws{}, g_stars_left_out{};
+/// Whether the box can touch the twin's pixels; as it is looked at now, which is how the twin is drawn.
+bool InSharpView(const StarBox& box, const std::vector<VkViewport>& viewports) {
+    constexpr float kMargin = 2.0f; // pixels, for rounding
+    const float side = static_cast<float>(g_sharp) + kMargin;
+    for (const VkViewport& wide : viewports) {
+        const VkViewport v = Moved(wide);
+        const auto x = [&](float at) { return v.x + (at + 1.0f) * 0.5f * v.width; };
+        const auto y = [&](float at) { return v.y + (at + 1.0f) * 0.5f * v.height; };
+        const auto [x0, x1] = std::minmax({x(box.left), x(box.right)});
+        const auto [y0, y1] = std::minmax({y(box.low), y(box.high)}); // the height may be negative
+        if (!(x1 < -kMargin || x0 > side || y1 < -kMargin || y0 > side)) return true;
+    }
+    return viewports.empty();
 }
 
 template <typename T>
@@ -1101,6 +1120,7 @@ struct DrawHook;
 template <typename... Args, void(VKAPI_PTR* Table::*Member)(VkCommandBuffer, Args...)>
 struct DrawHook<Member> {
     static void VKAPI_CALL Call(VkCommandBuffer cmd, Args... args) {
+        const StarBox stars = std::exchange(t_next_stars, {});
         bool wide = true;
         if (!NotWide().empty()) {
             const List& list = ListOf(cmd);
@@ -1121,6 +1141,17 @@ struct DrawHook<Member> {
             }
         } else if constexpr (std::is_same_v<decltype(Member), decltype(&Table::vkCmdDrawIndexed)>) {
             instances = std::get<1>(all), base = static_cast<u32>(std::get<3>(all)), first_instance = std::get<4>(all);
+        }
+        if (stars.known) {
+            Draw(cmd, base, instances, first_instance, [=, seen_by = ListOf(cmd).viewports](VkCommandBuffer to) {
+                g_star_draws.fetch_add(1, std::memory_order_relaxed);
+                if (InSharpView(stars, seen_by)) {
+                    (Real.*Member)(to, args...);
+                } else {
+                    g_stars_left_out.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+            return;
         }
         Draw(cmd, base, instances, first_instance, [=](VkCommandBuffer to) { (Real.*Member)(to, args...); });
     }
@@ -1489,6 +1520,14 @@ bool FocusReady() {
 
 u32 FocusSide() {
     return g_sharp;
+}
+
+void StarsNext(const StarBox& seen) {
+    t_next_stars = seen;
+}
+
+StarCounts TakeStarCounts() {
+    return {.asked = g_star_draws.exchange(0), .left_out = g_stars_left_out.exchange(0)};
 }
 
 void FocusAim(float x, float y, float zoom_x, float zoom_y) {

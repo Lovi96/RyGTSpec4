@@ -13,6 +13,7 @@
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 
 namespace Vulkan {
@@ -33,6 +34,10 @@ AsyncCompute::~AsyncCompute() {
     g_lists = nullptr;
 }
 
+bool AsyncCompute::SameQueue() const {
+    return instance.GetAsyncComputeQueue() == instance.GetGraphicsQueue();
+}
+
 u64 AsyncCompute::Submit(CommandRing& ring, const vk::CommandBuffer* slot,
                          vk::Semaphore graphics_handle, u64 wait) {
     const u64 value = timeline.NextTick();
@@ -41,7 +46,7 @@ u64 AsyncCompute::Submit(CommandRing& ring, const vk::CommandBuffer* slot,
         told[at % told.size()] = {value, wait, graphics.CurrentTick(), GpuMarkers::Newest(), GpuMarkers::NowMs()};
         told_count.store(at + 1, std::memory_order_release);
     }
-    ring.RecordControl([this, slot, graphics_handle, wait, value](Scheduler&) {
+    ring.RecordControl([this, slot, graphics_handle, wait, value](Scheduler& scheduler) {
         const vk::SemaphoreSubmitInfo before{
             .semaphore = graphics_handle,
             .value = wait,
@@ -50,7 +55,11 @@ u64 AsyncCompute::Submit(CommandRing& ring, const vk::CommandBuffer* slot,
         const vk::SemaphoreSubmitInfo after{
             .semaphore = timeline.Handle(),
             .value = value,
-            .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            // PERF-GT7-342: a signal also waits for everything submitted to its queue before, in these
+            // stages: on the graphics queue not for the eye passes.
+            .stageMask = SameQueue() ? vk::PipelineStageFlagBits2::eComputeShader |
+                                           vk::PipelineStageFlagBits2::eAllTransfer
+                                     : vk::PipelineStageFlags2{vk::PipelineStageFlagBits2::eAllCommands},
         };
         const vk::CommandBufferSubmitInfo commands{.commandBuffer = *slot};
         const vk::SubmitInfo2 submit{
@@ -61,7 +70,8 @@ u64 AsyncCompute::Submit(CommandRing& ring, const vk::CommandBuffer* slot,
             .signalSemaphoreInfoCount = 1,
             .pSignalSemaphoreInfos = &after,
         };
-        const auto result = instance.GetAsyncComputeQueue().submit2(submit);
+        const auto result = SameQueue() ? scheduler.SubmitBeforeHeld(submit, wait)
+                                        : instance.GetAsyncComputeQueue().submit2(submit);
         if (result == vk::Result::eErrorDeviceLost) {
             instance.LogDeviceFault();
         }

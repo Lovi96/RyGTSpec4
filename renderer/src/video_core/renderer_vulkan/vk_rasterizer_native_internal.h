@@ -2228,6 +2228,21 @@ inline bool InPlaceDmaWritebackKept() {
 inline std::array<std::atomic<u64>, 5> g_fault_part_ns{};
 inline std::atomic<u64> g_fault_count{};
 
+/// PERF-GT7-351: copying a query's count with a wait on the card (VK_QUERY_RESULT_WAIT_BIT) hung the
+/// card in every dark race (headlight glares are counted there) while the particles' ring had a queue of its
+/// own (SHADGT_VR_PARTICLE_QUEUE). SHADGT_OCCLUSION_MODE: 0 with the wait (the default without the ring);
+/// 1 without it, behind a full barrier, and a count that is not there draws (the default with the ring);
+/// for tests 2 counts only, no conditional rendering, and 3 conditional rendering only, no queries.
+inline int OcclusionMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("SHADGT_OCCLUSION_MODE");
+        if (env && *env) return std::atoi(env);
+        const char* ring = std::getenv("SHADGT_VR_PARTICLE_QUEUE");
+        return ring && *ring && *ring != '0' ? 1 : 0;
+    }();
+    return mode;
+}
+
 // FIX-SGT-314: one issue of a draw in the scene's list: a Vulkan occlusion query around it when
 // an open guest query counts it, conditional rendering when it is predicated. Defined here
 // as the other nested types (_draw issues it).
@@ -2245,12 +2260,13 @@ public:
         constexpr u32 DbCountControl = AmdGpu::Regs::ContextRegWordOffset + 1;
         if (o->book.IsOpen() && (regs.reg_array[DbCountControl] & 1) == 0) {
             query = o->book.CountDraw(s.rendering);
+            if (OcclusionMode() == 3) query = OcclusionQueryBook::NoSlot;
             if (query != OcclusionQueryBook::NoSlot) {
                 pool = o->pool;
                 cmd.beginQuery(pool, query);
             }
         }
-        if (o->predicate != OcclusionQueryBook::NoSlot) {
+        if (o->predicate != OcclusionQueryBook::NoSlot && OcclusionMode() != 2) {
             predicated = true;
             cmd.beginConditionalRenderingEXT(
                 vk::Buffer{Handle<VkBuffer_T>(o->words->NativeHandle())},

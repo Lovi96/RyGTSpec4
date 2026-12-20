@@ -1,6 +1,7 @@
 // REFACTOR-SGT-308: NativeRenderer's GPU fills, rewrites and dispatches, moved from vk_rasterizer_native.cpp.
 #include "ryty_gpu/ryty_vr_times.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
+#include "ryty_gpu/ryty_vr_programs.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -659,6 +660,9 @@ void NativeRenderer::DispatchDirect() {
             reinterpret_cast<std::uintptr_t>(pipeline), 0);
 #endif
     const auto& regs = r.liverpool->DrawRegs();
+#ifdef RYGT_VR_DEV
+    if (RytyVr::LeaveProgramOut('c', pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, frame)) return; // DIAG-GT7-348
+#endif
     MetaClearDispatch(pipeline->GetStage(Shader::SwStage::Compute));
     const AsyncScope async_scope{*this, &pipeline->GetStage(Shader::SwStage::Compute)}; // FEAT-GT7-300
     if (r.FrameDumpActive()) {
@@ -1162,6 +1166,9 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         return;
     }
     const auto& regs = r.liverpool->DrawRegs();
+#ifdef RYGT_VR_DEV
+    if (RytyVr::LeaveProgramOut('c', pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, frame)) return; // DIAG-GT7-348
+#endif
     const AsyncScope async_scope{*this, &pipeline->GetStage(Shader::SwStage::Compute),
                                  address + offset, std::max<u32>(size, 12)}; // FEAT-GT7-300
     if (r.FrameDumpActive()) {

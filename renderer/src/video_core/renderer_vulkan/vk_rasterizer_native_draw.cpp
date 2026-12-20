@@ -1,4 +1,6 @@
 // REFACTOR-SGT-308: NativeRenderer's RecordDraw and indirect draws, moved from vk_rasterizer_native.cpp.
+#include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_programs.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -1376,6 +1378,14 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     r.pipeline_cache.TraceRecorderSelected(*pipeline, DrawIndirectParams{
         .vertex_sgpr_offset = 0, .instance_sgpr_offset = 0,
         .tessellate_quads = quad_list && !quad_triangles, .is_indirect = false});
+#endif
+#ifdef RYGT_VR_DEV
+    { // DIAG-GT7-348
+        const auto& stages = pipeline->GetStages();
+        const Shader::Info* const fs = stages[u32(Shader::SwStage::Fragment)];
+        const Shader::Info* const vs = stages[u32(Shader::SwStage::Vertex)];
+        if (RytyVr::LeaveProgramOut(fs ? 'p' : 'v', fs ? fs->pgm_hash : vs ? vs->pgm_hash : 0, frame)) return;
+    }
 #endif
 #if !defined(NDEBUG)
     // DIAG-152 (SHADGT_NATIVE_SKIP_PS=<hex,...>): draws with these pixel shaders are skipped.
@@ -4179,6 +4189,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         if (indirect) {
             RecordIndirect(*indirect, *arguments, is_indexed); // NAT-161
             return;
+        }
+        if (RytyVr::t_star_box.known && !quad_triangles) { // PERF-GT7-336: right before its draw
+            cmdbuf.Invoke([stars = RytyVr::t_star_box](vk::CommandBuffer) { RytyVr::StarsNext(stars); });
         }
         if (quad_triangles) {
             if (index_count != 0) {

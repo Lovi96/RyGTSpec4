@@ -43,11 +43,15 @@ bool AsyncOn() {
 
 void NativeRenderer::StartAsync() {
     const char* env = std::getenv("SHADGT_VR_PARTICLE_QUEUE");
-    if (!env || env[0] != '1' || !r.instance.GetAsyncComputeQueue() ||
+    if (!env || (env[0] != '1' && env[0] != '4') || !r.instance.GetAsyncComputeQueue() ||
         !r.scheduler.CommandThreadRing() || ParallelRecordingRequested() || CpuWriteback()) {
         return;
     }
     async = std::make_unique<AsyncCompute>(r.instance, *r.scheduler.GetWorkSemaphore());
+    async_same_queue = async->SameQueue();
+    if (const char* hold = std::getenv("SHADGT_HOLD_LISTS"); async_same_queue && hold) {
+        r.scheduler.HoldLists(std::strtoull(hold, nullptr, 10));
+    }
     async_timeline = device->ImportFence(
         reinterpret_cast<u64>(static_cast<VkSemaphore>(async->Timeline().Handle())));
     // Never mistaken for one of the main stream's.
@@ -334,7 +338,33 @@ NativeRenderer::Stream& NativeRenderer::BeginAsync() {
     ++s.upload_incarnation;
     ForgetBindings(s);
     s.full_barrier_mark = ~u64{0};
-    GlobalBarrier();
+    // Does the card take the list up at all, and does it get past the list's first barrier? (PERF-GT7-332)
+    { const CommandMark mark{s.cmd, "list begun", std::source_location::current(), {}}; }
+    // PERF-GT7-345 (SHADGT_VR_RING_OPEN: 0 a full barrier, 1 compute and copies only, 2 none): the card hung in
+    // this barrier in night races. The list before ended in a full barrier on this queue, and the graphics work
+    // it needs is waited for by semaphore, so there is nothing left for one here to order.
+    static const int open = [] {
+        const char* env = std::getenv("SHADGT_VR_RING_OPEN");
+        return env && *env ? std::atoi(env) : 0;
+    }();
+    if (open == 0) {
+        GlobalBarrier();
+    } else if (open == 1) {
+        constexpr auto stages =
+            vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eAllTransfer;
+        const vk::MemoryBarrier2 barrier{
+            .srcStageMask = stages,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = stages | vk::PipelineStageFlagBits2::eDrawIndirect,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        };
+        s.cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+    }
+    { const CommandMark mark{s.cmd, "list past its first barrier", std::source_location::current(), {}}; }
+    if (open != 0) { // as after a full barrier: the first dispatch needs none of its own
+        s.full_barrier_ring = ring;
+        s.full_barrier_mark = ring->Recorded();
+    }
     return s;
 }
 
@@ -366,7 +396,9 @@ void NativeRenderer::SubmitAsync() {
     SwapAsync(true);
     Stream& s = Ctx().stream;
     GridScratch(nullptr, 0, 0);
+    { const CommandMark mark{s.cmd, "list before its last barrier", std::source_location::current(), {}}; }
     GlobalBarrier();
+    { const CommandMark mark{s.cmd, "list past its last barrier", std::source_location::current(), {}}; }
     s.list->End();
     // The graphics submission that is next (or being made) waits for this one.
     const u64 tick = ActiveSubmitSignal() ? ActiveSubmitSignal() : r.scheduler.CurrentTick();
@@ -420,7 +452,7 @@ void NativeRenderer::SubmitAsync() {
 }
 
 void NativeRenderer::WaitForAsync(SubmitInfo& info) {
-    if (!async) {
+    if (!async || async_same_queue) { // one queue: the order and the list's last barrier are enough
         return;
     }
     const u64 last = async->OpenValue() - 1;

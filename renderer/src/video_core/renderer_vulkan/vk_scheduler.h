@@ -4,6 +4,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <source_location>
 #include <thread>
@@ -538,6 +539,13 @@ public:
 
     static std::mutex submit_mutex;
 
+    /// PERF-GT7-342: at most `depth` graphics lists are with the card; later ones wait here, so that
+    /// SubmitBeforeHeld's goes before them. Call once, from the thread that records.
+    void HoldLists(u64 depth);
+    /// On the command thread: submits to the graphics queue before the lists held back, but after the one
+    /// that signals `wait` (a list waiting for a later one of its own queue would never start).
+    vk::Result SubmitBeforeHeld(const vk::SubmitInfo2& submit, u64 wait);
+
 private:
     friend vk::CommandBuffer ReplayCommandBuffer(Scheduler& scheduler, CmdTarget target);
 
@@ -549,6 +557,14 @@ private:
     void OpenSession();
     void CloseSession();
     void SubmitSessions(SubmitInfo& info, u64 signal_value);
+    struct Held {
+        SubmitInfo info;
+        u64 value;
+        std::vector<vk::CommandBuffer> buffers;
+    };
+    void HandOver(Held& list);
+    void HandOverDue(bool all); ///< under held_mutex
+    void HoldThread(std::stop_token stoken);
     vk::CommandBuffer OpenUploadCommandBuffer();
 
     void CommandThread(std::stop_token stoken);
@@ -578,6 +594,13 @@ private:
     // PERF-084
     std::unique_ptr<CommandRing> ring;
     std::jthread command_thread;
+    // PERF-GT7-342; held_mutex is taken before submit_mutex
+    std::atomic<u64> hold_depth{0};
+    std::mutex held_mutex;
+    std::condition_variable_any held_cv;
+    std::deque<Held> held;
+    u64 handed = 0; ///< the last value given to the card
+    std::jthread hold_thread;
     std::atomic<u64> submitted_tick{};
     std::atomic<u64> replayed_commands{};
     std::atomic<u64> replay_busy_ns{};

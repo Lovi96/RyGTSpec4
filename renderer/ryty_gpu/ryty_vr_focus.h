@@ -27,6 +27,11 @@ struct FocusShown {
 bool FocusReady();
 /// The side of its picture.
 u32 FocusSide();
+/// Star draws the sharp view was asked to repeat since the last call, and how many of them it left out (PERF-GT7-336).
+struct StarCounts {
+    u64 asked = 0, left_out = 0;
+};
+StarCounts TakeStarCounts();
 /// Both in the order of the commands (CmdBuf::Invoke). Ends a frame; for the next one: the middle of the sharp view in the wide one, and how much it enlarges.
 void FocusAim(float x, float y, float zoom_x, float zoom_y);
 /// Before that: the sharp picture of the frame's eye picture; false if it was not drawn.

@@ -883,10 +883,19 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             return;
         }
         if (regs.primitive_type == PrimitiveType::PatchPrimitive && regs.stage_enable.hs_en &&
-            regs.ls_hs_config.hs_input_control_points == 1 && Vulkan::RytyVr::InStereo() &&
-            Vulkan::RytyVr::SkipStars(SearchBinaryInfo(regs.ls_program.Address<const u32*>()).shader_hash,
-                                      regs.ls_program.user_data.data(), regs.index_offset, regs.num_indices)) {
-            return; // PERF-GT7-332
+            regs.ls_hs_config.hs_input_control_points == 1 && Vulkan::RytyVr::InStereo()) {
+            Vulkan::RytyVr::StarBox stars;
+            if (Vulkan::RytyVr::SkipStars(SearchBinaryInfo(regs.ls_program.Address<const u32*>()).shader_hash,
+                                          regs.ls_program.user_data.data(), regs.index_offset, regs.num_indices,
+                                          stars)) {
+                return; // PERF-GT7-332
+            }
+            if (stars.known && direct_draw) { // PERF-GT7-336: known again where its commands are recorded
+                draw = Common::UniqueFunction<void>{[stars, inner = std::move(draw)] {
+                    const Vulkan::RytyVr::StarBoxScope scope{stars};
+                    inner();
+                }};
+            }
         }
 #ifdef RYGT_VR_DEV
         if (regs.primitive_type == PrimitiveType::PatchPrimitive && regs.stage_enable.hs_en &&

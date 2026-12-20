@@ -2111,6 +2111,7 @@ private:
     std::unique_ptr<AsyncCompute> async;
     std::unique_ptr<Native::Rhi::Fence> async_timeline;
     bool in_async = false;
+    bool async_same_queue = false; ///< PERF-GT7-342
     u64 async_wait = 0;   ///< graphics value the open compute list waits for
     u64 async_waited = 0; ///< the latest one a submitted list waits for
     std::array<u64, 32> async_after{}; ///< by guest queue: graphics value its work comes after
@@ -2175,6 +2176,7 @@ private:
         vk::QueryPool pool{};
         std::unique_ptr<Native::Rhi::Buffer> words;
         std::vector<OcclusionQueryBook::Flush> flushes;
+        std::vector<u32> resets; ///< PERF-GT7-351: queries copied without a wait, reset by the next flush
         u32 predicate = OcclusionQueryBook::NoSlot;
         bool inverted = false; ///< draws if nothing passed (GNM's action 0)
     };

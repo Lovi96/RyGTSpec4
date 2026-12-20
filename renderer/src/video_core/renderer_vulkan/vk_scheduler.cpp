@@ -26,6 +26,7 @@
 #include "video_core/amdgpu/draw_pipe.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "ryty_gpu/ryty_diag.h"
+#include "ryty_gpu/ryty_vr.h"
 #include "parallel_submit_context.h"
 
 namespace Vulkan {
@@ -114,6 +115,12 @@ Scheduler::~Scheduler() {
         command_thread.request_stop();
         ring->Wake();
         command_thread.join();
+    }
+    if (hold_thread.joinable()) {
+        hold_thread.request_stop();
+        hold_thread.join();
+        std::scoped_lock lock{held_mutex};
+        HandOverDue(true);
     }
 #if TRACY_GPU_ENABLED
     std::free(profiler_scope);
@@ -658,7 +665,8 @@ u64 Scheduler::SubmitExecution(SubmitInfo& info) {
 }
 
 void Scheduler::SubmitSessions(SubmitInfo& info, u64 signal_value) {
-    boost::container::small_vector<vk::CommandBuffer, 4> cmd_buffers;
+    Held list{.info = info, .value = signal_value};
+    auto& cmd_buffers = list.buffers;
     for (const auto& session : sessions) {
         if (session.upload) {
             cmd_buffers.push_back(session.upload);
@@ -666,6 +674,90 @@ void Scheduler::SubmitSessions(SubmitInfo& info, u64 signal_value) {
         cmd_buffers.push_back(session.primary);
     }
     sessions.clear();
+
+    if (hold_depth.load(std::memory_order_acquire) == 0) {
+        HandOver(list);
+        return;
+    }
+    const bool now = static_cast<bool>(info.fence) || !RytyVr::InStereo();
+    bool left;
+    {
+        std::scoped_lock lock{held_mutex};
+        held.push_back(std::move(list));
+        HandOverDue(now);
+        left = !held.empty();
+    }
+    if (left) {
+        held_cv.notify_one();
+    }
+}
+
+void Scheduler::HoldLists(u64 depth) {
+    if (depth == 0 || hold_thread.joinable()) {
+        return;
+    }
+    SyncCommandThread(); // everything so far was submitted directly
+    handed = submitted_tick.load(std::memory_order_acquire);
+    hold_thread = std::jthread(std::bind_front(&Scheduler::HoldThread, this));
+    hold_depth.store(depth, std::memory_order_release);
+    LOG_WARNING(Render_Vulkan, "PERF-GT7-342: at most {} graphics lists with the card at a time", depth);
+}
+
+void Scheduler::HandOverDue(bool all) {
+    if (held.empty()) {
+        return;
+    }
+    work_semaphore.Refresh();
+    while (!held.empty() &&
+           (all || handed < work_semaphore.KnownGpuTick() + hold_depth.load(std::memory_order_relaxed))) {
+        HandOver(held.front());
+        handed = held.front().value;
+        held.pop_front();
+    }
+}
+
+vk::Result Scheduler::SubmitBeforeHeld(const vk::SubmitInfo2& submit, u64 wait) {
+    std::scoped_lock lock{held_mutex};
+    while (!held.empty() && handed < wait) {
+        HandOver(held.front());
+        handed = held.front().value;
+        held.pop_front();
+    }
+    std::scoped_lock queue_lock{submit_mutex};
+    return instance.GetGraphicsQueue().submit2(submit);
+}
+
+/// Gives the card the next list when it has finished one. It always gets there, so whoever waits for a
+/// list's submission or its end only waits a little longer.
+void Scheduler::HoldThread(std::stop_token stoken) {
+    Common::SetCurrentThreadName("shadGT:HeldLists");
+    while (true) {
+        u64 target;
+        {
+            std::unique_lock lock{held_mutex};
+            if (!held_cv.wait(lock, stoken, [this] { return !held.empty(); }) || stoken.stop_requested()) {
+                return;
+            }
+            HandOverDue(false);
+            if (held.empty()) {
+                continue;
+            }
+            target = handed + 1 - hold_depth.load(std::memory_order_relaxed);
+        }
+        const vk::Semaphore handle = work_semaphore.Handle();
+        const vk::SemaphoreWaitInfo wait_info{
+            .semaphoreCount = 1,
+            .pSemaphores = &handle,
+            .pValues = &target,
+        };
+        std::ignore = instance.GetDevice().waitSemaphores(&wait_info, 2'000'000);
+    }
+}
+
+void Scheduler::HandOver(Held& list) {
+    auto& info = list.info;
+    const auto& cmd_buffers = list.buffers;
+    const u64 signal_value = list.value;
 
     // A ready frame is sampled by the fragment shader, before color attachment output.
     // Include every supported wait semaphore and protect uploads and other shader accesses too.

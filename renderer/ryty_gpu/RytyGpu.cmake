@@ -269,7 +269,9 @@ if (RYGT_OPENXR_SDK)
             src/core/libraries/videoout/driver.cpp src/core/libraries/videoout/video_out.cpp
             ryty_gpu/native/rhi/rhi_vulkan.cpp
             src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-            src/video_core/renderer_vulkan/vk_compute_pipeline.cpp APPEND PROPERTY COMPILE_DEFINITIONS RYGT_VR_DEV)
+            src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_passes.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_draw.cpp APPEND PROPERTY COMPILE_DEFINITIONS RYGT_VR_DEV)
     endif()
 endif()
 

@@ -28,6 +28,8 @@ class Instance;
 class AsyncCompute {
 public:
     AsyncCompute(const Instance& instance, Semaphore& graphics);
+    /// PERF-GT7-342: the lists go to the graphics queue, between its own.
+    bool SameQueue() const;
     ~AsyncCompute();
 
     /// Switched by tests; lists and fences in flight finish as they were begun.

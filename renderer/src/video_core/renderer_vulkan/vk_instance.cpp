@@ -1280,6 +1280,9 @@ bool Instance::CreateDevice() {
                 break;
             }
         }
+        if (particles && particles[0] == '4') {
+            async_compute_family = queue_family_index; // PERF-GT7-342: the graphics queue itself
+        }
     }
 #endif
     const std::array queue_infos = {
@@ -1300,7 +1303,8 @@ bool Instance::CreateDevice() {
     vk13_features = feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
     vk::StructureChain device_chain = {
         vk::DeviceCreateInfo{
-            .queueCreateInfoCount = async_compute_family != ~0u ? 2u : 1u,
+            .queueCreateInfoCount =
+                async_compute_family != ~0u && async_compute_family != queue_family_index ? 2u : 1u,
             .pQueueCreateInfos = queue_infos.data(),
             .enabledExtensionCount = static_cast<u32>(enabled_extensions.size()),
             .ppEnabledExtensionNames = enabled_extensions.data(),
