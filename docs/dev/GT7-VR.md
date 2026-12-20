@@ -411,3 +411,14 @@ differ by about 5 %, so only the larger steps say something. All of these are of
 - A wide view of 1024 floods the left eye with yellow glow; 1280 and up do not. Cause not known.
 - `SHADGT_VR_WIDE_WITHOUT=92b3458d` leaves the glow of lamps out of the wide view: visible at night, not looked at yet.
 - All of it together (1536/2048): 2 rounds and 12 Retries passed; the new menus with nothing set: 1 round. Not driven.
+
+## Which stage sets the pace (DIAG-GT7-322, 2026-12-20)
+
+`SHADGT_SLOW_RECORDER`, `_COMMANDS`, `_BINDER` (percent of the stage's own time), `SHADGT_SLOW_DECODER` (ns a job) and
+`SHADGT_SLOW_SUBMIT` (us a game frame, needs `SHADGT_VR_LATE_COMPLETION=1`) slow one stage down; for measuring only, off when unset.
+One run each, about 2 ms a frame added, all particles and lamp glow, 1536 wide and 2048 sharp, pictures per second:
+none 72.1, recorder 70.7, Vulkan commands 71.0, binder 72.2, decoder 71.3, submit thread 73.8. Two equal runs differ by about 5 %,
+so no renderer thread sets the pace. In the race the game has the card for 84 % of the time, at 221 W of 575 W.
+
+Tried and dropped: a thread that looks buffers and textures up ahead of the recorder (no wrong answer in 12.8 million, no gain:
+69.9 against 70.4), and sorting particles without waiting (no gain).

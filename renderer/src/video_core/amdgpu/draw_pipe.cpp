@@ -11,6 +11,7 @@
 #include <string>
 #include <fmt/format.h>
 #include "common/light_wait.h"
+#include "common/slow_stage.h"
 #include "common/logging/log.h"
 #include "common/nvtx.h"
 #include "common/perf_monitor.h"
@@ -156,6 +157,10 @@ void DrawPipe::Push(Work&& work) {
 }
 
 void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) {
+    static const unsigned slow_ns = Common::SlowSetting("SHADGT_SLOW_DECODER"); // DIAG-GT7-322
+    if (slow_ns) [[unlikely]] {
+        Common::SpinFor(std::chrono::nanoseconds{slow_ns});
+    }
     if (stage_enabled) {
         {
             std::scoped_lock lk{mutex};
@@ -663,7 +668,10 @@ void DrawPipe::Run(std::stop_token stop) {
                 }
                 batch.front().PrefetchHints();
             }
+            static Common::SlowStage slow{Common::SlowSetting("SHADGT_SLOW_RECORDER")}; // DIAG-GT7-322
+            slow.Begin();
             work();
+            slow.End();
             ++ran;
 #ifndef NDEBUG
             // PERF-088 (PERF-SGT-025: a processor-number call per job, for a report only)

@@ -14,6 +14,7 @@
 #include "common/debug.h"
 #include "common/diagnostics.h"
 #include "common/light_wait.h"
+#include "common/slow_stage.h"
 #include "common/logging/log.h"
 #include "common/perf_monitor.h"
 #include "common/scope_exit.h"
@@ -299,6 +300,8 @@ void Scheduler::CommandThread(std::stop_token stoken) {
         const auto start = std::chrono::steady_clock::now();
 #endif
         u32 since_progress = 0;
+        static Common::SlowStage slow{Common::SlowSetting("SHADGT_SLOW_COMMANDS")}; // DIAG-GT7-322
+        slow.Begin();
         while (position != end) {
             auto* header = commands.At(position);
             if (header->exec != nullptr) {
@@ -309,10 +312,13 @@ void Scheduler::CommandThread(std::stop_token stoken) {
             }
             position += header->size;
             if (++since_progress == 64) {
+                slow.End();
+                slow.Begin();
                 commands.SetReplayed(position);
                 since_progress = 0;
             }
         }
+        slow.End();
         commands.SetReplayed(position);
 #ifndef NDEBUG
         window_busy_ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(

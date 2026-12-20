@@ -30,6 +30,7 @@
 #endif
 
 #include "common/light_wait.h"
+#include "common/slow_stage.h"
 #include "common/sampling_profiler.h"
 #include "common/thread.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
@@ -159,7 +160,10 @@ private:
                 }
                 continue;
             }
+            static Common::SlowStage slow{Common::SlowSetting("SHADGT_SLOW_BINDER")}; // DIAG-GT7-322
+            slow.Begin();
             run(owner, jobs[next % Slots], ring);
+            slow.End();
             ends[next % EndSlots] = ring.FinishJob();
             done.store(next, std::memory_order_release);
             ++next;

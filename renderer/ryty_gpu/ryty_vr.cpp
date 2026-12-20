@@ -37,6 +37,7 @@
 #include <openxr/openxr_platform.h>
 
 #include "common/elf_info.h"
+#include "common/slow_stage.h"
 #include "common/thread.h"
 #include "ryty_gpu/native/entry_hook.h"
 #include "ryty_gpu/ryty_vr_focus.h"
@@ -343,6 +344,10 @@ u64 PS4_SYSV_ABI LateBuildHook(void* loop, void* entry) {
         std::unique_lock lock{g_ends_mutex};
         g_ends_cv.wait_for(lock, std::chrono::seconds(6),
                            [] { return g_late.completed >= g_late.builder_needs; });
+    }
+    static const unsigned slow_us = Common::SlowSetting("SHADGT_SLOW_SUBMIT"); // DIAG-GT7-322
+    if (slow_us) [[unlikely]] {
+        Common::SpinFor(std::chrono::microseconds{slow_us});
     }
     return g_late.build(loop, entry);
 }
