@@ -108,7 +108,9 @@ float DisplayAspect() {
 // FEAT-GT7-258: the same stub then multiplies y by the player's field of view factor
 // (RaceViewScale.hpp), read every frame from a float PadSetRaceViewFov writes, so the renderer's
 // camera overlay (F4) changes the race view while the game runs. A factor of 1 leaves y as it is.
-constexpr std::uint64_t RaceViewSite = 0x1edf2b8;
+//
+// FIX-GT7-314: 1.73 has the same two stores, with the same registers and frame offsets, at 0x1cfb592.
+constexpr std::uint64_t RaceViewSites[] = {0x1edf2b8, 0x1cfb592};  // 1.71, 1.73
 constexpr std::uint8_t RaceViewCode[16] = {
     0xc5, 0xfa, 0x11, 0x85, 0x30, 0xf0, 0xff, 0xff,  // vmovss [rbp-0xfd0], xmm0  (x)
     0xc5, 0xfa, 0x11, 0x95, 0x34, 0xf0, 0xff, 0xff,  // vmovss [rbp-0xfcc], xmm2  (y)
@@ -133,11 +135,22 @@ bool FovSwitchOn() {
     return env == nullptr || env[0] != '0';
 }
 
+// The race view's two stores in the running version, or nullptr when neither version's are there.
+std::uint8_t* FindRaceView(std::uint8_t* base) {
+    for (const std::uint64_t site : RaceViewSites) {
+        std::uint8_t* code = base + 0x10000 + site;
+        MEMORY_BASIC_INFORMATION info;
+        if (VirtualQuery(code, &info, sizeof(info)) != 0 && info.State == MEM_COMMIT &&
+            std::memcmp(code, RaceViewCode, sizeof(RaceViewCode)) == 0) {
+            return code;
+        }
+    }
+    return nullptr;
+}
+
 bool InstallRaceViewScale(std::uint8_t* base, bool taller, bool fov) {
-    std::uint8_t* code = base + 0x10000 + RaceViewSite;
-    MEMORY_BASIC_INFORMATION info;
-    if (VirtualQuery(code, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT ||
-        std::memcmp(code, RaceViewCode, sizeof(RaceViewCode)) != 0) {
+    std::uint8_t* code = FindRaceView(base);
+    if (code == nullptr) {
         std::fprintf(stderr, "[patch] FEAT-GT7-202/258 GT7 race view: code not found, left alone\n");
         std::fflush(stderr);
         return false;

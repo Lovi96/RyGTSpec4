@@ -22,8 +22,9 @@ static void* TestExchange(void* volatile* slot, void* value, void* expected) {
 namespace Ryty::Camera { bool OverlayOpen() { return false; } }
 using namespace Ryty::Camera;
 
-// FEAT-GT7-259: room for GT7's converted executable (0x7c2d000 bytes mapped), not only GT Sport's.
-constexpr std::uintptr_t Reserved = 0x8000000;
+// FEAT-GT7-259: room for GT7's converted executable (1.71 maps 0x7c2d000 bytes, 1.73 with a
+// mod's sections 0x8168000), not only GT Sport's.
+constexpr std::uintptr_t Reserved = 0x9000000;
 static bool InspectFixture(std::uintptr_t base, std::uintptr_t at, std::size_t size, bool code) {
     if (!size || at < base || at - base >= Reserved || size > Reserved - (at - base)) return false;
     for (auto cursor = at; cursor < at + size;) {
@@ -43,6 +44,7 @@ struct Shape { std::uint32_t code_size, data_rva, data_size, image_size; };
 constexpr Shape GtsShape{0x2600000, 0x2800000, 0xa00000, 0x3200000};
 // GT7: its code from 0x10000, its vtables in the converted executable's .elf2.
 constexpr Shape Gt7Shape{0x4f2c000, 0x5010000, 0x572000, 0x5600000};
+constexpr Shape Gt7Shape173{0x5238000, 0x5410000, 0x59e000, 0x5a00000};
 struct Fixture {
     const Validation::Layout& layout;
     std::uintptr_t base = reinterpret_cast<std::uintptr_t>(VirtualAlloc(nullptr, Reserved, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -219,6 +221,20 @@ int main(int argc,char** argv) {
           std::count_if(messages.begin(),messages.end(),[](const auto& s){return s.starts_with("HOOK VALIDATED 1/1");})==1,"GT7 log counts its one hook");
     exchange_calls=0;
     check(!Gt7::InstallHooks(InspectFixture) && exchange_calls==0 && slot_value()==reinterpret_cast<std::uintptr_t>(&Gt7::OnboardView),"a second GT7 installation finds the hook in place and writes nothing");
+    // FIX-GT7-314: 1.73 takes its own addresses, and a version neither knows is reported as before.
+    {
+        Fixture h(Gt7::Layout173,Gt7Shape173);
+        check(h.Check().empty() && &Gt7::LayoutOf(h.base,InspectFixture)==&Gt7::Layout173 &&
+              &Gt7::LayoutOf(g.base,InspectFixture)==&Gt7::Layout,"each GT7 version is recognised by its onboard update");
+        const auto& site173=Gt7::Sites173[0];image=h.base;exchange_calls=0;
+        check(Gt7::InstallHooks(InspectFixture) && exchange_calls==1 &&
+              *reinterpret_cast<std::uintptr_t*>(h.base+site173.slot)==reinterpret_cast<std::uintptr_t>(&Gt7::OnboardView) &&
+              reinterpret_cast<std::uintptr_t>(Gt7::original)==h.base+site173.original,"GT7 1.73's onboard hook installs and keeps the game's update");
+        const auto& s=Gt7::Signatures173[0];const unsigned char changed=s.bytes[40]^1;h.Write(s.rva+40,changed);
+        exchange_calls=0;
+        check(!Gt7::InstallHooks(InspectFixture) && exchange_calls==0 && status.find("mismatch")!=std::string::npos,"an unknown GT7 version is left alone");
+        image=g.base;
+    }
     // Real images: a converted GT Sport (or - to skip it), then a converted GT7.
     if(argc>=2 && std::string_view(argv[1])!="-") {
         Fixture actual;actual.Load(std::filesystem::path(argv[1]));
@@ -230,7 +246,9 @@ int main(int argc,char** argv) {
     }
     if(argc>=3) {
         Fixture actual(Gt7::Layout,Gt7Shape);actual.Load(std::filesystem::path(argv[2]));
-        const auto error=actual.Check();if(!error.empty())std::printf("REAL GT7 IMAGE: %s\n",error.c_str());
+        const auto& layout=Gt7::LayoutOf(actual.base,InspectFixture);
+        const auto error=Validation::Validate(layout,actual.base,layout.sites,InspectFixture);
+        if(!error.empty())std::printf("REAL GT7 IMAGE: %s\n",error.c_str());
         check(error.empty(),"real converted GT7 image validates after PE relocation");
     }
     std::printf("Validation failures: %u\n",errors);return errors?1:0;

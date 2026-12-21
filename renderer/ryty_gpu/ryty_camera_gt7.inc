@@ -15,6 +15,10 @@
 // the position it wrote last time, so the game's own values go back into the state before its next
 // update of that state: otherwise a distance would add up from frame to frame (seen in a replay).
 // Checked in the saved replay of bench-replay, where RB steps through the views.
+//
+// The addresses above are 1.71's. 1.73 rebuilt the update (0x1964800, slot 0x5784ba8 in the vtable
+// 0x5784b70) but kept the state, the work and the mount table's values, so only the addresses and
+// the update's first bytes differ (FIX-GT7-314).
 namespace Gt7 {
 // The converted executable keeps the title's layout at its ELF addresses + 0x10000.
 constexpr std::uintptr_t ElfToRva = 0x10000;
@@ -29,6 +33,17 @@ inline constexpr std::array<Validation::Signature, 1> Signatures{{
 }};
 inline constexpr std::array<Validation::HookSite, 1> Sites{{{OnboardSlot, OnboardUpdate}}};
 inline constexpr Validation::Layout Layout{Signatures, Sites, {}};
+constexpr std::uintptr_t OnboardSlot173 = 0x5784ba8 + ElfToRva, OnboardUpdate173 = 0x1964800 + ElfToRva;
+inline constexpr std::array<Validation::Signature, 1> Signatures173{{
+    {"GT7 1.73 onboard camera update", OnboardUpdate173, {
+        0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xe4,
+        0xe0, 0x48, 0x81, 0xec, 0x60, 0x05, 0x00, 0x00, 0x4c, 0x8b, 0x2d, 0xd1, 0x63, 0x03, 0x04, 0x48,
+        0x89, 0xbc, 0x24, 0xb8, 0x00, 0x00, 0x00, 0x49, 0x89, 0xd4, 0x48, 0x89, 0xf3, 0x49, 0x8b, 0x45,
+        0x00, 0x48, 0x89, 0x84, 0x24, 0x40, 0x05, 0x00, 0x00, 0x4c, 0x8b, 0xba, 0x20, 0x03, 0x00, 0x00,
+    }},
+}};
+inline constexpr std::array<Validation::HookSite, 1> Sites173{{{OnboardSlot173, OnboardUpdate173}}};
+inline constexpr Validation::Layout Layout173{Signatures173, Sites173, {}};
 constexpr std::size_t EyeOffset = 0x220, RotationOffset = 0x240, FocalOffset = 0x288;
 constexpr std::size_t WorkOffset = 0x318, StateSize = 0x328, MountOffset = 0x2c;
 constexpr double Pi = 3.14159265358979323846;
@@ -122,9 +137,18 @@ std::uintptr_t __attribute__((sysv_abi)) OnboardView(void* self, void* context, 
     PublishCamera(state, view);
     return result;
 }
+// 1.73's layout where its update is in place, or else 1.71's, whose validation then names what differs.
+const Validation::Layout& LayoutOf(std::uintptr_t base, Validation::Inspect inspect) {
+    const auto& update = Signatures173[0];
+    const bool is173 = inspect(base, base + update.rva, update.bytes.size(), true) &&
+        std::memcmp(reinterpret_cast<const void*>(base + update.rva), update.bytes.data(), update.bytes.size()) == 0;
+    return is173 ? Layout173 : Layout;
+}
 bool InstallHooks(Validation::Inspect inspect = Validation::InspectImage, const Validation::Report& report = {}) {
-    const std::array<Patch, 1> patches{{{OnboardSlot, OnboardUpdate, reinterpret_cast<void*>(&OnboardView)}}};
-    original = reinterpret_cast<Update>(image + OnboardUpdate);
-    return InstallPatches(Layout, patches, inspect, report);
+    const auto& layout = LayoutOf(image, inspect);
+    const auto& site = layout.sites[0];
+    const std::array<Patch, 1> patches{{{site.slot, site.original, reinterpret_cast<void*>(&OnboardView)}}};
+    original = reinterpret_cast<Update>(image + site.original);
+    return InstallPatches(layout, patches, inspect, report);
 }
 } // namespace Gt7

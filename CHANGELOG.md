@@ -5,6 +5,7 @@ log and the existing documentation.
 
 ## Unreleased
 
+* FIX-GT7-314: the camera menu (F4) works on GT7 1.73. Its Driving Cameras and All Race Cameras tabs only knew 1.71's addresses and said they were unavailable.
 * FEAT-SGT-475: DLSS frame generation on RTX 20/30 (experimental): a player-placed `dlss\MFGUnlocker.dll` ([MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker) 1.7.3, third-party, not shipped or downloaded by RyGT) is loaded before Streamline, only if its size and SHA-256 match the pinned 1.7.3 build. Otherwise it is skipped with a log line. It is never loaded under Wine. With Hybrid HDR on, Streamline isn't used and the hybrid DLSS-G path still needs an RTX 40, so RTX 20/30 get no frame generation there. Without the file nothing changes.
 * FEAT-RT-169: the launcher's DLSS frame generation label (GT Sport and GT7) says RTX 20/30 work with MFG-Unlocker 1.7.3 placed in the dlss folder. The launcher doesn't download it.
 * PERF-SGT-432: the shader preparation before the precompile counter no longer reads every stored shader record when the `<serial>-programs` folder holds no programs (`.bin`). With nothing to translate, PB-1 read all of GT7's 208,786 records (3 GB) for nothing: about 2 minutes of "Compiling shaders - preparing" from a cold disk. The log now says `PERF-SGT-432: no programs in ...: PB-1 skipped`.
