@@ -1008,15 +1008,29 @@ private:
         return pressed;
     }
 
+    std::array<u64, 10> each{}; ///< pictures taken in each second since the last report
+    u32 each_count = 0;
+    u64 each_from = 0;
+
     /// A line every ten seconds: the frame rates, to judge a run by its log.
     void Report() {
         ++frames;
         const auto now = std::chrono::steady_clock::now();
         const double seconds = std::chrono::duration<double>(now - reported).count();
+        // The seconds one by one too: a slow race start does not show in ten.
+        if (each_count < each.size() && seconds >= double(each_count + 1)) {
+            each[each_count++] = taken - each_from;
+            each_from = taken;
+        }
         if (seconds < 10.0) {
             return;
         }
         if (reported.time_since_epoch().count() != 0) {
+            std::string line;
+            for (u32 i = 0; i < each_count; ++i) {
+                line += ' ' + std::to_string(each[i]);
+            }
+            Log("pictures in each second:%s", line.c_str());
             char stars[96]{};
             if (const StarCounts counts = TakeStarCounts(); counts.asked != 0 && taken != 0) {
                 std::snprintf(stars, sizeof(stars), ", sharp view without %.1f of %.1f star draws a picture",
@@ -1034,6 +1048,8 @@ private:
                     std::sqrt(std::max(late_squares / n - mean * mean, 0.0)), delay_changes);
             }
         }
+        each_count = 0;
+        each_from = 0;
         reported = now;
         frames = taken = 0;
         made = waiting = 0;
@@ -2793,6 +2809,23 @@ float* g_side_views{};
 float* g_eye_lod{};
 float* g_car_lod{};
 #endif
+#ifdef RYGT_VR_DEV
+/// SHADGT_VR_DEV_ALL_TRACKS=1: every place and event of the world map is open, to test on them.
+void OpenTracks(u8* game) {
+    if (!std::getenv("SHADGT_VR_DEV_ALL_TRACKS")) return;
+    static constexpr std::array<u8, 4> entry{0x55, 0x48, 0x89, 0xe5};
+    static constexpr std::array<u8, 3> yes{0xb0, 0x01, 0xc3}; // mov al, 1; ret
+    for (const u64 where : {0x172f5c0ull, 0x172f770ull, 0x3a0a450ull}) { // place, kind of event, event
+        DWORD old = 0;
+        if (!Matches(game, where, entry, "an open track") ||
+            !VirtualProtect(game + where, yes.size(), PAGE_EXECUTE_READWRITE, &old)) continue;
+        std::memcpy(game + where, yes.data(), yes.size());
+        VirtualProtect(game + where, yes.size(), old, &old);
+        FlushInstructionCache(GetCurrentProcess(), game + where, yes.size());
+    }
+}
+#endif
+
 /// GFX-GT7-380 (SHADGT_VR_CAR_LOD): how far away cars keep their finer models, a factor. The game divides its
 /// distances by 3.4 for the headset (lodVR.discreteBase; 1 on a screen, 1.5 on a PS4 Pro in VR). 0x2570890 picks a
 /// car's level, 0x25763d0 does the same sums for many cars.
@@ -3765,6 +3798,9 @@ void InstallGamePatches(u8* exe_base) {
         HookRaceSteps(code, exe_base, game);
         LeanSideViews(code, game);
         FinerCars(code, game);
+#ifdef RYGT_VR_DEV
+        OpenTracks(game);
+#endif
         Ps5Textures(code, game);
         GameTaa(game);
     SkipPasses(code, exe_base, game);
@@ -4048,6 +4084,14 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
     if (width == 0 || height == 0) {
         return;
     }
+    // FIX-GT7-382: before the start and in the pause menu there the game is in VR mode but draws one flat
+    // picture: 1920x1080, whatever the display's size (3200x1800 as a PS4 Pro), over the corner of an old one.
+    // That corner is what both the headset and the desktop window are given, over the whole picture.
+    const bool corner = layers == 1 && g_game[kVrOn] && g_game[kVrFlat] && width > 1920 && height > 1080;
+    if (static bool told = false; corner && !told) {
+        told = true;
+        Log("a flat picture in the corner of %ux%u: stretched", width, height);
+    }
     static std::array<vk::Format, 2> told_format{};
     if (told_format[layers - 1] != format) {
         told_format[layers - 1] = format;
@@ -4111,8 +4155,10 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
                                                  .pImageMemoryBarriers = &target});
     const std::array<vk::Offset3D, 2> corners{
         {{.x = 0, .y = 0, .z = 0}, {.x = s32(width), .y = s32(height), .z = 1}}};
+    const std::array<vk::Offset3D, 2> drawn{
+        {{.x = 0, .y = 0, .z = 0}, {.x = corner ? 1920 : s32(width), .y = corner ? 1080 : s32(height), .z = 1}}};
     const vk::ImageBlit region{.srcSubresource = Layers(layers),
-                               .srcOffsets = corners,
+                               .srcOffsets = drawn,
                                .dstSubresource = Layers(layers),
                                .dstOffsets = corners};
     if (layers == 2 && SmoothingReady(*picture, width, height)) {
@@ -4121,7 +4167,20 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
         });
     } else {
         commands.blitImage(source, vk::ImageLayout::eGeneral, vk::Image{picture->image},
-                           vk::ImageLayout::eGeneral, region, vk::Filter::eNearest);
+                           vk::ImageLayout::eGeneral, region, corner ? vk::Filter::eLinear : vk::Filter::eNearest);
+        if (corner) {
+            const vk::MemoryBarrier2 stretched{
+                .srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eTransferRead,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eTransferRead,
+            };
+            commands.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &stretched});
+            const vk::ImageBlit back{.srcSubresource = Layers(layers), .srcOffsets = corners,
+                                     .dstSubresource = Layers(layers), .dstOffsets = corners};
+            commands.blitImage(vk::Image{picture->image}, vk::ImageLayout::eGeneral, source,
+                               vk::ImageLayout::eGeneral, back, vk::Filter::eNearest);
+        }
     }
     picture->shown = {};
     if (layers == 2) {

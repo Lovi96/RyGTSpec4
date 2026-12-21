@@ -522,7 +522,7 @@ Northern Isle at noon (the slowest place), one run each, pictures a second over 
   tracing has names and no code. The course's PS5 texture distance and finest level
   (`SHADGT_GT7_PS5_TEXTURES`) equal the PS4 ones (150, -1) at Lago Maggiore. `SHADGT_ANISOTROPY=16` finds
   no sampler below it.
-- Finer detail (`SHADGT_VR_EYE_LOD` 0.7, 0.5) 87.4 / 88.1, no visible gain, logos lost on carts at 0.5.
+- `SHADGT_VR_EYE_LOD` 0.7 and 0.5: 87.4 / 88.1, logos lost on carts at 0.5. Below 1 is coarser, above 1 finer (2026-12-21).
   Shadow maps 2048: 87.7; 4096 with the first split twice as far: 86.8, hardly visible even at 17:30.
   Mirrors every picture (`SHADGT_VR_MIRROR_HALF=0`): 86.6.
 
@@ -557,3 +557,14 @@ different ones: the world stood still, then jumped. Smooth on a monitor, uncomfo
 - Measured parked at Lago Maggiore, sharp view: motion 0.13 pixels (median); steps between neighbouring pixels 21.8
   before, 10.6 now; change from picture to picture 8.8 before, 5.1 now.
 - Test words (developer builds): `rawplace` (without the fix), `oldhist`, `widejit`, `nojit`, `lodfine`, `lodrough`.
+
+## Cars' detail, small flat pictures, honest measuring (2026-12-21)
+
+- `SHADGT_VR_CAR_LOD` (GFX-GT7-380): cars switch models 3.4 times nearer in VR than on a screen (lodVR.discreteBase). 3.4 gives the
+  screen's distances. It costs about 5 pictures a second in a pack (Sunday Cup start: 74.6 -> 69.1); off by default.
+- FIX-GT7-382: before the start and in the pause menu the game draws one flat 1920x1080 picture into the corner of its 3200x1800
+  display. That corner is stretched over the whole picture for the headset and the window.
+- Measure with the head looking ahead (word `norot`). An unworn headset may look away from the cars: 89 instead of 75 pictures.
+- "pictures in each second" in the log: the slow race start does not show in ten seconds.
+- The pack at a race start is the processor's limit: 1024 pixel views 70.5, the usual 1536 and 2048 ones 75.4.
+- Development builds: `SHADGT_VR_DEV_ALL_TRACKS=1` answers yes to the game's three "is it unlocked" checks.
