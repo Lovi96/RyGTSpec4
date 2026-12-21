@@ -513,7 +513,14 @@ Northern Isle at noon (the slowest place), one run each, pictures a second over 
   the jitter. Parked, same scene with jitter off then on: edge flicker 7.8 -> 8.5 (2.1 -> 11.3 with the
   constants left at zero); fence posts, the dash line and the sky lose their stair-steps. Northern Isle
   noon: 86.4 -> 86.1. Test word `nojit` turns it off for a moment (burst shots: `burst`).
-- `SHADGT_VR_SHARPEN=0..1` (GFX-GT7-365): contrast-adaptive sharpening in the eyes' post pass; untested.
+- `SHADGT_VR_SHARPEN=0..1` (GFX-GT7-365): contrast-adaptive sharpening in the eyes' post pass. 2026-12-21, Sunday Cup start,
+  sharp view, within one burst (words `sharp0`, `sharp3`, `sharp6`, `sharp10` with the pass on): 0.6 makes trees, fence mesh,
+  banner text and far cars clearly crisper, no halos seen. Real headset, Tokyo traffic with cars 3.4 and wide 1280: 0.6 gives 87-91,
+  no cost seen. Not yet checked: whether it brings back shimmer on thin lines in motion.
+- Soft distance is not the scenery's models: `eyefine` (`SHADGT_VR_EYE_LOD=3.4`, the screen's distances for all objects) adds only a
+  few spectators and props at the Sunday Cup start; stands, fences, buildings and hills look the same.
+- The sharp view follows the gaze when the headset tracks the eyes: the user's own logs show "eye tracking: sharp where the eyes
+  look" with short losses; AimSharpView moves it when the gaze turns more than about 3 degrees.
 - `SHADGT_VR_AA=1`: an FXAA-like pass (vr_fxaa.glsl) on the wide view and in the sharp view's copy.
   87.6 -> 87.0; with the game's TAA 86.8. Softens the stair-steps on the A-pillar against the sky.
 - PS5 values in the game file: the preset table names PS5 and Trinity but builds only the PS4 ones; ray

@@ -720,7 +720,9 @@ struct PostConstants {
     u32 smooth_edges;
 };
 PostConstants Post() {
-    return {Sharpen(), SmoothEdges() ? 1u : 0u};
+    // Dev words, with the pass on: "sharp0" none, "sharp3" 0.3, "sharp6" 0.6, "sharp10" full.
+    const float amount = Dev("sharp0") ? 0.0f : Dev("sharp3") ? 0.3f : Dev("sharp6") ? 0.6f : Dev("sharp10") ? 1.0f : Sharpen();
+    return {amount, SmoothEdges() ? 1u : 0u};
 }
 
 struct Retired {
