@@ -108,6 +108,9 @@ public:
         /// PERF-GT7-031: selected for an indirect draw with these base vertex and instance
         /// SGPRs; the recorder takes it only for the same ones.
         bool indirect{};
+        /// PERF-GT7-384: the selection before it with other user data: the same pictures, samplers,
+        /// vertex buffers and shader variants.
+        bool repeats{};
         u16 vertex_sgpr_offset{};
         u32 instance_sgpr_offset{};
     };
@@ -121,8 +124,24 @@ public:
     /// PERF-047: on the command thread, for a direct draw it is decoding. Nothing for draws the
     /// recorder filters out or whose pipeline depends on the recorder's state (quad lists).
     /// PERF-GT7-031: `indirect`: for an indirect draw, with its parameters.
+    /// PERF-GT7-384: `repeats`: only user data was written since the draw before it.
     SelectedPipelinePtr SelectPipelineAhead(
-        const DrawIndirectParams* indirect = nullptr);
+        const DrawIndirectParams* indirect = nullptr, bool repeats = false);
+    /// PERF-GT7-384 (command thread, under the lookup lock): the last selection for this draw's user
+    /// data; false: another variant, picture or vertex buffer (selected the usual way).
+    bool RepeatSelection(SelectedPipeline& selected);
+    struct RepeatRules {
+        u64 identity = 0;
+        std::vector<u32> same;                       ///< bits of the flat words that must not change
+        std::vector<std::pair<u16, u16>> addresses;  ///< buffers' addresses: may, but not to or from 0
+    };
+    struct {
+        const GraphicsPipeline* pipeline = nullptr;
+        std::shared_ptr<const void> keepalive;
+        std::array<std::vector<u32>, Shader::MaxStageTypes> flat;
+        std::array<const RepeatRules*, Shader::MaxStageTypes> rules{};
+        std::unordered_map<const Shader::Info*, RepeatRules> known;
+    } last_selection;
     /// PERF-055: the same for a direct dispatch it is decoding (-DisablePerf 66: none).
     SelectedPipelinePtr SelectComputePipelineAhead();
     /// NAT-030: on a game job thread whose registers Liverpool::SetThreadDrawState installed,
@@ -239,6 +258,14 @@ public:
         buffer_cache.SetDrawEpoch(epoch);
     }
     /// PERF-047: on the recorder thread, around the draw it selected the pipeline for.
+    /// PERF-GT7-384 (SHADGT_DRAW_REPEAT=0 off): the recorder's job (its number) and whether its
+    /// registers are the last draw job's but for user data. ~0: not in a draw job.
+    static bool RepeatsDraws();
+    static bool ChecksRepeats();
+    void SetDrawRepeats(bool same_registers, u64 job) {
+        Rec().same_registers = same_registers;
+        Rec().job = job;
+    }
     void SetSelectedPipeline(SelectedPipeline* selected) {
         Rec().selected_pipeline = selected;
     }
@@ -554,6 +581,8 @@ private:
         std::array<std::pair<const Shader::Info*, ShadowInfo*>, 512> shadow_lookup{};
         SelectedPipeline* selected_pipeline{}; ///< PERF-047
         BufferPlan* buffer_plan{};             ///< PERF-067
+        bool same_registers{};                 ///< PERF-GT7-384
+        u64 job = ~u64{0};
     };
     RecorderStages main_recorder_stages;
     RecorderStages& Rec() {

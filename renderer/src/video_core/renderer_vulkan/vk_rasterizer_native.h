@@ -1411,6 +1411,25 @@ private:
     u64 ReuseGeneration() const;
     void BindStages(std::span<const Shader::Info* const> stages, const AmdGpu::Regs& regs,
                     bool compute, DrawBindings& b);
+    /// PERF-GT7-384: the last draw recorded, for the next one if that is the same draw with other
+    /// user data. In stereo GT7 draws each mesh twice in a row, once for each eye.
+    struct RepeatedDraw {
+        const GraphicsPipeline* pipeline = nullptr; ///< null: nothing to repeat
+        DrawBindings* bindings = nullptr;
+        const void* list = nullptr;
+        u64 stream_serial = 0, recording_serial = 0, job = 0, frame = 0, generation = 0;
+        u32 index_offset = 0;
+        bool is_indexed = false;
+        bool moved_viewports = false; ///< drawn with `viewports`, not the dynamic state's
+        boost::container::static_vector<vk::Viewport, 16> viewports, own_viewports;
+        std::array<const u32*, Shader::MaxStageTypes> flat{}; ///< while binding: its flat words
+        const u32* stage_flat = nullptr;
+        u32 stage_buffers = 0;
+    } repeated;
+    /// Records the draw from the one before; false: nothing was done, the full way it is.
+    bool RepeatDraw(bool is_indexed, u32 index_offset);
+    void CheckRepeat(const DrawBindings& b);
+    const RepeatedDraw* repeating = nullptr; ///< BindBuffers takes unchanged buffers from it
     /// FIX-GT7-090: BindStages again when a region made while binding took in one an earlier
     /// binding of the same draw or dispatch was given (its writes would go to the old buffer).
     void BindStagesStable(std::span<const Shader::Info* const> stages, const AmdGpu::Regs& regs,
@@ -2232,7 +2251,7 @@ private:
         std::unique_ptr<SnapshotUploadMemo> snapshot_upload_memo;
         /// FEAT-SGT-022: the per-draw bindings scratch, one slot per draw whose binds the
         /// binder may still be making (one slot is used while the binder is off).
-        static constexpr u32 BindingSlots = 8;
+        static constexpr u32 BindingSlots = 32; ///< PERF-GT7-386: with 8 the recorder waited 2 % of its time for the binder
         std::array<DrawBindings, BindingSlots> binding_slots;
         std::array<u64, BindingSlots> binding_jobs{}; ///< each slot's last binder job
         u32 binding_next = 0;

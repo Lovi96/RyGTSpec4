@@ -937,6 +937,36 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     std::vector<u32> delta = delta_recycler.Take();
     delta.clear();
     regs_dirty.Collect(std::span<const u32, Regs::NumRegs>{regs.reg_array}, delta);
+    // PERF-GT7-384: the draw before this one, with other user data only (a mesh's second eye)?
+    bool repeats = false;
+    if (rasterizer->RepeatsDraws()) {
+        using Delta = RegsDelta<Regs::NumRegs>;
+        static const std::array<u32, Delta::NumBlocks>& user_data_marks = [] () -> const auto& {
+            static std::array<u32, Delta::NumBlocks> marks{};
+            for (const size_t first : {offsetof(Regs, ps_program), offsetof(Regs, vs_program),
+                                       offsetof(Regs, gs_program), offsetof(Regs, es_program),
+                                       offsetof(Regs, hs_program), offsetof(Regs, ls_program)}) {
+                const size_t at = (first + offsetof(ShaderProgram, user_data)) / sizeof(u32);
+                for (size_t i = 0; i < sizeof(ShaderProgram::user_data) / sizeof(u32); ++i) {
+                    marks[(at + i) / 32] |= 1u << ((at + i) % 32);
+                }
+            }
+            return marks;
+        }();
+        if (!sent_regs) sent_regs = std::make_unique<Regs>(regs);
+        const u64 job = draw_pipe->PushedJobs();
+        const std::span<u32, Regs::NumRegs> sent{sent_regs->reg_array};
+        const bool plain = direct_draw && !compute && !indirect && regs.primitive_type != PrimitiveType::QuadList &&
+                           !regs.stage_enable.hs_en && !regs.stage_enable.gs_en;
+        const bool changes = !plain || Delta::Changes(delta, sent, user_data_marks);
+        repeats = !changes && job == sent_job + 1 &&
+                  std::memcmp(&sent_cb_extent, &last_cb_extent, sizeof(last_cb_extent)) == 0 &&
+                  std::memcmp(&sent_db_extent, &last_db_extent, sizeof(last_db_extent)) == 0;
+        Delta::Apply(delta, sent);
+        sent_job = plain ? job : ~u64{1};
+        sent_cb_extent = last_cb_extent;
+        sent_db_extent = last_db_extent;
+    }
     std::optional<ComputeProgram> cs;
     if (compute) {
         cs = GetCsRegs();
@@ -963,7 +993,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
 #endif
     if (direct_draw && rasterizer->SelectsPipelinesAhead() && !prepared_draw) {
         selected = compute ? rasterizer->SelectComputePipelineAhead()
-                           : rasterizer->SelectPipelineAhead();
+                           : rasterizer->SelectPipelineAhead(nullptr, repeats);
     }
     // PERF-GT7-031: an indirect draw's pipeline is selected now too, with its parameters (its
     // arguments, in GPU memory, don't change it). In GT7's pause menu a fifth of the draws are
@@ -1093,7 +1123,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                                               : static_cast<const void*>(selected.get());
     const void* const delta_hint = delta.data();
     const size_t delta_hint_bytes = std::min<size_t>(delta.size() * sizeof(u32), 512);
-    DrawPipe::Work job{[this, delta = std::move(delta), cs, cb_extent = last_cb_extent,
+    DrawPipe::Work job{[this, delta = std::move(delta), repeats, cs, cb_extent = last_cb_extent,
                      db_extent = last_db_extent, expected = std::move(expected),
                      selected = std::move(selected), draw = std::move(draw),
                      decode_epoch, capture = std::move(capture), staged, indirect_selected, ahead_sequence
@@ -1116,7 +1146,9 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             reinterpret_cast<std::uintptr_t>(sel->compute), indirect_selected, bool(staged));
 #endif
         auto& state = *recorder;
-        RegsDelta<Regs::NumRegs>::Apply(delta, std::span<u32, Regs::NumRegs>{state.regs.reg_array});
+        rasterizer->SetDrawRepeats(repeats, draw_pipe->FinishedJobs()); // PERF-GT7-384
+        using Delta = RegsDelta<Regs::NumRegs>;
+        Delta::Apply(delta, std::span<u32, Regs::NumRegs>{state.regs.reg_array});
         if (cs) {
             state.cs = *cs;
         }
@@ -1137,6 +1169,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         rasterizer->SetReadCapture(nullptr);
         rasterizer->SetDrawEpoch(0);
         rasterizer->SetSelectedPipeline(nullptr);
+        rasterizer->SetDrawRepeats(false, ~u64{0}); // PERF-GT7-384
         delta_recycler.Give(std::move(delta));
         if (sel) {
             rasterizer->RecycleSelectedPipeline(std::move(sel));

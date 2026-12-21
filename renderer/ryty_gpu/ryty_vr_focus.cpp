@@ -43,8 +43,75 @@ namespace Vulkan::RytyVr {
 namespace {
 
 using Table = std::remove_cvref_t<decltype(VULKAN_HPP_DEFAULT_DISPATCHER)>;
-using Command = std::function<void(VkCommandBuffer)>;
-using Shared = std::shared_ptr<const Command>;
+/// PERF-GT7-385: a command kept for the second view: a function and what it needs, in the list's Room. (A
+/// std::function behind a shared pointer with vectors of its own cost the command thread five to ten
+/// allocations a draw, a fifth of its time.)
+struct Command {
+    void (*run)(const void*, VkCommandBuffer) = nullptr;
+    const void* what = nullptr;
+    void operator()(VkCommandBuffer to) const { run(what, to); }
+};
+template <typename T>
+struct Span {
+    const T* from = nullptr;
+    u32 count = 0;
+    const T* data() const { return from; }
+    u32 size() const { return count; }
+    bool empty() const { return count == 0; }
+};
+/// Memory that is given back as a whole, when its list is recorded anew.
+class Room {
+public:
+    Room() = default;
+    Room(const Room&) = delete;
+    Room& operator=(const Room&) = delete;
+    ~Room() { Clear(); }
+    void* Take(size_t bytes) {
+        bytes = (bytes + 15) & ~size_t{15};
+        while (at == parts.size() || used + bytes > parts[at].size) {
+            if (at < parts.size()) ++at, used = 0;
+            if (at == parts.size()) {
+                const size_t size = std::max<size_t>(bytes, std::min<size_t>(size_t{64} << (10 + std::min<size_t>(at, 4)), size_t{1} << 20));
+                parts.push_back({std::unique_ptr<std::byte[]>(new std::byte[size]), size}); // aligned to 16
+            }
+        }
+        void* const taken = parts[at].memory.get() + used;
+        used += bytes;
+        return taken;
+    }
+    template <typename T>
+    T* Array(const T* from, u32 count) {
+        static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= 16);
+        if (!from || count == 0) return nullptr;
+        T* const to = static_cast<T*>(Take(sizeof(T) * count));
+        std::memcpy(to, from, sizeof(T) * count);
+        return to;
+    }
+    template <typename F>
+    Command Keep(F&& function) {
+        using Function = std::decay_t<F>;
+        static_assert(alignof(Function) <= 16);
+        auto* const kept = new (Take(sizeof(Function))) Function(std::forward<F>(function));
+        if constexpr (!std::is_trivially_destructible_v<Function>) {
+            leaving.emplace_back([](void* it) { static_cast<Function*>(it)->~Function(); }, kept);
+        }
+        return {[](const void* it, VkCommandBuffer to) { (*static_cast<const Function*>(it))(to); }, kept};
+    }
+    void Clear() {
+        for (const auto& [destroy, it] : leaving) destroy(it);
+        leaving.clear();
+        at = used = 0;
+    }
+
+private:
+    struct Part {
+        std::unique_ptr<std::byte[]> memory;
+        size_t size;
+    };
+    std::vector<Part> parts;
+    std::vector<std::pair<void (*)(void*), void*>> leaving;
+    size_t at = 0, used = 0;
+};
 
 bool (*g_word)(const char*){};
 VmaAllocator g_allocator{};
@@ -86,6 +153,11 @@ struct Kept {
     std::vector<std::vector<VkDescriptorBufferInfo>> buffers;
     std::vector<std::vector<VkBufferView>> texels;
 };
+/// The same in a list's Room.
+struct Pushed {
+    VkPipelineLayout layout{};
+    Span<VkWriteDescriptorSet> writes;
+};
 struct VertexBinding {
     VkBuffer buffer{};
     VkDeviceSize offset = 0;
@@ -113,7 +185,7 @@ struct Pass {
     VkRenderingInfo info{};
     std::vector<VkRenderingAttachmentInfo> colors;
     VkRenderingAttachmentInfo depth{}, stencil{};
-    std::vector<Shared> commands;
+    std::vector<Command> commands;
     std::vector<std::shared_ptr<StepDraw>> steps;
     u32 draws = 0;
     bool active = false;
@@ -121,7 +193,14 @@ struct Pass {
 struct List {
     bool tracked = false;
     u64 sequence = 0;
-    std::map<std::pair<u32, u64>, std::pair<u64, Shared>> state;
+    Room room;
+    struct Set {
+        u64 part;
+        u32 kind;
+        u64 sequence;
+        Command command;
+    };
+    std::vector<Set> state; ///< what is set now, a few dozen
     Pass pass;
     u32 measured = ~0u, measured_draws = 0; ///< "passstats"
     std::vector<VkViewport> viewports; ///< the wide view's, last set
@@ -131,7 +210,7 @@ struct List {
     VkPipelineLayout push_layout{}; ///< of the last push of them
     VkShaderStageFlags push_stages = 0;
     bool not_wide = false; ///< PERF-GT7-319: the bound program is left out of the wide view
-    std::shared_ptr<const Kept> pushed; ///< the last push to set 0
+    Pushed pushed; ///< the last push to set 0
     std::array<u8, 256> constants{};
     Vertices vertices;
 };
@@ -158,15 +237,28 @@ List& ListOf(VkCommandBuffer cmd) {
     return *list;
 }
 
-Command StepCommand(std::shared_ptr<StepDraw> draw, Command&& command);
-Command OwnPlaces(const std::array<u8, 16>& own, VkPipelineLayout layout, VkShaderStageFlags stages, Command&& command);
+Command StepCommand(Room& room, std::shared_ptr<StepDraw> draw, Command command);
+Command OwnPlaces(Room& room, const std::array<u8, 16>& own, VkPipelineLayout layout, VkShaderStageFlags stages, Command command);
+std::shared_ptr<const Kept> KeptOf(const Pushed& pushed);
 
-void State(VkCommandBuffer cmd, u32 kind, u64 part, Command&& command) {
+template <typename F>
+void State(VkCommandBuffer cmd, u32 kind, u64 part, F&& function) {
     List& list = ListOf(cmd);
     if (!list.tracked) return;
-    auto shared = std::make_shared<const Command>(std::move(command));
-    if (list.pass.active) list.pass.commands.push_back(shared);
-    list.state[{kind, part}] = {++list.sequence, std::move(shared)};
+    const Command command = list.room.Keep(std::forward<F>(function));
+    if (list.pass.active) list.pass.commands.push_back(command);
+    for (auto& set : list.state) {
+        if (set.kind == kind && set.part == part) {
+            set.sequence = ++list.sequence;
+            set.command = command;
+            return;
+        }
+    }
+    list.state.push_back({part, kind, ++list.sequence, command});
+}
+template <typename T>
+Span<T> Hold(VkCommandBuffer cmd, const T* from, u32 count) {
+    return {ListOf(cmd).room.Array(from, count), from ? count : 0};
 }
 /// GFX-GT7-371: what a pixel of the sharp view is in the wide one: place * [2, 3] + [0, 1] (FocusPatch).
 std::array<float, 4> WidePlaces() {
@@ -180,20 +272,22 @@ bool PlacesMoved() {
 #endif
     return true;
 }
-void Draw(VkCommandBuffer cmd, u32 base, u32 instances, u32 first_instance, Command&& command) {
+template <typename F>
+void Draw(VkCommandBuffer cmd, u32 base, u32 instances, u32 first_instance, F&& function) {
     List& list = ListOf(cmd);
     if (!list.pass.active) return;
+    Command command = list.room.Keep(std::forward<F>(function));
     ++list.pass.draws;
     if ((list.window_places || list.step != Step::None) && list.push_layout) {
         // These read their own pixels, or their vertices need the viewport there: as the wide view pushed them.
         std::array<u8, 16> own;
         std::memcpy(own.data(), list.constants.data(), own.size());
-        command = OwnPlaces(own, list.push_layout, list.push_stages, std::move(command));
+        command = OwnPlaces(list.room, own, list.push_layout, list.push_stages, command);
     }
-    if (list.step != Step::None && list.pushed && g_steps_on.load(std::memory_order_relaxed)) {
+    if (list.step != Step::None && !list.pushed.writes.empty() && g_steps_on.load(std::memory_order_relaxed)) {
         auto draw = std::make_shared<StepDraw>();
         draw->step = list.step;
-        draw->wide = list.pushed;
+        draw->wide = KeptOf(list.pushed);
         draw->constants_at = list.constants[16];
         draw->viewports = list.viewports;
         draw->scissors = list.scissors;
@@ -202,9 +296,9 @@ void Draw(VkCommandBuffer cmd, u32 base, u32 instances, u32 first_instance, Comm
         draw->vertices.instances = instances;
         draw->vertices.first_instance = first_instance;
         list.pass.steps.push_back(draw);
-        command = StepCommand(std::move(draw), std::move(command));
+        command = StepCommand(list.room, std::move(draw), command);
     }
-    list.pass.commands.push_back(std::make_shared<const Command>(std::move(command)));
+    list.pass.commands.push_back(command);
 }
 bool Tracked(VkCommandBuffer cmd) {
     return g_on.load(std::memory_order_relaxed) && ListOf(cmd).tracked;
@@ -541,30 +635,33 @@ VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBuffe
     list.pass.commands.clear();
     list.pass.steps.clear();
     list.step = Step::None;
-    list.pushed.reset();
+    list.pushed = {};
+    list.room.Clear();
     list.vertices = {};
     return Real.vkBeginCommandBuffer(cmd, info);
 }
 void VKAPI_CALL SetViewports(VkCommandBuffer cmd, u32 count, const VkViewport* v) {
     Real.vkCmdSetViewportWithCount(cmd, count, v);
     if (!Tracked(cmd)) return;
-    auto wide = Copy(v, count);
-    ListOf(cmd).viewports = wide;
+    ListOf(cmd).viewports.assign(v, v + count);
+    const auto wide = Hold(cmd, v, count);
     State(cmd, 1, 0, [wide](VkCommandBuffer to) {
-        auto kept = wide;
-        for (auto& one : kept) one = Moved(one);
-        Real.vkCmdSetViewportWithCount(to, static_cast<u32>(kept.size()), kept.data());
+        std::array<VkViewport, 16> moved;
+        const u32 many = std::min<u32>(wide.size(), 16);
+        for (u32 i = 0; i < many; ++i) moved[i] = Moved(wide.data()[i]);
+        Real.vkCmdSetViewportWithCount(to, many, moved.data());
     });
 }
 void VKAPI_CALL SetScissors(VkCommandBuffer cmd, u32 count, const VkRect2D* r) {
     Real.vkCmdSetScissorWithCount(cmd, count, r);
     if (!Tracked(cmd)) return;
-    auto wide = Copy(r, count);
-    ListOf(cmd).scissors = wide;
+    ListOf(cmd).scissors.assign(r, r + count);
+    const auto wide = Hold(cmd, r, count);
     State(cmd, 2, 0, [wide](VkCommandBuffer to) {
-        auto kept = wide;
-        for (auto& one : kept) one = Moved(one);
-        Real.vkCmdSetScissorWithCount(to, static_cast<u32>(kept.size()), kept.data());
+        std::array<VkRect2D, 16> moved;
+        const u32 many = std::min<u32>(wide.size(), 16);
+        for (u32 i = 0; i < many; ++i) moved[i] = Moved(wide.data()[i]);
+        Real.vkCmdSetScissorWithCount(to, many, moved.data());
     });
 }
 void VKAPI_CALL BindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) {
@@ -602,7 +699,7 @@ void VKAPI_CALL BindSets(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipel
 #endif
     if (point != VK_PIPELINE_BIND_POINT_GRAPHICS || !Tracked(cmd)) return;
     State(cmd, 4, u64{first} << 8 | count,
-          [=, s = Copy(sets, count), o = Copy(offset, offsets)](VkCommandBuffer to) {
+          [=, s = Hold(cmd, sets, count), o = Hold(cmd, offset, offsets)](VkCommandBuffer to) {
               Real.vkCmdBindDescriptorSets(to, point, layout, first, count, s.data(), offsets, o.data());
           });
 }
@@ -960,15 +1057,22 @@ void Viewports(VkCommandBuffer cmd, std::vector<VkViewport> viewports, std::vect
     if (!scissors.empty()) Real.vkCmdSetScissorWithCount(cmd, static_cast<u32>(scissors.size()), scissors.data());
 }
 
-Command OwnPlaces(const std::array<u8, 16>& own, VkPipelineLayout layout, VkShaderStageFlags stages, Command&& command) {
-    return [=, command = std::move(command)](VkCommandBuffer to) {
+Command OwnPlaces(Room& room, const std::array<u8, 16>& own, VkPipelineLayout layout, VkShaderStageFlags stages, Command command) {
+    return room.Keep([=](VkCommandBuffer to) {
         Real.vkCmdPushConstants(to, layout, stages, 0, 16, own.data());
         command(to);
         if (PlacesMoved()) Real.vkCmdPushConstants(to, layout, stages, 0, 16, WidePlaces().data());
-    };
+    });
 }
-Command StepCommand(std::shared_ptr<StepDraw> draw, Command&& command) {
-    return [draw = std::move(draw), command = std::move(command)](VkCommandBuffer to) {
+std::shared_ptr<const Kept> KeptOf(const Pushed& pushed) {
+    auto kept = std::make_shared<Kept>();
+    kept->layout = pushed.layout;
+    kept->writes = Copy(pushed.writes.data(), pushed.writes.size());
+    PointToOwn(*kept);
+    return kept;
+}
+Command StepCommand(Room& room, std::shared_ptr<StepDraw> draw, Command command) {
+    return room.Keep([draw = std::move(draw), command](VkCommandBuffer to) {
         if (!draw->sharp) {
             command(to);
             return;
@@ -996,7 +1100,7 @@ Command StepCommand(std::shared_ptr<StepDraw> draw, Command&& command) {
         }
         push(*draw->wide);
         if (plain) Viewports(to, draw->viewports, draw->scissors, true);
-    };
+    });
 }
 
 void VKAPI_CALL PushSet(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipelineLayout layout, u32 set,
@@ -1017,13 +1121,23 @@ void VKAPI_CALL PushSet(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeli
     }
 #endif
     if (point != VK_PIPELINE_BIND_POINT_GRAPHICS || count == 0 || !Tracked(cmd)) return;
-    auto kept = std::make_shared<Kept>();
-    kept->layout = layout;
-    kept->writes = Copy(writes, count);
-    PointToOwn(*kept);
-    if (set == 0) ListOf(cmd).pushed = kept;
+    List& list = ListOf(cmd);
+    if (!list.tracked) return;
+    VkWriteDescriptorSet* const own = list.room.Array(writes, count);
+    for (u32 i = 0; i < count; ++i) { // they point to copies of their own
+        auto& write = own[i];
+        if (ImageType(write.descriptorType) || write.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) {
+            write.pImageInfo = list.room.Array(write.pImageInfo, write.descriptorCount);
+        } else if (write.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+                   write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+            write.pTexelBufferView = list.room.Array(write.pTexelBufferView, write.descriptorCount);
+        } else {
+            write.pBufferInfo = list.room.Array(write.pBufferInfo, write.descriptorCount);
+        }
+    }
+    if (set == 0) list.pushed = {layout, {own, count}};
     State(cmd, 5, u64{set} << 32 | writes[0].dstBinding, [=](VkCommandBuffer to) {
-        Real.vkCmdPushDescriptorSetKHR(to, point, layout, set, count, kept->writes.data());
+        Real.vkCmdPushDescriptorSetKHR(to, point, layout, set, count, own);
     });
 }
 void VKAPI_CALL PushConstants(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stages,
@@ -1036,9 +1150,11 @@ void VKAPI_CALL PushConstants(VkCommandBuffer cmd, VkPipelineLayout layout, VkSh
     }
     if ((stages & VK_SHADER_STAGE_ALL_GRAPHICS) == 0 || !Tracked(cmd)) return;
     State(cmd, 6, u64{offset} << 32 | size,
-          [=, kept = Copy(static_cast<const u8*>(data), size)](VkCommandBuffer to) {
+          [=, kept = Hold(cmd, static_cast<const u8*>(data), size)](VkCommandBuffer to) {
               if (offset == 0 && size >= 16 && (stages & VK_SHADER_STAGE_FRAGMENT_BIT) && PlacesMoved()) {
-                  auto moved = kept;
+                  std::array<u8, 256> moved;
+                  if (size > moved.size()) return;
+                  std::memcpy(moved.data(), kept.data(), size);
                   std::memcpy(moved.data(), WidePlaces().data(), 16);
                   Real.vkCmdPushConstants(to, layout, stages, offset, size, moved.data());
                   return;
@@ -1055,7 +1171,7 @@ void VKAPI_CALL VertexBuffers(VkCommandBuffer cmd, u32 first, u32 count, const V
         at.buffer = buffers[i], at.offset = offsets[i];
     }
     State(cmd, 7, u64{first} << 32 | count,
-          [=, b = Copy(buffers, count), o = Copy(offsets, count)](VkCommandBuffer to) {
+          [=, b = Hold(cmd, buffers, count), o = Hold(cmd, offsets, count)](VkCommandBuffer to) {
               Real.vkCmdBindVertexBuffers(to, first, count, b.data(), o.data());
           });
 }
@@ -1070,8 +1186,8 @@ void VKAPI_CALL VertexBuffers2(VkCommandBuffer cmd, u32 first, u32 count, const 
         if (strides) at.stride = static_cast<u32>(strides[i]);
     }
     State(cmd, 8, u64{first} << 32 | count,
-          [=, b = Copy(buffers, count), o = Copy(offsets, count), s = Copy(sizes, count),
-           t = Copy(strides, count)](VkCommandBuffer to) {
+          [=, b = Hold(cmd, buffers, count), o = Hold(cmd, offsets, count), s = Hold(cmd, sizes, count),
+           t = Hold(cmd, strides, count)](VkCommandBuffer to) {
               Real.vkCmdBindVertexBuffers2(to, first, count, b.data(), o.data(), s.empty() ? nullptr : s.data(),
                                            t.empty() ? nullptr : t.data());
           });
@@ -1081,11 +1197,11 @@ void VKAPI_CALL VertexInput(VkCommandBuffer cmd, u32 bindings,
                             const VkVertexInputAttributeDescription2EXT* attribute) {
     Real.vkCmdSetVertexInputEXT(cmd, bindings, binding, attributes, attribute);
     if (!Tracked(cmd)) return;
-    ListOf(cmd).vertices.attributes = Copy(attribute, attributes);
+    ListOf(cmd).vertices.attributes.assign(attribute, attribute + attributes);
     for (u32 i = 0; i < bindings; ++i) {
         if (binding[i].binding < 2) ListOf(cmd).vertices.bindings[binding[i].binding].stride = binding[i].stride;
     }
-    State(cmd, 9, 0, [b = Copy(binding, bindings), a = Copy(attribute, attributes)](VkCommandBuffer to) {
+    State(cmd, 9, 0, [b = Hold(cmd, binding, bindings), a = Hold(cmd, attribute, attributes)](VkCommandBuffer to) {
         Real.vkCmdSetVertexInputEXT(to, static_cast<u32>(b.size()), b.data(), static_cast<u32>(a.size()),
                                     a.data());
     });
@@ -1093,7 +1209,7 @@ void VKAPI_CALL VertexInput(VkCommandBuffer cmd, u32 bindings,
 void VKAPI_CALL BlendConstants(VkCommandBuffer cmd, const float values[4]) {
     Real.vkCmdSetBlendConstants(cmd, values);
     if (!Tracked(cmd)) return;
-    State(cmd, 10, 0, [kept = Copy(values, 4)](VkCommandBuffer to) {
+    State(cmd, 10, 0, [kept = Hold(cmd, values, 4)](VkCommandBuffer to) {
         Real.vkCmdSetBlendConstants(to, kept.data());
     });
 }
@@ -1101,7 +1217,7 @@ template <auto Member, typename T, u32 Kind>
 void VKAPI_CALL PerTarget(VkCommandBuffer cmd, u32 first, u32 count, const T* values) {
     (Real.*Member)(cmd, first, count, values);
     if (!Tracked(cmd)) return;
-    State(cmd, Kind, u64{first} << 32 | count, [=, kept = Copy(values, count)](VkCommandBuffer to) {
+    State(cmd, Kind, u64{first} << 32 | count, [=, kept = Hold(cmd, values, count)](VkCommandBuffer to) {
         (Real.*Member)(to, first, count, kept.data());
     });
 }
@@ -1113,7 +1229,7 @@ void VKAPI_CALL SampleMask(VkCommandBuffer cmd, VkSampleCountFlagBits samples, c
 void VKAPI_CALL SampleLocations(VkCommandBuffer cmd, const VkSampleLocationsInfoEXT* info) {
     Real.vkCmdSetSampleLocationsEXT(cmd, info);
     if (!Tracked(cmd)) return;
-    State(cmd, 15, 0, [i = *info, l = Copy(info->pSampleLocations, info->sampleLocationsCount)](VkCommandBuffer to) {
+    State(cmd, 15, 0, [i = *info, l = Hold(cmd, info->pSampleLocations, info->sampleLocationsCount)](VkCommandBuffer to) {
         VkSampleLocationsInfoEXT copy = i;
         copy.pSampleLocations = l.data();
         Real.vkCmdSetSampleLocationsEXT(to, &copy);
@@ -1334,11 +1450,8 @@ void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info)
     pass.draws = 0;
     pass.commands.clear();
     pass.steps.clear();
-    std::vector<std::pair<u64, Shared>> state;
-    state.reserve(list.state.size());
-    for (const auto& [key, value] : list.state) state.push_back(value);
-    std::ranges::sort(state, {}, &std::pair<u64, Shared>::first);
-    for (auto& [at, command] : state) pass.commands.push_back(std::move(command));
+    std::ranges::sort(list.state, {}, &List::Set::sequence);
+    for (const auto& set : list.state) pass.commands.push_back(set.command);
 }
 
 void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
@@ -1385,7 +1498,7 @@ void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
     const u32 measured = number_wide == ~0u ? ~0u : MeasureBegin(cmd, "sharp-of " + std::to_string(number_wide));
 #endif
     Real.vkCmdBeginRendering(cmd, &info);
-    for (const Shared& command : pass.commands) (*command)(cmd);
+    for (const Command& command : pass.commands) command(cmd);
     Real.vkCmdEndRendering(cmd);
 #ifdef RYGT_VR_DEV
     MeasureEnd(cmd, measured, pass.draws);

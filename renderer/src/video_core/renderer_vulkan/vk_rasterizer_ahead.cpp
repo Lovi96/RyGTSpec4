@@ -137,8 +137,90 @@ void Rasterizer::CopySelectedStages(std::array<SelectedStage, Shader::MaxStageTy
     }
 }
 
+static Rasterizer::RepeatRules MakeRepeatRules(const Shader::Info& info, const GraphicsPipeline& pipeline) {
+    Rasterizer::RepeatRules rules{.identity = info.identity};
+    rules.same.assign(info.flattened_ud_buf.size(), 0);
+    const auto mark = [&](const auto& fetch, u32 free_low = 0, u32 free_high = 0) {
+        using Fetch = std::decay_t<decltype(fetch)>;
+        for (u32 i = 0; i < Fetch::N; ++i) {
+            u32 at;
+            if (fetch.summary == Fetch::Summary::SingleLoad) {
+                at = fetch.offsets[0] + i;
+            } else if (fetch.summary == Fetch::Summary::Invalid || !((fetch.load_mask >> i) & 1)) {
+                continue;
+            } else {
+                at = fetch.offsets[i];
+            }
+            if (at < rules.same.size()) rules.same[at] |= ~(i == 0 ? free_low : i == 1 ? free_high : 0u);
+        }
+        return std::pair<u16, u16>{fetch.offsets[0],
+                                   fetch.summary == Fetch::Summary::SingleLoad ? fetch.offsets[0] + 1 : fetch.offsets[1]};
+    };
+    for (const auto& desc : info.images) mark(desc.sharp_fetch);
+    for (const auto& desc : info.samplers) mark(desc.sharp_fetch);
+    for (const auto& desc : info.fmasks) mark(desc.sharp_fetch);
+    for (const auto& desc : info.buffers) {
+        if (desc.IsSpecial()) continue;
+        const auto at = mark(desc.sharp_fetch, ~0u, 0xffu); // the address: 40 bits
+        using Fetch = std::decay_t<decltype(desc.sharp_fetch)>;
+        const bool loaded = desc.sharp_fetch.summary == Fetch::Summary::SingleLoad ||
+                            (desc.sharp_fetch.summary == Fetch::Summary::MultiLoad && (desc.sharp_fetch.load_mask & 3) == 3);
+        if (loaded && at.first < rules.same.size() && at.second < rules.same.size()) rules.addresses.push_back(at);
+    }
+    // The vertex buffers' tables: where the same registers (the first flat words) point.
+    if (info.sw_stage == Shader::SwStage::Vertex) {
+        if (const auto& fetch = pipeline.GetFetchShader(); !fetch.Empty()) {
+            for (const auto& attribute : fetch.attributes) {
+                const bool in_registers = attribute.sgpr_base == Shader::IR::NumScalarRegs;
+                const u32 at = in_registers ? attribute.dword_offset : attribute.sgpr_base;
+                for (u32 i = 0; i < (in_registers ? 4u : 2u); ++i) {
+                    if (at + i < rules.same.size()) rules.same[at + i] = ~0u;
+                }
+            }
+        }
+    }
+    return rules;
+}
+
+bool Rasterizer::RepeatSelection(SelectedPipeline& selected) {
+    const auto& regs = liverpool->DrawRegs();
+    auto& last = last_selection;
+    const auto& stages = last.pipeline->CanonicalStages();
+    for (u32 stage = 0; stage < Shader::MaxStageTypes; ++stage) {
+        auto& out = selected.stages[stage];
+        // As the program lookup does: the cache's info takes the draw's user data (under the lock).
+        auto* const info = const_cast<Shader::Info*>(stages[stage]);
+        out.present = info != nullptr;
+        out.seed.reset();
+        if (!info) continue;
+        const auto* const program = regs.ProgramForStage(u32(info->hw_stage));
+        const RepeatRules* const rules = last.rules[stage];
+        if (!program || !rules || rules->identity != info->identity) return false;
+        info->user_data = program->user_data;
+        info->pgm_base = program->template Address<VAddr>();
+        info->RefreshFlatBuf();
+        auto& flat = info->flattened_ud_buf;
+        auto& before = last.flat[stage];
+        if (flat.size() != before.size() || flat.size() != rules->same.size()) return false;
+        u32 differs = 0;
+        for (size_t i = 0; i < flat.size(); ++i) differs |= (flat[i] ^ before[i]) & rules->same[i];
+        if (differs != 0) return false;
+        for (const auto& [low, high] : rules->addresses) {
+            if (((flat[low] | (flat[high] & 0xff)) == 0) != ((before[low] | (before[high] & 0xff)) == 0)) return false;
+        }
+        std::ranges::copy(flat, before.begin());
+        out.pgm_base = info->pgm_base;
+        out.num_user_data = static_cast<u32>(info->user_data.size());
+        std::ranges::copy(info->user_data, out.user_data.begin());
+        out.flattened = flat;
+    }
+    selected.pipeline = last.pipeline;
+    selected.keepalive[0] = last.keepalive;
+    return true;
+}
+
 Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
-    const DrawIndirectParams* indirect) {
+    const DrawIndirectParams* indirect, bool repeats) {
     // The command thread's registers are those of the draw it is decoding.
     const auto& regs = liverpool->DrawRegs();
     bool depth_copy;
@@ -166,7 +248,25 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     selected.vertex_sgpr_offset = indirect ? indirect->vertex_sgpr_offset : 0;
     selected.instance_sgpr_offset = indirect ? indirect->instance_sgpr_offset : 0;
     selected.quad_tess_pipeline = nullptr;
+    selected.repeats = false;
     std::unique_lock lk{pipeline_cache.LookupMutex()};
+    if (repeats && last_selection.pipeline && RepeatSelection(selected)) { // PERF-GT7-384
+        selected.repeats = true;
+        if (ChecksRepeats()) {
+            static u64 checked = 0, wrong = 0;
+            const auto* const own = pipeline_cache.GetGraphicsPipelineUnlocked(DrawIndirectParams{
+                .vertex_sgpr_offset = 0, .instance_sgpr_offset = 0, .tessellate_quads = false}, lk);
+            if (own != selected.pipeline && wrong++ < 20) {
+                std::fprintf(stderr, "[vr] selection repeat check: %p, not %p\n", (const void*)selected.pipeline,
+                             (const void*)own);
+            }
+            if (++checked % 200000 == 0) {
+                std::fprintf(stderr, "[vr] selection repeat check: %llu checked, %llu differ\n",
+                             (unsigned long long)checked, (unsigned long long)wrong);
+            }
+        }
+        return snapshot;
+    }
     selected.pipeline = pipeline_cache.GetGraphicsPipelineUnlocked(indirect ? *indirect : DrawIndirectParams{
         .vertex_sgpr_offset = 0,
         .instance_sgpr_offset = 0,
@@ -175,6 +275,23 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     selected.keepalive[0] = pipeline_cache.KeepAlive(selected.pipeline);
     if (selected.pipeline) {
         CopySelectedStages(selected.stages);
+    }
+    last_selection.pipeline = nullptr;
+    if (RepeatsDraws() && selected.pipeline && !quad_list && !indirect && !regs.stage_enable.hs_en &&
+        !regs.stage_enable.gs_en) { // PERF-GT7-384
+        const auto& stages = selected.pipeline->CanonicalStages();
+        for (u32 stage = 0; stage < Shader::MaxStageTypes; ++stage) {
+            last_selection.rules[stage] = nullptr;
+            if (!stages[stage] || !selected.stages[stage].present) continue;
+            auto& rules = last_selection.known[stages[stage]];
+            if (rules.identity != stages[stage]->identity) {
+                rules = MakeRepeatRules(*stages[stage], *selected.pipeline);
+            }
+            last_selection.rules[stage] = &rules;
+            last_selection.flat[stage] = selected.stages[stage].flattened;
+        }
+        last_selection.keepalive = selected.keepalive[0];
+        last_selection.pipeline = selected.pipeline;
     }
     if (quad_list) {
         selected.quad_tess_pipeline = pipeline_cache.GetGraphicsPipelineUnlocked({

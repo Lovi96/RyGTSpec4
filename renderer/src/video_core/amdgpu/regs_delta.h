@@ -80,6 +80,38 @@ public:
         }
     }
 
+    /// PERF-GT7-384: whether Apply would change a dword outside those `ignored` marks (a bit a
+    /// dword, one word a block).
+    static bool Changes(std::span<const u32> delta, std::span<const u32, NumDwords> regs,
+                        const std::array<u32, NumBlocks>& ignored) {
+        static_assert(BlockDwords == 32);
+        for (size_t at = 0; at + 2 <= delta.size();) {
+            const u32 block = delta[at];
+            const u32 blocks = delta[at + 1];
+            const size_t count = size_t{blocks} * BlockDwords;
+            if (block >= NumBlocks || blocks == 0 || blocks > NumBlocks - block ||
+                count > delta.size() - at - 2) {
+                return true;
+            }
+            for (u32 i = 0; i < blocks; ++i) {
+                const u32* const now = &delta[at + 2 + i * BlockDwords];
+                const u32* const was = &regs[(block + i) * BlockDwords];
+                const u32 skip = ignored[block + i];
+                u32 differs = 0;
+                if (skip == 0) {
+                    for (u32 k = 0; k < BlockDwords; ++k) differs |= now[k] ^ was[k];
+                } else {
+                    for (u32 k = 0; k < BlockDwords; ++k) {
+                        differs |= (now[k] ^ was[k]) & (((skip >> k) & 1) - 1);
+                    }
+                }
+                if (differs != 0) return true;
+            }
+            at += 2 + count;
+        }
+        return false;
+    }
+
 private:
     std::array<u64, (NumBlocks + 63) / 64> dirty{};
 };

@@ -455,6 +455,11 @@ private:
     std::atomic<bool> recorder_in_wait{};
     std::atomic<bool> pipelined{};
     RegsDelta<Regs::NumRegs> regs_dirty;
+    /// PERF-GT7-384: the registers as of the last draw or dispatch, and that draw's job.
+    std::unique_ptr<Regs> sent_regs;
+    u64 sent_job = ~u64{1};
+    decltype(last_cb_extent) sent_cb_extent{};
+    decltype(last_db_extent) sent_db_extent{};
     u32 verify_interval{};
     u64 verify_count{};
 #ifdef __linux__

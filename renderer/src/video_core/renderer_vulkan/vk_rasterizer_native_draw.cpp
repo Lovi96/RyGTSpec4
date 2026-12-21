@@ -757,6 +757,225 @@ void NativeRenderer::YieldToMappingChanges() {
     }
 }
 
+// PERF-GT7-384 (SHADGT_DRAW_REPEAT=0 off, =check: the full way runs too and is compared): in stereo GT7
+// draws each mesh twice in a row, for the left and the right eye, with one pointer changed in the user
+// data: 1,130 pairs a frame in a pack of 20 cars. The second one is recorded from the first: the same
+// pipeline, targets, state, vertices, textures and unchanged buffers, nothing looked up again.
+static int DrawRepeatMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("SHADGT_DRAW_REPEAT");
+        return env && env[0] == '0' ? 0 : env && env[0] == 'c' ? 2 : 1;
+    }();
+    return mode;
+}
+
+bool Rasterizer::ChecksRepeats() {
+    return DrawRepeatMode() == 2;
+}
+
+bool Rasterizer::RepeatsDraws() {
+    return DrawRepeatMode() != 0;
+}
+
+namespace {
+struct RepeatCheck {
+    bool waiting = false;
+    std::vector<vk::DescriptorBufferInfo> buffers;
+    std::vector<vk::DescriptorImageInfo> images;
+    Shader::PushData push{};
+    size_t writes = 0;
+} g_repeat_check;
+#ifdef RYGT_VR_DEV
+enum RepeatEnd : u32 { Done, NothingBefore, OtherPipeline, OtherVertices, OtherTextures, BindFailed, RepeatEnds };
+std::array<u64, RepeatEnds> g_repeat_ends{};
+void CountRepeat(RepeatEnd end, u64 frame) {
+    static u64 since = frame;
+    if (frame >= since + 600) {
+        std::fprintf(stderr, "[vr] draws repeated, a frame: %.1f; not: nothing before %.1f, pipeline %.1f, vertices %.1f, "
+                             "textures %.1f, binding %.1f\n",
+                     g_repeat_ends[0] / double(frame - since), g_repeat_ends[1] / double(frame - since),
+                     g_repeat_ends[2] / double(frame - since), g_repeat_ends[3] / double(frame - since),
+                     g_repeat_ends[4] / double(frame - since), g_repeat_ends[5] / double(frame - since));
+        g_repeat_ends = {};
+        since = frame;
+    }
+    ++g_repeat_ends[end];
+}
+#define REPEAT_END(why) CountRepeat(why, frame)
+#else
+#define REPEAT_END(why) ((void)0)
+#endif
+} // namespace
+
+bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
+    RepeatedDraw& last = repeated;
+    Stream& s = Ctx().stream;
+    auto* const selected = r.Rec().selected_pipeline;
+    static const bool trusted = Common::PerfFeatureEnabled(69);
+    if (!last.pipeline || !trusted || !selected || selected->is_compute || selected->indirect ||
+        selected->is_quad_list || last.job + 1 != r.Rec().job || last.frame != frame || last.list != s.list ||
+        last.stream_serial != s.serial || last.recording_serial != s.resource_recording_serial || !s.rendering ||
+        last.generation != ReuseGeneration() || last.is_indexed != is_indexed || last.index_offset != index_offset ||
+        !binder || !s.cmd.Ring() || temporal.hud_batch_open || in_async || s.fb_held ||
+        RytyVr::t_star_box.known || !late_bound_done.empty() || !binder_held.empty()) {
+        REPEAT_END(NothingBefore);
+        return false;
+    }
+    const GraphicsPipeline* const pipeline = last.pipeline;
+    if (!selected->repeats) { // another picture, sampler, vertex buffer or shader variant
+        REPEAT_END(OtherTextures);
+        return false;
+    }
+    if (selected->pipeline != pipeline || !PipelineOwnerMatches(pipeline, selected->keepalive[0])) {
+        REPEAT_END(OtherPipeline);
+        return false;
+    }
+    const auto& stages = pipeline->GetStages();
+    for (u32 i = 0; i < Shader::MaxStageTypes; ++i) {
+        const Shader::Info* const stage = stages[i];
+        const auto& next = selected->stages[i];
+        if (bool(stage) != next.present) {
+            REPEAT_END(OtherPipeline);
+            return false;
+        }
+        if (!stage) continue;
+        if (stage->pgm_base != next.pgm_base || stage->user_data.size() != next.num_user_data ||
+            stage->flattened_ud_buf.size() != next.flattened.size()) {
+            REPEAT_END(OtherPipeline);
+            return false;
+        }
+    }
+#ifdef RYGT_VR_DEV
+    if (const Shader::Info* const fs = stages[u32(Shader::SwStage::Fragment)]; fs && !(DrawRepeatMode() == 2)) {
+        if (RytyVr::LeaveProgramOut('p', fs->pgm_hash, frame)) return true;
+    }
+#endif
+    // The new words go into the stages; the selection takes the old ones (and gives them back below).
+    if (!r.InstallDrawStages(pipeline, selected->stages, true)) return false;
+    const auto& regs = r.liverpool->DrawRegs();
+    DropDuePerFrameRegions();
+    const auto taken_in = regions_taken_in;
+    DrawBindings& before = *last.bindings;
+    DrawBindings& b = NextBindings();
+    b.Clear();
+    b.push = before.push;
+    repeating = &last;
+    for (u32 i = 0; i < Shader::MaxStageTypes; ++i) {
+        const Shader::Info* const stage = stages[i];
+        if (!stage) continue;
+        last.stage_flat = selected->stages[i].flattened.data();
+        auto binding = PlanStageResourceBindings(*stage, Shader::Backend::StageStart(u32(stage->sw_stage)), false).buffers;
+        BindBuffers(*stage, regs, false, binding, b);
+    }
+    repeating = nullptr;
+    const size_t buffers = b.writes.size();
+    bool good = !b.failed && !b.writes_buffers && b.gpu_writes.empty() && !b.region_writeback &&
+                taken_in == regions_taken_in && before.writes.size() >= buffers &&
+                b.buffers.size() == before.buffers.size() && last.list == s.list && s.rendering &&
+                last.recording_serial == s.resource_recording_serial && last.generation == ReuseGeneration();
+    if (good) {
+        b.images.assign(before.images.begin(), before.images.end());
+        for (size_t i = buffers; i < before.writes.size(); ++i) {
+            vk::WriteDescriptorSet write = before.writes[i];
+            if (!write.pImageInfo || write.pNext) {
+                good = false;
+                break;
+            }
+            write.pImageInfo = b.images.data() + (write.pImageInfo - before.images.data());
+            b.writes.push_back(write);
+            b.write_sets.push_back(before.write_sets[i]);
+        }
+        b.sampled.assign(before.sampled.begin(), before.sampled.end());
+    }
+    if (!good || (DrawRepeatMode() == 2)) {
+        if (good) {
+            g_repeat_check.waiting = true;
+            g_repeat_check.buffers.assign(b.buffers.begin(), b.buffers.end());
+            g_repeat_check.images.assign(b.images.begin(), b.images.end());
+            g_repeat_check.push = b.push;
+            g_repeat_check.writes = b.writes.size();
+        }
+        r.InstallDrawStages(pipeline, selected->stages, true); // as they were
+        REPEAT_END(good ? Done : BindFailed);
+        return false;
+    }
+    struct RingHold {
+        CommandRing* ring;
+        explicit RingHold(CommandRing* ring_) : ring{ring_} {
+            if (ring) ring->Hold();
+        }
+        ~RingHold() {
+            if (ring) ring->Release();
+        }
+        RingHold(const RingHold&) = delete;
+        RingHold& operator=(const RingHold&) = delete;
+    } ring_hold{r.scheduler.CommandThreadRing()};
+    binding_prepared = nullptr;
+    PushBindings(*pipeline, vk::PipelineBindPoint::eGraphics, b);
+    if (last.moved_viewports) {
+        s.cmd.setViewportWithCount(vk::ArrayProxy<const vk::Viewport>(u32(last.viewports.size()), last.viewports.data()));
+    }
+    {
+        const auto [vertex_offset, instance_offset] =
+            DrawOffsets(regs, pipeline->GetStage(Shader::SwStage::Vertex), pipeline->GetFetchShader());
+        const CmdBuf cmdbuf{s.cmd};
+        const OcclusionScope occlusion_scope{*this, regs};
+        if (is_indexed) {
+            cmdbuf.drawIndexed(regs.num_indices, regs.num_instances.NumInstances(), 0, s32(vertex_offset), instance_offset);
+        } else {
+            cmdbuf.draw(regs.num_indices, regs.num_instances.NumInstances(), vertex_offset, instance_offset);
+        }
+    }
+    if (last.moved_viewports) {
+        s.cmd.setViewportWithCount(
+            vk::ArrayProxy<const vk::Viewport>(u32(last.own_viewports.size()), last.own_viewports.data()));
+    }
+    if (GpuSegment* seg = GpuSeg()) ++seg->draws;
+    NATIVE_DIAGNOSTIC(++stats.draws);
+    ++s.commands;
+    last.bindings = &b;
+    last.job = r.Rec().job;
+    last.recording_serial = s.resource_recording_serial;
+    REPEAT_END(Done);
+    ChunkFlushCheck();
+    Report();
+    return true;
+}
+
+void NativeRenderer::CheckRepeat(const DrawBindings& b) {
+    auto& check = g_repeat_check;
+    check.waiting = false;
+    static u64 checked = 0, wrong = 0;
+    const auto uploaded = [&](vk::Buffer buffer) {
+        return std::ranges::any_of(Ctx().stream.chunks, [&](const auto& chunk) {
+            return vk::Buffer{Handle<VkBuffer_T>(chunk.buffer->NativeHandle())} == buffer;
+        });
+    };
+    bool same = check.buffers.size() == b.buffers.size() && check.images.size() == b.images.size() &&
+                check.writes == b.writes.size() && std::memcmp(&check.push, &b.push, sizeof(b.push)) == 0;
+    int at = -1;
+    for (size_t i = 0; same && i < b.buffers.size(); ++i) {
+        const auto &x = check.buffers[i], &y = b.buffers[i];
+        const bool copies = uploaded(x.buffer) && uploaded(y.buffer);
+        same = copies ? x.range == y.range : x == y;
+        if (!same) at = int(i);
+    }
+    for (size_t i = 0; same && i < b.images.size(); ++i) {
+        same = check.images[i] == b.images[i];
+        if (!same) at = int(1000 + i);
+    }
+    ++checked;
+    if (!same && wrong++ < 40) {
+        std::fprintf(stderr, "[vr] draw repeat check: differs at %d (buffers %zu/%zu images %zu/%zu writes %zu/%zu push %d)\n", at,
+                     check.buffers.size(), b.buffers.size(), check.images.size(), b.images.size(), check.writes,
+                     b.writes.size(), std::memcmp(&check.push, &b.push, sizeof(b.push)));
+    }
+    if (checked % 100000 == 0) {
+        std::fprintf(stderr, "[vr] draw repeat check: %llu checked, %llu differ\n", (unsigned long long)checked,
+                     (unsigned long long)wrong);
+    }
+}
+
 void NativeRenderer::Draw(bool is_indexed, u32 index_offset, const IndirectDraw* indirect,
                           bool world_hud) {
     bool use_game_taa = false;
@@ -954,6 +1173,11 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
 
 #endif
     r.scheduler.PopPendingOperations();
+    if (!indirect && !world_hud && r.Rec().same_registers && RepeatDraw(is_indexed, index_offset)) {
+        return; // PERF-GT7-384
+    }
+    repeated.pipeline = nullptr;
+    bool plain_draw = false;
     // NAT-161: an indirect draw that returns before its draw command is counted as skipped.
     struct IndirectSkip {
         u64* skipped;
@@ -4556,9 +4780,14 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 for (auto& v : vps) v.x += px, v.y += py;
                 s.cmd.setViewportWithCount(vk::ArrayProxy<const vk::Viewport>(u32(vps.size()), vps.data()));
                 issue();
+                plain_draw = repeated.moved_viewports = true;
+                repeated.viewports.assign(vps.begin(), vps.end());
+                repeated.own_viewports.assign(viewports.begin(), viewports.end());
                 s.cmd.setViewportWithCount(vk::ArrayProxy<const vk::Viewport>(u32(viewports.size()), viewports.data()));
             } else {
                 issue();
+                plain_draw = true;
+                repeated.moved_viewports = false;
             }
         };
         bool lds_used = false;
@@ -4957,6 +5186,23 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     ++s.commands;
 #ifdef RYGT_VR_DEV
+    if (RytyVr::DrawLog::On(frame)) { // DIAG-GT7-383
+        const auto& stages = pipeline->GetStages();
+        const Shader::Info* const fs = stages[u32(Shader::SwStage::Fragment)];
+        const Shader::Info* const vs = stages[u32(Shader::SwStage::Vertex)];
+        const auto* const at = targets.colors[0] ? targets.colors[0] : targets.depth;
+        std::string words;
+        for (const Shader::Info* const stage : {vs, fs}) {
+            words += " |";
+            if (stage) for (const u32 word : stage->user_data) words += fmt::format(" {:x}", word);
+        }
+        RytyVr::DrawLog::Add(fmt::format("{} {} {:x} {:x} {} {} {} {:x} {} {}x{} {} {} {:.1f} {:.1f} {}{}", frame,
+            std::chrono::steady_clock::now().time_since_epoch().count(), vs ? vs->pgm_hash : 0, fs ? fs->pgm_hash : 0,
+            fmt::ptr(pipeline), regs.num_indices, regs.num_instances.NumInstances(),
+            is_indexed ? u64(regs.index_base_address.Address<VAddr>()) : 0, index_offset, at ? at->info.size.width : 0,
+            at ? at->info.size.height : 0, fmt::ptr(targets.colors[0]), fmt::ptr(targets.depth), regs.viewports[0].xoffset,
+            regs.viewports[0].xscale, indirect ? 1 : 0, words));
+    }
     // GFX-GT7-361 (test builds): where the game's own temporal anti-aliasing pass draws.
     if (const Shader::Info* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         fs && (fs->pgm_hash == 0xcfa125dd || fs->pgm_hash == 0xaa3822a3)) {
@@ -4990,6 +5236,25 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         NoteTemporalDraw(*pipeline, targets, b); // DLSS-GT7-001
     }
     tail_partition.Finish();
+    if (g_repeat_check.waiting) CheckRepeat(b);
+    // PERF-GT7-384: what the next draw needs to be recorded from this one.
+    if (plain_draw && r.Rec().job != ~u64{0} && !indirect && !quad_list && !quad_triangles && !from_prepared &&
+        !prepared && feedback.empty() && !depth_snapshot && !scale_composition && !native_fsr_composition &&
+        !use_game_taa && !hud_layer && !hud_black_state && !hud_white_state && !hud_batched && !lds_safe_draw &&
+        !pipeline->LdsEmulation() && !regs.stage_enable.hs_en && b.stored.empty() && !b.writes_buffers &&
+        b.gpu_writes.empty() && !b.region_writeback && !b.failed && !in_async && !world_hud &&
+        !r.FrameDumpActive() && !Gt7TemporalActive() && s.rendering && s.list && binder && s.lds_readers.empty()) {
+        repeated.bindings = &b;
+        repeated.list = s.list;
+        repeated.stream_serial = s.serial;
+        repeated.recording_serial = s.resource_recording_serial;
+        repeated.job = r.Rec().job;
+        repeated.frame = frame;
+        repeated.generation = ReuseGeneration();
+        repeated.index_offset = index_offset;
+        repeated.is_indexed = is_indexed;
+        repeated.pipeline = pipeline;
+    }
     {RecordPartitionClock chunk_partition{parallel?&parallel->record_partition[partition_mode][2]:nullptr};ChunkFlushCheck();}
     {RecordPartitionClock report_partition{parallel?&parallel->record_partition[partition_mode][3]:nullptr};Report();}
 }

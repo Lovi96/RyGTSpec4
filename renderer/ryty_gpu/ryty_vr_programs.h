@@ -15,6 +15,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -86,6 +87,38 @@ inline bool LeaveProgramOut(char kind, u64 hash, u64 frame) {
     }
     return out;
 }
+
+/// DIAG-GT7-383: the word "drawlog" writes three frames' draws in order beside the words' file (.draws).
+namespace DrawLog {
+inline std::vector<std::string> lines;
+inline bool On(u64 frame) { // the recorder's thread only
+    static u64 first = 0;
+    static std::chrono::steady_clock::time_point read{};
+    static bool wanted = false;
+    if (first && frame < first + 3) return frame >= first;
+    if (first && !lines.empty()) {
+        if (std::FILE* const file = std::fopen((std::string(std::getenv("SHADGT_VR_TEST")) + ".draws").c_str(), "w")) {
+            for (const std::string& line : lines) std::fprintf(file, "%s\n", line.c_str());
+            std::fclose(file);
+        }
+        lines.clear();
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - read < std::chrono::milliseconds(200)) return false;
+    read = now;
+    char text[256]{};
+    const char* const path = std::getenv("SHADGT_VR_TEST");
+    if (std::FILE* const file = path ? std::fopen(path, "rb") : nullptr) {
+        std::fread(text, 1, sizeof(text) - 1, file);
+        std::fclose(file);
+    }
+    const bool now_wanted = std::strstr(text, "drawlog") != nullptr;
+    if (now_wanted && !wanted) first = frame + 1, lines.reserve(20000);
+    wanted = now_wanted;
+    return false;
+}
+inline void Add(std::string line) { lines.push_back(std::move(line)); }
+} // namespace DrawLog
 
 } // namespace Vulkan::RytyVr
 #endif

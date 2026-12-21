@@ -568,3 +568,19 @@ different ones: the world stood still, then jumped. Smooth on a monitor, uncomfo
 - "pictures in each second" in the log: the slow race start does not show in ten seconds.
 - The pack at a race start is the processor's limit: 1024 pixel views 70.5, the usual 1536 and 2048 ones 75.4.
 - Development builds: `SHADGT_VR_DEV_ALL_TRACKS=1` answers yes to the game's three "is it unlocked" checks.
+
+### The pack at the race start (PERF-GT7-384 to 386)
+
+Measured looking straight ahead (`norot`), Sunday Cup, Lago Maggiore Center, gas held. The first 10 to 14 seconds
+in the pack ran at 72-73 pictures a second with the card 64-71 % busy: the processor's threads set the pace.
+
+- A frame there has about 5,000 draws, 2,900 of them in the eye pass, and those come in pairs: the same mesh for the
+  second eye, with one other pointer in the user data. **PERF-GT7-384** (`SHADGT_DRAW_REPEAT`; `0` off, `check` does
+  both ways and compares) selects and records the second from the first, on the command thread (`RepeatSelection`)
+  and on the recorder (`RepeatDraw`). About 950 draws a frame; 1.1 million compared, none different.
+- **PERF-GT7-385**: the sharp view's kept commands lie in one piece of memory per list (`Room`) in place of a
+  `std::function`, a shared pointer and vectors for each. The recorder waits for that thread at the end of a frame.
+- **PERF-GT7-386**: 32 binding slots in place of 8; the recorder waited for the binder.
+- A usage profile (PGO) recorded in this scene; the one before knew none of the new paths.
+
+Together 80-86 in the pack. `sampler.py`/`symprof.py` in the test folder show where each thread is, by function.

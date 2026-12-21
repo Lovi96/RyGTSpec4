@@ -237,7 +237,24 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
     for (const auto& desc : stage.buffers) {
         const u32 buffer_index = index++;
         vk::DescriptorBufferInfo info{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
-        if (desc.IsSpecial()) {
+        // PERF-GT7-384: as the draw before bound it, when its descriptor holds the same words.
+        bool taken = false;
+        if (repeating && !direct) {
+            if (!desc.IsSpecial()) {
+                std::array<u32, 4> now{}, was{};
+                desc.sharp_fetch.Fetch(stage.flattened_ud_buf.data(), reinterpret_cast<AmdGpu::Buffer*>(now.data()));
+                desc.sharp_fetch.Fetch(repeating->stage_flat, reinterpret_cast<AmdGpu::Buffer*>(was.data()));
+                taken = now == was;
+            } else {
+                taken = desc.buffer_type == Shader::BufferType::ClipPlanes;
+            }
+            if (taken) {
+                info = repeating->bindings->buffers[b.buffers.size()];
+                b.push.buf_offsets[binding.buffer] = repeating->bindings->push.buf_offsets[binding.buffer];
+            }
+        }
+        if (taken) {
+        } else if (desc.IsSpecial()) {
             switch (desc.buffer_type) {
             case Shader::BufferType::GdsBuffer:
                 info = {Handle<VkBuffer_T>(gds->NativeHandle()), 0, gds->Size()};
