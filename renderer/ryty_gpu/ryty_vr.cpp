@@ -732,6 +732,7 @@ struct Retired {
     VkImageView view{};
 };
 
+std::atomic<float> g_monitor_aspect{}; // MonitorAspect
 std::atomic<float> g_asked_width{6496.0f}, g_asked_height{6427.0f}; // pixels an eye the headset asks for
 const Instance* g_vulkan{};
 std::mutex g_pictures_mutex;
@@ -1996,6 +1997,9 @@ private:
                 }
             }
             show_eyes = eyes;
+            const XrFovf& seen = newest->views.fov[0];
+            const float high = std::tan(seen.angleUp) - std::tan(seen.angleDown);
+            g_monitor_aspect = eyes && high > 0.0f ? 2.0f * (std::tan(seen.angleRight) - std::tan(seen.angleLeft)) / high : 0.0f;
             ++taken, ++counted;
             ++holds[std::clamp(held, 1u, 4u) - 1];
             if (eyes && eye_views.steps != 0) {
@@ -2479,8 +2483,15 @@ std::optional<FocusShown> AimSharpView() {
     if (!FocusReady() || !views.valid) {
         return std::nullopt;
     }
-    XrVector3f direction = views.gaze_valid ? views.gaze : XrVector3f{0, 0, -1};
+    // A blink or a moment's loss keeps the last place. Lost for longer: the middle, and as wide as can be.
+    static XrVector3f last{0, 0, -1};
+    static std::chrono::steady_clock::time_point seen_at{};
+    const auto now = std::chrono::steady_clock::now();
+    if (views.gaze_valid) last = views.gaze, seen_at = now;
+    bool tracked = now - seen_at < std::chrono::seconds(1);
+    XrVector3f direction = tracked ? last : XrVector3f{0, 0, -1};
 #ifdef RYGT_VR_DEV
+    tracked |= Dev("dense") || Dev("look") || Dev("gazeswing");
     if (Dev("look")) {
         direction = {0.34f, 0.0f, -0.94f}; // 20 degrees to the right
     } else if (Dev("gazeswing")) {
@@ -2488,6 +2499,7 @@ std::optional<FocusShown> AimSharpView() {
         direction = {float(0.4 * std::sin(t)), float(0.2 * std::cos(t * 0.7)), -0.9f};
     }
 #endif
+    const float dense = tracked ? SharpDensity() : 1.0f;
     direction = Turn(views.head.orientation, direction);
     float x = 0.0f, y = 0.0f, across = 0.0f, high = 0.0f;
     for (u32 eye = 0; eye < 2; ++eye) {
@@ -2502,14 +2514,14 @@ std::optional<FocusShown> AimSharpView() {
         high = up - down;
     }
     static float at_x = 0.5f, at_y = 0.5f;
-    constexpr float kStill = 0.05f; // tangent, about 3 degrees
+    const float kStill = 0.05f / dense; // tangent, about 3 degrees; less where the sharp view is smaller
     if (std::abs(x - at_x) * across > kStill || std::abs(y - at_y) * high > kStill) {
         at_x = x;
         at_y = y;
     }
     // As many pixels to a degree as the headset asks for. Its own eye views are narrower (Locate).
     const float sharp = static_cast<float>(FocusSide());
-    const float density = g_asked_height / high * SharpDensity();
+    const float density = g_asked_height / high * dense;
     return FocusShown{.x = at_x, .y = at_y, .zoom_x = across * density / sharp, .zoom_y = high * density / sharp};
 }
 
@@ -2767,6 +2779,10 @@ std::optional<vk::RenderingFragmentShadingRateAttachmentInfoKHR> PassRates(u32 w
         .imageLayout = vk::ImageLayout::eGeneral,
         .shadingRateAttachmentTexelSize = {Rates::kTile, Rates::kTile},
     };
+}
+
+float MonitorAspect() {
+    return g_monitor_aspect.load(std::memory_order_relaxed);
 }
 
 bool Requested() {

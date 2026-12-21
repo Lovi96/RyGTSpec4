@@ -2691,6 +2691,10 @@ static std::string ConfigValue(const char* key) {
 namespace Vulkan {
 float RytyDisplayAspect() {
     static const float aspect = [] {
+        // GFX-GT7-433: the headset's views have a shape of their own; the monitor's must not reach the game.
+        if (RytyVr::Requested()) {
+            return 0.0f;
+        }
         std::string value = ConfigValue("aspect_ratio");
         if (const char* env = std::getenv("SHADGT_ASPECT")) {
             value = env;

@@ -2295,6 +2295,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
                 ImVec2 contentArea = ImGui::GetContentRegionAvail();
                 SetExpectedGameSize((s32)contentArea.x, (s32)contentArea.y);
 
+#ifdef RYTY_GPU
+                // GFX-GT7-433: both eyes side by side, which the game squeezes into its 16:9: in their own shape.
+                if (const float shape = RytyVr::MonitorAspect();
+                    shape > 0.0f && game_texture == frame->imgui_texture) {
+                    game_width = static_cast<decltype(game_width)>(float(game_height) * shape + 0.5f);
+                }
+#endif
                 const bool stretch =
                     StretchToWindow() && game_texture == frame->imgui_texture; // not the splash
                 const auto imgRect =

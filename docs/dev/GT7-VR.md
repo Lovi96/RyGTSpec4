@@ -523,6 +523,16 @@ Northern Isle at noon (the slowest place), one run each, pictures a second over 
   0.6, road grain (mean step between neighbours): 0 0.61, -0.5 1.15, -1 2.08, -1.5 2.87. -0.5 makes the small print on banners
   readable; from -1 on the fence's mesh breaks into rings. Startup only; pictures with texview.py. Shimmer in motion not measured.
   Real headset, Tokyo traffic, -0.5, one run: 85-91 with one dip to 80 over five seconds, card 88-93 % (without it 87-91, 78-88 %).
+- Grain (GFX-GT7-432): one sample a pixel, and the sharpening made its noise and the shadows' weave on the road stronger.
+  `SHADGT_VR_SHARP_DENSITY=1.5` with `SHADGT_VR_SHARPEN=0.3`: the sharp view's 2048 pixels cover 30 degrees around the gaze instead of
+  44, so 1.5 x 1.5 of them make one of the headset's. Parked in Tokyo, at the headset's density (stripepark.sh, dense.py), flicker:
+  as it was (density 1, sharpening 0.6) 5.9, sharpening 0 3.3, density 1.25 4.0, 1.5 4.0, 1.5 with 0.3 3.5. Lines and signs smooth.
+  Real headset, Tokyo traffic, 16:9, one run each: 2048 81-91, card 86-94 %; 2560 (37 degrees) 77-88, card 91-94 %: too dear.
+  A gaze lost for under a second keeps its place; lost for longer: the middle, at density 1 (44 degrees).
+- Ultrawide in VR (GFX-GT7-433): with the monitor's 32:9 set, libScePad (WideCamera.cpp) put 3.556 into the game's three 16:9
+  constants in VR too. The eyes' pictures are the same without (dashboard at scale 1.00 x 1.00), nor does it change the grain.
+  The renderer's `RytyDisplayAspect` now answers 0 in VR; libScePad still needs `RYGT_ASPECT=16:9`. The monitor's picture of
+  both eyes, which the game squeezes into 16:9, is shown in the eyes' own shape (`MonitorAspect`, 2.45 to 1).
 - Soft distance is not the scenery's models: `eyefine` (`SHADGT_VR_EYE_LOD=3.4`, the screen's distances for all objects) adds only a
   few spectators and props at the Sunday Cup start; stands, fences, buildings and hills look the same.
 - The sharp view follows the gaze when the headset tracks the eyes: the user's own logs show "eye tracking: sharp where the eyes

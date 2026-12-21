@@ -115,6 +115,8 @@ bool SkipGlowDraw(u32 width, u32 height, u64 colour, u64 depth, u32 blend, u32 d
 /// Asked once for each picture it would show.
 bool MonitorPictureDue();
 
+/// GFX-GT7-433: width to height of the game's monitor picture while it shows both eyes side by side; 0: its own shape.
+float MonitorAspect();
 /// The commands of RecordFrame were submitted and signal `tick`.
 void FrameSubmitted(Scheduler& scheduler, u64 tick);
 
@@ -133,6 +135,9 @@ inline bool Requested() {
     return false;
 }
 inline void InstallGamePatches(u8*) {}
+inline float MonitorAspect() {
+    return 0.0f;
+}
 inline u32 RaceRefreshRate() {
     return 0;
 }
