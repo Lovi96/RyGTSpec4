@@ -698,3 +698,18 @@ card had nothing to do: 5 of 138 pictures in one recording, 6 of 47 in another. 
 Within one run on the real headset (Tokyo, surrounded, word `tickwait` on and off every 4 s): 89.7, 85.6, 87.2 pictures a second with it, 85.9, 83.6, 85.6,
 84.3 without. Recorder idle in spells over 2 ms: 0.18 ms a picture, 1.0 in a recording before.
 Tried first, no effect, removed: hiding the newest pending flip from `sceVideoOutGetFlipStatus`.
+
+**With the release build of it, real headset:** Tokyo surrounded 79 to 91 (70 to 91 before), card 89 to 94 % busy. Sunday Cup start 75 to 80 for the
+first 15 seconds in the pack, 84 to 90 after.
+
+**What is left is mostly the card's own work.** In the recording with it the card is idle about 3 % of the time in spells over 1 ms: the builder
+may start only when the card is at most two frames behind, and runs late when the card then gets done early. One more frame in flight would add latency.
+
+**Ceiling for fewer barriers** (test build, stand-in, limit 130, words on for 3 s with 3 s without between them, two runs): leaving out every full
+barrier before a draw that reads what was written gives +2 and +5 %, every one between dispatches +3 and +4.5 %, with single pairs from -3 to +13 %.
+(The first of the two runs had the limit at 180, which the pacing cannot follow.) Most of these barriers are needed, so the real gain would be a
+fraction of that: not done.
+
+**The stand-in's figures without a limit depend on Varjo.** On 2026-12-21 the same build (reldev-483) gave 61 to 72 in Tokyo surrounded where it had given 90 to 119 in
+the night. Then the compositor was probably down after the crash; now VarjoHome takes 10 % and the compositor 11 % of the card while no
+headset game runs. Compare only runs of the same hour, or on the real headset.
