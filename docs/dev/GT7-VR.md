@@ -633,3 +633,14 @@ Together 80-86 in the pack. `sampler.py`/`symprof.py` in the test folder show wh
   letting the recorder run dry first. It looked harmful until 407; since then on 82-91, off 77-91 (one run off).
 - Test builds print `[watch]` (who has pages protected again and again, by 64 KB) and, with the timeline, `[wait]` (long
   waits of the decoder).
+- **PERF-GT7-408** (`SHADGT_WAIT_LATE_LABEL`): a queue's wait looks for a queued write of its label on every turn, not only on
+  the first four. The game hands in the answering work a moment later. Start pack on Lago Maggiore: the decoder waited 3.15 ms
+  a frame, now 0.28.
+- **PERF-GT7-411** (`SHADGT_VR_FAST_EXACT`): the fast lane's work after a wait came after all jobs queued so far, and the waits
+  of the queues that are not in the fast lane pushed that point back too (30,000 of them in one race start). Now it comes
+  after the job that writes the awaited label. The game has its answers 1 ms into the frame instead of 3 to 5, and builds a
+  frame in 5.5 to 8 ms instead of 9 to 11. The card is the limit now in the start pack (11.3 to 12 ms a frame, 78 to 85
+  pictures a second for some 13 s, then 90).
+- Measured, not kept: building a frame without waiting until the one before it is recorded (+2 pictures a second, not
+  proven safe); the thread that waits for the card's answers on the other half of the processor (nothing).
+- Test builds print `[full]`: the registers that keep a draw from being a repeat of the one before.

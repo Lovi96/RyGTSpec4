@@ -477,6 +477,7 @@ private:
     struct PendingLabel {
         std::vector<u8> bytes;
         u64 job;
+        u64 after = ~u64{0}; ///< PERF-GT7-411: it is written once so many of the recorder's jobs have finished
     };
     std::mutex pending_labels_mutex;
     std::unordered_map<VAddr, PendingLabel> pending_labels;
@@ -547,7 +548,8 @@ private:
     void RecordLabelWrite(VAddr address, std::vector<u8> value,
                           Common::UniqueFunction<void>&& work);
     /// Whether a queued job will write a value that satisfies the memory wait.
-    bool PendingLabelSatisfies(const PM4CmdWaitRegMem& wait);
+    void FastAfterLabel(const PM4CmdWaitRegMem& wait); ///< PERF-GT7-411
+    bool PendingLabelSatisfies(const PM4CmdWaitRegMem& wait, u64* after = nullptr);
     /// Runs on the recorder, in order: waits as the command thread would have.
     void RecorderWaitRegMem(const PM4CmdWaitRegMem& wait);
 

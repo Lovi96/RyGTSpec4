@@ -1,3 +1,4 @@
+#include <map>
 #include "common/debug_environment.h"
 #include "common/geometry_trace.h"
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
@@ -319,6 +320,17 @@ static bool RecordedFenceAnswers(Vulkan::Rasterizer* rasterizer, const PM4CmdWai
         return !(env && env[0] == '0');
     }();
     return on && Vulkan::RytyVr::InStereo() && SatisfiedByPendingFence(rasterizer, wait);
+}
+
+/// PERF-GT7-408 (SHADGT_WAIT_LATE_LABEL=0 off): a wait looks for a queued write of its label on every turn, not only
+/// on the first four. The game hands in the answering queue's work a moment after the wait is read; the wait then went
+/// on until all jobs before that write were recorded (GT7's start pack: 3 ms a frame of the decoder).
+static bool LateLabels() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_WAIT_LATE_LABEL");
+        return !(env && env[0] == '0');
+    }();
+    return on && Vulkan::RytyVr::InStereo();
 }
 
 static const char* dcb_task_name{"DCB_TASK"};
@@ -1084,6 +1096,44 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         repeats = !changes && job == sent_job + 1 &&
                   std::memcmp(&sent_cb_extent, &last_cb_extent, sizeof(last_cb_extent)) == 0 &&
                   std::memcmp(&sent_db_extent, &last_db_extent, sizeof(last_db_extent)) == 0;
+#ifdef RYGT_VR_DEV
+        // DIAG-GT7-409: what keeps the draws after a draw from being repeats, by the registers that differ.
+        if (plain && !repeats && Vulkan::RytyVr::InStereo()) {
+            struct Kind { u64 count = 0; u32 width = 0, was = 0, now = 0; };
+            static std::map<std::string, Kind> kinds;
+            static u64 draws = 0;
+            static auto since = std::chrono::steady_clock::now();
+            std::string which = job == sent_job + 1 ? "" : "after another job ";
+            u32 listed = 0, was = 0, now_is = 0;
+            for (size_t at = 0; at + 2 <= delta.size();) {
+                const u32 block = delta[at], blocks = delta[at + 1];
+                for (u32 k = 0; k < blocks * 32; ++k) {
+                    const u32 reg = block * 32 + k;
+                    if (delta[at + 2 + k] == sent[reg] || (user_data_marks[reg / 32] >> (reg % 32) & 1)) continue;
+                    if (listed == 0) was = sent[reg], now_is = delta[at + 2 + k];
+                    if (++listed <= 14) which += fmt::format("{:x} ", reg);
+                }
+                at += 2 + size_t{blocks} * 32;
+            }
+            const u32 width = regs.screen_scissor.GetWidth();
+            Kind& kind = kinds[fmt::format("{} {}n{}", width, which, listed)];
+            ++kind.count, kind.was = was, kind.now = now_is;
+            ++draws;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - since > std::chrono::seconds(5)) {
+                since = now;
+                std::vector<std::pair<std::string, Kind>> top(kinds.begin(), kinds.end());
+                std::ranges::sort(top, [](const auto& x, const auto& y) { return x.second.count > y.second.count; });
+                std::fprintf(stderr, "[full] %llu/s, %zu kinds\n", (unsigned long long)draws / 5, kinds.size());
+                for (size_t i = 0; i < std::min<size_t>(top.size(), 24); ++i) {
+                    std::fprintf(stderr, "[full]   %llu/s %s (first %x -> %x)\n", (unsigned long long)top[i].second.count / 5,
+                                 top[i].first.c_str(), top[i].second.was, top[i].second.now);
+                }
+                kinds.clear();
+                draws = 0;
+            }
+        }
+#endif
         pipeline_state ^= PipelineStateChange(delta, sent);
         Delta::Apply(delta, sent);
         sent_job = plain ? job : ~u64{1};
@@ -1484,7 +1534,8 @@ void Liverpool::RecordLabelWrite(VAddr address, std::vector<u8> value,
     const u64 label_size = value.size();
     {
         std::scoped_lock lk{pending_labels_mutex};
-        pending_labels[address] = PendingLabel{std::move(value), job};
+        // PERF-GT7-411: the fast lane keeps its order, so what comes after its write needs nothing more.
+        pending_labels[address] = PendingLabel{std::move(value), job, InFastLane() ? fast_after : ~u64{0}};
     }
     // PERF-082: with the buffer stage, a label write does not stop it: the recorder redoes a
     // planned buffer the label lands in. -DisablePerf 95 keeps label writes as barriers.
@@ -1520,6 +1571,31 @@ void Liverpool::RecordLabelWrite(VAddr address, std::vector<u8> value,
         return;
     }
     draw_pipe->Push(std::move(label_job), neutral ? DrawPipe::JobKind::Neutral : DrawPipe::JobKind::Barrier);
+    if (Vulkan::RytyVr::InStereo()) { // PERF-GT7-411: this job's place in the order
+        std::scoped_lock lk{pending_labels_mutex};
+        if (const auto it = pending_labels.find(address); it != pending_labels.end() && it->second.job == job) {
+            it->second.after = draw_pipe->PushedJobs();
+        }
+    }
+}
+
+/// PERF-GT7-411 (SHADGT_VR_FAST_EXACT=0 off): what the fast lane does after a wait comes after the job that writes the
+/// awaited label, not after all jobs queued so far: a frame's tail is up to 1,000 of them, 2 ms in each step of the
+/// chain of answers the game waits for.
+void Liverpool::FastAfterLabel(const PM4CmdWaitRegMem& wait) {
+    static const bool exact = [] {
+        const char* env = std::getenv("SHADGT_VR_FAST_EXACT");
+        return !(env && env[0] == '0');
+    }();
+    if (exact && !InFastLane()) {
+        return; // the other queues' waits don't hold it up: it waits for their labels itself
+    }
+    u64 after = ~u64{0};
+    if (exact && !PendingLabelSatisfies(wait, &after) && after == ~u64{0}) {
+        return; // written meanwhile: its job has finished
+    }
+    const u64 pushed = draw_pipe->PushedJobs();
+    fast_after = std::max(fast_after, exact ? std::min(after, pushed) : pushed);
 }
 
 bool Liverpool::LabelWrittenOver(u64 done, u64 pushed, VAddr address, u64 size) const {
@@ -1541,7 +1617,7 @@ bool Liverpool::LabelWrittenOver(u64 done, u64 pushed, VAddr address, u64 size) 
     return false;
 }
 
-bool Liverpool::PendingLabelSatisfies(const PM4CmdWaitRegMem& wait) {
+bool Liverpool::PendingLabelSatisfies(const PM4CmdWaitRegMem& wait, u64* after) {
     if (!draw_pipe || wait.mem_space != PM4CmdWaitRegMem::MemSpace::Memory) {
         return false;
     }
@@ -1554,6 +1630,7 @@ bool Liverpool::PendingLabelSatisfies(const PM4CmdWaitRegMem& wait) {
         }
         u32 value;
         std::memcpy(&value, it->second.bytes.data() + (address - start), sizeof(u32));
+        if (after) *after = it->second.after;
         return wait.TestValue(value);
     }
     return false;
@@ -3587,11 +3664,18 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         break;
                     }
                     // PERF-GT7-046: until the recorder has run dry, other queues decode.
-                    bool answered = false;
+                    bool answered = false, queued = false; // PERF-GT7-401, 408
                     while (WaitsYieldToRecorder() && !wait_reg_mem->Test(regs.reg_array) &&
                            !(answered = RecordedFenceAnswers(rasterizer, wait_reg_mem)) &&
+                           !(queued = LateLabels() && PendingLabelSatisfies(*wait_reg_mem)) &&
                            !draw_pipe->QueueIdle()) {
                         YIELD_GFX();
+                    }
+                    if (queued) {
+                        ++waits_moved;
+                        ++waits_moved_after_turns;
+                        RecordSafe([this, wait = *wait_reg_mem] { RecorderWaitRegMem(wait); });
+                        break;
                     }
                     if (answered) {
                         break;
@@ -4347,7 +4431,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 // PERF-031: a queued fence writes the label; the recorder waits for it in order.
                 ++waits_moved;
                 waits_moved_after_turns += yielded;
-                fast_after = draw_pipe->PushedJobs(); // PERF-GT7-398: the label may be a graphics job's
+                FastAfterLabel(*wait_reg_mem); // PERF-GT7-398: the label may be a graphics job's
                 RecordSafe([this, wait = *wait_reg_mem, vqid] {
                     RecorderWaitRegMem(wait);
                     const GuestQueueScope guest{vqid + 1}; // FEAT-GT7-300
@@ -4359,13 +4443,25 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 #ifndef NDEBUG
             const auto diag_idle_from = std::chrono::steady_clock::now(); // DIAG-SGT-027
 #endif
-            bool answered = false; // PERF-GT7-401
+            bool answered = false, queued = false; // PERF-GT7-401, 408
             while (WaitsYieldToRecorder() && !wait_reg_mem->Test(regs.reg_array) &&
-                   !(answered = RecordedFenceAnswers(rasterizer, wait_reg_mem)) && !draw_pipe->QueueIdle()) {
+                   !(answered = RecordedFenceAnswers(rasterizer, wait_reg_mem)) &&
+                   !(queued = LateLabels() && PendingLabelSatisfies(*wait_reg_mem)) && !draw_pipe->QueueIdle()) {
                 YIELD_ASC(vqid);
             }
+            if (queued) {
+                ++waits_moved;
+                ++waits_moved_after_turns;
+                FastAfterLabel(*wait_reg_mem); // PERF-GT7-398: the label may be a graphics job's
+                RecordSafe([this, wait = *wait_reg_mem, vqid] {
+                    RecorderWaitRegMem(wait);
+                    const GuestQueueScope guest{vqid + 1}; // FEAT-GT7-300
+                    rasterizer->NoteAsyncWait(reinterpret_cast<VAddr>(wait.Address<u32*>()));
+                });
+                break;
+            }
             if (answered) {
-                fast_after = draw_pipe->PushedJobs(); // PERF-GT7-398
+                FastAfterLabel(*wait_reg_mem); // PERF-GT7-398
                 RecordSafe([this, vqid, at = reinterpret_cast<VAddr>(wait_reg_mem->Address<u32*>())] {
                     const GuestQueueScope guest{vqid + 1};
                     rasterizer->NoteAsyncWait(at);
