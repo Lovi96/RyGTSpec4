@@ -582,6 +582,12 @@ limits from eight neighbours, samples weighted by distance (exp(-3 d2)), the sam
 
 - `SHADGT_VR_CAR_LOD` (GFX-GT7-380): cars switch models 3.4 times nearer in VR than on a screen (lodVR.discreteBase). 3.4 gives the
   screen's distances. It costs about 5 pictures a second in a pack (Sunday Cup start: 74.6 -> 69.1); off by default.
+- 2026-12-21, after the speed work (GFX-GT7-431): it is the full model's border that shows (a car 15 m ahead is the rough model
+  without it); the rougher borders (constants 3, 20, 500 at 0x63c5680; word `carlow`) change nothing visible. Only the eyes' views
+  get the factor now (LeanSideViews marks them by the lowest bit of view+0x34), which saved nothing measurable: the cost is the
+  eyes' own cars. Uncapped stand-in, Tokyo traffic: 2.27 -2.7 %, 3.4 -3.9 to -8.9 %. Real headset, Tokyo traffic, last 20 s:
+  1 88-91, 2.27 78-91, 3.4 80-85; the card at 90-96 % instead of 85-89 %: the card is the limit, not the processor.
+  Words `carmid` (2.27), `carfine` (3.4), `carmix` (1.7 and rougher borders x2); script cartrip.sh switches them within one burst.
 - FIX-GT7-382: before the start and in the pause menu the game draws one flat 1920x1080 picture into the corner of its 3200x1800
   display. That corner is stretched over the whole picture for the headset and the window.
 - Measure with the head looking ahead (word `norot`). An unworn headset may look away from the cars: 89 instead of 75 pictures.
