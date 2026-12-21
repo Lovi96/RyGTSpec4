@@ -2459,6 +2459,17 @@ void UpdateRates(Scheduler& scheduler, u32 width, u32 height) {
 
 /// Where the next frame's sharp view looks. It stays while the eyes move little: each move
 /// makes the game's smoothing over time start over at the view's edge.
+/// GFX-GT7-432 (SHADGT_VR_SHARP_DENSITY=1..2): the sharp view's pixels to a degree, as a factor of what the headset
+/// asks for. The same pixels cover a smaller part around the gaze: 1 covers 44 degrees, 1.5 30. The runtime brings them
+/// down to the headset's own, so each of those is made of 1.5 x 1.5: real samples against grain.
+float SharpDensity() {
+    static const float wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_SHARP_DENSITY");
+        return env && *env ? std::clamp(std::strtof(env, nullptr), 1.0f, 2.0f) : 1.0f;
+    }();
+    return Dev("dense10") ? 1.0f : Dev("dense12") ? 1.25f : Dev("dense15") ? 1.5f : Dev("dense20") ? 2.0f : wanted;
+}
+
 std::optional<FocusShown> AimSharpView() {
     Views views;
     {
@@ -2498,7 +2509,7 @@ std::optional<FocusShown> AimSharpView() {
     }
     // As many pixels to a degree as the headset asks for. Its own eye views are narrower (Locate).
     const float sharp = static_cast<float>(FocusSide());
-    const float density = g_asked_height / high;
+    const float density = g_asked_height / high * SharpDensity();
     return FocusShown{.x = at_x, .y = at_y, .zoom_x = across * density / sharp, .zoom_y = high * density / sharp};
 }
 

@@ -66,6 +66,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_VR_COPY_QUEUE|flag|VR|on (NVIDIA)|0 = off|Finished pictures are copied to the headset beside the game's drawing instead of behind it: the headset loses no refreshes (PERF-GT7-369).",
     "RYGTSW1|SHADGT_VR_JITTER|float|VR|0 (off)|0-2 pixels; 1 = on|GT7 in the headset with SHADGT_VR_GAME_TAA=3: the scene is moved by a sub-pixel jitter each frame, so the game's TAA smooths still edges too (GFX-GT7-366).",
     "RYGTSW1|SHADGT_VR_SHARPEN|float|VR|0 (off)|0-1|GT7 in the headset: the eyes are sharpened (contrast-adaptive) on their way to the headset, the sharp view's too; not yet judged in the headset (GFX-GT7-365).",
+    "RYGTSW1|SHADGT_VR_SHARP_DENSITY|float|VR|1|1 to 2|The sharp view's pixels to a degree, times what the headset asks for: above 1 the same pixels cover a smaller part around the gaze, and each of the headset's pixels gets more samples (GFX-GT7-432).",
     "RYGTSW1|SHADGT_VR_AA|flag|VR|off|1 = on|GT7 in the headset: the eyes' edges are smoothed (FXAA-like) on their way to the headset, the sharp view's too (GFX-GT7-362).",
     "RYGTSW1|SHADGT_GT7_PS5_TEXTURES|choice|VR|off|1 = both, d = distance, l = limit|GT7: the course's PS5 texture distance and finest level instead of its PS4 ones; the same values on the tracks seen so far (GFX-GT7-360).",
     "RYGTSW1|SHADGT_ANISOTROPY|int|Rendering workarounds|unset (the game's)|2, 4, 8 or 16|Samplers the game filters anisotropically get at least this ratio; GT7's already have theirs (GFX-GT7-360).",
