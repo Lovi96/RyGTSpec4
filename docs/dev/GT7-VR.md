@@ -584,3 +584,8 @@ in the pack ran at 72-73 pictures a second with the card 64-71 % busy: the proce
 - A usage profile (PGO) recorded in this scene; the one before knew none of the new paths.
 
 Together 80-86 in the pack. `sampler.py`/`symprof.py` in the test folder show where each thread is, by function.
+
+- **PERF-GT7-387**: ranges over 16 MB written by the card are read without a lock (Tokyo writes one every frame, and
+  every small buffer then asked the locked record).
+- **PERF-GT7-388**: the passes for the monitor's picture have a command list of their own; the recorder waited for the
+  command thread there. Tokyo East Clockwise, same stretch: 85, 80, 77 -> 88, 85, 78 pictures a second.

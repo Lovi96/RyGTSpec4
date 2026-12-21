@@ -1445,6 +1445,38 @@ struct PresenterTimes {
 PresenterTimes g_presenter_times;
 } // namespace
 
+vk::CommandBuffer Presenter::BeginMonitorList() {
+    const vk::Device device = instance.GetDevice();
+    if (!monitor_pool) {
+        monitor_pool = Check<"monitor list pool">(device.createCommandPoolUnique({
+            .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+            .queueFamilyIndex = instance.GetGraphicsQueueFamilyIndex(),
+        }));
+    }
+    MonitorList* list = nullptr;
+    for (auto& one : monitor_lists) {
+        if (draw_scheduler.IsFree(one.tick)) {
+            list = &one;
+            break;
+        }
+    }
+    if (!list) {
+        const auto made = Check<"monitor list">(device.allocateCommandBuffers({
+            .commandPool = *monitor_pool,
+            .level = vk::CommandBufferLevel::eSecondary,
+            .commandBufferCount = 1,
+        }));
+        list = &monitor_lists.emplace_back(MonitorList{made[0], 0});
+    }
+    list->tick = draw_scheduler.CurrentTick();
+    const vk::CommandBufferInheritanceInfo inheritance{};
+    Check(list->commands.begin({
+        .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
+        .pInheritanceInfo = &inheritance,
+    }));
+    return list->commands;
+}
+
 Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
                                      const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                      VAddr cpu_address) {
@@ -1627,7 +1659,11 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     vk::Extent2D image_size{display->width, display->height};
     expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
     vk::ImageView image_view = display->view;
-    const vk::CommandBuffer pass_cmdbuf = draw_scheduler.DirectCommandBuffer();
+    // PERF-GT7-388: in VR these passes only make the monitor's picture. They go into a list of their own, which
+    // the command thread runs in its place: waiting for that thread here took 4 % of the recorder's time. The
+    // monitor's picture is not scaled up by DLSS or FSR 3 then.
+    const bool own_list = RytyVr::InStereo() && !UiHires::Enabled();
+    const vk::CommandBuffer pass_cmdbuf = own_list ? BeginMonitorList() : draw_scheduler.DirectCommandBuffer();
     bool scaled = false;
     bool dlss_scaled = false;
     vk::ImageView ui_layer_view{};
@@ -1717,7 +1753,7 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     DlssTiming dlss_timing{instance, draw_scheduler};
     // GT Sport: `scaled` is its in-frame reconstruction (GtsDlssPass), already at the output size.
     if (const auto dlss_view =
-            scaled ? image_view
+            scaled || own_list ? image_view
                    : dlss_pass.Render(pass_cmdbuf, display->image, image_view, view_format,
                                       image_size, upscale_target,
                                       display->temporal ? &*display->temporal : nullptr, &dlss_timing);
@@ -1728,7 +1764,7 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
         upscaler = "DLSS";
     }
     // FEAT-SGT-198: a frame FSR rebuilt in the frame is not upscaled again here.
-    if (!scaled && fsr_settings.enable && !guest_dlss) {
+    if (!scaled && !own_list && fsr_settings.enable && !guest_dlss) {
         const float sharpness =
             fsr_settings.use_rcas ? 1.0f - fsr_settings.rcas_attenuation / 2.0f : -1.0f;
         if (const auto fsr3_view =
@@ -1834,6 +1870,10 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
         .imageMemoryBarrierCount = 1,
         .pImageMemoryBarriers = &back,
     });
+    if (own_list) {
+        Check(pass_cmdbuf.end());
+        draw_scheduler.CommandBuffer().executeCommands(pass_cmdbuf);
+    }
     DebugState.game_resolution = {image_size.width, image_size.height};
     DebugState.output_resolution = {frame->width, frame->height};
     if (pending_screenshot) { // DIAG-164 (release), FIX-228 (debug)

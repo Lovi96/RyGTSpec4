@@ -585,7 +585,8 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     display.capture_transfer_src =
         bool(source->image->Desc().usage & Native::Rhi::ImageUsageTransferSrc);
 #endif
-    if (const auto shown =
+    // PERF-GT7-388: asked first: the command buffer itself is only there once the command thread caught up.
+    if (const auto shown = !UiHires::Enabled() ? decltype(UiHires::TakeFrame(r.instance, {}, 0, {}, {}, {})){} :
             UiHires::TakeFrame(r.instance, r.scheduler.DirectCommandBuffer(), info.guest_address,
                                {display.width, display.height}, output_size, view_format,
                                display.image, vk::ImageLayout::eGeneral)) {

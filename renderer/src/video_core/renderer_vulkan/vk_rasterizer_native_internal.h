@@ -2069,6 +2069,13 @@ inline u64 gpu_writes_pruned = 0, gpu_pages_pruned = 0;
 // "lately" for a page that was not written (the record above is asked then), never the reverse.
 inline std::array<std::atomic<u64>, 65536> gpu_write_stamps{};
 inline std::atomic<u64> gpu_write_range_stamp{0};
+// PERF-GT7-387: the kept ranges, read without the mutex (GT7's Tokyo has one every frame, so the range stamp
+// alone sent every ask to the record: 5 % of the recorder's time). Changed by writers holding the mutex: the
+// stamp goes to 0 before a slot's range changes and is set after it. More ranges than slots: the stamp above.
+struct GpuWriteRange {
+    std::atomic<u64> stamp{0}, begin{0}, end{0};
+};
+inline std::array<GpuWriteRange, 32> gpu_write_range_slots{};
 inline size_t GpuWriteSlot(u64 page) {
     return size_t((page * 0x9E3779B97F4A7C15ull) >> 48);
 }
@@ -2088,7 +2095,22 @@ inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
     const u64 stamp = frame + 1;
     if (size > 16_MB) {
         gpu_write_ranges.emplace_back(frame, address, address + size);
-        if (gpu_write_range_stamp.load(std::memory_order_relaxed) < stamp) {
+        GpuWriteRange* place = nullptr;
+        for (auto& slot : gpu_write_range_slots) {
+            const u64 was = slot.stamp.load(std::memory_order_relaxed);
+            if (was != 0 && slot.begin.load(std::memory_order_relaxed) == address &&
+                slot.end.load(std::memory_order_relaxed) == address + size) {
+                if (was < stamp) slot.stamp.store(stamp);
+                return;
+            }
+            if (!place && was + 8 < stamp) place = &slot;
+        }
+        if (place) {
+            place->stamp.store(0);
+            place->begin.store(address);
+            place->end.store(address + size);
+            place->stamp.store(stamp);
+        } else if (gpu_write_range_stamp.load(std::memory_order_relaxed) < stamp) {
             gpu_write_range_stamp.store(stamp);
         }
         return;
@@ -2115,6 +2137,10 @@ inline bool GpuWroteLately(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
         bool maybe = gpu_write_range_stamp.load() + 4 > frame; // a stamp is its frame + 1
         for (u64 page = address >> 14; !maybe && page <= (address + size - 1) >> 14; ++page) {
             maybe = gpu_write_stamps[GpuWriteSlot(page)].load() + 4 > frame;
+        }
+        for (size_t i = 0; !maybe && i < gpu_write_range_slots.size(); ++i) {
+            const auto& slot = gpu_write_range_slots[i];
+            maybe = slot.stamp.load() + 4 > frame && slot.begin.load() < address + size && address < slot.end.load();
         }
         if (!maybe) {
             return false;
