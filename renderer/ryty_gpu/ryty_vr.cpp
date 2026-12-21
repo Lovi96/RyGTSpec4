@@ -315,8 +315,12 @@ u64 PS4_SYSV_ABI LateKeepHook(u64* frame) {
 }
 /// Submit thread: a frame was submitted, its end is awaited. First the one before it.
 u64 PS4_SYSV_ABI LateWaitHook() {
+    RYVR_TIME('m');
     CompleteLate(true);
-    return CallGame(0x179bf00);
+    RYVR_TIME('M');
+    const u64 result = CallGame(0x179bf00);
+    RYVR_TIME('n');
+    return result;
 }
 /// Submit thread: the completed-frame numbers.
 void PS4_SYSV_ABI LateNumbersHook() {
@@ -346,6 +350,7 @@ u64 PS4_SYSV_ABI LateContextHook(u64 context, void* loop) {
 }
 /// Submit thread: takes the next built frame. Taking it lets the builder begin another.
 u64 PS4_SYSV_ABI LatePopHook(u8* queue, void* out) {
+    RYVR_TIME('x', u64(g_late.waiting));
     const auto filled = [&] { // a frame is there, or the queue is closed
         return static_cast<volatile u8*>(queue)[0x19] != 0 || static_cast<volatile u8*>(queue)[0x1b] != 0;
     };
@@ -364,7 +369,37 @@ u64 PS4_SYSV_ABI LatePopHook(u8* queue, void* out) {
         g_late.builder_needs = g_late.held;
         g_late.builder_recorded = g_ends_early;
     }
-    return CallGame(0x304f400, queue, out);
+    const u64 result = CallGame(0x304f400, queue, out);
+    RYVR_TIME('X');
+    return result;
+}
+/// Submit thread, PERF-GT7-425: a built frame is at hand. The game submits it only `ticks` refreshes after `from`,
+/// the refresh its build began with. A frame a little late thus waited for the next refresh with the recorder and
+/// the card idle, up to 12 ms, several times a second in Tokyo. The game's update and its flips keep to the
+/// refreshes by themselves, so in stereo it goes at once. SHADGT_VR_SUBMIT_AT_ONCE=0: as before.
+u64 PS4_SYSV_ABI SubmitTickHook(int ticks, u64 from) {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_VR_SUBMIT_AT_ONCE");
+        return !(env && env[0] == '0');
+    }();
+    const bool at_once = on && EndsAtDecode() && !Dev("tickwait");
+#ifdef RYGT_VR_DEV
+    // The word "tickwait": as before. Frames a second of each stretch, to compare within a run.
+    static bool was = false;
+    static u64 frames = 0, early = 0;
+    static auto since = std::chrono::steady_clock::now();
+    ++frames;
+    early += *reinterpret_cast<volatile u64*>(g_late.game + 0x6d8c830) - from < u64(std::max(ticks, 0));
+    if (at_once != was) {
+        const auto now = std::chrono::steady_clock::now();
+        const double seconds = std::chrono::duration<double>(now - since).count();
+        Log("submit at once %s: %llu frames in %.2f s, %.1f a second; %llu came before their tick (of %d)",
+            was ? "on" : "off", static_cast<unsigned long long>(frames), seconds, double(frames) / seconds,
+            static_cast<unsigned long long>(early), ticks);
+        was = at_once, frames = early = 0, since = now;
+    }
+#endif
+    return at_once ? 0 : CallGame(0x3454b70, ticks, from);
 }
 /// Render thread: begins to build a frame.
 u64 PS4_SYSV_ABI LateBuildHook(void* loop, void* entry) {
@@ -379,6 +414,7 @@ u64 PS4_SYSV_ABI LateBuildHook(void* loop, void* entry) {
                                        g_ends_recorded >= g_late.builder_recorded);
                            });
     }
+    RYVR_TIME('B');
     static const unsigned slow_us = Common::SlowSetting("SHADGT_SLOW_SUBMIT"); // DIAG-GT7-322
     if (slow_us) [[unlikely]] {
         Common::SpinFor(std::chrono::microseconds{slow_us});
@@ -3490,6 +3526,7 @@ void CompleteFramesLate(Native::NearCode& code, u8* exe_base, u8* game) {
     static constexpr std::array<u8, 10> context{0xe8, 0x41, 0x1a, 0xfd, 0xff, 0xbf, 0x03, 0x00, 0x00, 0x00};
     static constexpr std::array<u8, 9> next{0xe8, 0x69, 0x1b, 0xfd, 0xff, 0x48, 0x8b, 0x3b, 0x48};
     static constexpr std::array<u8, 13> build{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+    static constexpr std::array<u8, 10> tick{0xe8, 0x72, 0x07, 0x40, 0x00, 0xe9, 0xe6, 0xfe, 0xff, 0xff};
     if (!Matches(game, 0x1796c20, end, "the frame end") || !Matches(game, 0x1796c6d, release, "the frame's release") ||
         !Matches(game, 0x1796dfd, after, "the frame's release") || !Matches(game, 0x30542bc, pop, "the submit loop") ||
         !Matches(game, 0x3054331, waits, "the submit loop") || !Matches(game, 0x305436a, context, "the submit loop") ||
@@ -3534,7 +3571,9 @@ void CompleteFramesLate(Native::NearCode& code, u8* exe_base, u8* game) {
     host(&LateWaitHook), put({0xff, 0xe0});
     u8* const do_numbers = at;
     host(&LateNumbersHook), put({0xff, 0xe0});
-    FlushInstructionCache(GetCurrentProcess(), cave, 128);
+    u8* const do_tick = at;
+    host(&SubmitTickHook), put({0xff, 0xe0});
+    FlushInstructionCache(GetCurrentProcess(), cave, 256);
     bool patched = true;
     const auto patch = [&](u64 where, size_t size, u8 op, const u8* to) { // op: 0xe8 call, 0xe9 jmp
         u8* const p = game + where;
@@ -3553,6 +3592,9 @@ void CompleteFramesLate(Native::NearCode& code, u8* exe_base, u8* game) {
     patch(0x1796c20, 7, 0xe9, do_end);      patch(0x1796c6d, 5, 0xe9, do_release);
     patch(0x30542bc, 5, 0xe8, do_pop);      patch(0x3054331, 5, 0xe8, do_wait);
     patch(0x3054336, 5, 0xe8, do_numbers);  patch(0x305436a, 5, 0xe9, do_context);
+    if (Matches(game, 0x30543f9, tick, "the submit loop's tick")) {
+        patch(0x30543f9, 5, 0xe8, do_tick); // PERF-GT7-425
+    }
     g_late.ready = patched; // without it no end is early, and each hook does what the game did
     Log(patched ? "frames end early, their completion waits for the GPU" : "late completion: the code cannot be changed");
 }

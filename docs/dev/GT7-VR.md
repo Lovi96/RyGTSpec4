@@ -687,3 +687,14 @@ Diagnostics build with `SHADGT_DIAG_GPU_TIME=1` (its recorder is 97 % busy, so t
 - Development build's timeline: recording takes 11.3 ms in pictures with mirrors, 8.2 in those without; 11.1 are there at 90.
 
 Tools: `tlreal.sh`, `gapwhy.py`, `gpulist.py` in the test folder.
+
+### A wait for the refresh between two frames (PERF-GT7-425, 2026-12-21)
+
+GT7's submit thread hands a built frame to the card only two refreshes after the frame's build began (`0x3454b70`, called at `0x30543f9`;
+the game's own switch for it is byte 0xb8 of the loop's object). A frame a little late waited up to 12 ms there while recorder and
+card had nothing to do: 5 of 138 pictures in one recording, 6 of 47 in another. In stereo it is submitted at once now
+(`SHADGT_VR_SUBMIT_AT_ONCE=0`: as before); the game's update and its flips wait for the refreshes by themselves, so the rate stays capped.
+
+Within one run on the real headset (Tokyo, surrounded, word `tickwait` on and off every 4 s): 89.7, 85.6, 87.2 pictures a second with it, 85.9, 83.6, 85.6,
+84.3 without. Recorder idle in spells over 2 ms: 0.18 ms a picture, 1.0 in a recording before.
+Tried first, no effect, removed: hiding the newest pending flip from `sceVideoOutGetFlipStatus`.
