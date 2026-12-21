@@ -1,0 +1,71 @@
+# Test build: GT7 1.73 field of view (camera menu, F4), on top of the skip intro build.
+# Replaces only libs/libSceVideoOut.prx (renderer) and libs/libScePad.prx (runtime).
+name: 1.73 FOV test build
+on:
+  push:
+    branches: [gt7-173-fov]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  camera-tests:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Support long paths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Build and run the camera tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./ci/setup-hosted-windows.ps1
+          $path = $env:PATH
+          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -property installationPath
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          $env:PATH = "$env:LLVM_ROOT/bin;$env:PATH;$path"
+          $renderer = (Resolve-Path renderer).Path.Replace('\','/')
+          cmake -S renderer/camera-manager-tests -B build/camera-tests -G Ninja "-DSHADGT=$renderer" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl
+          if ($LASTEXITCODE) { throw 'configure failed' }
+          cmake --build build/camera-tests --target camera_validation_tests camera_gt7_runtime_tests camera_runtime_tests
+          if ($LASTEXITCODE) { throw 'build failed' }
+          ctest --test-dir build/camera-tests --output-on-failure -R 'gt7_driving_cameras|camera_executable_validation|camera_runtime_and_car'
+          if ($LASTEXITCODE) { throw 'camera tests failed' }
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: Renderer, file: artifacts/renderer/libSceVideoOut.prx }
+          - { target: Runtime, file: artifacts/runtime/**/libScePad.prx }
+    steps:
+      - name: Support long paths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./ci/setup-hosted-windows.ps1
+          & ./ci/build-windows.ps1 -Target ${{ matrix.target }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rygt-173-fov-${{ matrix.target }}
+          path: ${{ matrix.file }}
+          if-no-files-found: error
+          retention-days: 30
