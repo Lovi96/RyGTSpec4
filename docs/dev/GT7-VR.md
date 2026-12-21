@@ -350,8 +350,9 @@ One run per setting, 2048 eyes, sharp view, race start, standing:
 PS4 Pro mode: the game turns motion blur off itself in VR (`0x1c00888` to `0x1c01aaf`), whatever the preset says.
 The eyes are full 2048x2048 targets with one sample. Pro mode is needed for them: the race's block of pictures is
 443 MiB there and 176 without. The preset's options (`SHADGT_NEO_EXTRAS=none`, `lod`, not set) make no difference
-in draws a frame or pictures a second, standing. That checkerboard rendering touches only the flat menus follows from
-the full-size targets; it was not checked separately.
+in draws a frame or pictures a second, standing. Checkerboard rendering touches only the flat picture: with
+`SHADGT_NEO_TV=1080` (no checkerboard; flat picture 1920x1080 instead of 3200x1800) the eyes' pictures look the same, and
+neither has a pattern of doubled pixels (neighbour differences, even against odd, 0.96 to 1.02; 2026-12-21).
 
 ### One half of the processor, no early depth pass, answers sooner (PERF-GT7-307 to 309)
 
@@ -517,6 +518,11 @@ Northern Isle at noon (the slowest place), one run each, pictures a second over 
   sharp view, within one burst (words `sharp0`, `sharp3`, `sharp6`, `sharp10` with the pass on): 0.6 makes trees, fence mesh,
   banner text and far cars clearly crisper, no halos seen. Real headset, Tokyo traffic with cars 3.4 and wide 1280: 0.6 gives 87-91,
   no cost seen. Not yet checked: whether it brings back shimmer on thin lines in motion.
+- `SHADGT_TEXTURE_LOD_BIAS` (GFX-GT7-001) is what the smudged look needed: the finer texture levels are loaded, but the
+  samplers (bias 0) pick coarser ones than the TAA with its moving samples can show. Sunday Cup start, sharp view, sharpening
+  0.6, road grain (mean step between neighbours): 0 0.61, -0.5 1.15, -1 2.08, -1.5 2.87. -0.5 makes the small print on banners
+  readable; from -1 on the fence's mesh breaks into rings. Startup only; pictures with texview.py. Shimmer in motion not measured.
+  Real headset, Tokyo traffic, -0.5, one run: 85-91 with one dip to 80 over five seconds, card 88-93 % (without it 87-91, 78-88 %).
 - Soft distance is not the scenery's models: `eyefine` (`SHADGT_VR_EYE_LOD=3.4`, the screen's distances for all objects) adds only a
   few spectators and props at the Sunday Cup start; stands, fences, buildings and hills look the same.
 - The sharp view follows the gaze when the headset tracks the eyes: the user's own logs show "eye tracking: sharp where the eyes
