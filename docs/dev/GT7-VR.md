@@ -660,3 +660,15 @@ Together 80-86 in the pack. `sampler.py`/`symprof.py` in the test folder show wh
   - 415: 96 binding slots and 128 binder jobs instead of 32 and 64 (not measured by itself).
 - Measured, not kept: signaling a frame's end before its own compute work (412, 413: slower, and one build hung the
   card); recycling lists in batches of 16 (417, no gain); a build for Zen 5 only (nothing).
+
+### Surrounded in Tokyo (2026-12-21, stand-in headset, not the real one)
+
+In test builds the word `autodrive` gives the player's car to the game's own driver, so that it stays among the others after the
+tunnel (before, a held throttle left it behind and the runs measured an emptier road). The player's slot is the only one with
+drivers of kinds 0 and 1.
+
+Release build with the changes up to PERF-GT7-424, East Clockwise in the morning, 60 s, at the 90 limit: two runs held 87 to 91
+in every second of driving; one had a dip of about ten seconds to 80 to 87, cause not found (pictures made fell, not only those shown).
+Without the limit, one run: 99 to 119. Lago Maggiore's start pack: 87 to 91.
+The card is 67 to 88 % busy at 90 in that race, at a steady 2,770 MHz, without Varjo's compositor. With the compositor the card may
+be the limit before the recorder is: measure both on the real headset before speeding up the recorder further.
