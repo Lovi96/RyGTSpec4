@@ -42,6 +42,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_VR_FOVEATION|bool|VR|1||Foveated rendering in a headset: full detail where the eyes look, less around it. 0 draws everything in full detail.",
     "RYGTSW1|SHADGT_VR_MIRROR_HALF|flag|VR|on|0 = off|In a race in the headset the car's mirrors are drawn every other frame: they take a fifth of the frame's draws.",
     "RYGTSW1|SHADGT_VR_GAME_TAA|choice|VR|off|3 = on; 1 and 2: tests that lose the pass (not for play)|GT7 in the headset: the game's own temporal anti-aliasing runs on each eye; the game keeps it off in stereo (GFX-GT7-363).",
+    "RYGTSW1|SHADGT_VR_FPS|bool|VR|0||GT7 in the headset: shows the game's pictures a second. Insert turns it on and off while playing (FEAT-GT7-392).",
     "RYGTSW1|SHADGT_VR_CAR_LOD|float|VR|1|0.5-10; 3.4 = as on a screen|GT7 in the headset: how far away cars keep their finer models. Costs processor time in a pack of cars (GFX-GT7-380).",
     "RYGTSW1|SHADGT_DRAW_REPEAT|choice|VR|on|0 = off, check = both ways, compared|A mesh drawn twice in a row with other user data only (GT7's two eyes): the second draw is recorded from the first (PERF-GT7-384).",
     "RYGTSW1|SHADGT_VR_PLACES|flag|VR|on with SHADGT_VR_FOCUS=1|0 = off|GT7's sharp view: pixel shaders get the place they would have in the wide view, for motion (the game's anti-aliasing) and lights (GFX-GT7-371).",

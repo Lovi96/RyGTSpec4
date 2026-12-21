@@ -596,3 +596,10 @@ Together 80-86 in the pack. `sampler.py`/`symprof.py` in the test folder show wh
 - **PERF-GT7-390**: "did the card write here lately" answers a certain yes without the lock (a slot also names its page),
   and the search for a region starts from an index by 64 MB of address. Test builds print the recorder's working time a
   job (`ns a job/jobs/% busy`), which traffic does not disturb as it does pictures a second: Tokyo 2,120 -> 1,995 ns.
+- **FEAT-GT7-392**: a counter in the headset with the game's own new pictures a second (not the headset's 90 refreshes).
+  Insert, or `SHADGT_VR_FPS=1` at the start. Green from 88, yellow from 80, red below; drawn only when the number changes.
+- **PERF-GT7-391**: four waiting threads of the renderer (one spins for the card's answers) moved to the other half of the
+  processor, and the recorder may get a physical core alone. Its jobs then take 12 % less, but the other threads have one
+  core less: Tokyo's last ten seconds 78 -> 87 pictures a second, a race start 83 -> 75. So it is tried while driving (1.5 s
+  between two such stretches without) and kept only when 3 % faster. `SHADGT_VR_RECORDER_CORE`: 0 never, 1 always. A core
+  for the decoder as well, or sharing the recorder's with one of its partners, gained nothing.

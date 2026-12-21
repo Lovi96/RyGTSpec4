@@ -754,6 +754,88 @@ vk::ImageSubresourceRange Range(u32 count) {
 
 // --- The headset's thread --------------------------------------------------------------------------
 
+/// PERF-GT7-391: the last physical core of that half can be the recorder's alone. With another thread on the
+/// core's second processor each of its jobs takes 12 % longer (Tokyo: 2,010 ns against 1,775). It pays where the
+/// recorder is the limit (Tokyo's open stretch, 78 -> 87 pictures a second) and costs where the game's own
+/// threads are (a race start with 20 cars: 83 -> 75), so CoreTrial finds out while driving.
+/// SHADGT_VR_RECORDER_CORE: 0 never, 1 always, unset: by trial.
+struct RecorderCore {
+    HANDLE recorder = nullptr;
+    std::vector<ULONG> all, less, core; // the half, the half without the core, the core
+    bool own = false;
+
+    void Set(bool on) {
+        if (!recorder || core.empty() || on == own) {
+            return;
+        }
+        const auto& rest = on ? less : all;
+        SetProcessDefaultCpuSets(GetCurrentProcess(), rest.data(), ULONG(rest.size()));
+        SetThreadSelectedCpuSets(recorder, on ? core.data() : nullptr, on ? ULONG(core.size()) : 0);
+        own = on;
+    }
+    void LetGo() {
+        if (recorder) {
+            SetThreadSelectedCpuSets(recorder, nullptr, 0);
+            CloseHandle(recorder);
+        }
+        *this = {};
+    }
+} g_recorder_core; // the headset's thread only
+
+int RecorderCoreMode() {
+    static const int mode = [] {
+        const char* const env = std::getenv("SHADGT_VR_RECORDER_CORE");
+        return env && *env ? std::atoi(env) : -1;
+    }();
+    return mode;
+}
+
+/// Now and then, below 88 pictures a second: the other way for a second and a half between two such stretches
+/// of the present one; kept when it was 3 % better than both together.
+class CoreTrial {
+    static constexpr double Stretch = 1.5, Rest = 5.0;
+    double from = 0;
+    u64 begun = 0;
+    int stage = -1; // -1 at rest, 0 to 2 the stretches
+    std::array<double, 3> rates{};
+
+public:
+    void Step(double now, u64 pictures, bool racing) {
+        if (RecorderCoreMode() >= 0 || !racing || g_recorder_core.core.empty()) {
+            stage = -1, from = now, begun = pictures;
+            return;
+        }
+        if (now - from < (stage < 0 ? Rest : Stretch)) {
+            return;
+        }
+        const double rate = double(pictures - begun) / (now - from);
+        from = now, begun = pictures;
+        if (stage < 0) {
+            stage = rate < 88.0 ? 0 : -1;
+            return;
+        }
+        rates[stage] = rate;
+        if (stage == 0) {
+            g_recorder_core.Set(!g_recorder_core.own);
+            stage = 1;
+        } else if (stage == 1) {
+            g_recorder_core.Set(!g_recorder_core.own);
+            stage = 2;
+        } else {
+            const bool better = rates[1] > 1.03 * 0.5 * (rates[0] + rates[2]);
+            if (better) {
+                g_recorder_core.Set(!g_recorder_core.own);
+            }
+            static u32 told = 0;
+            if (told++ < 40) {
+                Log("the recorder's own core: %.1f, %.1f, %.1f pictures/s, now %s", rates[0], rates[1], rates[2],
+                    g_recorder_core.own ? "on" : "off");
+            }
+            stage = -1;
+        }
+    }
+};
+
 class Headset {
 public:
     Headset(u32 family_, u32 index_, u32 copy_family_, u32 copy_index_)
@@ -997,14 +1079,13 @@ private:
             at.pose.position.y, at.pose.position.z, yaw * 57.29578f);
     }
 
-    /// Home, while the game has the keyboard.
-    bool HomePressed() {
+    /// A key, while the game has the keyboard.
+    static bool KeyPressed(int key, bool& was_down) {
         DWORD process = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &process);
-        const bool down =
-            process == GetCurrentProcessId() && (GetAsyncKeyState(VK_HOME) & 0x8000) != 0;
-        const bool pressed = down && !home_down;
-        home_down = down;
+        const bool down = process == GetCurrentProcessId() && (GetAsyncKeyState(key) & 0x8000) != 0;
+        const bool pressed = down && !was_down;
+        was_down = down;
         return pressed;
     }
 
@@ -1216,8 +1297,112 @@ private:
         return true;
     }
 
+    // --- The counter of the game's pictures a second (FEAT-GT7-392) ---
+    // SHADGT_VR_FPS=1 shows it from the start; Insert turns it on and off. It counts new pictures of the game
+    // that reached the headset, not the headset's own refreshes. Its picture is made only when the number changes.
+    static constexpr u32 kCounterWidth = 256, kCounterHeight = 128;
+    bool counter_on = [] {
+        const char* const env = std::getenv("SHADGT_VR_FPS");
+        return env && env[0] == '1';
+    }();
+    bool insert_down = false, counter_failed = false;
+    u64 counted = 0;                               ///< pictures taken, ever
+    std::array<std::pair<double, u64>, 3> counts{}; ///< time and `counted`, half a second apart
+    u32 counter_value = ~0u;
+    CoreTrial core_trial; ///< PERF-GT7-391
+
+    vk::Buffer counter_buffer;
+    u32* counter_pixels = nullptr;
+
+    bool MakeCounterBuffer() {
+        const vk::Device device = g_vulkan->GetDevice();
+        const auto [made_result, buffer] = device.createBuffer(
+            {.size = kCounterWidth * kCounterHeight * 4, .usage = vk::BufferUsageFlagBits::eTransferSrc});
+        if (made_result != vk::Result::eSuccess) {
+            return false;
+        }
+        const auto needs = device.getBufferMemoryRequirements(buffer);
+        const auto types = g_vulkan->GetPhysicalDevice().getMemoryProperties();
+        constexpr auto want = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+        for (u32 type = 0; type < types.memoryTypeCount; ++type) {
+            if (!(needs.memoryTypeBits >> type & 1) || (types.memoryTypes[type].propertyFlags & want) != want) {
+                continue;
+            }
+            const auto [memory_result, memory] =
+                device.allocateMemory({.allocationSize = needs.size, .memoryTypeIndex = type});
+            if (memory_result != vk::Result::eSuccess) {
+                continue;
+            }
+            void* at = nullptr;
+            if (device.bindBufferMemory(buffer, memory, 0) != vk::Result::eSuccess ||
+                device.mapMemory(memory, 0, VK_WHOLE_SIZE, {}, &at) != vk::Result::eSuccess) {
+                return false;
+            }
+            counter_buffer = buffer;
+            counter_pixels = static_cast<u32*>(at);
+            return true;
+        }
+        return false;
+    }
+
+    void PaintCounter(u32 value) {
+        static constexpr std::array<std::array<u8, 7>, 10> Digits{{
+            {14, 17, 19, 21, 25, 17, 14}, {4, 12, 4, 4, 4, 4, 14}, {14, 17, 1, 2, 4, 8, 31}, {31, 2, 4, 2, 1, 17, 14},
+            {2, 6, 10, 18, 31, 2, 2}, {31, 16, 30, 1, 1, 17, 14}, {6, 8, 16, 30, 17, 17, 14}, {31, 1, 2, 4, 8, 8, 8},
+            {14, 17, 17, 14, 17, 17, 14}, {14, 17, 17, 15, 1, 2, 12}}};
+        std::fill_n(counter_pixels, kCounterWidth * kCounterHeight, 0x90000000u); // ABGR: dark, see-through
+        const u32 colour = value >= 88 ? 0xff50e050u : value >= 80 ? 0xff30d0f0u : 0xff4040ffu;
+        const std::string text = std::to_string(std::min(value, 999u));
+        constexpr u32 dot = 14;
+        const u32 left = (kCounterWidth - (u32(text.size()) * 6 - 1) * dot) / 2, top = (kCounterHeight - 7 * dot) / 2;
+        for (u32 n = 0; n < text.size(); ++n) {
+            for (u32 y = 0; y < 7 * dot; ++y) {
+                for (u32 x = 0; x < 5 * dot; ++x) {
+                    if (Digits[size_t(text[n] - '0')][y / dot] >> (4 - x / dot) & 1) {
+                        counter_pixels[(top + y) * kCounterWidth + left + n * 6 * dot + x] = colour;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Twice a second: the pictures of the last second, painted when the number changed.
+    void UpdateCounter() {
+        if (KeyPressed(VK_INSERT, insert_down)) {
+            counter_on = !counter_on;
+        }
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (now - counts[2].first < 0.5) {
+            return;
+        }
+        counts = {counts[1], counts[2], {now, counted}};
+        if (!counter_on || counter_failed || counts[0].first == 0) {
+            return;
+        }
+        const u32 value = u32(std::lround(double(counts[2].second - counts[0].second) / (now - counts[0].first)));
+        if (value == counter_value && counter_chain.filled) {
+            return;
+        }
+        if (!counter_pixels && !MakeCounterBuffer()) {
+            counter_failed = true;
+            Log("no memory for the counter");
+            return;
+        }
+        PaintCounter(value);
+        Picture picture;
+        picture.width = kCounterWidth;
+        picture.height = kCounterHeight;
+        picture.layers = 1;
+        picture.swapped = false;
+        if (Fill(counter_chain, picture, counter_buffer)) {
+            counter_value = value;
+        } else {
+            counter_failed = true;
+        }
+    }
+
     /// Copies a finished picture into the chain's next image.
-    bool Fill(Chain& chain, const Picture& picture) {
+    bool Fill(Chain& chain, const Picture& picture, vk::Buffer from_buffer = {}) {
         if (!MakeChain(chain, picture)) {
             return false;
         }
@@ -1254,8 +1439,13 @@ private:
         const vk::ImageCopy region{.srcSubresource = Layers(picture.layers),
                                    .dstSubresource = Layers(picture.layers),
                                    .extent = {picture.width, picture.height, 1}};
-        CmdBuf{copy_commands}.copyImage(vk::Image{picture.image}, vk::ImageLayout::eGeneral, target,
-                           vk::ImageLayout::eTransferDstOptimal, region);
+        if (from_buffer) {
+            const vk::BufferImageCopy whole{.imageSubresource = Layers(1), .imageExtent = {picture.width, picture.height, 1}};
+            copy_commands.copyBufferToImage(from_buffer, target, vk::ImageLayout::eTransferDstOptimal, whole);
+        } else {
+            CmdBuf{copy_commands}.copyImage(vk::Image{picture.image}, vk::ImageLayout::eGeneral, target,
+                                            vk::ImageLayout::eTransferDstOptimal, region);
+        }
         barrier(vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eColorAttachmentOptimal,
                 vk::AccessFlagBits2::eTransferWrite,
                 vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
@@ -1744,7 +1934,7 @@ private:
                 }
             }
             show_eyes = eyes;
-            ++taken;
+            ++taken, ++counted;
             ++holds[std::clamp(held, 1u, 4u) - 1];
             if (eyes && eye_views.steps != 0) {
                 const s64 moved = s64(newest->views.steps - eye_views.steps) - s64(refresh - shown_at);
@@ -1785,7 +1975,7 @@ private:
             lost = true;
             return;
         }
-        if (HomePressed()) {
+        if (KeyPressed(VK_HOME, home_down)) {
             recentre = true;
         }
         if (recentre) {
@@ -1810,6 +2000,9 @@ private:
             late_sum += late, late_squares += late * late, ++late_count;
         }
 
+        UpdateCounter();
+        core_trial.Step(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(), counted,
+                        show_eyes);
         Views seen = eye_views;
         FocusShown sharp_part = sharp_shown;
         bool panel_drawn = false;
@@ -1826,8 +2019,8 @@ private:
         XrCompositionLayerProjection stereo{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         std::array<XrCompositionLayerProjectionView, 2> sharp_eyes{};
         XrCompositionLayerProjection sharp{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-        XrCompositionLayerQuad flat{XR_TYPE_COMPOSITION_LAYER_QUAD};
-        std::array<const XrCompositionLayerBaseHeader*, 2> layers{};
+        XrCompositionLayerQuad flat{XR_TYPE_COMPOSITION_LAYER_QUAD}, counter{XR_TYPE_COMPOSITION_LAYER_QUAD};
+        std::array<const XrCompositionLayerBaseHeader*, 3> layers{};
         u32 layer_count = 0;
         if (state.shouldRender && (show_eyes || panel_drawn) && wide_chain.filled && seen.valid) {
             for (u32 eye = 0; eye < 2; ++eye) {
@@ -1885,6 +2078,17 @@ private:
             flat.pose = {{0, 0, 0, 1}, {0, 0, -kPanelAway}};
             flat.size = {2.0f * kPanelHalf, 2.0f * kPanelHalf * float(flat_chain.height) / float(flat_chain.width)};
             layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&flat);
+        }
+        if (layer_count != 0 && counter_on && counter_chain.filled && !counter_failed) { // FEAT-GT7-392
+            counter.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
+                                 XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+            counter.space = head;
+            counter.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            counter.subImage.swapchain = counter_chain.handle;
+            counter.subImage.imageRect.extent = {s32(counter_chain.width), s32(counter_chain.height)};
+            counter.pose = {{0, 0, 0, 1}, {-0.26f, -0.24f, -1.0f}};
+            counter.size = {0.07f, 0.035f};
+            layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&counter);
         }
         XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
         end.displayTime = state.predictedDisplayTime;
@@ -1944,7 +2148,7 @@ private:
     vk::CommandPool pool, copy_pool;
     vk::CommandBuffer commands, copy_commands;
     vk::Fence fence;
-    Chain eye_chain, flat_chain, sharp_chain, panel_chain, panel_sharp_chain;
+    Chain eye_chain, flat_chain, sharp_chain, panel_chain, panel_sharp_chain, counter_chain;
     Drawn panel, panel_wide, panel_sharp;
     bool panel_tried = false, panel_shown = false;
     vk::Sampler panel_sampler;
@@ -3057,34 +3261,61 @@ void UseCpuHalfButHelpers(DWORD_PTR half) {
                                                   &bytes, GetCurrentProcess(), 0)) {
         return;
     }
+    g_recorder_core.LetGo();
     std::vector<ULONG> ours, others;
+    std::vector<std::pair<u32, ULONG>> cores; // of ours: physical core, set
     for (ULONG at = 0; at < bytes;) {
         const auto& entry = *reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + at);
         if (entry.Size == 0) {
             break;
         }
-        ((half >> entry.CpuSet.LogicalProcessorIndex & 1) ? ours : others).push_back(entry.CpuSet.Id);
+        const bool one = half >> entry.CpuSet.LogicalProcessorIndex & 1;
+        (one ? ours : others).push_back(entry.CpuSet.Id);
+        if (one) {
+            cores.emplace_back(entry.CpuSet.CoreIndex, entry.CpuSet.Id);
+        }
         at += entry.Size;
     }
     if (half == 0) {
-        ours.clear(), others.clear(); // no selection
+        ours.clear(), others.clear(), cores.clear(); // no selection
+    }
+    if (RecorderCoreMode() != 0 && cores.size() >= 16) {
+        const u32 last = std::ranges::max(cores).first;
+        auto& plan = g_recorder_core;
+        plan.all = ours;
+        for (const auto& [core, id] : cores) {
+            (core == last ? plan.core : plan.less).push_back(id);
+        }
+        if (plan.core.size() != 2) {
+            plan.core.clear(); // one processor a core: nothing shares it
+        }
     }
     const bool set = SetProcessDefaultCpuSets(GetCurrentProcess(), ours.empty() ? nullptr : ours.data(), ULONG(ours.size()));
     u32 moved = 0;
     Common::ForEachProcessThread(
         THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION, [&](void* thread, unsigned long) {
-            static constexpr std::array<std::wstring_view, 4> Helpers{L"SDLTimer", L"SceSndzAudioOutMain",
-                                                                      L"TmBluetoothMainThread", L"FANAP"};
+            // PERF-GT7-391: the last four are the renderer's: they wait for the card or the headset (the first of
+            // them spinning, 74 % of a processor at a race start) and touch little of a frame's data.
+            static constexpr std::array<std::wstring_view, 8> Helpers{
+                L"SDLTimer", L"SceSndzAudioOutMain", L"TmBluetoothMainThread", L"FANAP",
+                L"shadGT:GpuSchedPriorityPendingOpsRunner", L"shadGT:AsyncComputeFences", L"shadGT:PresentThread",
+                L"shadGT:VR"};
             PWSTR name = nullptr;
             if (SUCCEEDED(GetThreadDescription(thread, &name)) && name &&
                 std::ranges::find(Helpers, std::wstring_view{name}) != Helpers.end()) {
                 moved += SetThreadSelectedCpuSets(thread, others.empty() ? nullptr : others.data(), ULONG(others.size())) != 0;
+            } else if (name && std::wstring_view{name} == L"shadGT:GpuRecorder") {
+                DuplicateHandle(GetCurrentProcess(), thread, GetCurrentProcess(), &g_recorder_core.recorder, 0, FALSE,
+                                DUPLICATE_SAME_ACCESS);
             }
             LocalFree(name);
             return false;
         });
-    Log("CPU half %#llx by CPU sets: %s, %u helper threads %s", static_cast<unsigned long long>(half),
-        set ? "set" : "refused", moved, half ? "on the other one" : "let go");
+    if (half != 0 && RecorderCoreMode() > 0) {
+        g_recorder_core.Set(true);
+    }
+    Log("CPU half %#llx by CPU sets: %s, %u helper threads %s, the recorder %s", static_cast<unsigned long long>(half),
+        set ? "set" : "refused", moved, half ? "on the other one" : "let go", g_recorder_core.own ? "on a core of its own" : "among the others");
 }
 
 void UseOneCpuHalf(bool one) {
