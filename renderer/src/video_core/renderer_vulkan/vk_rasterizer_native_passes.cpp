@@ -1122,7 +1122,7 @@ void NativeRenderer::BeginRendering(const RenderState& state) {
         .clearValue = vk::ClearValue{.depthStencil =
                                          vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
     };
-    const auto rates = RytyVr::PassRates(state.width, state.height, state.num_layers, db.has_depth); // FEAT-GT7-300
+    const auto rates = RytyVr::PassRates(state.width, state.height, state.num_layers, db.has_depth && !state.full_detail); // FEAT-GT7-300
     s.cmd.beginRendering(vk::RenderingInfo{
         .pNext = rates ? &*rates : nullptr,
         .renderArea{.offset = {0, 0}, .extent = {state.width, state.height}},

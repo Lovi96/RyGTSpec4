@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's GPU fills, rewrites and dispatches, moved from vk_rasterizer_native.cpp.
+#include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_times.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "ryty_gpu/ryty_vr_programs.h"
@@ -1285,6 +1286,28 @@ void NativeRenderer::ResolveDraw(const AmdGpu::Regs& regs) {
         registry->Find(dst_desc.info, true, frame, true, src_desc.info.num_samples > 1);
     if (!src || !dst) {
         return;
+    }
+    // FIX-GT7-427: GT7 resolves the car mirrors' picture (1024x256, a layer an eye) one eye at a time. The
+    // left eye's names one layer, for which Find makes a picture of its own beside the two-layer one that
+    // the later passes draw into and the mirror's glass reads: the left eye's mirrors stayed dark.
+    // SHADGT_VR_RESOLVE_LAYERS=0: as before.
+    static const bool resolve_layers = [] {
+        const char* env = std::getenv("SHADGT_VR_RESOLVE_LAYERS");
+        return !(env && env[0] == '0');
+    }();
+    if (resolve_layers && RytyVr::InStereo() && dst->info.resources.layers == 1 && dst->info.resources.levels == 1 &&
+        src->info.resources.layers == 2 && dst_desc.view_info.range.base.layer == 0) {
+        const auto& one = dst->info;
+        if (Native::ImageEntry* both = registry->FindExisting(one.guest_address, [&](const Native::ImageEntry& entry) {
+                const auto& c = entry.info;
+                return !entry.from_cpu && entry.image && !entry.reused.load(std::memory_order_relaxed) &&
+                       c.resources.layers == 2 && c.resources.levels == 1 && !c.props.is_depth && c.num_samples == 1 &&
+                       c.pixel_format == one.pixel_format && c.pitch == one.pitch && c.tile_mode == one.tile_mode &&
+                       c.size.width >= one.size.width && c.size.height >= one.size.height;
+            })) {
+            both->last_use.store(frame, std::memory_order_relaxed);
+            dst = both;
+        }
     }
     // GT7-UW: a resolve of a picture drawn with depth this frame (a race's minimaps are drawn
     // with MSAA and resolved before the HUD shows them) passes that on to its result.

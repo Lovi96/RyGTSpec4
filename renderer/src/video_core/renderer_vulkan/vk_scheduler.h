@@ -54,6 +54,8 @@ struct RenderState {
     u16 height;
     u16 num_layers;
     u16 num_color_attachments;
+    u16 full_detail{}; ///< GFX-GT7-428: 1: no shading rates for this pass
+    std::array<u16, 3> unused{};
 
     bool operator==(const RenderState& other) const noexcept {
         return std::memcmp(this, &other, sizeof(RenderState)) == 0;

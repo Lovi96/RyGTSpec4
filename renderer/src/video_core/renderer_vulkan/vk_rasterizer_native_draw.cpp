@@ -2450,6 +2450,18 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         if (b.failed) return;
         PrepareImages();
     }
+    // GFX-GT7-428: the glass of a car's mirror shows a picture 1024 texels wide: at the edge of the view, one shader
+    // run for 4x4 pixels turned that into blocks. A few draws a frame: full detail. SHADGT_VR_MIRROR_FULL=0: as before.
+    static const bool mirror_full = [] {
+        const char* env = std::getenv("SHADGT_VR_MIRROR_FULL");
+        return !(env && env[0] == '0');
+    }();
+    targets.state.full_detail =
+        mirror_full && targets.state.num_layers == 2 && targets.state.width == targets.state.height && RytyVr::InStereo() &&
+        std::ranges::any_of(b.sampled, [](const Native::ImageEntry* entry) {
+            return entry && RytyVr::IsMirrorPicture(entry->info.size.width, entry->info.size.height,
+                                                    entry->info.resources.layers);
+        });
     const bool sampled_depth = targets.depth &&
         std::ranges::find(b.sampled, targets.depth) != b.sampled.end();
     const auto& db_feedback = targets.state.depth_stencil_attachment;

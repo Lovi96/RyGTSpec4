@@ -88,6 +88,10 @@ bool DepthReadRuns(); ///< PERF-GT7-426: false with the test word "noruns"
 /// anything on a draw, with the size of its target; true: leave the draw out, the mirrors keep their
 /// picture.
 bool SkipMirrorDraw(u32 width, u32 height);
+/// The picture of the car's mirrors, a layer an eye.
+constexpr bool IsMirrorPicture(u32 width, u32 height, u32 layers) {
+    return width == 1024 && height == 256 && layers == 2;
+}
 /// The game draws the night sky's 123160 stars at any hour, by day too, a few stars a draw: some 280 draws for
 /// each eye, most of them behind the viewer or under the ground. True: none of this draw's stars can be seen
 /// (SHADGT_VR_STAR_SKIP=0 draws them all, PERF-GT7-332). user_data: the vertex stage's, first: its first star.
@@ -143,6 +147,9 @@ inline bool MonitorPictureDue() {
     return true;
 }
 inline void FrameSubmitted(Scheduler&, u64) {}
+inline bool IsMirrorPicture(u32, u32, u32) {
+    return false;
+}
 inline bool SkipMirrorDraw(u32, u32) {
     return false;
 }

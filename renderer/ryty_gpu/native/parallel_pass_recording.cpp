@@ -170,7 +170,7 @@ static bool RecordPassImpl(const Vulkan::CmdBuf& commands,const Vulkan::Instance
                Vulkan::VertexInputBytesEqual(a.vertex_sizes, b.vertex_sizes) &&
                Vulkan::VertexInputBytesEqual(a.vertex_strides, b.vertex_strides);
     };
-    const auto rates=Vulkan::RytyVr::PassRates(target.width,target.height,target.num_layers,db.has_depth); // FEAT-GT7-300
+    const auto rates=Vulkan::RytyVr::PassRates(target.width,target.height,target.num_layers,db.has_depth && !target.full_detail); // FEAT-GT7-300
     EmitWholePass(traversal,
         [&](const auto&) {commands.beginRendering(vk::RenderingInfo{.pNext=rates?&*rates:nullptr,.renderArea{.offset={0,0},.extent={target.width,target.height}},
             .layerCount=target.num_layers,.colorAttachmentCount=target.num_color_attachments,.pColorAttachments=colors.data(),

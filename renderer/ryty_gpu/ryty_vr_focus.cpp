@@ -210,6 +210,7 @@ struct List {
     VkPipelineLayout push_layout{}; ///< of the last push of them
     VkShaderStageFlags push_stages = 0;
     bool not_wide = false; ///< PERF-GT7-319: the bound program is left out of the wide view
+    VkImageView mirror{}; ///< "mirrorshot"
     Pushed pushed; ///< the last push to set 0
     std::array<u8, 256> constants{};
     Vertices vertices;
@@ -536,6 +537,37 @@ void Take(VkCommandBuffer cmd, VkImage image, VkFormat format, const std::string
     const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                                    .imageExtent = {side, side, 1}};
     Real.vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL, shot.buffer, 1, &region);
+    g_shots.push_back(std::move(shot));
+}
+/// Word "mirrorshot": the car mirrors' picture (1024x256, a layer an eye) after each of its passes of one stretch.
+std::atomic<int> g_mirror_shots{};
+void TakeMirror(VkCommandBuffer cmd, VkImageView view) {
+    VkImage image{};
+    VkFormat format{};
+    {
+        std::scoped_lock trace{g_trace_mutex};
+        const auto found = g_known_views.find(view);
+        if (found == g_known_views.end()) return;
+        image = found->second.first;
+        const auto known = g_known.find(image);
+        if (known == g_known.end() || known->second.layers < 2) return;
+        format = known->second.format;
+    }
+    const int left = --g_mirror_shots;
+    if (left < 0) return;
+    const u32 bytes = format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
+    const VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = u64{1024} * 512 * bytes,
+                                  .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    const VmaAllocationCreateInfo host{.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                                       .usage = VMA_MEMORY_USAGE_AUTO};
+    Shot shot{.format = format, .side = 1024, .name = "mirror" + std::to_string(200 - left) + "-" + std::to_string(u64(image) & 0xffffff)};
+    VmaAllocationInfo mapped{};
+    if (vmaCreateBuffer(g_allocator, &info, &host, &shot.buffer, &shot.memory, &mapped) != VK_SUCCESS) return;
+    shot.data = mapped.pMappedData;
+    Barrier(cmd, nullptr);
+    const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2}, .imageExtent = {1024, 256, 1}};
+    Real.vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL, shot.buffer, 1, &region);
+    std::scoped_lock lock{g_shots_mutex};
     g_shots.push_back(std::move(shot));
 }
 #endif
@@ -1418,6 +1450,8 @@ void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info)
 #endif
     Real.vkCmdBeginRendering(cmd, info);
 #ifdef RYGT_VR_DEV
+    ListOf(cmd).mirror = info->renderArea.extent.width == 1024 && info->renderArea.extent.height == 256 && info->colorAttachmentCount != 0
+                             ? info->pColorAttachments[0].imageView : VkImageView{};
     if (g_count.load(std::memory_order_relaxed)) {
         CountPass(std::to_string(info->renderArea.extent.width) + "x" + std::to_string(info->renderArea.extent.height) +
                   "x" + std::to_string(info->layerCount) + " c" + std::to_string(info->colorAttachmentCount) +
@@ -1457,6 +1491,9 @@ void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info)
 void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
     Real.vkCmdEndRendering(cmd);
 #ifdef RYGT_VR_DEV
+    if (const VkImageView view = std::exchange(ListOf(cmd).mirror, VkImageView{}); view && g_mirror_shots.load(std::memory_order_relaxed) > 0) {
+        TakeMirror(cmd, view);
+    }
     u32 number_wide = ~0u;
     if (List& list = ListOf(cmd); list.measured != ~0u) {
         number_wide = std::exchange(list.measured, ~0u);
@@ -1933,12 +1970,16 @@ void FocusFlip(bool eyes) {
 #ifdef RYGT_VR_DEV
     std::scoped_lock lock{g_shots_mutex};
     static bool shot = false;
-    const bool wanted = g_word("twinshot");
-    if (wanted && !shot) {
+    const bool wanted = g_word("twinshot") || g_word("mirrorshot");
+    if (wanted && !shot && g_word("mirrorshot")) {
+        g_mirror_shots = 200;
+        g_shot_wait = 60;
+    } else if (wanted && !shot) {
         g_shot_left = 40;
         g_shot_wait = 60;
     } else if (g_shot_wait > 0) {
         g_shot_left = 0; // one frame's passes
+        if (g_shot_wait == 54) g_mirror_shots = 0;
         if (--g_shot_wait == 0) {
             for (Shot& one : g_shots) {
                 vmaInvalidateAllocation(g_allocator, one.memory, 0, VK_WHOLE_SIZE);
@@ -1946,7 +1987,7 @@ void FocusFlip(bool eyes) {
                 if (std::FILE* file = std::fopen(path.c_str(), "wb")) {
                     const u32 head[2]{one.side, static_cast<u32>(one.format)};
                     std::fwrite(head, sizeof(head), 1, file);
-                    std::fwrite(one.data, u64{one.side} * one.side * (one.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4),
+                    std::fwrite(one.data, u64{one.side} * (one.name.starts_with("mirror") ? 512 : one.side) * (one.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4),
                                 1, file);
                     std::fclose(file);
                 }

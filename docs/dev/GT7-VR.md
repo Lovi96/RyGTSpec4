@@ -255,8 +255,6 @@ for the binding and the fixed 12 ms, for a margin above 45.
 - A race driven to its finish, replays, other cameras than the cockpit in stereo.
 - At 90 Hz: the pause menu, the finish, replays, online races, menus after a race, a lap driven by hand.
 - The marks above other cars on a banked turn, after the lean fix.
-- The inner mirror and the right door mirror show a plain dark picture in the left eye, the right one in the
-  right eye. Seen 2026-12-19, cause not looked for.
 - The game's window shows the two eyes squeezed and cropped while stereo is on.
 - Foveated rendering and the sharp view with a real gaze: tested with a pretended one and the middle only.
 - The sharp view at night, in rain, in other cars and on other tracks.
@@ -709,6 +707,21 @@ may start only when the card is at most two frames behind, and runs late when th
 draw that reads what was written: -4 % (three pairs, -9 to +2), every one between dispatches: -2 % (-8 to +3). Two runs before gave +2 to +5 %, but with only
 `FAKEHMD_HZ` raised and the game still limited to 90: it then makes every second refresh, 61 to 72 a second, whatever the build. **For runs without a
 limit set `SHADGT_VR_RATE=130` as well as `FAKEHMD_HZ=130`.** `norates` (every pixel shaded, no foveation) costs 1 % there: pixels are not the limit.
+
+### The left eye's mirrors (FIX-GT7-427, GFX-GT7-428, 2026-12-21)
+
+The mirrors are drawn with two samples into a 1024x256 picture with a layer an eye (102b4a0000), and resolved into 102bdc0000 one eye at a time. The
+left eye's resolve names one layer (slices 0..0), the right eye's two (1..1). `Find` with an exact format looked only for the same number of layers: the left
+eye's half went into a one-layer picture of its own, while the glass (ps 0x840de550) reads the two-layer one at the same address. Its left layer stayed
+empty: inner and door mirror dark in the left eye, right in the right one. `ResolveDraw` now takes the two-layer picture when there is one.
+`SHADGT_VR_RESOLVE_LAYERS=0`: as before.
+
+The glass of the left eye was then painted in blocks of 4x4 pixels: at the edge of the view the shading rates are coarse, and `PassRates` gives them to passes of
+two layers only, which spared the right eye's. `RenderState::full_detail` leaves the rates out for draws that show the mirror picture.
+`SHADGT_VR_MIRROR_FULL=0`: as before.
+
+Tools: word `mirrorshot` (dev builds) writes the mirror picture after each of its passes, `mirshot.sh` and `mirdraw.py` show it; `mireyes.sh` and `mireyes.py` the
+eyes' pictures as sent to the headset.
 
 ### Decals that read the depth, in one pass (PERF-GT7-426, 2026-12-21)
 
