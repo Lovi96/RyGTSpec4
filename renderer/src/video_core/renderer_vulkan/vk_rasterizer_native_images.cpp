@@ -786,6 +786,14 @@ vk::Sampler NativeRenderer::MakeSampler(const AmdGpu::Sampler& sharp,
         const float bias = std::clamp(state.LodBias() + resolution_bias, -max_bias, max_bias);
         state.lod_bias.Assign(u64(s64(std::round(bias * 256.0f))) & 0x3fff);
     }
+#ifdef RYGT_VR_DEV
+    if (std::getenv("SHADGT_VR_DEV_TELL_SAMPLERS")) {
+        static std::unordered_map<u64, u32> told;
+        if (told.size() < 200 && told.emplace(XXH3_64bits(&state, sizeof(state)), 0).second)
+            std::fprintf(stderr, "[sampler] bias %.2f aniso %g mag %u min %u mip %u lod %.1f-%.1f compare %u\n", state.LodBias(), state.MaxAniso(),
+                         u32(state.xy_mag_filter.Value()), u32(state.xy_min_filter.Value()), u32(state.mip_filter.Value()), state.MinLod(), state.MaxLod(), u32(is_depth));
+    }
+#endif
     struct Key {
         AmdGpu::Sampler state;
         std::array<float, 4> color;

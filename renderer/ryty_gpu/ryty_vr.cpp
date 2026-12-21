@@ -2622,9 +2622,46 @@ void SetRaceRate(u32 rate) {
     Log("the race steps at %u Hz", rate);
 }
 
+#ifdef RYGT_VR_DEV
+/// Word "autodrive": the game's own driver takes the player's car (0x1eab2b0, what its /race/auto_drive calls),
+/// so that a test races among the other cars. Kind 0 is the player, 1 the computer.
+void AutoDrive(u8* race) {
+    static int taken = -1, tries = 0;
+    const bool want = Dev("autodrive");
+    if (want == (taken >= 0) || (want && ++tries % 90 != 1) || tries > 2000) return;
+    static constexpr std::array<u8, 17> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x48};
+    static const bool known = Matches(g_game, 0x1eab2b0, entry, "the change of driver");
+    u8* const entries = known ? *reinterpret_cast<u8**>(race + 0x33608) : nullptr;
+    if (!entries) return;
+    const auto change = reinterpret_cast<void(PS4_SYSV_ABI*)(u8*, int, int, bool)>(g_game + 0x1eab2b0);
+    if (!want) {
+        change(race, taken, 0, false), taken = -1;
+        return;
+    }
+    std::string kinds;
+    int player = -1;
+    for (int slot = 0; slot < 32; ++slot) {
+        u8* const at = race + 0x99cd8 + 0x20 * slot; // +4: its entry, +0x10: its object
+        u8* const object = *reinterpret_cast<u8**>(at + 0x10);
+        const int entry_index = *reinterpret_cast<s16*>(at + 4);
+        if (!object || entry_index < 0 || entry_index >= 64) continue;
+        const int kind = *reinterpret_cast<int*>(entries + 0x158 * entry_index + 0x2c);
+        const auto ask = [&](int method) { return (*reinterpret_cast<bool(PS4_SYSV_ABI***)(u8*)>(object))[method / 8](object); };
+        kinds += std::to_string(slot) + ":" + std::to_string(entry_index) + "=" + std::to_string(kind) +
+                 (ask(0x88) ? "x" : "") + (ask(0x90) ? "+ " : "- ");
+        if (kind == 0 && player < 0) player = slot;
+    }
+    Log("drivers %s: the player's is %d", kinds.c_str(), player);
+    if (player >= 0) change(race, taken = player, 1, false);
+}
+#endif
+
 /// 0x1ee71c0 sets up a frame's steps: their length (+0x10) and number.
 void PS4_SYSV_ABI RaceStepsHook(u8* race, int steps) {
     g_race_steps(race, steps);
+#ifdef RYGT_VR_DEV
+    AutoDrive(race);
+#endif
     g_steps_taken.fetch_add(u64(std::max(steps, 0)), std::memory_order_relaxed);
     const u32 wanted = RaceRefreshRate();
     if ((wanted ? wanted : 60) != g_race_rate) {
@@ -2750,11 +2787,52 @@ bool PS4_SYSV_ABI MakeTargetHook(u64* out, u32 width, u32 height, u32 format, u3
 void StartWatch(u8* game); // ryty_vr_watch.cpp
 #endif
 /// The mirrors take their detail from the eyes' own settings (0x1c34f20). Word 0: detail of the mirrors
-/// (above 1 is coarser), 1: of the reflection cube, 2: distance of the mirrors, 3: of the cube. At 16: the settings.
+/// (below 1 is coarser), 1: of the reflection cube, 2: distance of the mirrors, 3: of the cube. At 16: the settings.
 float* g_side_views{};
 #ifdef RYGT_VR_DEV
 float* g_eye_lod{};
+float* g_car_lod{};
 #endif
+/// GFX-GT7-380 (SHADGT_VR_CAR_LOD): how far away cars keep their finer models, a factor. The game divides its
+/// distances by 3.4 for the headset (lodVR.discreteBase; 1 on a screen, 1.5 on a PS4 Pro in VR). 0x2570890 picks a
+/// car's level, 0x25763d0 does the same sums for many cars.
+void FinerCars(Native::NearCode& code, u8* game) {
+    const char* const env = std::getenv("SHADGT_VR_CAR_LOD");
+    const float factor = env && *env ? std::clamp(std::strtof(env, nullptr), 0.5f, 10.0f) : 1.0f;
+#ifndef RYGT_VR_DEV
+    if (factor == 1.0f) return;
+#endif
+    static constexpr std::array<u8, 5> one{0xc5, 0xfa, 0x59, 0x4d, 0xd0};         // vmulss xmm1, xmm0, [rbp-0x30]
+    static constexpr std::array<u8, 6> many{0x41, 0xb8, 0x04, 0x00, 0x00, 0x00}; // mov r8d, 4
+    if (!Matches(game, 0x257099a, one, "a car's detail") || !Matches(game, 0x25763d0, many, "the cars' detail")) return;
+    u8* const cave = code.Alloc(64);
+    if (!cave) return;
+    std::memcpy(cave, &factor, 4);
+#ifdef RYGT_VR_DEV
+    g_car_lod = reinterpret_cast<float*>(cave);
+#endif
+    const auto make = [&](u8* at, std::span<const u8> was, u8 a, u8 b) { // was; vmulss xmmN, xmmN, [factor]; ret
+        std::memcpy(at, was.data(), was.size());
+        at += was.size();
+        const u8 mul[4]{0xc5, a, 0x59, b};
+        const s32 d = s32(cave - (at + 8));
+        std::memcpy(at, mul, 4), std::memcpy(at + 4, &d, 4);
+        at[8] = 0xc3;
+    };
+    make(cave + 16, one, 0xf2, 0x0d);
+    make(cave + 40, many, 0xea, 0x15);
+    FlushInstructionCache(GetCurrentProcess(), cave, 64);
+    const auto patch = [&](u64 where, size_t size, const u8* to) {
+        u8* const p = game + where;
+        DWORD old = 0;
+        if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) return;
+        const s32 d = s32(to - (p + 5));
+        p[0] = 0xe8, std::memcpy(p + 1, &d, 4), std::memset(p + 5, 0x90, size - 5);
+        VirtualProtect(p, size, old, &old), FlushInstructionCache(GetCurrentProcess(), p, size);
+    };
+    patch(0x257099a, one.size(), cave + 16);
+    patch(0x25763d0, many.size(), cave + 40);
+}
 void LeanSideViews(Native::NearCode& code, u8* game) {
     static constexpr std::array<u8, 13> lod{0xc5, 0xfa, 0x11, 0x4e, 0x34, 0xc5, 0xfa, 0x10, 0x8d, 0x50, 0xfe, 0xff, 0xff};
     static constexpr std::array<u8, 5> mirror_far{0xc5, 0xfa, 0x10, 0x63, 0x38};
@@ -2780,7 +2858,7 @@ void LeanSideViews(Native::NearCode& code, u8* game) {
     put({0x80, 0xbd, 0x9c, 0xfe, 0xff, 0xff, 0x00, 0x74, 0x08});       // cmp byte [rbp-0x164], 0; je +8
     put({0xc5, 0xf2, 0x59, 0x0d}), rel(cave + 4);                      // vmulss xmm1, xmm1, [word 1]
 #ifdef RYGT_VR_DEV
-    constexpr bool live = true; // words "lodfine" and "lodrough"
+    constexpr bool live = true; // words "eyefine" and "eyemid"
     g_eye_lod = reinterpret_cast<float*>(cave + 24);
 #else
     constexpr bool live = false;
@@ -3686,6 +3764,7 @@ void InstallGamePatches(u8* exe_base) {
         LeanInterface(game);
         HookRaceSteps(code, exe_base, game);
         LeanSideViews(code, game);
+        FinerCars(code, game);
         Ps5Textures(code, game);
         GameTaa(game);
     SkipPasses(code, exe_base, game);
@@ -4059,7 +4138,8 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
                 CopySharpView(list, *picture, source);
                 const float own = Dev("widejit") ? 0.0f : 1.0f;
 #ifdef RYGT_VR_DEV
-                if (g_eye_lod) *g_eye_lod = Dev("lodfine") ? 0.3f : Dev("lodrough") ? 3.0f : 1.0f;
+                if (g_eye_lod) *g_eye_lod = Dev("eyefine") ? 3.4f : Dev("eyemid") ? 2.27f : 1.0f;
+                if (g_car_lod) *g_car_lod = Dev("carfine") ? 3.4f : Dev("carmid") ? 2.27f : 1.0f;
 #endif
                 FocusAim(aim.x, aim.y, aim.zoom_x, aim.zoom_y, shift[0] * own, shift[1] * own);
                 g_frame_jitter_x = shift[0], g_frame_jitter_y = shift[1];

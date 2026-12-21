@@ -8,8 +8,11 @@
 
 #ifdef RYGT_VR_DEV
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <utility>
@@ -32,11 +35,33 @@ inline std::vector<u64> ProgramList(const char* name) {
     return hashes;
 }
 
+/// Word "hide=<first>-<last>" in SHADGT_VR_TEST's file: pixel programs with hashes in that range are not drawn.
+inline bool HiddenNow(u64 hash) {
+    static const char* const path = std::getenv("SHADGT_VR_TEST");
+    if (!path) return false;
+    static std::atomic<u64> range{~u64{0} >> 32 << 32}; // first above, last below: none
+    static std::atomic<s64> read{};
+    const s64 now = std::chrono::steady_clock::now().time_since_epoch() / std::chrono::milliseconds(200);
+    if (read.exchange(now) != now) {
+        char text[256]{};
+        if (std::FILE* file = std::fopen(path, "rb")) {
+            std::fread(text, 1, sizeof(text) - 1, file);
+            std::fclose(file);
+        }
+        unsigned first = ~0u, last = 0;
+        if (const char* at = std::strstr(text, "hide=")) std::sscanf(at, "hide=%x-%x", &first, &last);
+        range = u64{first} << 32 | last;
+    }
+    const u64 r = range.load(std::memory_order_relaxed);
+    return u32(hash) >= u32(r >> 32) && u32(hash) <= u32(r);
+}
+
 /// Counts the program; whether its draw or dispatch is to be left out.
 inline bool LeaveProgramOut(char kind, u64 hash, u64 frame) {
     static const std::vector<u64> pixel = ProgramList("SHADGT_VR_DEV_SKIP_PS");
     static const std::vector<u64> compute = ProgramList("SHADGT_VR_DEV_SKIP_CS");
     static const bool tell = std::getenv("SHADGT_VR_DEV_TELL_PROGRAMS") != nullptr;
+    if (kind == 'p' && HiddenNow(hash)) return true;
     const std::vector<u64>& list = kind == 'c' ? compute : pixel;
     const bool out = !list.empty() && std::ranges::find(list, hash) != list.end();
     if (!tell && !out) return false;
