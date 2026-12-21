@@ -639,6 +639,9 @@ void DrawPipe::Run(std::stop_token stop) {
             }
         }
         Common::UpdateCoreOwner(1, true); // PERF-GT7-048
+#ifdef RYGT_VR_DEV
+        const auto batch_from = std::chrono::steady_clock::now(); // DIAG-GT7-390: working time a job, waits left out
+#endif
 #ifndef NDEBUG
         const auto start = std::chrono::steady_clock::now(); // PERF-SGT-025: the report's only
 #endif
@@ -694,6 +697,28 @@ void DrawPipe::Run(std::stop_token stop) {
                         core_jobs[1], core_jobs[0]);
             core_jobs = {};
             core_since = now;
+        }
+#endif
+#ifdef RYGT_VR_DEV
+        {
+            static std::array<std::pair<u64, u64>, 10> seconds{}; // jobs, ns
+            static size_t second = 0;
+            static auto since = batch_from;
+            const auto now = std::chrono::steady_clock::now();
+            seconds[second].first += ran;
+            seconds[second].second += u64(std::chrono::nanoseconds(now - batch_from).count());
+            if (now - since >= std::chrono::seconds{1}) {
+                since = now;
+                if (++second == seconds.size()) {
+                    std::string text;
+                    for (const auto& [jobs, ns] : seconds) {
+                        text += " " + std::to_string(jobs ? ns / jobs : 0) + "/" + std::to_string(jobs / 1000) + "k/" + std::to_string(ns / 10000000);
+                    }
+                    std::fprintf(stderr, "[vr] recorder, ns a job/jobs/%% busy, in each second:%s\n", text.c_str());
+                    seconds = {};
+                    second = 0;
+                }
+            }
         }
 #endif
         std::scoped_lock lk{mutex};

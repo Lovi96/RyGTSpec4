@@ -593,3 +593,6 @@ Together 80-86 in the pack. `sampler.py`/`symprof.py` in the test folder show wh
   vertices; buffers and pictures are bound anew. About 80 to 160 more draws a frame go the short way. Check mode in the
   pack: 1.3 million compared, 0 differ. Tokyo, gas held: 88, 85, 78 -> 87, 87, 81; the pack is unchanged within the noise.
   (A run that showed a flat 90 is void: the gas was not held and the opponents were gone.)
+- **PERF-GT7-390**: "did the card write here lately" answers a certain yes without the lock (a slot also names its page),
+  and the search for a region starts from an index by 64 MB of address. Test builds print the recorder's working time a
+  job (`ns a job/jobs/% busy`), which traffic does not disturb as it does pictures a second: Tokyo 2,120 -> 1,995 ns.

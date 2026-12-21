@@ -845,6 +845,9 @@ private:
     /// PERF-SGT-046: `regions` as flat sorted arrays for RegionOver (about 230 regions in a GT7
     /// race fit in L1; the tree's nodes are scattered). Rebuilt after every change of `regions`,
     /// with buffer_map_mutex held exclusively.
+    /// PERF-GT7-390: by 64 MB of address, how many regions begin before it (RegionOver searches only there).
+    static constexpr u32 RegionGranuleBits = 26;
+    std::vector<u32> region_first;
     std::vector<VAddr> region_begins;
     std::vector<VAddr> region_ends;
     std::vector<Region*> region_ptrs;

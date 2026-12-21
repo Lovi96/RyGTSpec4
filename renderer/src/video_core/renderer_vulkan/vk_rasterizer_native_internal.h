@@ -2067,6 +2067,9 @@ inline u64 gpu_writes_pruned = 0, gpu_pages_pruned = 0;
 // PERF-SGT-463: the latest frame + 1 that wrote any page whose number hashes to a slot, and the
 // latest frame + 1 of a kept range. Only raised, by writers holding the mutex. A slot can say
 // "lately" for a page that was not written (the record above is asked then), never the reverse.
+// PERF-GT7-390: the frame + 1 in the upper half, the page that raised it in the lower one: when it is the
+// page asked for, the answer is a certain "lately" and needs no record either (GT7's Tokyo: the mutex was
+// 5 % of the recorder's time).
 inline std::array<std::atomic<u64>, 65536> gpu_write_stamps{};
 inline std::atomic<u64> gpu_write_range_stamp{0};
 // PERF-GT7-387: the kept ranges, read without the mutex (GT7's Tokyo has one every frame, so the range stamp
@@ -2118,8 +2121,8 @@ inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
     for (u64 page = address >> 14; page <= (address + size - 1) >> 14; ++page) {
         gpu_write_pages[page] = frame;
         auto& slot = gpu_write_stamps[GpuWriteSlot(page)];
-        if (slot.load(std::memory_order_relaxed) < stamp) {
-            slot.store(stamp);
+        if ((slot.load(std::memory_order_relaxed) >> 32) < stamp) {
+            slot.store(stamp << 32 | u32(page));
         }
     }
 }
@@ -2136,11 +2139,16 @@ inline bool GpuWroteLately(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
     if (stamps) {
         bool maybe = gpu_write_range_stamp.load() + 4 > frame; // a stamp is its frame + 1
         for (u64 page = address >> 14; !maybe && page <= (address + size - 1) >> 14; ++page) {
-            maybe = gpu_write_stamps[GpuWriteSlot(page)].load() + 4 > frame;
+            const u64 stamp = gpu_write_stamps[GpuWriteSlot(page)].load();
+            if ((stamp >> 32) + 4 > frame) {
+                if (u32(stamp) == u32(page) && page >> 32 == 0) return true;
+                maybe = true;
+            }
         }
         for (size_t i = 0; !maybe && i < gpu_write_range_slots.size(); ++i) {
             const auto& slot = gpu_write_range_slots[i];
-            maybe = slot.stamp.load() + 4 > frame && slot.begin.load() < address + size && address < slot.end.load();
+            // As the record says it: a range that changes meanwhile can only make a "no" a "lately".
+            if (slot.stamp.load() + 4 > frame && slot.begin.load() < address + size && address < slot.end.load()) return true;
         }
         if (!maybe) {
             return false;

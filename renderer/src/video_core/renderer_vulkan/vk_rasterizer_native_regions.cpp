@@ -20,10 +20,21 @@ void NativeRenderer::RebuildRegionIndex() {
         region_ends.push_back(region.end);
         region_ptrs.push_back(&region);
     }
+    region_first.resize((size_t{1} << (40 - RegionGranuleBits)) + 1);
+    size_t before = 0;
+    for (size_t granule = 0; granule < region_first.size(); ++granule) {
+        while (before < region_begins.size() && region_begins[before] < (u64(granule) << RegionGranuleBits)) ++before;
+        region_first[granule] = u32(before);
+    }
 }
 
 NativeRenderer::Region* NativeRenderer::RegionOver(VAddr address, u64 size) {
-    const size_t i = size_t(std::upper_bound(region_begins.begin(), region_begins.end(), address) -
+    size_t from = 0, to = region_begins.size();
+    if (const u64 granule = address >> RegionGranuleBits; granule + 1 < region_first.size()) {
+        from = region_first[granule];
+        to = region_first[granule + 1];
+    }
+    const size_t i = size_t(std::upper_bound(region_begins.begin() + from, region_begins.begin() + to, address) -
                             region_begins.begin());
     if (i != 0 && address < region_ends[i - 1]) {
         return region_ptrs[i - 1];
