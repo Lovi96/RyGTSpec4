@@ -589,3 +589,7 @@ Together 80-86 in the pack. `sampler.py`/`symprof.py` in the test folder show wh
   every small buffer then asked the locked record).
 - **PERF-GT7-388**: the passes for the monitor's picture have a command list of their own; the recorder waited for the
   command thread there. Tokyo East Clockwise, same stretch: 85, 80, 77 -> 88, 85, 78 pictures a second.
+- **PERF-GT7-389**: a draw that differs from the one before only in pictures and samplers keeps its targets, state and
+  vertices; buffers and pictures are bound anew. About 80 to 160 more draws a frame go the short way. Check mode in the
+  pack: 1.3 million compared, 0 differ. Tokyo, gas held: 88, 85, 78 -> 87, 87, 81; the pack is unchanged within the noise.
+  (A run that showed a flat 90 is void: the gas was not held and the opponents were gone.)

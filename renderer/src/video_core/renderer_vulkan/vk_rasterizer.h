@@ -111,6 +111,7 @@ public:
         /// PERF-GT7-384: the selection before it with other user data: the same pictures, samplers,
         /// vertex buffers and shader variants.
         bool repeats{};
+        bool other_textures{}; ///< PERF-GT7-389: the same but for pictures and samplers
         u16 vertex_sgpr_offset{};
         u32 instance_sgpr_offset{};
     };
@@ -129,10 +130,11 @@ public:
         const DrawIndirectParams* indirect = nullptr, bool repeats = false);
     /// PERF-GT7-384 (command thread, under the lookup lock): the last selection for this draw's user
     /// data; false: another variant, picture or vertex buffer (selected the usual way).
-    bool RepeatSelection(SelectedPipeline& selected);
+    bool RepeatSelection(SelectedPipeline& selected, bool& other_textures);
     struct RepeatRules {
         u64 identity = 0;
         std::vector<u32> same;                       ///< bits of the flat words that must not change
+        std::vector<u32> tables;                     ///< of those, the ones not of a picture or sampler
         std::vector<std::pair<u16, u16>> addresses;  ///< buffers' addresses: may, but not to or from 0
     };
     struct {

@@ -822,7 +822,8 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
         return false;
     }
     const GraphicsPipeline* const pipeline = last.pipeline;
-    if (!selected->repeats) { // another picture, sampler, vertex buffer or shader variant
+    const bool other_textures = selected->other_textures; // PERF-GT7-389
+    if (!selected->repeats && !(other_textures && !Gt7TemporalRequested())) { // another picture, sampler, vertex buffer or shader variant
         REPEAT_END(OtherTextures);
         return false;
     }
@@ -869,11 +870,32 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
     }
     repeating = nullptr;
     const size_t buffers = b.writes.size();
+    if (other_textures && !b.failed) {
+        for (u32 i = 0; i < Shader::MaxStageTypes; ++i) {
+            const Shader::Info* const stage = stages[i];
+            if (!stage) continue;
+            auto binding = PlanStageResourceBindings(*stage, Shader::Backend::StageStart(u32(stage->sw_stage)), false).textures;
+            BindTextures(*stage, regs, binding, b);
+        }
+    }
     bool good = !b.failed && !b.writes_buffers && b.gpu_writes.empty() && !b.region_writeback &&
                 taken_in == regions_taken_in && before.writes.size() >= buffers &&
                 b.buffers.size() == before.buffers.size() && last.list == s.list && s.rendering &&
                 last.recording_serial == s.resource_recording_serial && last.generation == ReuseGeneration();
-    if (good) {
+    if (good && other_textures) {
+        // The full way for a picture this list wrote, one to be uploaded, a target.
+        good = b.stored.empty() && b.writes.size() == before.writes.size() && !device->PendingImageInit() &&
+               !registry->HasPendingUploads() && !NeedsBarrierFor(b);
+        for (const auto* const entry : b.sampled) {
+            if (!good) break;
+            good = entry && !(entry->from_cpu && registry->UploadDue(*entry)) &&
+                   std::ranges::find(last.targets, entry) == last.targets.end();
+        }
+        if (good) {
+            NoteSkippedReads(b, stages[u32(Shader::SwStage::Fragment)]);
+            for (const auto* const entry : b.sampled) s.read.Add(entry, s.hud);
+        }
+    } else if (good) {
         b.images.assign(before.images.begin(), before.images.end());
         for (size_t i = buffers; i < before.writes.size(); ++i) {
             vk::WriteDescriptorSet write = before.writes[i];
@@ -5253,6 +5275,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         repeated.generation = ReuseGeneration();
         repeated.index_offset = index_offset;
         repeated.is_indexed = is_indexed;
+        std::ranges::copy(targets.colors, repeated.targets.begin());
+        repeated.targets[8] = targets.depth;
         repeated.pipeline = pipeline;
     }
     {RecordPartitionClock chunk_partition{parallel?&parallel->record_partition[partition_mode][2]:nullptr};ChunkFlushCheck();}

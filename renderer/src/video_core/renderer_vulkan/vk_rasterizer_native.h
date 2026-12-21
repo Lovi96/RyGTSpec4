@@ -1425,6 +1425,7 @@ private:
         std::array<const u32*, Shader::MaxStageTypes> flat{}; ///< while binding: its flat words
         const u32* stage_flat = nullptr;
         u32 stage_buffers = 0;
+        std::array<const Native::ImageEntry*, 9> targets{}; ///< PERF-GT7-389: no picture of the next one
     } repeated;
     /// Records the draw from the one before; false: nothing was done, the full way it is.
     bool RepeatDraw(bool is_indexed, u32 index_offset);
