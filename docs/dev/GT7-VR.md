@@ -588,6 +588,10 @@ limits from eight neighbours, samples weighted by distance (exp(-3 d2)), the sam
   eyes' own cars. Uncapped stand-in, Tokyo traffic: 2.27 -2.7 %, 3.4 -3.9 to -8.9 %. Real headset, Tokyo traffic, last 20 s:
   1 88-91, 2.27 78-91, 3.4 80-85; the card at 90-96 % instead of 85-89 %: the card is the limit, not the processor.
   Words `carmid` (2.27), `carfine` (3.4), `carmix` (1.7 and rougher borders x2); script cartrip.sh switches them within one burst.
+- The room for it: a wide view of 1280 instead of 1536 (`SHADGT_VR_EYE_PIXELS=1280`, sharp view still 2048 and following the gaze).
+  Real headset, Tokyo traffic with 3.4: 88-91, and again 86-91 (mostly 90), card 78-93 %; Sunday Cup start 87-91 (1536: 86-91).
+  So the user's settings are now `SHADGT_VR_CAR_LOD=3.4` with a 1280 wide view. The dev words no longer override the setting
+  unless one is given (`cargame` = 1).
 - FIX-GT7-382: before the start and in the pause menu the game draws one flat 1920x1080 picture into the corner of its 3200x1800
   display. That corner is stretched over the whole picture for the headset and the window.
 - Measure with the head looking ahead (word `norot`). An unworn headset may look away from the cars: 89 instead of 75 pictures.

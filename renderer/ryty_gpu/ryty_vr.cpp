@@ -4571,7 +4571,11 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
                 if (g_eye_lod) *g_eye_lod = Dev("eyefine") ? 3.4f : Dev("eyemid") ? 2.27f : 1.0f;
                 if (g_car_lod) {
                     // "carlow": only the rougher models' borders; "carmix": those, and the full model somewhat.
-                    g_car_lod[0] = Dev("carfine") ? 3.4f : Dev("carmid") ? 2.27f : Dev("carmix") ? 1.7f : 1.0f;
+                    static const float set = [] { // the setting, when no word says otherwise
+                        const char* const env = std::getenv("SHADGT_VR_CAR_LOD");
+                        return env && *env ? std::clamp(std::strtof(env, nullptr), 0.5f, 10.0f) : 1.0f;
+                    }();
+                    g_car_lod[0] = Dev("carfine") ? 3.4f : Dev("carmid") ? 2.27f : Dev("carmix") ? 1.7f : Dev("cargame") ? 1.0f : set;
                     const float low = Dev("carlow") ? 3.4f : Dev("carmix") ? 2.0f : 1.0f;
                     auto* const borders = reinterpret_cast<volatile float*>(g_late.game + 0x63c5680);
                     static bool told = false;
