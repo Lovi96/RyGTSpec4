@@ -1047,7 +1047,7 @@ void NativeRenderer::DiagWrites(const Targets* targets, const DrawBindings& b) {
     }
 }
 
-void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
+void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, bool depth_only_read) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::NoteWrites}; // DIAG-SGT-023
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     DiagWrites(targets, b);               // DIAG-178 (diagnosis)
@@ -1126,7 +1126,7 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
         for (const auto* entry : targets->colors) {
             attached(entry);
         }
-        attached(targets->depth);
+        if (!depth_only_read) attached(targets->depth);
         for (size_t cb = 0; cb < targets->colors.size(); ++cb) {
             const auto* entry = targets->colors[cb];
             note(entry, &targets->color_ranges[cb]);
@@ -1182,7 +1182,7 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
                 }
             }
         }
-        note(targets->depth);
+        if (!depth_only_read) note(targets->depth); // PERF-GT7-426: attached for reading, nothing stored
     }
     for (const auto* entry : b.stored) {
         note(entry);

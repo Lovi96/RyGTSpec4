@@ -816,7 +816,7 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
         selected->is_quad_list || last.job + 1 != r.Rec().job || last.frame != frame || last.list != s.list ||
         last.stream_serial != s.serial || last.recording_serial != s.resource_recording_serial || !s.rendering ||
         last.generation != ReuseGeneration() || last.is_indexed != is_indexed ||
-        !binder || !s.cmd.Ring() || temporal.hud_batch_open || in_async || s.fb_held ||
+        !binder || !s.cmd.Ring() || temporal.hud_batch_open || in_async || s.fb_held || s.fb_open ||
         RytyVr::t_star_box.known || !late_bound_done.empty() || !binder_held.empty()) {
         REPEAT_END(NothingBefore);
         return false;
@@ -2713,6 +2713,27 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             .pImageMemoryBarriers = barriers.data(),
         });
     };
+    // PERF-GT7-426: draws in a row that sample the depth attached for reading only (GT7's decals on the road, 34 a
+    // frame in Tokyo with the pack) stay in one pass: none writes what the next one reads. Each had a pass of its
+    // own behind a full barrier, twice with the sharp view. SHADGT_DEPTH_READ_RUNS=0: as before.
+    static const bool depth_read_runs = [] {
+        const char* env = std::getenv("SHADGT_DEPTH_READ_RUNS");
+        return env ? env[0] != '0' : Common::IsGt7();
+    }();
+    const bool only_reads_depth = depth_read_runs && RytyVr::DepthReadRuns() && depth_feedback.read_only &&
+                                  feedback.size() == 1 && feedback[0] == targets.depth && !s.hud && !in_async;
+    bool same_run = false;
+    if (s.fb_open) {
+        same_run = only_reads_depth && s.rendering && feedback_merges() && !(indirect && s.buffers_written) &&
+                   !NeedsBarrierFor(b) &&
+                   std::ranges::equal(feedback_barriers(vk::ImageLayout::eGeneral, depth_read_layout), s.fb_restore,
+                                      [](const auto& next, const auto& held) {
+                                          return next.image == held.image && next.newLayout == held.oldLayout &&
+                                                 next.subresourceRange.aspectMask == held.subresourceRange.aspectMask;
+                                      });
+        if (!same_run) EndRendering(); // held from here on, as after a single one
+        s.fb_open = false;
+    }
     if (!feedback.empty()) {
         // PERF-SGT-448: the last feedback draw left the same pictures in the same layouts, with
         // nothing recorded since: they stay, and only its writes are ordered before this draw.
@@ -2731,7 +2752,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 ReleaseFeedbackHold(s);
             }
         }
-        if (kept) {
+        if (same_run) {
+            // The depth is in the layout, the pass open.
+        } else if (kept) {
             GlobalBarrier();
         } else {
             const bool merged = feedback_merges(); // PERF-SGT-447
@@ -5023,7 +5046,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     retired_pipeline_owners.Hold(pipeline_owner);
     {
         PhaseClock part{stats.record_ns[7]};
-        NoteWrites(&targets, b);
+        NoteWrites(&targets, b, only_reads_depth);
     }
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     for (size_t cb = 0; cb < targets.colors.size(); ++cb) {
@@ -5052,7 +5075,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
     }
     RecordPartitionClock tail_partition{parallel?&parallel->record_partition[partition_mode][1]:nullptr};
-    if (!feedback.empty()) {
+    if (only_reads_depth && s.rendering && s.cmd.Ring() && s.lds_readers.empty() && feedback_merges()) {
+        s.fb_restore = feedback_barriers(depth_read_layout, vk::ImageLayout::eGeneral);
+        s.fb_open = true; // PERF-GT7-426
+    } else if (!feedback.empty()) {
         EndRendering();
         // PERF-SGT-447: the full barrier the next draw took for this one's writes
         // (buffers_written), now in the layout change's command when they merge.

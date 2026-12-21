@@ -81,6 +81,7 @@ void FrameEndOnGpu();
 void FrameEndRecorded(); ///< the recorder got to it (PERF-GT7-397)
 /// PERF-GT7-395: whether a stereo frame's end is signaled once it is decoded, not only when recorded.
 bool EndsAtDecode();
+bool DepthReadRuns(); ///< PERF-GT7-426: false with the test word "noruns"
 
 /// In stereo the car's mirrors are drawn every other frame (SHADGT_VR_MIRROR_HALF, on by default): they
 /// take a fifth of the frame's draws, for both eyes. Asked by the command processor before it spends
@@ -160,6 +161,9 @@ inline bool TakeEarlyFrameEnd() {
 }
 inline void FrameEndOnGpu() {}
 inline void FrameEndRecorded() {}
+inline bool DepthReadRuns() {
+    return true;
+}
 inline bool EndsAtDecode() {
     return false;
 }

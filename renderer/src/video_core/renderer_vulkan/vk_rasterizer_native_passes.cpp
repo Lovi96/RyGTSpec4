@@ -868,6 +868,7 @@ void NativeRenderer::EndRendering(u32 reason, [[maybe_unused]] std::source_locat
         Ctx().stream.cmd.endRendering();
         Ctx().stream.rendering = false;
     }
+    HoldOpenFeedback(Ctx().stream); // PERF-GT7-426
     if (occlusion && occlusion->book.HasPending()) {
         FlushOcclusion(); // FIX-SGT-314
     }
@@ -1169,7 +1170,23 @@ void NativeRenderer::FlushFeedbackHold(void* stream) {
     });
 }
 
+/// PERF-GT7-426: the pass that read its own depth is over: the layout change back waits for the next command.
+void NativeRenderer::HoldOpenFeedback(Stream& s) {
+    if (!s.fb_open) return;
+    s.fb_open = false;
+    s.fb_held = true;
+    s.buffers_written = true; // as after each such draw before
+    if (CommandRing* ring = s.cmd.Ring()) ring->SetPreRecord(&FlushFeedbackHold, &s);
+}
+
 void NativeRenderer::ReleaseFeedbackHold(Stream& s) {
+    if (s.fb_open) {
+        if (s.rendering) {
+            s.cmd.endRendering();
+            s.rendering = false;
+        }
+        HoldOpenFeedback(s);
+    }
     if (!s.fb_held) return;
     if (CommandRing* ring = s.cmd.Ring()) ring->SetPreRecord(nullptr, nullptr);
     FlushFeedbackHold(&s);

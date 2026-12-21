@@ -514,6 +514,9 @@ private:
         /// fb_restore puts them back in GENERAL (recorded before the ring's next command, unless
         /// the next feedback draw on the same pictures takes them as they are).
         bool fb_held = false;
+        /// PERF-GT7-426: the open pass drew with its depth attached for reading only and sampled. The next draw
+        /// like it goes into the same pass; the end of the pass (EndRendering) turns this into fb_held.
+        bool fb_open = false;
         boost::container::static_vector<vk::ImageMemoryBarrier2, 9> fb_restore;
         /// NAT-140: attachments drawn since the last pass or global barrier, and pictures
         /// sampled since the last global barrier: what a new pass has to wait for.
@@ -715,6 +718,7 @@ private:
     static void FlushFeedbackHold(void* stream);
     /// PERF-SGT-448: the same, from the recorder (a list's end, eviction).
     static void ReleaseFeedbackHold(Stream& s);
+    static void HoldOpenFeedback(Stream& s); // PERF-GT7-426
     /// NAT-140: attachment writes before it finish before attachment access after it (a pass
     /// drawing into what an earlier pass drew), without waiting for anything else.
     void PassBarrier(std::source_location where = std::source_location::current());
@@ -1537,7 +1541,7 @@ private:
     bool RunNeedsBarrier(const Stream& s, const DrawBindings& b, const Shader::Info& cs,
                          bool recorded,
                          std::optional<u64> texel = std::nullopt) const; // PERF-GT7-057: texel
-    void NoteWrites(const Targets* targets, const DrawBindings& b);
+    void NoteWrites(const Targets* targets, const DrawBindings& b, bool depth_only_read = false);
     /// NAT-105: CPU writes to the pages of a range fault (once) from now on.
     void WatchPages(VAddr address, u64 size);
     /// NAT-105, FIX-153: the watched pages of [begin, end) (page aligned) are watched no more.

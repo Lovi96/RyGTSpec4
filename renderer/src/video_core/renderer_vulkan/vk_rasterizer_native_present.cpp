@@ -34,6 +34,7 @@ void NativeRenderer::Splice(std::source_location where) {
         }
         return;
     }
+    if (s.fb_open) EndRendering(); // PERF-GT7-426
     ReleaseFeedbackHold(s); // PERF-SGT-448: pictures leave the list in GENERAL
     // DIAG-SGT-023: only a splice that ends a list drains (the submit callback after
     // ChunkFlushCheck's own splice finds none open).

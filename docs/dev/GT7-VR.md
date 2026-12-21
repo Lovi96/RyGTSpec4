@@ -705,11 +705,17 @@ first 15 seconds in the pack, 84 to 90 after.
 **What is left is mostly the card's own work.** In the recording with it the card is idle about 3 % of the time in spells over 1 ms: the builder
 may start only when the card is at most two frames behind, and runs late when the card then gets done early. One more frame in flight would add latency.
 
-**Ceiling for fewer barriers** (test build, stand-in, limit 130, words on for 3 s with 3 s without between them, two runs): leaving out every full
-barrier before a draw that reads what was written gives +2 and +5 %, every one between dispatches +3 and +4.5 %, with single pairs from -3 to +13 %.
-(The first of the two runs had the limit at 180, which the pacing cannot follow.) Most of these barriers are needed, so the real gain would be a
-fraction of that: not done.
+**Fewer barriers in general: no gain** (test build, stand-in, words on for 3 s with 3 s without between them). Leaving out every full barrier before a
+draw that reads what was written: -4 % (three pairs, -9 to +2), every one between dispatches: -2 % (-8 to +3). Two runs before gave +2 to +5 %, but with only
+`FAKEHMD_HZ` raised and the game still limited to 90: it then makes every second refresh, 61 to 72 a second, whatever the build. **For runs without a
+limit set `SHADGT_VR_RATE=130` as well as `FAKEHMD_HZ=130`.** `norates` (every pixel shaded, no foveation) costs 1 % there: pixels are not the limit.
 
-**The stand-in's figures without a limit depend on Varjo.** On 2026-12-21 the same build (reldev-483) gave 61 to 72 in Tokyo surrounded where it had given 90 to 119 in
-the night. Then the compositor was probably down after the crash; now VarjoHome takes 10 % and the compositor 11 % of the card while no
-headset game runs. Compare only runs of the same hour, or on the real headset.
+### Decals that read the depth, in one pass (PERF-GT7-426, 2026-12-21)
+
+GT7 draws its decals on the road (ps 0x0c342823, 34 in a frame of Tokyo with the pack) one after another with the same targets, sampling the depth they
+are tested against. Each was a feedback draw: a pass of its own behind a full barrier, and again in the sharp view. The depth is attached for
+reading only, so none writes what the next one reads: they stay in one pass now, and such a draw no longer counts as writing the depth.
+`Stream::fb_open` is the open pass; its end (`EndRendering`) becomes the hold of PERF-SGT-448. `SHADGT_DEPTH_READ_RUNS=0`, word `noruns`: as before.
+
+Stand-in, no limit, word on and off every 3 s: +3.4 % pictures (five pairs, -1 to +9). Real headset: 87 to 91 with and without it, no difference to be seen
+in that run.

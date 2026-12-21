@@ -373,6 +373,7 @@ u64 PS4_SYSV_ABI LatePopHook(u8* queue, void* out) {
     RYVR_TIME('X');
     return result;
 }
+std::atomic<bool> g_no_runs{}; ///< PERF-GT7-426
 /// Submit thread, PERF-GT7-425: a built frame is at hand. The game submits it only `ticks` refreshes after `from`,
 /// the refresh its build began with. A frame a little late thus waited for the next refresh with the recorder and
 /// the card idle, up to 12 ms, several times a second in Tokyo. The game's update and its flips keep to the
@@ -384,19 +385,22 @@ u64 PS4_SYSV_ABI SubmitTickHook(int ticks, u64 from) {
     }();
     const bool at_once = on && EndsAtDecode() && !Dev("tickwait");
 #ifdef RYGT_VR_DEV
-    // The word "tickwait": as before. Frames a second of each stretch, to compare within a run.
-    static bool was = false;
+    // The words "tickwait" and "noruns" (PERF-GT7-426): as before. Frames a second of each stretch, to compare within a run.
+    const int words = Dev("tickwait") + 2 * Dev("noruns");
+    g_no_runs.store(words & 2, std::memory_order_relaxed);
+    static int was = 0;
     static u64 frames = 0, early = 0;
     static auto since = std::chrono::steady_clock::now();
     ++frames;
     early += *reinterpret_cast<volatile u64*>(g_late.game + 0x6d8c830) - from < u64(std::max(ticks, 0));
-    if (at_once != was) {
+    if (words != was) {
         const auto now = std::chrono::steady_clock::now();
         const double seconds = std::chrono::duration<double>(now - since).count();
+        static constexpr const char* names[]{"-", "tickwait", "noruns", "both"};
         Log("submit at once %s: %llu frames in %.2f s, %.1f a second; %llu came before their tick (of %d)",
-            was ? "on" : "off", static_cast<unsigned long long>(frames), seconds, double(frames) / seconds,
+            names[was], static_cast<unsigned long long>(frames), seconds, double(frames) / seconds,
             static_cast<unsigned long long>(early), ticks);
-        was = at_once, frames = early = 0, since = now;
+        was = words, frames = early = 0, since = now;
     }
 #endif
     return at_once ? 0 : CallGame(0x3454b70, ticks, from);
@@ -4331,6 +4335,9 @@ bool TakeEarlyFrameEnd() {
     return true;
 }
 
+bool DepthReadRuns() {
+    return !g_no_runs.load(std::memory_order_relaxed);
+}
 bool EndsAtDecode() {
     static const bool on = [] {
         const char* const env = std::getenv("SHADGT_VR_END_AT_DECODE");

@@ -361,6 +361,7 @@ void NativeRenderer::ProbeWatchedPictures() {
 
 void NativeRenderer::EvictImages() {
     DrainBinder(); // FEAT-SGT-022: no set the binder keeps names a view dropped here
+    if (Ctx().stream.fb_open) EndRendering(); // PERF-GT7-426
     ReleaseFeedbackHold(Ctx().stream); // PERF-SGT-448: no held picture is dropped
     Native::SlowCallTrace<4> trace{true, "frame-retirement",
         {"completed-views", "cold-mirrors", "kept-textures", "cold-images"}};
