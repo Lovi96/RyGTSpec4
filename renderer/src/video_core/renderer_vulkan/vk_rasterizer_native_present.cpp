@@ -34,7 +34,6 @@ void NativeRenderer::Splice(std::source_location where) {
         }
         return;
     }
-    DrainBinder(); // FEAT-SGT-022: its jobs use the list's pools and binds
     ReleaseFeedbackHold(s); // PERF-SGT-448: pictures leave the list in GENERAL
     // DIAG-SGT-023: only a splice that ends a list drains (the submit callback after
     // ChunkFlushCheck's own splice finds none open).
@@ -117,9 +116,6 @@ void NativeRenderer::Splice(std::source_location where) {
     {
         std::scoped_lock chunk_lock{chunk_mutex};
         RetireUploadChunks(s.chunks, retiring_chunks, s.chunk_used, tick, ChunkSize());
-        for (const auto pool : s.pools) {
-            retiring_pools.emplace_back(tick, pool);
-        }
     }
     UploadMemoFor(this).Clear(); // bindings expire before upload chunks can be recycled
     if (Ctx().snapshot_upload_memo) Ctx().snapshot_upload_memo->Clear();
@@ -129,8 +125,7 @@ void NativeRenderer::Splice(std::source_location where) {
     }
     // The last partial standard chunk remains append-only across lists. The
     // immutable binding memo is still cleared above: only unused bytes survive.
-    s.descriptor_reserve.Clear(); // never-written spares retire with their pools
-    s.descriptor_sets.Clear(); // descriptor pools retire with this list
+    LeaveBindPart(s, tick); // PERF-GT7-422: the binder needn't be done with it
     if(auto* sidecar=FindParallelRuntime(this);sidecar && sidecar->ahead_context && sidecar->ahead_live) {
         const auto completed=r.scheduler.GetWorkSemaphore()->KnownGpuTick();
         for(auto& flight:sidecar->ahead_flights)if(flight.release) {
@@ -138,7 +133,6 @@ void NativeRenderer::Splice(std::source_location where) {
             if(flight.tick<=completed) {flight.lease.reset();if(!Native::Rhi::TryEnqueueCompleted(*device,flight.release))continue;flight.tick=0;--sidecar->ahead_live;}
         }
     }
-    s.pools.clear();
     for (auto& snapshot : s.pooled_snapshots) {
         if (!snapshot_pool.Retire(snapshot, std::max(tick, boundary_signal)))
             s.keep.push_back(std::move(snapshot));

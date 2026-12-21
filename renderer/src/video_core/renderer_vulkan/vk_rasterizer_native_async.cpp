@@ -388,7 +388,6 @@ NativeRenderer::AsyncScope::~AsyncScope() {
 }
 
 void NativeRenderer::SwapAsync(bool to_async) {
-    DrainBinder(); // its jobs point at the streams
     RecordContext& c = Ctx();
     std::swap(c.stream, c.async_stream);
     std::swap(c.snapshot_upload_memo, c.async_snapshot_memo);
@@ -503,18 +502,13 @@ void NativeRenderer::SubmitAsync() {
     {
         std::scoped_lock chunk_lock{chunk_mutex};
         RetireUploadChunks(s.chunks, retiring_chunks, s.chunk_used, tick, ChunkSize());
-        for (const auto pool : s.pools) {
-            retiring_pools.emplace_back(tick, pool);
-        }
     }
-    s.pools.clear();
     if (Ctx().snapshot_upload_memo) Ctx().snapshot_upload_memo->Clear();
     for (auto& upload : s.flat_uploads) {
         upload.bytes.clear();
         upload.binding = {};
     }
-    s.descriptor_reserve.Clear();
-    s.descriptor_sets.Clear();
+    LeaveBindPart(s, tick);
     for (auto& snapshot : s.pooled_snapshots) {
         if (!snapshot_pool.Retire(snapshot, tick)) s.keep.push_back(std::move(snapshot));
     }

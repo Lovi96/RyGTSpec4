@@ -316,6 +316,13 @@ private:
             head_local += Capacity - offset;
             offset = 0;
         }
+#if defined(_M_X64) || defined(__x86_64__)
+        {
+            // PERF-GT7-423: the command thread read these lines a round ago; the ones due soon, to be written.
+            _m_prefetchw(storage + ((offset + 640) & (Capacity - 1)));
+            _m_prefetchw(storage + ((offset + 704) & (Capacity - 1)));
+        }
+#endif
         return storage + offset;
     }
 

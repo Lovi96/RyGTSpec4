@@ -348,7 +348,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
             }
         }
     }
-    if (order_entry && Vulkan::RytyVr::Ab::Side()) {
+    if (order_entry) {
         // PERF-GT7-421: the ranges due after this one, and what the next one's result hangs on.
         auto& c = Ctx();
         const size_t n = c.order_last.size(), at = c.order_cursor;
@@ -371,7 +371,15 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     if (!memo_at) {
         const u64 slot = NextMemoEnabled() ? MemoHash(memo_key.data(), memo_key.size(), 0)
                                           : XXH3_64bits(memo_key.data(), sizeof(memo_key));
-        memo_at = &Ctx().buffer_memos[slot & (Ctx().buffer_memos.size() - 1)];
+        const size_t memo_slot = slot & (Ctx().buffer_memos.size() - 1);
+        memo_at = &Ctx().buffer_memos[memo_slot];
+        {
+            // PERF-GT7-423: a frame with mirrors comes after one without: their ranges are found here, in the
+            // order of the frame before that.
+            auto& c = Ctx();
+            c.buffer_memo_order.Seen(u32(memo_slot));
+            _mm_prefetch(reinterpret_cast<const char*>(&c.buffer_memos[c.buffer_memo_order.Expected(2)]), _MM_HINT_T0);
+        }
     }
     BufferMemo& memo = *memo_at;
     // PERF-GT7-047 (Will Scarlett): unrelated region/mirror changes do not

@@ -1042,8 +1042,13 @@ NativeRenderer::~NativeRenderer() {
     for (const auto& [tick, pool] : retiring_pools) {
         vk_device.destroyDescriptorPool(pool);
     }
-    for (const auto pool : Ctx().stream.pools) {
+    for (const auto pool : Ctx().stream.bind->pools) {
         vk_device.destroyDescriptorPool(pool);
+    }
+    for (const auto& left : left_bind_parts) {
+        for (const auto pool : left.part->pools) {
+            vk_device.destroyDescriptorPool(pool);
+        }
     }
     for (const auto pool : gpu_timing_pools) { // DIAG-GT7-001
         vk_device.destroyQueryPool(pool);
@@ -1175,7 +1180,6 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
     if (!s.list) {
         return;
     }
-    DrainBinder(); // FEAT-SGT-022: its jobs use the list's pools and binds
     ReleaseFeedbackHold(s); // PERF-SGT-448
     if (s.rendering) {
         s.cmd.endRendering();
@@ -1190,13 +1194,10 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
             chunk.retire_tick = tick;
             retiring_chunks.push_back(std::move(chunk));
         }
-        for (const auto pool : s.pools) {
-            retiring_pools.emplace_back(tick, pool);
-        }
     }
     s.chunks.clear();
     s.chunk_used = 0;
-    s.pools.clear();
+    LeaveBindPart(s, tick);
     for (auto& snapshot : s.pooled_snapshots) { // PERF-GT7-007
         if (!snapshot_pool.Retire(snapshot, tick)) s.keep.push_back(std::move(snapshot));
     }

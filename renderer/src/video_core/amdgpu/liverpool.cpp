@@ -55,6 +55,7 @@
 #include "core/libraries/system/systemservice.h"
 #include "ryty_gpu/ryty_diag.h"
 #include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_ab.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "ryty_gpu/ryty_vr_times.h"
 #ifdef RYTY_GPU
@@ -1351,6 +1352,16 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     }};
     job.SetPrefetchHint(0, selection_hint, selection_hint ? 960 : 0);
     job.SetPrefetchHint(1, delta_hint, delta_hint_bytes);
+    if (selection_hint) {
+        // PERF-GT7-424: and each stage's flattened user data, the first thing its buffers are bound from.
+        size_t slot = 2;
+        for (const auto& stage : static_cast<const Vulkan::Rasterizer::SelectedPipeline*>(selection_hint)->stages) {
+            if (stage.present && !stage.flattened.empty() && slot < 6) {
+                job.SetPrefetchHint(slot++, stage.flattened.data(),
+                                    std::min<size_t>(stage.flattened.size() * sizeof(u32), 1024));
+            }
+        }
+    }
     draw_pipe->Push(std::move(job), kind, std::move(prepare), std::move(order));
     if (read_ahead_states && !compute) {
         OfferDrawState(ahead_sequence, built_ahead

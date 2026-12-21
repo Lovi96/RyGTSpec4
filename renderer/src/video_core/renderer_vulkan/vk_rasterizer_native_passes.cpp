@@ -689,7 +689,7 @@ void NativeRenderer::BindGraphics(Stream& s, const GraphicsPipeline& pipeline,
             if (binder) {
                 s.binding_commands_stale = true; // FEAT-SGT-022: the binder may be using them
             } else {
-                s.binding_commands.Invalidate();
+                s.bind->binding_commands.Invalidate();
             }
         }
         s.so_epoch = s.pipelines.InvalidationEpoch();

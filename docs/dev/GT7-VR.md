@@ -652,6 +652,11 @@ Together 80-86 in the pack. `sampler.py`/`symprof.py` in the test folder show wh
     processor do one, `FlushProcessWriteBuffers`); counters other threads write are looked at only when what was
     seen last isn't enough: -3.0 % (+-0.9).
   - 421: the texture and buffer notes due next are fetched ahead, from the order of the frame before: -1.9 % (+-0.9).
+  - 422: a list ends, and the streams are swapped, without waiting for the binder: what its jobs use (`BindPart`)
+    stays with them until they have run: -2.2 % (+-0.8).
+  - 423: lines another thread read last are asked for before they are written (the next binding slot, the command
+    ring), and buffer notes of frames with mirrors are fetched in the order of two frames before: -1.0 % (+-0.8).
+  - 424: a draw's constants are fetched with its job, two jobs ahead: -1.0 % (+-0.9).
   - 415: 96 binding slots and 128 binder jobs instead of 32 and 64 (not measured by itself).
 - Measured, not kept: signaling a frame's end before its own compute work (412, 413: slower, and one build hung the
   card); recycling lists in batches of 16 (417, no gain); a build for Zen 5 only (nothing).

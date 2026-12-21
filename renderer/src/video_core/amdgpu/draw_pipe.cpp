@@ -724,7 +724,11 @@ void DrawPipe::Run(std::stop_token stop) {
             // PERF-GT7-126: the job after it gets its captures asked for too, so that by the
             // time it is next, its hints (the selection and the register delta, behind
             // pointers since PERF-GT7-125) can be read and asked for in turn.
-            if (prefetch_next && !batch.empty()) {
+            if (prefetch_next && batch.size() > 2) {
+                // PERF-GT7-424: one job earlier than that; a repeat takes a microsecond.
+                batch[2].Prefetch(512);
+                batch[1].PrefetchHints();
+            } else if (prefetch_next && !batch.empty()) {
                 if (batch.size() > 1) {
                     batch[1].Prefetch(512);
                 } else {

@@ -1144,7 +1144,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
         if (num_bindings <= 4 && stage.pgm_hash != 0xaa3822a3 && !r.FrameDumpCollecting()) {
             const size_t memo_slot = TextureMemoSlot(raw_sharp, memo_flags);
             memo = &Ctx().texture_memos[memo_slot];
-            if (Vulkan::RytyVr::Ab::Side()) { // PERF-GT7-421
+            { // PERF-GT7-421
                 auto& c = Ctx();
                 c.texture_order.Seen(u32(memo_slot));
                 const char* const line = reinterpret_cast<const char*>(&c.texture_memos[c.texture_order.Expected(5)]);
@@ -2117,6 +2117,31 @@ NativeRenderer::DrawBindings& NativeRenderer::NextBindings() {
     const u64 from = OT::Enabled() ? OT::Ticks() : 0;
     binder->WaitDoneSeen(c.binding_jobs[slot]);
     if (OT::Enabled()) OT::NoteBinder(OT::BinderWaitTicks, OT::Ticks() - from);
+    {
+        // PERF-GT7-423: the binder read the next slot last, on another core. Its lines are asked for now, to be
+        // written; as many as this slot had filled the last time, a guess.
+        const DrawBindings& had = c.binding_slots[slot];
+        DrawBindings& due = c.binding_slots[(slot + 1) % RecordContext::BindingSlots];
+        const auto ask = [](auto& list, size_t count) {
+            const char* const from_byte = reinterpret_cast<const char*>(list.data());
+            const size_t bytes = std::min(list.capacity(), count) * sizeof(*list.data());
+            for (size_t at = 0; at < bytes; at += 64) _m_prefetchw(from_byte + at);
+        };
+        ask(due.writes, std::min<size_t>(had.writes.size(), 24));
+        ask(due.write_sets, std::min<size_t>(had.write_sets.size(), 64));
+        ask(due.buffers, std::min<size_t>(had.buffers.size() + 2, 24));
+        ask(due.images, std::min<size_t>(had.images.size() + 2, 24));
+        ask(due.sampled, std::min<size_t>(had.sampled.size(), 24));
+        {
+            // The heads of the lists (where their contents are) one slot earlier still.
+            DrawBindings& after = c.binding_slots[(slot + 2) % RecordContext::BindingSlots];
+            _m_prefetchw(&after.writes);
+            _m_prefetchw(&after.sampled);
+            _m_prefetchw(reinterpret_cast<const char*>(after.buffers.data()) - 1);
+        }
+        _m_prefetchw(&due.push);
+        _m_prefetchw(reinterpret_cast<const char*>(&due.push) + 64);
+    }
     return c.binding_slots[slot];
 }
 
@@ -2138,7 +2163,7 @@ void NativeRenderer::RunBindJob(void* owner, BindJob& job, CommandRing&) {
     // thread waited for it: GT7's menus ran at 31 frames a second, 56 with the sample followed.
     NATIVE_DIAGNOSTIC(t_timed = job.inputs.timed);
     static_cast<NativeRenderer*>(owner)->PushBindingsWith(*job.pipeline, job.bind_point,
-                                                          *job.bindings, *job.stream, job.cmd,
+                                                          *job.bindings, *job.bind, job.cmd,
                                                           job.inputs);
 }
 
@@ -2173,7 +2198,7 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
         job.pipeline = &pipeline;
         job.bind_point = bind_point;
         job.bindings = &b;
-        job.stream = &s;
+        job.bind = s.bind.get();
         job.cmd = s.cmd.OnRing(&binder->Ring());
         job.inputs = TakeBindInputs(s, b);
         job.inputs.on_binder = true;
@@ -2201,11 +2226,45 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
     }
     BindInputs inputs = TakeBindInputs(s, b);
     inputs.flats = flats;
-    PushBindingsWith(pipeline, bind_point, b, s, s.cmd, inputs);
+    PushBindingsWith(pipeline, bind_point, b, *s.bind, s.cmd, inputs);
+}
+
+void NativeRenderer::ReclaimBindPart(BindPart& part, u64 tick) {
+    if (!part.pools.empty()) {
+        std::scoped_lock chunk_lock{chunk_mutex};
+        for (const auto pool : part.pools) {
+            retiring_pools.emplace_back(tick, pool);
+        }
+    }
+    part.pools.clear();
+    part.descriptor_reserve.Clear(); // never-written spares retire with their pools
+    part.descriptor_sets.Clear();
+    part.binding_commands.Invalidate(); // a new list has nothing bound
+    ++part.serial;
+}
+
+void NativeRenderer::LeaveBindPart(Stream& s, u64 tick) {
+    while (!left_bind_parts.empty() && binder->Done(left_bind_parts.front().seq)) {
+        auto& left = left_bind_parts.front();
+        ReclaimBindPart(*left.part, left.tick);
+        spare_bind_parts.push_back(std::move(left.part));
+        left_bind_parts.pop_front();
+    }
+    if (!binder || binder->Done(binder->Made())) {
+        ReclaimBindPart(*s.bind, tick);
+        return;
+    }
+    left_bind_parts.push_back({std::move(s.bind), binder->Made(), tick});
+    if (spare_bind_parts.empty()) {
+        s.bind = std::make_unique<BindPart>();
+    } else {
+        s.bind = std::move(spare_bind_parts.back());
+        spare_bind_parts.pop_back();
+    }
 }
 
 void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBindPoint bind_point,
-                                      DrawBindings& b, Stream& s, const CmdBuf& cmdbuf,
+                                      DrawBindings& b, BindPart& s, const CmdBuf& cmdbuf,
                                       const BindInputs& inputs) {
     for (u32 i = 0; i < inputs.flats; ++i) {
         std::memcpy(b.flats[i].to, b.flats[i].words.data(), b.flats[i].size);

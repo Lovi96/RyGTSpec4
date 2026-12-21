@@ -428,7 +428,19 @@ private:
     };
 
     /// The command list being recorded and its state.
+    /// PERF-GT7-422: what the descriptor binds of one list need. The binder's jobs point at it, not at the
+    /// stream, so a list can end and the streams can be swapped while the binder is still behind: the part
+    /// stays with its jobs (LeaveBindPart) and the stream goes on with another.
+    struct BindPart {
+        BindingCommandMemo<vk::PipelineLayout, vk::DescriptorSet, Shader::PushData,
+                           Shader::Backend::MaxDescriptorSets> binding_commands;
+        DescriptorSetMemo<vk::DescriptorSet> descriptor_sets;
+        DescriptorSetReserve<u64, vk::DescriptorSet> descriptor_reserve;
+        std::vector<vk::DescriptorPool> pools; ///< for pipelines without push descriptors
+        u64 serial = 0;                        ///< diagnosis: tells the lists apart
+    };
     struct Stream {
+        std::unique_ptr<BindPart> bind = std::make_unique<BindPart>(); ///< never null (PERF-GT7-422)
         std::unique_ptr<Native::Rhi::CommandList> wrapped_list;
         Native::Rhi::CommandList* list = nullptr;
         /// PERF-GT7-018: into the command thread's ring for a list it records (RingOn).
@@ -441,8 +453,6 @@ private:
         u64 so_epoch{};
         GraphicsPipeline::ShaderObjectState so_state{};
         std::array<vk::ShaderEXT, 4> so_shaders{};
-        BindingCommandMemo<vk::PipelineLayout, vk::DescriptorSet, Shader::PushData,
-                           Shader::Backend::MaxDescriptorSets> binding_commands;
         /// FEAT-SGT-022: binding_commands is to be forgotten at the next PushBindings (set by a
         /// shader-object bind; the binder may be using binding_commands meanwhile).
         bool binding_commands_stale = false;
@@ -519,9 +529,6 @@ private:
             vk::DescriptorBufferInfo binding{};
         };
         std::array<FlatUpload, Shader::MaxStageTypes> flat_uploads{};
-        DescriptorSetMemo<vk::DescriptorSet> descriptor_sets;
-        DescriptorSetReserve<u64, vk::DescriptorSet> descriptor_reserve;
-        std::vector<vk::DescriptorPool> pools; ///< for pipelines without push descriptors
         std::vector<std::unique_ptr<Native::Rhi::Buffer>> keep; ///< alive until the list ran
         std::vector<std::shared_ptr<void>> imported_view_leases;
         std::vector<std::shared_ptr<void>> writeback_plan_leases;
@@ -1465,7 +1472,7 @@ private:
     BindInputs TakeBindInputs(Stream& s, const DrawBindings& b);
     /// PushBindings' work, into `cmdbuf`, from `inputs` instead of the recorder's state.
     void PushBindingsWith(const Pipeline& pipeline, vk::PipelineBindPoint bind_point,
-                          DrawBindings& b, Stream& s, const CmdBuf& cmdbuf,
+                          DrawBindings& b, BindPart& s, const CmdBuf& cmdbuf,
                           const BindInputs& inputs);
     /// A draw's vertex and index buffers: looked up before its pass starts (a lookup may gather
     /// on the GPU, outside rendering) and bound inside it.
@@ -2270,6 +2277,7 @@ private:
         std::vector<u32> order_index;
         std::array<TextureMemo, 16384> texture_memos{}; ///< OPT-006
         Native::SlotHistory<16384> texture_order;       ///< PERF-GT7-421
+        Native::SlotHistory<16384> buffer_memo_order;   ///< PERF-GT7-423: of those not in order_last
         TargetsMemo targets_memo;
         Bound last_bound = Bound::InPlace;
         MemoKind memo_kind = MemoKind::None;
@@ -2288,7 +2296,7 @@ private:
         const Pipeline* pipeline = nullptr;
         vk::PipelineBindPoint bind_point{};
         DrawBindings* bindings = nullptr;
-        Stream* stream = nullptr;
+        BindPart* bind = nullptr;
         CmdBuf cmd{};
         BindInputs inputs{};
     };
@@ -2367,6 +2375,18 @@ private:
     std::deque<Chunk> retiring_chunks;
     std::vector<vk::DescriptorPool> free_pools;
     std::deque<std::pair<u64, vk::DescriptorPool>> retiring_pools;
+    /// PERF-GT7-422: parts of ended lists the binder may still be using (up to its job `seq`), and cleared
+    /// ones for the lists to come. The recorder's thread only.
+    struct LeftBindPart {
+        std::unique_ptr<BindPart> part;
+        u64 seq = 0;
+        u64 tick = 0; ///< the pools may be reset once the GPU passed it
+    };
+    std::deque<LeftBindPart> left_bind_parts;
+    std::vector<std::unique_ptr<BindPart>> spare_bind_parts;
+    /// A list ends at `tick`: its descriptor pools retire, and the stream gets a clean part.
+    void LeaveBindPart(Stream& s, u64 tick);
+    void ReclaimBindPart(BindPart& part, u64 tick);
 
     std::mutex sampler_mutex;
     /// FIX-GT7-002: by the state the device sees; sampler_lookup by the raw S# (to that state).
