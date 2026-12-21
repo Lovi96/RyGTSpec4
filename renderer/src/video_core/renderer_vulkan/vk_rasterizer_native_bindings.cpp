@@ -1142,7 +1142,20 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                                ((image_desc.constant_mip_index & 0xff) << 6) |
                                (num_bindings << 16) | (u32(cube_sampling) << 31);
         if (num_bindings <= 4 && stage.pgm_hash != 0xaa3822a3 && !r.FrameDumpCollecting()) {
-            memo = &Ctx().texture_memos[TextureMemoSlot(raw_sharp, memo_flags)];
+            const size_t memo_slot = TextureMemoSlot(raw_sharp, memo_flags);
+            memo = &Ctx().texture_memos[memo_slot];
+            if (Vulkan::RytyVr::Ab::Side()) { // PERF-GT7-421
+                auto& c = Ctx();
+                c.texture_order.Seen(u32(memo_slot));
+                const char* const line = reinterpret_cast<const char*>(&c.texture_memos[c.texture_order.Expected(5)]);
+                _mm_prefetch(line, _MM_HINT_T0);
+                _mm_prefetch(line + 64, _MM_HINT_T0);
+                if (const auto* const due = c.texture_memos[c.texture_order.Expected(1)].entry) {
+                    _mm_prefetch(reinterpret_cast<const char*>(&due->rewrite), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(&due->sources_dirty), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(&due->from_cpu), _MM_HINT_T0);
+                }
+            }
             // Revalidate the complete lookup/returned-image range before ever
             // dereferencing the old entry. Unmaps always invalidate it.
             if (memo->entry && memo->flags == memo_flags && memo->sharp == raw_sharp &&
@@ -2102,7 +2115,7 @@ NativeRenderer::DrawBindings& NativeRenderer::NextBindings() {
     const u32 slot = c.binding_next++ % RecordContext::BindingSlots;
     namespace OT = Native::OrderedTiming;
     const u64 from = OT::Enabled() ? OT::Ticks() : 0;
-    binder->WaitDone(c.binding_jobs[slot]);
+    binder->WaitDoneSeen(c.binding_jobs[slot]);
     if (OT::Enabled()) OT::NoteBinder(OT::BinderWaitTicks, OT::Ticks() - from);
     return c.binding_slots[slot];
 }

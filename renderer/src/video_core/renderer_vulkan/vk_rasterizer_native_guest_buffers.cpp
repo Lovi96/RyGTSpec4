@@ -348,6 +348,25 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
             }
         }
     }
+    if (order_entry && Vulkan::RytyVr::Ab::Side()) {
+        // PERF-GT7-421: the ranges due after this one, and what the next one's result hangs on.
+        auto& c = Ctx();
+        const size_t n = c.order_last.size(), at = c.order_cursor;
+        if (at + 3 < n) {
+            _mm_prefetch(reinterpret_cast<const char*>(&c.order_last[at + 3]), _MM_HINT_T0);
+            const BufferMemo& due = c.order_last[at + 1];
+            if (const Region* const region = due.RegionOf()) {
+                _mm_prefetch(reinterpret_cast<const char*>(&region->dirty_pages), _MM_HINT_T0);
+            } else if (const Mirror* const mirror_due = due.MirrorOf()) {
+                _mm_prefetch(reinterpret_cast<const char*>(&mirror_due->begin), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(&mirror_due->dirty_pages), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(&mirror_due->used_frame), _MM_HINT_T0);
+            }
+        }
+        if (c.order_now.size() + 3 < c.order_now.capacity()) {
+            _m_prefetchw(c.order_now.data() + c.order_now.size() + 2);
+        }
+    }
     BufferMemo* memo_at = order_entry;
     if (!memo_at) {
         const u64 slot = NextMemoEnabled() ? MemoHash(memo_key.data(), memo_key.size(), 0)

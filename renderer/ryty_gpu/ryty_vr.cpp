@@ -3,6 +3,7 @@
 
 // FEAT-GT7-300, see ryty_vr.h.
 
+#include "ryty_gpu/ryty_vr_ab.h"
 #include "ryty_gpu/ryty_vr.h"
 
 #ifdef RYGT_OPENXR
@@ -4281,6 +4282,9 @@ bool EndsAtDecode() {
 }
 
 void FrameEndRecorded() {
+#ifdef RYGT_VR_DEV
+    Ab::g_pictures.fetch_add(1, std::memory_order_relaxed);
+#endif
     {
         std::scoped_lock lock{g_ends_mutex};
         ++g_ends_recorded;

@@ -38,6 +38,7 @@
 #include <unordered_set>
 #include "ryty_gpu/native/image_registry.h"
 #include "ryty_gpu/native/kept_set_table.h"
+#include "ryty_gpu/native/slot_history.h"
 #include "ryty_gpu/native/kept_set_users.h"
 #include "ryty_gpu/native/recorder_binder.h"
 #include "ryty_gpu/native/ordered_timing.h"
@@ -2256,7 +2257,7 @@ private:
         std::unique_ptr<SnapshotUploadMemo> snapshot_upload_memo;
         /// FEAT-SGT-022: the per-draw bindings scratch, one slot per draw whose binds the
         /// binder may still be making (one slot is used while the binder is off).
-        static constexpr u32 BindingSlots = 32; ///< PERF-GT7-386: with 8 the recorder waited 2 % of its time for the binder
+        static constexpr u32 BindingSlots = 96; ///< PERF-GT7-386, 415: with 8 the recorder waited 2 % of its time for the binder
         std::array<DrawBindings, BindingSlots> binding_slots;
         std::array<u64, BindingSlots> binding_jobs{}; ///< each slot's last binder job
         u32 binding_next = 0;
@@ -2268,6 +2269,7 @@ private:
         size_t order_cursor = 0;
         std::vector<u32> order_index;
         std::array<TextureMemo, 16384> texture_memos{}; ///< OPT-006
+        Native::SlotHistory<16384> texture_order;       ///< PERF-GT7-421
         TargetsMemo targets_memo;
         Bound last_bound = Bound::InPlace;
         MemoKind memo_kind = MemoKind::None;

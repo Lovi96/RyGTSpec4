@@ -644,3 +644,14 @@ Together 80-86 in the pack. `sampler.py`/`symprof.py` in the test folder show wh
 - Measured, not kept: building a frame without waiting until the one before it is recorded (+2 pictures a second, not
   proven safe); the thread that waits for the card's answers on the other half of the processor (nothing).
 - Test builds print `[full]`: the registers that keep a draw from being a repeat of the one before.
+- PERF-GT7-414 to 421, the recorder's thread in Tokyo past the tunnel (the limit there, 95 % busy). Launches of one
+  build differ by 6 %, so these were compared within a run: test builds with `RYGT_VR_AB=1` go old, new, new, old in
+  half seconds and print `[ab]` (`ryty_vr_ab.h`; wrap what is new in `Ab::Side()`). A job's time:
+  - 414: draws are handed to the command thread 8 at a time (`SHADGT_DRAWS_TOGETHER`): -1.9 % (+-0.8).
+  - 416, 420: the hand-overs to the binder and the job count without a fence (the side that goes to sleep has every
+    processor do one, `FlushProcessWriteBuffers`); counters other threads write are looked at only when what was
+    seen last isn't enough: -3.0 % (+-0.9).
+  - 421: the texture and buffer notes due next are fetched ahead, from the order of the frame before: -1.9 % (+-0.9).
+  - 415: 96 binding slots and 128 binder jobs instead of 32 and 64 (not measured by itself).
+- Measured, not kept: signaling a frame's end before its own compute work (412, 413: slower, and one build hung the
+  card); recycling lists in batches of 16 (417, no gain); a build for Zen 5 only (nothing).

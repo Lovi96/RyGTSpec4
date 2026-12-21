@@ -12,8 +12,9 @@
 // first; the recorder takes the notes before it looks a kept set up.
 namespace Native::DeadHandles {
 inline std::atomic<bool> enabled{false};
-inline std::atomic<bool> pending{false};
-inline std::mutex mutex;
+/// PERF-GT7-416: on a line of its own, and only read while there is nothing: every draw asks.
+alignas(64) inline std::atomic<bool> pending{false};
+alignas(64) inline std::mutex mutex;
 inline std::vector<std::uint64_t> handles;
 
 /// Any thread, before the handle is destroyed.
@@ -33,7 +34,7 @@ void Note(Handle handle) {
 
 /// The recorder: the handles noted since the last call. False when there are none.
 inline bool Take(std::vector<std::uint64_t>& out) {
-    if (!pending.exchange(false, std::memory_order_acq_rel)) {
+    if (!pending.load(std::memory_order_acquire) || !pending.exchange(false, std::memory_order_acq_rel)) {
         return false;
     }
     out.clear();

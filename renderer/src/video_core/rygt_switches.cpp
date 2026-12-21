@@ -282,6 +282,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_INDIRECT_AHEAD|flag|Native recorder & sync|on|0 = off|Selects indirect draws' pipelines ahead on the command thread too (PERF-GT7-031); 0 lets the recorder select them as before.",
     "RYGTSW1|SHADGT_LOOKUP_SPIN|flag|Native recorder & sync|on|0 = off|The pipeline cache's lookup lock spins about 20 us before it sleeps, on the command thread and on threads that prepare draws (PERF-SGT-030); 0 sleeps at once as before.",
     "RYGTSW1|SHADGT_PICTURE_PREFETCH|flag|Native recorder & sync|on|0 = off|At a prepared draw's commit the recorder asks for the records of the pictures it samples ahead of checking them (PERF-GTS-381); 0 off.",
+    "RYGTSW1|SHADGT_DRAWS_TOGETHER|int|Native recorder & sync|8|1 to 64; 1 = each by itself|How many recorded draws the native recorder hands to the command thread at once (PERF-GT7-414).",
     "RYGTSW1|SHADGT_JOB_PREFETCH|flag|Native recorder & sync|on|0 = off|The native recorder prefetches the next jobs' captured data into cache while recording the current one (PERF-GT7-124); 0 off.",
     "RYGTSW1|SHADGT_NATIVE|flag|Native recorder & sync|launcher setting (GT7 always on)|1 = native renderer on, 0 = off; overrides GPU.native_renderer|Turns the native renderer on or off, overriding the launcher's renderer choice. GT7 needs it on to boot.",
     "RYGTSW1|SHADGT_NATIVE_DRAW_BARRIER|flag|Native recorder & sync|off|1 = on|Diagnosis: a full GPU barrier before every draw (FIX-183). Much slower.",

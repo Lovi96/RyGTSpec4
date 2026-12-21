@@ -1098,7 +1098,8 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                   std::memcmp(&sent_db_extent, &last_db_extent, sizeof(last_db_extent)) == 0;
 #ifdef RYGT_VR_DEV
         // DIAG-GT7-409: what keeps the draws after a draw from being repeats, by the registers that differ.
-        if (plain && !repeats && Vulkan::RytyVr::InStereo()) {
+        static const bool count_full = std::getenv("RYGT_VR_FULL_DRAWS") != nullptr;
+        if (count_full && plain && !repeats && Vulkan::RytyVr::InStereo()) {
             struct Kind { u64 count = 0; u32 width = 0, was = 0, now = 0; };
             static std::map<std::string, Kind> kinds;
             static u64 draws = 0;

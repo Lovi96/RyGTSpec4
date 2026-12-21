@@ -6,9 +6,11 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
+#include "ryty_gpu/ryty_vr_ab.h"
 #include <source_location>
 #include <stop_token>
 #include <type_traits>
@@ -148,6 +150,12 @@ public:
     }
     void Release() noexcept {
         if (--hold_depth == 0) {
+            // PERF-GT7-414: several draws are handed over together. Each publication is a full fence and
+            // takes the line back from the command thread, which looks at it all the time. Nobody waits for
+            // a draw by itself: what is waited for is a control command, and those publish (as do the waits).
+            if (++releases_held < DrawsTogether()) {
+                return; // held_here stays: a wait on this thread publishes them
+            }
             held_here = nullptr;
             PublishHeld();
         }
@@ -159,7 +167,23 @@ public:
             PublishHeld();
         }
     }
+    /// SHADGT_DRAWS_TOGETHER: draws handed to the command thread at once (8; 1 = each by itself).
+    static u32 DrawsTogether() noexcept {
+        static const u32 count = [] {
+            const char* env = std::getenv("SHADGT_DRAWS_TOGETHER");
+            const unsigned long value = env && *env ? std::strtoul(env, nullptr, 10) : 8;
+            return u32(value < 1 ? 1 : value > 64 ? 64 : value);
+        }();
+        return count;
+    }
+    /// The thread has no more to record for now: what it still holds is handed over.
+    static void PublishThread() noexcept {
+        if (CommandRing* const ring = std::exchange(held_here, nullptr)) {
+            ring->PublishHeld();
+        }
+    }
     void PublishHeld() noexcept {
+        releases_held = 0;
         if (!PublishesAtJobEnd() && head.load(std::memory_order_relaxed) != head_local) {
             head.store(head_local, std::memory_order_seq_cst);
             if (sleeping.load(std::memory_order_seq_cst)) {
@@ -276,8 +300,13 @@ private:
         size_t offset = head_local & (Capacity - 1);
         const bool wrap = offset + bytes > Capacity;
         const size_t needed = wrap ? bytes + (Capacity - offset) : bytes;
-        if (head_local + needed - tail.load(std::memory_order_acquire) > Capacity) {
-            WaitForSpace(needed);
+        // PERF-GT7-420: the command thread writes `tail` all the time; it is read again only when the
+        // space seen last isn't enough.
+        if (head_local + needed - tail_seen > Capacity) {
+            tail_seen = tail.load(std::memory_order_acquire);
+            if (head_local + needed - tail_seen > Capacity) {
+                WaitForSpace(needed);
+            }
         }
         if (wrap) {
             auto* header = reinterpret_cast<Header*>(storage + offset);
@@ -306,8 +335,10 @@ private:
     u8* storage;
     const Publication publication;
     u64 head_local{}; ///< Recorder side.
+    u64 tail_seen{};  ///< Recorder side (PERF-GT7-420).
     u32 hold_depth{}; ///< Recorder side (PERF-SGT-463).
-    static inline thread_local const CommandRing* held_here = nullptr;
+    static inline thread_local CommandRing* held_here = nullptr;
+    u32 releases_held{}; ///< Recorder side (PERF-GT7-414).
     alignas(64) std::atomic<u64> head{};
     alignas(64) std::atomic<u64> tail{};
     alignas(64) std::atomic<u32> wake{};

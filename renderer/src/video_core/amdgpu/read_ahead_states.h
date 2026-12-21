@@ -153,9 +153,10 @@ public:
     }
     /// Recorder callback, before applying the draw's register delta.
     void NoteRecorderStarted(u64 sequence) noexcept {
-        auto started = recorder_started.load(std::memory_order_relaxed);
-        while (started < sequence && !recorder_started.compare_exchange_weak(
-                   started, sequence, std::memory_order_release, std::memory_order_relaxed)) {}
+        // PERF-GT7-416: only the recorder writes it, no locked exchange with every draw.
+        if (recorder_started.load(std::memory_order_relaxed) < sequence) {
+            recorder_started.store(sequence, std::memory_order_release);
+        }
     }
 #ifndef NDEBUG
     struct DropStats { u64 dropped{}, returned_decoded{}, returned_scan{}; };

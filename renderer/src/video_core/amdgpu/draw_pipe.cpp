@@ -18,11 +18,17 @@
 #include "common/nvtx.h"
 #include "common/perf_monitor.h"
 #include "common/scope_exit.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include "common/thread.h"
 #include "common/native_thread_priority.h"
+#include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/buffer_cache/direct_memory.h"
 #include "video_core/amdgpu/draw_pipe.h"
 #include "ryty_gpu/ryty_vr_times.h"
+#include "ryty_gpu/ryty_vr_ab.h"
+#include "ryty_gpu/ryty_vr.h"
 
 #ifdef RYTY_GPU
 namespace Vulkan {
@@ -236,6 +242,9 @@ void DrawPipe::WaitFinished(u64 jobs) {
     }
     std::unique_lock lk{stage_wait_mutex};
     stage_wait_target.store(jobs); // seq_cst: against the recorder's count and load
+#ifdef _WIN32
+    FlushProcessWriteBuffers(); // PERF-GT7-420
+#endif
     stage_wait_cv.wait(lk, [&] { return finished_jobs.load() >= jobs; });
     stage_wait_target.store(0, std::memory_order_release);
 }
@@ -608,6 +617,7 @@ void DrawPipe::Run(std::stop_token stop) {
             RunUrgent();
             RunFast();
         }
+        Vulkan::CommandRing::PublishThread(); // PERF-GT7-414: before anything below can wait
         {
             std::unique_lock lk{mutex};
             if (idle_hook && queue.empty()) {
@@ -624,6 +634,7 @@ void DrawPipe::Run(std::stop_token stop) {
                     {
                         RecorderParts::Running running; // DIAG-GT7-005
                         idle_hook(); // D5, PERF-GT7-008
+                        Vulkan::CommandRing::PublishThread();
                     }
                     lk.lock();
                     recorder_callback_running = false;
@@ -739,7 +750,15 @@ void DrawPipe::Run(std::stop_token stop) {
                 ++core_jobs[fast];
             }
 #endif
+            // PERF-GT7-420: only this thread writes it, and no fence: who waits has every processor do one
+            // between giving its target and its last look (WaitFinished).
+#ifdef _WIN32
+            const u64 done = finished_jobs.load(std::memory_order_relaxed) + 1;
+            finished_jobs.store(done, std::memory_order_release);
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+#else
             const u64 done = finished_jobs.fetch_add(1) + 1;
+#endif
             if (const u64 target = stage_wait_target.load();
                 target != 0 && done >= target) {
                 std::scoped_lock lk{stage_wait_mutex};
@@ -762,6 +781,8 @@ void DrawPipe::Run(std::stop_token stop) {
             static size_t second = 0;
             static auto since = batch_from;
             const auto now = std::chrono::steady_clock::now();
+            Vulkan::RytyVr::Ab::Step(u64(std::chrono::nanoseconds(now.time_since_epoch()).count()), ran,
+                                     u64(std::chrono::nanoseconds(now - batch_from).count()), Vulkan::RytyVr::InStereo());
             seconds[second].first += ran;
             seconds[second].second += u64(std::chrono::nanoseconds(now - batch_from).count());
             if (now - since >= std::chrono::seconds{1}) {
