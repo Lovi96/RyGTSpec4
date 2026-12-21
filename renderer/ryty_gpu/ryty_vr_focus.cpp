@@ -61,8 +61,11 @@ std::atomic<bool> g_on{}, g_compute{}, g_log{}, g_steps_on{};
 /// Full-screen steps the finished picture goes through, each with its own way to read the twins.
 /// The interface's shaders only look the depth up, by pixel.
 enum class Step : u8 { None, Fog, Smooth, Final, Depth };
-constexpr std::array<std::pair<u32, Step>, 10> kSteps{{{0xfe46fd51, Step::Fog},
+// GFX-GT7-367: cfa125dd is the game's full TAA (SHADGT_VR_GAME_TAA=3), with 5ab75ff4's constants; unknown
+// here, the sharp view read the wide view's TAA result, enlarged: no sharper than the rest.
+constexpr std::array<std::pair<u32, Step>, 11> kSteps{{{0xfe46fd51, Step::Fog},
                                                        {0x5ab75ff4, Step::Smooth},
+                                                       {0xcfa125dd, Step::Smooth},
                                                        {0xdf75f23b, Step::Final},
                                                        {0x3d917449, Step::Depth},
                                                        {0xe636f112, Step::Depth},
