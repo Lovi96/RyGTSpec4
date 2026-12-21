@@ -16,6 +16,9 @@
 #include "common/ryty_config.h"
 #include "core/emulator_settings.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#ifdef RYTY_GPU
+#include "ryty_gpu/ryty_vr_focus.h"
+#endif
 
 namespace Vulkan {
 
@@ -222,6 +225,10 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool k
             code = patched;
         }
     }
+#ifdef RYTY_GPU
+    std::vector<u32> placed; // GFX-GT7-371
+    if (RytyVr::FocusPatch(code, placed)) code = placed;
+#endif
     const vk::ShaderModuleCreateInfo shader_info = {
         .codeSize = code.size() * sizeof(u32),
         .pCode = code.data(),

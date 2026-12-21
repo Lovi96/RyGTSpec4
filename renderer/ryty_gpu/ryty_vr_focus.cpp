@@ -31,6 +31,9 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
+#include <span>
+#include <bit>
 #include <vector>
 
 #include "ryty_gpu/ryty_vr.h"
@@ -52,6 +55,7 @@ bool g_apart = false; // SHADGT_VR_SHARP_PIXELS: the two may differ
 /// Where the sharp view looks: its middle in the wide one (0 to 1) and how much it enlarges. Changes at flips.
 struct Aim {
     float x = 0.5f, y = 0.5f, zoom_x = 1.0f, zoom_y = 1.0f;
+    float jitter_x = 0.0f, jitter_y = 0.0f; ///< of the wide view, by its side (GFX-GT7-366)
 };
 Aim g_aim;
 bool g_fixed_zoom = false;
@@ -123,6 +127,9 @@ struct List {
     std::vector<VkViewport> viewports; ///< the wide view's, last set
     std::vector<VkRect2D> scissors;
     Step step{};
+    bool window_places = false; ///< GFX-GT7-371: the bound program's vertices need the viewport's push constants
+    VkPipelineLayout push_layout{}; ///< of the last push of them
+    VkShaderStageFlags push_stages = 0;
     bool not_wide = false; ///< PERF-GT7-319: the bound program is left out of the wide view
     std::shared_ptr<const Kept> pushed; ///< the last push to set 0
     std::array<u8, 256> constants{};
@@ -152,6 +159,7 @@ List& ListOf(VkCommandBuffer cmd) {
 }
 
 Command StepCommand(std::shared_ptr<StepDraw> draw, Command&& command);
+Command OwnPlaces(const std::array<u8, 16>& own, VkPipelineLayout layout, VkShaderStageFlags stages, Command&& command);
 
 void State(VkCommandBuffer cmd, u32 kind, u64 part, Command&& command) {
     List& list = ListOf(cmd);
@@ -160,10 +168,28 @@ void State(VkCommandBuffer cmd, u32 kind, u64 part, Command&& command) {
     if (list.pass.active) list.pass.commands.push_back(shared);
     list.state[{kind, part}] = {++list.sequence, std::move(shared)};
 }
+/// GFX-GT7-371: what a pixel of the sharp view is in the wide one: place * [2, 3] + [0, 1] (FocusPatch).
+std::array<float, 4> WidePlaces() {
+    const float side = static_cast<float>(g_side), grown = static_cast<float>(g_sharp) / side;
+    return {side * (g_aim.x - 0.5f / g_aim.zoom_x), side * (g_aim.y - 0.5f / g_aim.zoom_y),
+            1.0f / (g_aim.zoom_x * grown), 1.0f / (g_aim.zoom_y * grown)};
+}
+bool PlacesMoved() {
+#ifdef RYGT_VR_DEV
+    if (g_word && g_word("rawplace")) return false;
+#endif
+    return true;
+}
 void Draw(VkCommandBuffer cmd, u32 base, u32 instances, u32 first_instance, Command&& command) {
     List& list = ListOf(cmd);
     if (!list.pass.active) return;
     ++list.pass.draws;
+    if ((list.window_places || list.step != Step::None) && list.push_layout) {
+        // These read their own pixels, or their vertices need the viewport there: as the wide view pushed them.
+        std::array<u8, 16> own;
+        std::memcpy(own.data(), list.constants.data(), own.size());
+        command = OwnPlaces(own, list.push_layout, list.push_stages, std::move(command));
+    }
     if (list.step != Step::None && list.pushed && g_steps_on.load(std::memory_order_relaxed)) {
         auto draw = std::make_shared<StepDraw>();
         draw->step = list.step;
@@ -210,6 +236,7 @@ u64 g_twin_bytes{};
 std::shared_mutex g_steps_mutex;
 std::unordered_map<VkPipeline, Step> g_step_of;
 std::unordered_map<VkPipeline, bool> g_not_wide; // PERF-GT7-319, under g_steps_mutex too
+std::unordered_set<VkPipeline> g_window_places; ///< GFX-GT7-371
 /// SHADGT_VR_WIDE_WITHOUT: fragment programs the wide view is drawn without.
 const std::vector<u64>& NotWide() {
     static const std::vector<u64> programs = [] {
@@ -452,8 +479,20 @@ void Simple(bool by_first = false) {
 float Moved(float at, float middle, float zoom) {
     return ((at / static_cast<float>(g_side) - middle) * zoom + 0.5f) * static_cast<float>(g_sharp);
 }
-VkViewport Moved(const VkViewport& v) {
+/// GFX-GT7-370: a jittered viewport's place without the enlargement of its jitter. Enlarged with the view it
+/// was up to 2.5 of the sharp view's pixels, further than the game's TAA looks: thin distant things were
+/// taken for new every frame and never smoothed. `from`: 0, or the side for a flipped viewport.
+float OwnJitter(float at, float jitter, float zoom) {
+    if (jitter == 0.0f || zoom <= 0.0f) return at;
+    const float side = static_cast<float>(g_side), pixels = jitter * side;
+    const float from = std::round(at / side) * side;
+    return std::abs(at - from - pixels) < 0.002f ? from + pixels / zoom : at;
+}
+VkViewport Moved(const VkViewport& wide) {
     const float grown = static_cast<float>(g_sharp) / static_cast<float>(g_side);
+    VkViewport v = wide;
+    v.x = OwnJitter(v.x, g_aim.jitter_x, g_aim.zoom_x);
+    v.y = OwnJitter(v.y, g_aim.jitter_y, g_aim.zoom_y);
     return {Moved(v.x, g_aim.x, g_aim.zoom_x), Moved(v.y, g_aim.y, g_aim.zoom_y), v.width * g_aim.zoom_x * grown,
             v.height * g_aim.zoom_y * grown, v.minDepth, v.maxDepth};
 }
@@ -543,6 +582,7 @@ void VKAPI_CALL BindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkP
             std::shared_lock lock{g_steps_mutex};
             const auto step = g_step_of.find(pipeline);
             ListOf(cmd).step = step == g_step_of.end() ? Step::None : step->second;
+            ListOf(cmd).window_places = g_window_places.contains(pipeline);
             if (!NotWide().empty()) ListOf(cmd).not_wide = g_not_wide.contains(pipeline);
         }
     }
@@ -621,8 +661,8 @@ std::vector<std::pair<u32, float>> Changes(Step step, const std::vector<float>& 
                 {33, c[33] * a.zoom_y * grown + side * (0.5f - a.y * a.zoom_y)},
                 {34, c[34] * a.zoom_x * grown},
                 {35, c[35] * a.zoom_y * grown}};
-    case Step::Smooth: // pixels the motion and the shake of the view are multiplied with, then the history's offset
-        return {{12, c[12] / grown}, // the game's 1920x1080 over the side
+    case Step::Smooth: { // pixels the motion and the shake of the view are multiplied with, then the history's offset
+        std::vector<std::pair<u32, float>> out{{12, c[12] / grown}, // the game's 1920x1080 over the side
                 {13, c[13] / grown},
                 {14, c[14] * a.zoom_x * grown},
                 {15, c[15] * a.zoom_y * grown},
@@ -630,6 +670,19 @@ std::vector<std::pair<u32, float>> Changes(Step step, const std::vector<float>& 
                 {17, c[17] * grown},
                 {24, c[24] + (a.x - before.x) * a.zoom_x * side},
                 {25, c[25] + (a.y - before.y) * a.zoom_y * side}};
+        if (a.jitter_x != 0.0f || a.jitter_y != 0.0f) { // as OwnJitter
+            out.push_back({20, -2.0f * a.jitter_x / a.zoom_x});
+            out.push_back({21, 2.0f * a.jitter_y / a.zoom_y});
+            // The picture before is looked up without the jitter (GFX-GT7-370); 24 and 25 as seen are an
+            // earlier frame's.
+            const bool back = !(g_word && g_word("oldhist"));
+            for (auto& [index, value] : out) {
+                if (index == 24) value += -c[24] + (back ? c[14] * grown * -2.0f * a.jitter_x : 0.0f);
+                if (index == 25) value += -c[25] + (back ? c[15] * grown * 2.0f * a.jitter_y : 0.0f);
+            }
+        }
+        return out;
+    }
     case Step::Final: { // places in the glow and in the overlay: place * [+2, +3] + [+0, +1]
         std::vector<std::pair<u32, float>> out;
         for (const u32 at : {72u, 73u, 40u, 41u}) {
@@ -815,8 +868,15 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
     if (seen.empty()) return;
     Barrier(cmd, nullptr);
     Aim before = g_aim;
+    // GFX-GT7-370: the picture before is the step's last one: binding 4 of 5ab75ff4, 5 of the full TAA. Taken for
+    // 4 there, the history was looked up as if the sharp view had not moved, whenever the eyes had.
+    u32 history = 0;
     for (const auto& write : draw.wide->writes) {
-        if (draw.step == Step::Smooth && write.dstBinding == 4 && ImageType(write.descriptorType)) {
+        if (ImageType(write.descriptorType)) history = std::max(history, write.dstBinding);
+    }
+    if (g_word && g_word("oldhist")) history = 4;
+    for (const auto& write : draw.wide->writes) {
+        if (draw.step == Step::Smooth && write.dstBinding == history && ImageType(write.descriptorType)) {
             std::scoped_lock images{g_images_mutex};
             const auto view = g_views.find(write.pImageInfo->imageView);
             const auto source = view == g_views.end() ? g_images.end() : g_images.find(view->second.info.image);
@@ -840,6 +900,43 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
         draw.triangle = to_draw + 3 * kConstantBytes;
     }
     Barrier(cmd, nullptr);
+#ifdef RYGT_VR_DEV
+    if (std::scoped_lock shots{g_shots_mutex}; g_shot_left > 0 && draw.step == Step::Smooth) { // word "twinshot"
+        std::scoped_lock images{g_images_mutex};
+        static u32 number = 0;
+        for (const auto& write : draw.wide->writes) {
+            if (!ImageType(write.descriptorType)) continue;
+            const auto view = g_views.find(write.pImageInfo->imageView);
+            const auto source = view == g_views.end() ? g_images.end() : g_images.find(view->second.info.image);
+            if (source == g_images.end() || AspectOf(source->second.info.format) != VK_IMAGE_ASPECT_COLOR_BIT) continue;
+            const std::string name = "taa" + std::to_string(number) + "-b" + std::to_string(write.dstBinding);
+            if (source->second.twin.image) Take(cmd, source->second.twin.image, source->second.info.format, name + "-sharp", source->second.info.extent.width);
+            Take(cmd, view->second.info.image, source->second.info.format, name + "-wide", g_side);
+        }
+        ++number;
+    }
+    if (static u32 told = 0, frames = 0; draw.step == Step::Smooth && ++frames > 6000 && told < 4) {
+        ++told;
+        std::string text;
+        std::scoped_lock images{g_images_mutex};
+        for (const auto& write : draw.wide->writes) {
+            if (!ImageType(write.descriptorType)) continue;
+            const auto view = g_views.find(write.pImageInfo->imageView);
+            const auto source = view == g_views.end() ? g_images.end() : g_images.find(view->second.info.image);
+            char one[200];
+            if (source == g_images.end()) std::snprintf(one, sizeof(one), "\n   binding %u: not known", write.dstBinding);
+            else std::snprintf(one, sizeof(one), "\n   binding %u: %ux%u format %d layer %u+%u, twin %d drawn %lld frames ago, at %.4f %.4f",
+                write.dstBinding, source->second.info.extent.width, source->second.info.extent.height, source->second.info.format,
+                view->second.info.subresourceRange.baseArrayLayer, view->second.info.subresourceRange.layerCount,
+                source->second.twin.image != VkImage{}, static_cast<long long>(g_flips - source->second.twin.flip),
+                source->second.twin.aim.x, source->second.twin.aim.y);
+            text += one;
+        }
+        std::string values;
+        for (const auto& [index, value] : Changes(draw.step, seen, before)) values += " " + std::to_string(index) + ":" + std::to_string(value);
+        std::fprintf(stderr, "[vr] sharp TAA, now at %.4f %.4f, triangle %d:%s\n   constants%s\n", g_aim.x, g_aim.y, draw.triangle != 0, text.c_str(), values.c_str());
+    }
+#endif
     draw.sharp = std::move(sharp);
 }
 
@@ -863,6 +960,13 @@ void Viewports(VkCommandBuffer cmd, std::vector<VkViewport> viewports, std::vect
     if (!scissors.empty()) Real.vkCmdSetScissorWithCount(cmd, static_cast<u32>(scissors.size()), scissors.data());
 }
 
+Command OwnPlaces(const std::array<u8, 16>& own, VkPipelineLayout layout, VkShaderStageFlags stages, Command&& command) {
+    return [=, command = std::move(command)](VkCommandBuffer to) {
+        Real.vkCmdPushConstants(to, layout, stages, 0, 16, own.data());
+        command(to);
+        if (PlacesMoved()) Real.vkCmdPushConstants(to, layout, stages, 0, 16, WidePlaces().data());
+    };
+}
 Command StepCommand(std::shared_ptr<StepDraw> draw, Command&& command) {
     return [draw = std::move(draw), command = std::move(command)](VkCommandBuffer to) {
         if (!draw->sharp) {
@@ -926,11 +1030,19 @@ void VKAPI_CALL PushConstants(VkCommandBuffer cmd, VkPipelineLayout layout, VkSh
                               u32 offset, u32 size, const void* data) {
     Real.vkCmdPushConstants(cmd, layout, stages, offset, size, data);
     if (Tracked(cmd) && (stages & VK_SHADER_STAGE_FRAGMENT_BIT) && offset + size <= 256) {
-        std::memcpy(ListOf(cmd).constants.data() + offset, data, size);
+        List& list = ListOf(cmd);
+        std::memcpy(list.constants.data() + offset, data, size);
+        if (offset == 0 && size >= 16) list.push_layout = layout, list.push_stages = stages;
     }
     if ((stages & VK_SHADER_STAGE_ALL_GRAPHICS) == 0 || !Tracked(cmd)) return;
     State(cmd, 6, u64{offset} << 32 | size,
           [=, kept = Copy(static_cast<const u8*>(data), size)](VkCommandBuffer to) {
+              if (offset == 0 && size >= 16 && (stages & VK_SHADER_STAGE_FRAGMENT_BIT) && PlacesMoved()) {
+                  auto moved = kept;
+                  std::memcpy(moved.data(), WidePlaces().data(), 16);
+                  Real.vkCmdPushConstants(to, layout, stages, offset, size, moved.data());
+                  return;
+              }
               Real.vkCmdPushConstants(to, layout, stages, offset, size, kept.data());
           });
 }
@@ -1289,6 +1401,9 @@ void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
         }
     }
     // The second run left its viewport and scissor: put the wide view's back.
+    if (list.push_layout) {
+        Real.vkCmdPushConstants(cmd, list.push_layout, list.push_stages, 0, 16, list.constants.data());
+    }
     if (!list.viewports.empty()) {
         Real.vkCmdSetViewportWithCount(cmd, static_cast<u32>(list.viewports.size()), list.viewports.data());
     }
@@ -1489,7 +1604,7 @@ void FocusDropImage(VkImage image) {
     g_images.erase(source);
 }
 
-void FocusNotePipeline(VkPipeline pipeline, const std::string& name) {
+void FocusNotePipeline(VkPipeline pipeline, const std::string& name, bool window_places) {
     if (g_side == 0) return;
 #ifdef RYGT_VR_DEV
     {
@@ -1500,6 +1615,8 @@ void FocusNotePipeline(VkPipeline pipeline, const std::string& name) {
     std::unique_lock lock{g_steps_mutex};
     g_step_of.erase(pipeline);
     g_not_wide.erase(pipeline);
+    g_window_places.erase(pipeline);
+    if (window_places) g_window_places.insert(pipeline);
     for (const u64 shader : NotWide()) {
         char text[32];
         std::snprintf(text, sizeof(text), "fs_0x%016llx", static_cast<unsigned long long>(shader));
@@ -1510,6 +1627,110 @@ void FocusNotePipeline(VkPipeline pipeline, const std::string& name) {
         std::snprintf(text, sizeof(text), "fs_0x%016x", shader);
         if (name.find(text) != std::string::npos) g_step_of[pipeline] = step;
     }
+}
+
+// GFX-GT7-371: the game's materials take from the pixel's number where on the screen they are: for the motion
+// they write (this place less the one before), their lights (a grid of 16 pixels), the ambient light. The sharp
+// view's pixels have other numbers, so there nearly everything seemed to move and the game's TAA dropped its
+// history. Here a pixel shader's own place becomes the wide view's when the push constants 2 and 3 (else half
+// the viewport's size, 0.5 at least, of use to some vertex shaders only) say how: place * [2, 3] + [0, 1].
+bool FocusPatch(std::span<const u32> code, std::vector<u32>& out) {
+    static const bool wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_PLACES");
+        return FocusWanted() && !(env && env[0] == '0');
+    }();
+    constexpr u32 kHeader = 5;
+    if (!wanted || code.size() <= kHeader || code[0] != 0x07230203) return false;
+    u32 place = 0, f32_type = 0, u32_type = 0, bool_type = 0, pointer = 0, block = 0, functions = 0;
+    std::unordered_map<u32, std::vector<u32>> structs;
+    std::unordered_map<u32, u32> points_to, numbers; // pointer type of push constants: to; constant: value
+    std::array<u32, 4> index{};
+    std::unordered_map<u32, u32> chains; // to an element of the place
+    std::vector<std::pair<size_t, u32>> loads;
+    for (size_t at = kHeader; at < code.size();) {
+        const u32 words = code[at] >> 16, op = code[at] & 0xffff;
+        if (words == 0 || words > code.size() - at) return false;
+        const u32* const w = &code[at];
+        switch (op) {
+        case 71: // OpDecorate BuiltIn FragCoord
+            if (words == 4 && w[2] == 11 && w[3] == 15) place = w[1];
+            break;
+        case 20: bool_type = w[1]; break;
+        case 21: if (w[2] == 32 && w[3] == 0) u32_type = w[1]; break;
+        case 22: if (w[2] == 32 && words == 3) f32_type = w[1]; break;
+        case 30: structs[w[1]].assign(w + 2, w + words); break;
+        case 32: // OpTypePointer PushConstant
+            if (w[2] == 9) {
+                points_to[w[1]] = w[3];
+                if (w[3] == f32_type) pointer = w[1];
+            }
+            break;
+        case 43:
+            if (words == 4 && w[1] == u32_type) {
+                numbers[w[2]] = w[3];
+                if (w[3] < 4) index[w[3]] = w[2];
+            }
+            break;
+        case 59: // OpVariable
+            if (w[3] == 9) {
+                const auto& members = structs[points_to[w[1]]];
+                if (members.size() == 11 && std::all_of(members.begin(), members.begin() + 4, [&](u32 one) { return one == f32_type; })) block = w[2];
+            }
+            break;
+        case 54: if (functions == 0) functions = static_cast<u32>(at); break;
+        case 65: // OpAccessChain
+        case 66:
+            if (words == 5 && w[3] == place && place != 0) {
+                const auto number = numbers.find(w[4]);
+                if (number != numbers.end() && number->second < 2) chains[w[2]] = number->second;
+            }
+            break;
+        case 61: // OpLoad
+            if (const auto chain = chains.find(w[3]); chain != chains.end() && w[1] == f32_type) loads.emplace_back(at, chain->second);
+            break;
+        default: break;
+        }
+        at += words;
+    }
+    if (loads.empty() || block == 0 || functions == 0 || f32_type == 0) return false;
+    u32 next = code[3];
+    out.assign(code.begin(), code.begin() + functions);
+    const auto put = [&](u32 op, std::initializer_list<u32> rest) {
+        out.push_back(static_cast<u32>(rest.size() + 1) << 16 | op);
+        out.insert(out.end(), rest);
+    };
+    if (bool_type == 0) put(20, {bool_type = next++});
+    if (u32_type == 0) put(21, {u32_type = next++, 32, 0});
+    if (pointer == 0) put(32, {pointer = next++, 9, f32_type});
+    for (u32 i = 0; i < 4; ++i) {
+        if (index[i] == 0) put(43, {u32_type, index[i] = next++, i});
+    }
+    const u32 zero = next++, half = next++;
+    put(43, {f32_type, zero, std::bit_cast<u32>(0.0f)});
+    put(43, {f32_type, half, std::bit_cast<u32>(0.5f)});
+    size_t from = functions;
+    for (const auto& [at, axis] : loads) {
+        const u32 words = code[at] >> 16, result = code[at + 2];
+        out.insert(out.end(), code.begin() + from, code.begin() + at + words);
+        from = at + words;
+        const u32 raw = next++;
+        out[out.size() - words + 2] = raw;
+        const u32 scale_at = next++, scale = next++, start_at = next++, start = next++;
+        put(65, {pointer, scale_at, block, index[axis + 2]});
+        put(61, {f32_type, scale, scale_at});
+        put(65, {pointer, start_at, block, index[axis]});
+        put(61, {f32_type, start, start_at});
+        const u32 more = next++, less = next++, is = next++, product = next++, moved = next++;
+        put(186, {bool_type, more, scale, zero}); // OpFOrdGreaterThan
+        put(184, {bool_type, less, scale, half}); // OpFOrdLessThan
+        put(167, {bool_type, is, more, less});    // OpLogicalAnd
+        put(133, {f32_type, product, raw, scale});
+        put(129, {f32_type, moved, product, start});
+        put(169, {f32_type, result, is, moved, raw}); // OpSelect
+    }
+    out.insert(out.end(), code.begin() + from, code.end());
+    out[3] = next;
+    return true;
 }
 
 bool FocusWanted() {
@@ -1543,8 +1764,9 @@ StarCounts TakeStarCounts() {
     return {.asked = g_star_draws.exchange(0), .left_out = g_stars_left_out.exchange(0)};
 }
 
-void FocusAim(float x, float y, float zoom_x, float zoom_y) {
+void FocusAim(float x, float y, float zoom_x, float zoom_y, float jitter_x, float jitter_y) {
     ++g_flips;
+    g_aim.jitter_x = jitter_x, g_aim.jitter_y = jitter_y;
     if (!g_fixed_zoom) g_aim.zoom_x = std::max(zoom_x, 1.0f), g_aim.zoom_y = std::max(zoom_y, 1.0f);
     // No further than the wide view's edges.
     const float half_x = 0.5f / g_aim.zoom_x, half_y = 0.5f / g_aim.zoom_y;

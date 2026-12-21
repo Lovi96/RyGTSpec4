@@ -558,6 +558,9 @@ GraphicsPipeline::GraphicsPipeline(
     // with each stage's specialization, so the pipeline is the one a draw would build.
     BuildDescSetLayout(preloading);
     const auto debug_str = GetDebugString();
+    const bool window_places = std::ranges::any_of(runtime_infos, [](const auto& one) { // GFX-GT7-371
+        return one.hw_stage == Shader::HwStage::Vertex && one.hw.vs.clip_disable;
+    });
     BuildWatch watch{debug_str, preloading ? "stored pipeline build" : "pipeline build"};
     const bool tessellated = canonical_stages[u32(Shader::SwStage::TessellationControl)] != nullptr;
 
@@ -1341,7 +1344,7 @@ GraphicsPipeline::GraphicsPipeline(
             pipeline = PipelineBinaryStore::TryLoadWholeGraphics(instance, device, pipeline_info);
             if (pipeline) {
                 SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
-                RytyVr::FocusNotePipeline(*pipeline, debug_str);
+                RytyVr::FocusNotePipeline(*pipeline, debug_str, window_places);
 #ifdef SHADGT_DIAGNOSTICS
                 const auto elapsed = std::chrono::steady_clock::now() - create_start;
                 LOG_INFO(Render_Vulkan, "PERF-SGT-471: {} restored from whole binary in {:.1f} ms",
@@ -1678,7 +1681,7 @@ GraphicsPipeline::GraphicsPipeline(
                    vk::to_string(link_result));
         pipeline = std::move(linked);
         SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
-        RytyVr::FocusNotePipeline(*pipeline, debug_str);
+        RytyVr::FocusNotePipeline(*pipeline, debug_str, window_places);
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         const double library_ms =
             std::chrono::duration<double, std::milli>(libraries_done - create_start).count();
@@ -1813,7 +1816,7 @@ GraphicsPipeline::GraphicsPipeline(
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
-    RytyVr::FocusNotePipeline(*pipeline, debug_str);
+    RytyVr::FocusNotePipeline(*pipeline, debug_str, window_places);
 }
 
 bool GraphicsPipeline::CreateShaderObjects(

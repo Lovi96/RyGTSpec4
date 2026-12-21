@@ -2752,6 +2752,9 @@ void StartWatch(u8* game); // ryty_vr_watch.cpp
 /// The mirrors take their detail from the eyes' own settings (0x1c34f20). Word 0: detail of the mirrors
 /// (above 1 is coarser), 1: of the reflection cube, 2: distance of the mirrors, 3: of the cube. At 16: the settings.
 float* g_side_views{};
+#ifdef RYGT_VR_DEV
+float* g_eye_lod{};
+#endif
 void LeanSideViews(Native::NearCode& code, u8* game) {
     static constexpr std::array<u8, 13> lod{0xc5, 0xfa, 0x11, 0x4e, 0x34, 0xc5, 0xfa, 0x10, 0x8d, 0x50, 0xfe, 0xff, 0xff};
     static constexpr std::array<u8, 5> mirror_far{0xc5, 0xfa, 0x10, 0x63, 0x38};
@@ -2776,7 +2779,13 @@ void LeanSideViews(Native::NearCode& code, u8* game) {
     put({0xc5, 0xf2, 0x59, 0x0d}), rel(cave);                          // vmulss xmm1, xmm1, [word 0]
     put({0x80, 0xbd, 0x9c, 0xfe, 0xff, 0xff, 0x00, 0x74, 0x08});       // cmp byte [rbp-0x164], 0; je +8
     put({0xc5, 0xf2, 0x59, 0x0d}), rel(cave + 4);                      // vmulss xmm1, xmm1, [word 1]
-    if (const float eyes = env("SHADGT_VR_EYE_LOD"); eyes != 1.0f) {
+#ifdef RYGT_VR_DEV
+    constexpr bool live = true; // words "lodfine" and "lodrough"
+    g_eye_lod = reinterpret_cast<float*>(cave + 24);
+#else
+    constexpr bool live = false;
+#endif
+    if (const float eyes = env("SHADGT_VR_EYE_LOD"); eyes != 1.0f || live) {
         std::memcpy(cave + 24, &eyes, 4);
         put({0x41, 0x83, 0xfb, 0x00, 0x75, 0x08});                     // cmp r11d, 0; jne +8
         put({0xc5, 0xf2, 0x59, 0x0d}), rel(cave + 24);                 // vmulss xmm1, xmm1, [cave + 24]
@@ -4048,7 +4057,11 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
             }
             commands.Invoke([picture, source, aim = *aim, shift](vk::CommandBuffer list) {
                 CopySharpView(list, *picture, source);
-                FocusAim(aim.x, aim.y, aim.zoom_x, aim.zoom_y);
+                const float own = Dev("widejit") ? 0.0f : 1.0f;
+#ifdef RYGT_VR_DEV
+                if (g_eye_lod) *g_eye_lod = Dev("lodfine") ? 0.3f : Dev("lodrough") ? 3.0f : 1.0f;
+#endif
+                FocusAim(aim.x, aim.y, aim.zoom_x, aim.zoom_y, shift[0] * own, shift[1] * own);
                 g_frame_jitter_x = shift[0], g_frame_jitter_y = shift[1];
             });
         }

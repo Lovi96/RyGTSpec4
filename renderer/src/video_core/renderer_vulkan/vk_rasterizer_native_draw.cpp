@@ -1877,6 +1877,12 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 if (vsharp.base_address && vsharp.GetSize() >= 88) {
                     const std::array<float, 2> c{-2.0f * jx, 2.0f * jy};
                     Core::RytyMemory::GuardedCopy(reinterpret_cast<void*>(vsharp.base_address + 80), c.data(), sizeof(c));
+                    std::array<float, 2> half{}; // GFX-GT7-370, as in the bindings
+                    if (vsharp.GetSize() >= 104) {
+                        Core::RytyMemory::GuardedCopy(half.data(), reinterpret_cast<const void*>(vsharp.base_address + 56), sizeof(half));
+                        const std::array<float, 2> back{half[0] * c[0], half[1] * c[1]};
+                        Core::RytyMemory::GuardedCopy(reinterpret_cast<void*>(vsharp.base_address + 96), back.data(), sizeof(back));
+                    }
                 }
                 break;
             }

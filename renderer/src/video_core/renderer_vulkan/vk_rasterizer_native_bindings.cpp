@@ -767,7 +767,17 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                                 vk::Buffer{Handle<VkBuffer_T>(chunk.buffer->NativeHandle())} == found->first &&
                                 found->second + 88 <= chunk.buffer->Size()) {
                                 const std::array<float, 2> c{-2.0f * jx, 2.0f * jy};
-                                std::memcpy(chunk.buffer->Mapped() + found->second + 80, c.data(), sizeof(c));
+                                u8* const at = chunk.buffer->Mapped() + found->second;
+                                std::memcpy(at + 80, c.data(), sizeof(c));
+                                // GFX-GT7-370: the shader also starts from the un-jittered place when it
+                                // looks into the picture before, for the game's motion holds the jitter.
+                                // Ours moves the viewport, so the motion does not: 24/25 take it back.
+                                if (size >= 104) {
+                                    std::array<float, 2> half;
+                                    std::memcpy(half.data(), at + 56, sizeof(half));
+                                    const std::array<float, 2> back{half[0] * c[0], half[1] * c[1]};
+                                    std::memcpy(at + 96, back.data(), sizeof(back));
+                                }
                                 break;
                             }
                         }

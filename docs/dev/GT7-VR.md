@@ -539,3 +539,21 @@ different ones: the world stood still, then jumped. Smooth on a monitor, uncomfo
 - The copy to the headset waited 3 to 4 ms, at most 13, behind the game's drawing: NVIDIA's graphics queues take turns. On a
   compute queue 2 ms, at most 6, and no refresh is lost (3 to 9 in 10 s before). `SHADGT_VR_EVEN=0`, `SHADGT_VR_COPY_QUEUE=0` turn them off.
 - The log's "race steps less refreshes" counts pictures by jump: all in the middle is even.
+
+## The sharp view and the pixel's place (GFX-GT7-370, GFX-GT7-371)
+
+- What was wrong: the game's materials take from the pixel's number where on the screen they are. They use it for the
+  motion they write (this place less the one before) and for their lights (a grid of 16 pixels). The sharp view's pixels
+  have other numbers, so 80 % of its motion picture was wrong by up to 1400 pixels at a standstill, and the game's TAA
+  dropped its history: hard steps and sparkling on fences, trees and far cars.
+- The fix: `FocusPatch` changes each pixel shader as its module is made (only with `SHADGT_VR_FOCUS=1`). If the push
+  constants 2 and 3 are below 0.5, the place read is `place * [2, 3] + [0, 1]`: the wide view's. Those four values are
+  otherwise the viewport's, for vertex shaders without clipping only; `FocusNotePipeline` is told which pipelines have
+  one, and they and the known steps (`kSteps`) keep the values as pushed. `SHADGT_VR_PLACES=0` turns it off.
+- Count up `vr-places-1` in `PrecompiledFingerprint` when `FocusPatch` writes something else: the startup build must
+  then run again.
+- The jitter is one of the sharp view's own pixels there (`OwnJitter`), and the history is looked up without it
+  (constants 24 and 25, in both views).
+- Measured parked at Lago Maggiore, sharp view: motion 0.13 pixels (median); steps between neighbouring pixels 21.8
+  before, 10.6 now; change from picture to picture 8.8 before, 5.1 now.
+- Test words (developer builds): `rawplace` (without the fix), `oldhist`, `widejit`, `nojit`, `lodfine`, `lodrough`.

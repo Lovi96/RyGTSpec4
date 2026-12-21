@@ -1,6 +1,7 @@
 // REFACTOR-SGT-308: PipelineCache's precompiled pipelines, prewarm and skip reasons, moved from vk_pipeline_cache.cpp.
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 #include "video_core/renderer_vulkan/precompile_record.h"
+#include "ryty_gpu/ryty_vr_focus.h"
 
 namespace Vulkan {
 
@@ -134,6 +135,7 @@ static u64 SwitchesHash() {
         "RELAXED_FLOAT", "TESSELLATION", "TESS_ATTR_PAD", "TESS_LDS_EMULATION", "TESS_LDS_SPREAD",
         "UNNORMALIZED_MIP",
         "VERTEX_IN_PLACE", "VERTEX_ORDER",
+        "VR_FOCUS", "VR_PLACES", // GFX-GT7-371 patches the pixel shaders
         // The shader store and which stored translations are used.
         "GAME", "KEEP_DIRECT_TRANSLATIONS", "RETRANSLATE", "SHADER_STORE", "SHADER_STORE_TAG",
         // Pipeline creation: layouts, libraries or whole pipelines, shader objects, features.
@@ -176,6 +178,8 @@ std::string PipelineCache::PrecompiledFingerprint() {
         version = store.ReadStoreText("store-version.txt"); // PERF-SGT-443: in its pack
     }
     const auto props = instance.GetPhysicalDevice().getProperties();
+    // GFX-GT7-371: count this up when RytyVr::FocusPatch changes what it writes.
+    if (RytyVr::FocusWanted()) version += "|vr-places-1";
     const std::string mode = PipelineBinaryStore::StoresEverything(instance)
                                  ? (PipelineCacheFiles::On(instance)
                                         ? fmt::format("files{}", PipelineCacheFiles::KeyVersion)

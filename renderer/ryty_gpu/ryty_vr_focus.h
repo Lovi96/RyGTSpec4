@@ -5,7 +5,9 @@
 
 #pragma once
 
+#include <span>
 #include <string>
+#include <vector>
 
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -33,7 +35,7 @@ struct StarCounts {
 };
 StarCounts TakeStarCounts();
 /// Both in the order of the commands (CmdBuf::Invoke). Ends a frame; for the next one: the middle of the sharp view in the wide one, and how much it enlarges.
-void FocusAim(float x, float y, float zoom_x, float zoom_y);
+void FocusAim(float x, float y, float zoom_x, float zoom_y, float jitter_x, float jitter_y);
 /// Before that: the sharp picture of the frame's eye picture; false if it was not drawn.
 bool FocusPicture(VkCommandBuffer cmd, VkImage wide, FocusShown& shown);
 /// Whether it was asked for: SHADGT_VR_FOCUS=1.
@@ -42,7 +44,10 @@ bool FocusWanted();
 void FocusStart(VmaAllocator allocator, VkDevice device, u32 side, bool (*word)(const char*));
 void FocusNoteImage(VkImage image, const VkImageCreateInfo& info); ///< each native image made
 void FocusDropImage(VkImage image); ///< before it is destroyed, the GPU being done with it
-void FocusNotePipeline(VkPipeline pipeline, const std::string& name); ///< its shaders' names
+/// Its shaders' names; whether its vertices are placed by the viewport's push constants.
+void FocusNotePipeline(VkPipeline pipeline, const std::string& name, bool window_places = false);
+/// A pixel shader that can be told the wide view's places (GFX-GT7-371); false if it needs no change.
+bool FocusPatch(std::span<const u32> code, std::vector<u32>& out);
 void FocusFlip(bool eyes); ///< at each flip; whether the game draws the eyes' pictures
 /// This fragment shader's descriptors have to be pushed: the second run exchanges some.
 bool FocusPushes(u64 fragment_hash);
@@ -56,14 +61,17 @@ inline bool FocusReady() {
 inline u32 FocusSide() {
     return 0;
 }
-inline void FocusAim(float, float, float, float) {}
+inline void FocusAim(float, float, float, float, float, float) {}
 inline bool FocusPicture(VkCommandBuffer, VkImage, FocusShown&) {
     return false;
 }
 inline void FocusStart(VmaAllocator, VkDevice, u32, bool (*)(const char*)) {}
 inline void FocusNoteImage(VkImage, const VkImageCreateInfo&) {}
 inline void FocusDropImage(VkImage) {}
-inline void FocusNotePipeline(VkPipeline, const std::string&) {}
+inline void FocusNotePipeline(VkPipeline, const std::string&, bool = false) {}
+inline bool FocusPatch(std::span<const u32>, std::vector<u32>&) {
+    return false;
+}
 inline void FocusFlip(bool) {}
 inline bool FocusPushes(u64) {
     return false;
