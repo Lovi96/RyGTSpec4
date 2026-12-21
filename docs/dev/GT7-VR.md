@@ -624,3 +624,12 @@ Together 80-86 in the pack. `sampler.py`/`symprof.py` in the test folder show wh
 - Test builds print `[jobs]`: the recorder's jobs by kind (d draw, r repeat, c dispatch, o other) and picture size, with
   share, number a second and ns each. The usage profile may be recorded in Tokyo now (`SHADGT_VR_DEV_ALL_TRACKS` works in
   the training build); a new one changed nothing measurable.
+- **FIX-GT7-407** (`SHADGT_PERFRAME_MAPPED_END`): the game's per-frame memory ends somewhere else in every session
+  (0x208c00000 to 0x20a000000 seen, 0x208800000 listed). A compute write past the end known so far made a region, merges
+  grew it out of the per-frame memory and it was never dropped: ~11,000 page protections a second, the recorder at 2.2-2.6
+  us a job instead of 1.8, 62-80 pictures a second in Tokyo's traffic in some runs and 90 in others. The end is now taken
+  from the mapping. Four runs in traffic: mostly 88-91, lowest second 77-86.
+- **PERF-GT7-401** (`SHADGT_WAIT_ON_FENCE`): a queue's wait whose write is recorded already is passed at once, instead of
+  letting the recorder run dry first. It looked harmful until 407; since then on 82-91, off 77-91 (one run off).
+- Test builds print `[watch]` (who has pages protected again and again, by 64 KB) and, with the timeline, `[wait]` (long
+  waits of the decoder).

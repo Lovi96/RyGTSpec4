@@ -1,6 +1,8 @@
 // REFACTOR-SGT-308: NativeRenderer's DMA, mappings, page watches and CPU writes, moved from vk_rasterizer_native.cpp.
+#include <map>
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "ryty_gpu/native/page_key_erase.h"
+#include "ryty_gpu/ryty_vr.h"
 
 namespace Vulkan {
 
@@ -452,6 +454,39 @@ void NativeRenderer::WatchPages(VAddr address, u64 size) {
     [[maybe_unused]] const auto fresh = page_watches.Track(begin,end,[&](VAddr run,u64 bytes) {
         r.page_manager.UpdatePageWatchers(run,bytes,VideoCore::PageOp::Track);
     });
+#ifdef RYGT_VR_DEV
+    if (RytyVr::InStereo()) { // DIAG-GT7-406: which pages are watched again and again, by whom
+        struct Kind { u64 calls = 0, pages = 0; };
+        static std::mutex mutex;
+        static std::map<std::pair<u64, VAddr>, Kind> kinds; // caller, 64 KB
+        static u64 calls = 0, watched = 0, total = 0;
+        static auto since = std::chrono::steady_clock::now();
+        HMODULE self{};
+        std::scoped_lock lock{mutex};
+        ++total;
+        if (fresh != 0) {
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&calls), &self);
+            Kind& kind = kinds[{reinterpret_cast<uintptr_t>(_ReturnAddress()) - reinterpret_cast<uintptr_t>(self), begin >> 16 << 16}];
+            ++kind.calls, kind.pages += fresh;
+            ++calls, watched += fresh;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - since > std::chrono::seconds(5)) {
+            since = now;
+            std::vector<std::pair<std::pair<u64, VAddr>, Kind>> top(kinds.begin(), kinds.end());
+            std::ranges::sort(top, [](const auto& x, const auto& y) { return x.second.calls > y.second.calls; });
+            std::string text;
+            for (size_t i = 0; i < std::min<size_t>(top.size(), 14); ++i) {
+                text += fmt::format(" +{:x} {:x}: {}/{};", top[i].first.first, top[i].first.second, top[i].second.calls, top[i].second.pages);
+            }
+            std::fprintf(stderr, "[watch] in 5 s: %llu calls, %llu protect, %llu pages, %zu places;%s\n", (unsigned long long)total,
+                         (unsigned long long)calls, (unsigned long long)watched, kinds.size(), text.c_str());
+            kinds.clear();
+            calls = watched = total = 0;
+        }
+    }
+#endif
 #if !defined(NDEBUG)
     if (Native::WatchedTexture(begin,end)) {
         LOG_WARNING(Render_Vulkan, "FIX-153 watch: watch {:#x}-{:#x}, {} pages newly watched",

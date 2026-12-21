@@ -310,6 +310,17 @@ static bool SatisfiedByPendingFence(Vulkan::Rasterizer* rasterizer,
     return true;
 }
 
+/// PERF-GT7-401 (SHADGT_WAIT_ON_FENCE=0 off): the write a queue waits for is recorded and only the card's word is
+/// missing. What is decoded from here on is recorded after it anyway. The recorder was let run dry before that was
+/// looked at, and nothing was decoded meanwhile.
+static bool RecordedFenceAnswers(Vulkan::Rasterizer* rasterizer, const PM4CmdWaitRegMem* wait) {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_WAIT_ON_FENCE");
+        return !(env && env[0] == '0');
+    }();
+    return on && Vulkan::RytyVr::InStereo() && SatisfiedByPendingFence(rasterizer, wait);
+}
+
 static const char* dcb_task_name{"DCB_TASK"};
 static const char* ccb_task_name{"CCB_TASK"};
 
@@ -3492,6 +3503,38 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 [[maybe_unused]] const bool note_wait = !wait_reg_mem->Test(regs.reg_array);
                 if (note_wait) RYVR_TIME('v', reinterpret_cast<uintptr_t>(wait_addr));
                 SCOPE_EXIT { if (note_wait) RYVR_TIME('V', reinterpret_cast<uintptr_t>(wait_addr)); };
+#ifdef RYGT_VR_DEV
+                // DIAG-GT7-405: what a long wait looked like when it began and when it ended.
+                const auto say = [&] {
+                    std::string text = fmt::format("mem {:x}", *wait_reg_mem->Address<const u32*>());
+                    const auto at = reinterpret_cast<VAddr>(wait_reg_mem->Address<u32*>());
+                    {
+                        std::scoped_lock lk{pending_labels_mutex};
+                        for (const VAddr start : {at, at - 4}) {
+                            if (const auto it = pending_labels.find(start); it != pending_labels.end()) {
+                                u32 value = 0;
+                                if (at + 4 <= start + it->second.bytes.size()) std::memcpy(&value, it->second.bytes.data() + (at - start), 4);
+                                text += fmt::format(" to be recorded {:x}", value);
+                            }
+                        }
+                    }
+                    if (const auto value = rasterizer ? rasterizer->PendingFenceDword(at) : std::nullopt) text += fmt::format(" recorded {:x}", *value);
+                    return text + fmt::format(" readbacks {} done {}/{} vo {} tasks {}", rasterizer && rasterizer->HasReadbackFences(),
+                                              draw_pipe ? draw_pipe->FinishedJobs() : 0, draw_pipe ? draw_pipe->PushedJobs() : 0,
+                                              vo_port->IsVoLabel(wait_addr), num_tasks.load());
+                };
+                const bool watch_wait = note_wait && RyVr::g_times_on.load(std::memory_order_relaxed);
+                const auto watch_from = std::chrono::steady_clock::now();
+                const std::string watch_first = watch_wait ? say() : std::string{};
+                SCOPE_EXIT {
+                    if (watch_wait && std::chrono::steady_clock::now() - watch_from > std::chrono::microseconds(300)) {
+                        std::fprintf(stderr, "[wait] %llx fn %u ref %x mask %x: %s | %s | %.2f ms\n",
+                                     (unsigned long long)wait_addr, u32(wait_reg_mem->function.Value()), wait_reg_mem->ref, wait_reg_mem->mask,
+                                     watch_first.c_str(), say().c_str(),
+                                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - watch_from).count());
+                    }
+                };
+#endif
                 // PERF-031: what is waited on may be written by recorded work (a fence, a copy, a
                 // flip); let the recorder finish before waiting.
                 if (!wait_reg_mem->Test(regs.reg_array)) {
@@ -3544,9 +3587,14 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         break;
                     }
                     // PERF-GT7-046: until the recorder has run dry, other queues decode.
+                    bool answered = false;
                     while (WaitsYieldToRecorder() && !wait_reg_mem->Test(regs.reg_array) &&
+                           !(answered = RecordedFenceAnswers(rasterizer, wait_reg_mem)) &&
                            !draw_pipe->QueueIdle()) {
                         YIELD_GFX();
+                    }
+                    if (answered) {
+                        break;
                     }
                     if (!wait_reg_mem->Test(regs.reg_array)) {
                         SyncRecorder("wait reg mem");
@@ -4311,9 +4359,18 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 #ifndef NDEBUG
             const auto diag_idle_from = std::chrono::steady_clock::now(); // DIAG-SGT-027
 #endif
+            bool answered = false; // PERF-GT7-401
             while (WaitsYieldToRecorder() && !wait_reg_mem->Test(regs.reg_array) &&
-                   !draw_pipe->QueueIdle()) {
+                   !(answered = RecordedFenceAnswers(rasterizer, wait_reg_mem)) && !draw_pipe->QueueIdle()) {
                 YIELD_ASC(vqid);
+            }
+            if (answered) {
+                fast_after = draw_pipe->PushedJobs(); // PERF-GT7-398
+                RecordSafe([this, vqid, at = reinterpret_cast<VAddr>(wait_reg_mem->Address<u32*>())] {
+                    const GuestQueueScope guest{vqid + 1};
+                    rasterizer->NoteAsyncWait(at);
+                });
+                break;
             }
 #ifndef NDEBUG
             auto& tally = wait_drains[1]; // DIAG-SGT-027

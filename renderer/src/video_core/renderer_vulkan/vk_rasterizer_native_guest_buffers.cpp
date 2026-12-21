@@ -32,7 +32,41 @@ void NativeRenderer::NotePerFrameRange(VAddr address, u64 size) {
     const auto [begin, listed_end] = PerFrameListed();
     const VAddr end = PerFrameEnd();
     const VAddr range_end = address + size;
-    if (begin == 0 || address < begin || address >= end || range_end <= end) {
+    if (begin == 0 || address < begin || range_end <= end) {
+        return;
+    }
+    // FIX-GT7-407 (SHADGT_PERFRAME_MAPPED_END=0 off): the memory in one piece with the listed part, when it
+    // stops within 64 MB, is the per-frame memory. A compute write past the end seen so far came before any
+    // read that showed the new end, made a region there, and merges grew that region out of the per-frame
+    // memory, so FIX-GT7-122 never dropped it: ~11,000 protection calls a second for the rest of the race.
+    static const bool mapped_end = [] {
+        const char* env = std::getenv("SHADGT_PERFRAME_MAPPED_END");
+        return !(env && env[0] == '0');
+    }();
+    static u64 looked = 0; // the frame of the last look that changed nothing; the recorder's
+    if (mapped_end && address < listed_end + 64_MB && (looked == 0 || frame > looked + 90)) {
+        const VAddr limit = listed_end + 64_MB;
+        // The answers stop at each 16 KB view: walked from the end known to where nothing follows.
+        VAddr mapped = end;
+        while (mapped <= limit) {
+            const VAddr next = r.memory->MappedAreaEnd(mapped, limit + 1);
+            if (next <= mapped) break;
+            mapped = next;
+        }
+        if (mapped > end && mapped <= limit && address < mapped) {
+            g_per_frame_end.store(mapped, std::memory_order_relaxed);
+            LOG_WARNING(Render_Vulkan, "FIX-GT7-407: GT7's per-frame memory is mapped to {:#x} (was {:#x}); asked {:#x}+{:#x}",
+                        mapped, end, address, size);
+            return;
+        }
+        looked = frame;
+        static std::atomic<u32> told{};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_WARNING(Render_Vulkan, "FIX-GT7-407: {:#x}+{:#x} past GT7's per-frame memory ({:#x}); mapped to {:#x}, end kept",
+                        address, size, end, mapped);
+        }
+    }
+    if (address >= end) {
         return;
     }
     if (range_end > listed_end + 64_MB || r.memory->MappedAreaEnd(address, range_end) < range_end) {
