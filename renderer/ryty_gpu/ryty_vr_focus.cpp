@@ -763,6 +763,16 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
             std::fprintf(stderr, "[vr] constants of step %u:%s\n", static_cast<u32>(step), text.c_str());
         }
 #endif
+#ifdef RYGT_VR_DEV
+        // SHADGT_VR_CAMLOG=<file>: the camera's place in each picture, to compare with the race's steps.
+        static std::FILE* const places = [] {
+            const char* const path = std::getenv("SHADGT_VR_CAMLOG");
+            return path ? std::fopen(path, "w") : nullptr;
+        }();
+        if (places && step == Step::Fog) {
+            std::fprintf(places, "c %.5f %.5f %.5f\n", values[64], values[65], values[66]);
+        }
+#endif
         seen = std::move(values);
         auto& vertices = k.vertices[static_cast<size_t>(step)];
 #ifdef RYGT_VR_DEV

@@ -42,6 +42,8 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_VR_FOVEATION|bool|VR|1||Foveated rendering in a headset: full detail where the eyes look, less around it. 0 draws everything in full detail.",
     "RYGTSW1|SHADGT_VR_MIRROR_HALF|flag|VR|on|0 = off|In a race in the headset the car's mirrors are drawn every other frame: they take a fifth of the frame's draws.",
     "RYGTSW1|SHADGT_VR_GAME_TAA|choice|VR|off|3 = on; 1 and 2: tests that lose the pass (not for play)|GT7 in the headset: the game's own temporal anti-aliasing runs on each eye; the game keeps it off in stereo (GFX-GT7-363).",
+    "RYGTSW1|SHADGT_VR_EVEN|flag|VR|on|0 = off|GT7 in the headset: each picture is shown at the refresh that fits how far the race moved in it, so repeated pictures do not make the world jump (GFX-GT7-368).",
+    "RYGTSW1|SHADGT_VR_COPY_QUEUE|flag|VR|on (NVIDIA)|0 = off|Finished pictures are copied to the headset beside the game's drawing instead of behind it: the headset loses no refreshes (PERF-GT7-369).",
     "RYGTSW1|SHADGT_VR_JITTER|float|VR|0 (off)|0-2 pixels; 1 = on|GT7 in the headset with SHADGT_VR_GAME_TAA=3: the scene is moved by a sub-pixel jitter each frame, so the game's TAA smooths still edges too (GFX-GT7-366).",
     "RYGTSW1|SHADGT_VR_SHARPEN|float|VR|0 (off)|0-1|GT7 in the headset: the eyes are sharpened (contrast-adaptive) on their way to the headset, the sharp view's too; not yet judged in the headset (GFX-GT7-365).",
     "RYGTSW1|SHADGT_VR_AA|flag|VR|off|1 = on|GT7 in the headset: the eyes' edges are smoothed (FXAA-like) on their way to the headset, the sharp view's too (GFX-GT7-362).",

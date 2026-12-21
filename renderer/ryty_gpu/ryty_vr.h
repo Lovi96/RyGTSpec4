@@ -66,7 +66,7 @@ void AddDeviceExtensions(vk::Instance instance, vk::PhysicalDevice physical_devi
 /// Whether OpenXR wants a queue of its own: then the game's submissions need no lock shared with it.
 bool WantsQueue();
 /// The device exists: starts the headset's thread, which uses only `queue_index`.
-void Start(const Instance& instance, u32 queue_family, u32 queue_index);
+void Start(const Instance& instance, u32 queue_family, u32 queue_index, u32 copy_family, u32 copy_index);
 
 /// On the recorder's thread at a flip: copies the frame's picture for the headset. `display` is the
 /// game's flat picture, in the general layout; `view_format` tells the order of its colours.
@@ -133,7 +133,7 @@ inline void AddDeviceExtensions(vk::Instance, vk::PhysicalDevice,
 inline bool WantsQueue() {
     return false;
 }
-inline void Start(const Instance&, u32, u32) {}
+inline void Start(const Instance&, u32, u32, u32, u32) {}
 inline void RecordFrame(NativeRenderer&, Scheduler&, vk::Image, u32, u32, vk::Format, vk::Format) {}
 inline bool MonitorPictureDue() {
     return true;

@@ -1283,17 +1283,34 @@ bool Instance::CreateDevice() {
         if (particles && particles[0] == '4') {
             async_compute_family = queue_family_index; // PERF-GT7-342: the graphics queue itself
         }
+        // PERF-GT7-369 (SHADGT_VR_COPY_QUEUE=0: off): NVIDIA's graphics queues take turns, so the finished
+        // pictures' copies to the headset waited 3 to 13 ms behind the game's drawing. Its compute queues run
+        // beside it. Only there: these pictures change queue families without a transfer of ownership.
+        const char* const copies = std::getenv("SHADGT_VR_COPY_QUEUE");
+        for (u32 i = 0; driver_id == vk::DriverId::eNvidiaProprietary && !(copies && copies[0] == '0') &&
+                        i < family_properties.size(); ++i) {
+            const auto flags = family_properties[i].queueFlags;
+            if ((flags & vk::QueueFlagBits::eCompute) && !(flags & vk::QueueFlagBits::eGraphics)) {
+                const u32 at = async_compute_family == i ? 1 : 0;
+                if (family_properties[i].queueCount > at) {
+                    vr_copy_family = i;
+                    vr_copy_index = at;
+                }
+                break;
+            }
+        }
     }
 #endif
-    const std::array queue_infos = {
+    const bool own_compute = async_compute_family != ~0u && async_compute_family != queue_family_index;
+    std::array queue_infos = {
         vk::DeviceQueueCreateInfo{
             .queueFamilyIndex = queue_family_index,
             .queueCount = num_queues + vr_queues,
             .pQueuePriorities = queue_priorities.data(),
         },
         vk::DeviceQueueCreateInfo{
-            .queueFamilyIndex = async_compute_family,
-            .queueCount = 1,
+            .queueFamilyIndex = own_compute ? async_compute_family : vr_copy_family,
+            .queueCount = own_compute && vr_copy_family != ~0u ? 2u : 1u,
             .pQueuePriorities = queue_priorities.data(),
         },
     };
@@ -1304,7 +1321,7 @@ bool Instance::CreateDevice() {
     vk::StructureChain device_chain = {
         vk::DeviceCreateInfo{
             .queueCreateInfoCount =
-                async_compute_family != ~0u && async_compute_family != queue_family_index ? 2u : 1u,
+                own_compute || vr_copy_family != ~0u ? 2u : 1u,
             .pQueueCreateInfos = queue_infos.data(),
             .enabledExtensionCount = static_cast<u32>(enabled_extensions.size()),
             .ppEnabledExtensionNames = enabled_extensions.data(),
@@ -1743,7 +1760,9 @@ bool Instance::CreateDevice() {
     CreateAllocator();
 #ifdef RYTY_GPU
     if (vr_queues != 0) {
-        RytyVr::Start(*this, queue_family_index, num_queues); // FEAT-GT7-300
+        const bool own = vr_copy_family != ~0u;
+        RytyVr::Start(*this, queue_family_index, num_queues, own ? vr_copy_family : queue_family_index,
+                      own ? vr_copy_index : num_queues); // FEAT-GT7-300
     }
 #endif
     return true;

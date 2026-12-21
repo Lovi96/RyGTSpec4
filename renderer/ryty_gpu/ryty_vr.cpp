@@ -140,7 +140,19 @@ struct Views {
     XrVector3f gaze{0, 0, -1}; ///< where the eyes look, seen from the head
     bool gaze_valid = false;
     bool valid = false;
+    XrTime time = 0; ///< what the head was located for
+    u64 steps = 0;   ///< the race's steps when the game took it
 };
+std::atomic<u64> g_steps_taken{}; // the race's, so far
+
+/// GFX-GT7-368 (SHADGT_VR_EVEN=0: off): the race's steps and the refresh a picture is shown at go together.
+bool EvenMotion() {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_VR_EVEN");
+        return !env || env[0] != '0';
+    }();
+    return on;
+}
 
 u8* g_game{};                  // the game's address 0, once its code was checked
 std::atomic<bool> g_running{}; // the session shows frames
@@ -396,6 +408,12 @@ u64 PS4_SYSV_ABI PoseHook(GamePoses* out, s32 index, u64 time) {
     }
     std::scoped_lock lock{g_views_mutex};
     g_drawn_with[index] = g_views;
+    // The race steps on a thread of its own and each picture shows a later step than the one before, but the
+    // count read here can still lack it (GFX-GT7-368; it fits the camera's way in 2499 of 2500 pictures).
+    static u64 steps = 0;
+    const u64 now = g_steps_taken.load(std::memory_order_relaxed);
+    steps = steps > now + 3 ? now : std::max(now, steps + 1);
+    g_drawn_with[index].steps = steps;
     const Views& views = g_views;
     if (!views.valid || Dev("nopose")) {
         return result; // the game's own fixed pose
@@ -738,7 +756,8 @@ vk::ImageSubresourceRange Range(u32 count) {
 
 class Headset {
 public:
-    Headset(u32 family_, u32 index_) : family{family_}, index{index_} {}
+    Headset(u32 family_, u32 index_, u32 copy_family_, u32 copy_index_)
+        : family{family_}, index{index_}, copy_family{copy_family_}, copy_index{copy_index_} {}
 
     void Run() {
         Common::SetCurrentThreadName("shadGT:VR");
@@ -828,6 +847,21 @@ private:
             return false;
         }
         commands = buffers.front();
+        copy_queue = device.getQueue(copy_family, copy_index);
+        const auto [copy_result, made_copies] = device.createCommandPool(
+            {.flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer, .queueFamilyIndex = copy_family});
+        if (copy_result != vk::Result::eSuccess) {
+            return false;
+        }
+        copy_pool = made_copies;
+        const auto [copies_result, copies] =
+            device.allocateCommandBuffers({.commandPool = copy_pool,
+                                           .level = vk::CommandBufferLevel::ePrimary,
+                                           .commandBufferCount = 1});
+        if (copies_result != vk::Result::eSuccess) {
+            return false;
+        }
+        copy_commands = copies.front();
         u32 view_count = 0;
         std::array<XrViewConfigurationView, 2> sizes{XrViewConfigurationView{XR_TYPE_VIEW_CONFIGURATION_VIEW},
                                                      XrViewConfigurationView{XR_TYPE_VIEW_CONFIGURATION_VIEW}};
@@ -994,12 +1028,28 @@ private:
             if (show_eyes) {
                 Log("pictures shown for 1, 2, 3 and more refreshes: %u %u %u %u; %llu times one was left waiting",
                     holds[0], holds[1], holds[2], holds[3], static_cast<unsigned long long>(waiting));
+                const double n = std::max(late_count, 1u), mean = late_sum / n;
+                Log("race steps less refreshes, -2 to 2: %u %u %u %u %u; head shown %.1f ms late, give or take %.1f; delay changed %u times",
+                    moves[0], moves[1], moves[2], moves[3], moves[4], mean,
+                    std::sqrt(std::max(late_squares / n - mean * mean, 0.0)), delay_changes);
             }
         }
         reported = now;
         frames = taken = 0;
         made = waiting = 0;
         holds = {};
+        moves = {};
+        if (show_eyes) {
+            Log("headset thread: %llu refreshes passed, %llu used; taking a picture %.1f ms, at most %.1f, over 6 ms %u times",
+                static_cast<unsigned long long>(refresh - refresh_told), static_cast<unsigned long long>(take_count),
+                take_sum / std::max(take_count, 1u), take_most, take_long);
+        }
+        refresh_told = refresh;
+        take_sum = take_most = 0;
+        take_long = take_count = 0;
+        delay_changes = 0;
+        late_sum = late_squares = 0;
+        late_count = 0;
     }
 
 #ifdef RYGT_VR_DEV
@@ -1088,6 +1138,7 @@ private:
             }
         }
         views.head = head_at.pose;
+        views.time = time;
 #ifdef RYGT_VR_DEV
         PretendMotion(views);
 #endif
@@ -1178,24 +1229,24 @@ private:
                 .image = target,
                 .subresourceRange = Range(picture.layers),
             };
-            commands.pipelineBarrier2(
+            copy_commands.pipelineBarrier2(
                 vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &image});
         };
-        (void)commands.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        (void)copy_commands.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
         barrier(vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal, {},
                 vk::AccessFlagBits2::eTransferWrite);
         const vk::ImageCopy region{.srcSubresource = Layers(picture.layers),
                                    .dstSubresource = Layers(picture.layers),
                                    .extent = {picture.width, picture.height, 1}};
-        CmdBuf{commands}.copyImage(vk::Image{picture.image}, vk::ImageLayout::eGeneral, target,
+        CmdBuf{copy_commands}.copyImage(vk::Image{picture.image}, vk::ImageLayout::eGeneral, target,
                            vk::ImageLayout::eTransferDstOptimal, region);
         barrier(vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eColorAttachmentOptimal,
                 vk::AccessFlagBits2::eTransferWrite,
                 vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
-        (void)commands.end();
-        const vk::SubmitInfo submit{.commandBufferCount = 1, .pCommandBuffers = &commands};
+        (void)copy_commands.end();
+        const vk::SubmitInfo submit{.commandBufferCount = 1, .pCommandBuffers = &copy_commands};
         const vk::Device device = g_vulkan->GetDevice();
-        const bool copied = queue.submit(submit, fence) == vk::Result::eSuccess &&
+        const bool copied = copy_queue.submit(submit, fence) == vk::Result::eSuccess &&
                             device.waitForFences(fence, true, ~0ull) == vk::Result::eSuccess;
         if (!copied) {
             Log("a copy to the headset failed");
@@ -1563,6 +1614,35 @@ private:
         return on;
     }
 
+    /// GFX-GT7-368 (EvenMotion): the race moves on in whole refreshes, one or two a picture. Shown
+    /// as soon as they were ready, up to a third of the pictures came a refresh too early or too late for how
+    /// far the cars had moved. Now each is shown at its own refresh: its steps and a fixed delay.
+
+    /// A picture became ready `lag` refreshes after its steps. The delay is the least that all but two of the
+    /// last 90 keep.
+    void NoteLag(s64 lag) {
+        lags[lag_count++ % lags.size()] = lag;
+        const size_t n = std::min<size_t>(lag_count, lags.size());
+        // The count started over, or the race stood still for a while: start over too.
+        s64 recent = lag;
+        for (size_t i = 1; i <= std::min<size_t>(n, 8); ++i) {
+            recent = std::max(recent, lags[(lag_count - i) % lags.size()]);
+        }
+        if (lag_count == 1 || lag > delay + 3 || (n >= 8 && recent + 2 <= delay)) {
+            lags[0] = lag;
+            lag_count = 1;
+            delay = recent;
+            return;
+        }
+        std::array<s64, 90> sorted = lags;
+        std::sort(sorted.begin(), sorted.begin() + n, std::greater<>());
+        const s64 wanted = sorted[std::min<size_t>(n - 1, 2)];
+        if (wanted > delay || (n == lags.size() && wanted < delay)) {
+            delay = wanted;
+            ++delay_changes;
+        }
+    }
+
     /// Shows a picture the GPU finished and that was not shown yet: the next one (PERF-GT7-357) or the newest.
     void TakePicture() {
         if (Dev("nofill")) {
@@ -1610,7 +1690,26 @@ private:
             }
             const bool in_order = show_eyes && InOrder() && RacePictureLimit() == 0 && ready[0]->layers == 2;
             newest = ready[in_order && count > 1 ? count - 2 : count - 1];
-            waiting += in_order && count > 1;
+            if (in_order && EvenMotion() && ready[0]->views.steps != 0) {
+                for (size_t i = 0; i < count; ++i) {
+                    if (ready[i]->sequence > judged) {
+                        judged = ready[i]->sequence;
+                        NoteLag(s64(refresh) - s64(ready[i]->views.steps));
+                    }
+                }
+                newest = nullptr;
+                for (size_t i = 0; i < count; ++i) {
+                    if (s64(ready[i]->views.steps) + delay <= s64(refresh)) {
+                        newest = ready[i];
+                    }
+                }
+                waiting += newest != ready[count - 1];
+                if (!newest) {
+                    return; // its refresh is still to come
+                }
+            } else {
+                waiting += in_order && count > 1;
+            }
             newest->reading = true; // the recorder leaves it alone
         }
         const bool eyes = newest->layers == 2;
@@ -1631,7 +1730,12 @@ private:
             show_eyes = eyes;
             ++taken;
             ++holds[std::clamp(held, 1u, 4u) - 1];
+            if (eyes && eye_views.steps != 0) {
+                const s64 moved = s64(newest->views.steps - eye_views.steps) - s64(refresh - shown_at);
+                ++moves[std::clamp<s64>(moved, -2, 2) + 2];
+            }
             held = 0;
+            shown_at = refresh;
             if (eyes) {
                 eye_views = newest->views;
             }
@@ -1677,7 +1781,18 @@ private:
         if (SmoothInside()) {
             AwaitPicture();
         }
+        // Refreshes so far, the missed ones too.
+        const double period = state.predictedDisplayPeriod > 0 ? double(state.predictedDisplayPeriod) : 1e9 / 90;
+        refresh += last_time == 0 ? 1 : u64(std::max(1.0, std::round(double(state.predictedDisplayTime - last_time) / period)));
+        last_time = state.predictedDisplayTime;
+        const auto taking = std::chrono::steady_clock::now();
         TakePicture();
+        const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - taking).count();
+        ++take_count, take_sum += took, take_most = std::max(take_most, took), take_long += took > 6.0;
+        if (show_eyes && eye_views.time != 0) {
+            const double late = double(state.predictedDisplayTime - eye_views.time) * 1e-6;
+            late_sum += late, late_squares += late * late, ++late_count;
+        }
 
         Views seen = eye_views;
         FocusShown sharp_part = sharp_shown;
@@ -1803,14 +1918,15 @@ private:
     static constexpr XrDuration kAhead = 20'000'000; // ns
 
     u32 family, index;
+    u32 copy_family, copy_index; ///< PERF-GT7-369: the finished pictures' way to the headset
     XrSession session = XR_NULL_HANDLE;
     XrSpace room = XR_NULL_HANDLE, space = XR_NULL_HANDLE, head = XR_NULL_HANDLE;
     XrActionSet actions = XR_NULL_HANDLE;
     XrSpace gaze = XR_NULL_HANDLE;
     bool told_gaze = false;
-    vk::Queue queue;
-    vk::CommandPool pool;
-    vk::CommandBuffer commands;
+    vk::Queue queue, copy_queue;
+    vk::CommandPool pool, copy_pool;
+    vk::CommandBuffer commands, copy_commands;
     vk::Fence fence;
     Chain eye_chain, flat_chain, sharp_chain, panel_chain, panel_sharp_chain;
     Drawn panel, panel_wide, panel_sharp;
@@ -1827,6 +1943,23 @@ private:
     u64 made = 0, made_to = 0; ///< the pictures the GPU finished, shown or not, and the last one counted
     u32 held = 0;                 ///< headset frames the newest picture has been up
     std::array<u32, 4> holds{};   ///< pictures by that, since the last report
+    u64 refresh = 0;              ///< refreshes so far (GFX-GT7-368)
+    u64 shown_at = 0;             ///< the refresh the newest picture was first shown at
+    XrTime last_time = 0;
+    u64 refresh_told = 0;
+    u64 judged = 0;               ///< the last picture whose lag was noted
+    std::array<s64, 90> lags{};   ///< refreshes between pictures' steps and the GPU finishing them
+    size_t lag_count = 0;
+    s64 delay = 0;                ///< refreshes from a picture's steps to showing it
+    u32 delay_changes = 0;
+    double take_sum = 0, take_most = 0; ///< ms a refresh spent on taking a picture over
+    u32 take_count = 0;
+    u32 take_long = 0;                  ///< refreshes that spent over 6
+    /// Pictures by the race's steps since the one before, less the refreshes that one was shown for: 0 is
+    /// even motion, anything else a jump.
+    std::array<u32, 5> moves{};
+    double late_sum = 0, late_squares = 0; ///< ms from the time the head was located for to the refresh
+    u32 late_count = 0;
     u64 shown = 0, race_frames = 0;
     std::chrono::steady_clock::time_point since{}, next_request{}, race_seen{},
         reported{};
@@ -2492,6 +2625,7 @@ void SetRaceRate(u32 rate) {
 /// 0x1ee71c0 sets up a frame's steps: their length (+0x10) and number.
 void PS4_SYSV_ABI RaceStepsHook(u8* race, int steps) {
     g_race_steps(race, steps);
+    g_steps_taken.fetch_add(u64(std::max(steps, 0)), std::memory_order_relaxed);
     const u32 wanted = RaceRefreshRate();
     if ((wanted ? wanted : 60) != g_race_rate) {
         SetRaceRate(wanted ? wanted : 60);
@@ -2661,7 +2795,7 @@ void LeanSideViews(Native::NearCode& code, u8* game) {
     u8* const do_env_world = at;
     for (u8 b : env_world) *at++ = b;
     put({0xc5, 0xf2, 0x59, 0x0d}), rel(cave + 12), put({0xc3});        // vmulss xmm1, xmm1, [word 3]; ret
-    FlushInstructionCache(GetCurrentProcess(), cave, 256);
+    FlushInstructionCache(GetCurrentProcess(), cave, 128);
     const auto patch = [&](u64 where, size_t size, u8 op, const u8* to) { // op: 0xe8 call, 0xe9 jmp
         u8* const p = game + where; DWORD old = 0;
         if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) return;
@@ -3013,7 +3147,7 @@ void CompleteFramesLate(Native::NearCode& code, u8* exe_base, u8* game) {
     host(&LateWaitHook), put({0xff, 0xe0});
     u8* const do_numbers = at;
     host(&LateNumbersHook), put({0xff, 0xe0});
-    FlushInstructionCache(GetCurrentProcess(), cave, 256);
+    FlushInstructionCache(GetCurrentProcess(), cave, 128);
     bool patched = true;
     const auto patch = [&](u64 where, size_t size, u8 op, const u8* to) { // op: 0xe8 call, 0xe9 jmp
         u8* const p = game + where;
@@ -3623,11 +3757,13 @@ bool WantsQueue() {
     return g_device_ok;
 }
 
-void Start(const Instance& instance, u32 queue_family, u32 queue_index) {
+void Start(const Instance& instance, u32 queue_family, u32 queue_index, u32 copy_family, u32 copy_index) {
     g_vulkan = &instance;
     FocusStart(instance.GetAllocator(), instance.GetDevice(), EyePixels(), &Dev);
     // The game ends with TerminateProcess: the thread runs until then.
-    std::thread{[queue_family, queue_index] { Headset{queue_family, queue_index}.Run(); }}.detach();
+    std::thread{[=] {
+        Headset{queue_family, queue_index, copy_family, copy_index}.Run();
+    }}.detach();
 }
 
 bool InStereo() {
@@ -3850,6 +3986,15 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
     picture->sequence = ++g_sequence;
     picture->tick = 0;
     picture->views = views;
+#ifdef RYGT_VR_DEV
+    static std::FILE* const steps_log = [] {
+        const char* const path = std::getenv("SHADGT_VR_CAMLOG");
+        return path ? std::fopen((std::string(path) + ".steps").c_str(), "w") : nullptr;
+    }();
+    if (steps_log && layers == 2) {
+        std::fprintf(steps_log, "%llu\n", static_cast<unsigned long long>(views.steps));
+    }
+#endif
     picture->swapped = Swapped(format, view_format);
     g_recorded = picture;
 

@@ -525,3 +525,17 @@ Northern Isle at noon (the slowest place), one run each, pictures a second over 
 - Finer detail (`SHADGT_VR_EYE_LOD` 0.7, 0.5) 87.4 / 88.1, no visible gain, logos lost on carts at 0.5.
   Shadow maps 2048: 87.7; 4096 with the first split twice as far: 86.8, hardly visible even at 17:30.
   Mirrors every picture (`SHADGT_VR_MIRROR_HALF=0`): 86.6.
+
+## Even motion in the headset (GFX-GT7-368, PERF-GT7-369, 2026-12-20)
+
+The race steps 90 times a second on a thread of its own; a picture shows the newest step, one or two after the picture before.
+Pictures were shown as soon as they were finished, so the refresh with a repeated picture and the picture with the double step were
+different ones: the world stood still, then jumped. Smooth on a monitor, uncomfortable in a headset.
+
+- Steps of a picture: the count at the pose getter, but at least one more than the picture before. Checked against the camera's place
+  in the fog's constants 64 to 66 (`SHADGT_VR_CAMLOG=<file>`, development builds): right for 2499 of 2500 pictures.
+- `TakePicture` shows each picture at its steps plus a fixed delay, the least that all but 2 of the last 90 keep.
+  Northern Isle noon, wrong pictures in 10 s: 28 to 128 of about 850 before, 0 or 1 when the rate is steady. The head pose is about 5 ms older.
+- The copy to the headset waited 3 to 4 ms, at most 13, behind the game's drawing: NVIDIA's graphics queues take turns. On a
+  compute queue 2 ms, at most 6, and no refresh is lost (3 to 9 in 10 s before). `SHADGT_VR_EVEN=0`, `SHADGT_VR_COPY_QUEUE=0` turn them off.
+- The log's "race steps less refreshes" counts pictures by jump: all in the middle is even.

@@ -832,6 +832,7 @@ private:
     std::unordered_map<vk::Format, vk::FormatProperties3> format_properties;
     TracyVkCtx profiler_context{};
     u32 queue_family_index{0};
+    u32 vr_copy_family{~0u}, vr_copy_index{}; // PERF-GT7-369: the queue that copies pictures to the headset
     u32 async_compute_family{~0u};
     vk::Queue async_compute_queue{};
     bool custom_border_color{};
