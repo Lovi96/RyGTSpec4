@@ -672,3 +672,18 @@ in every second of driving; one had a dip of about ten seconds to 80 to 87, caus
 Without the limit, one run: 99 to 119. Lago Maggiore's start pack: 87 to 91.
 The card is 67 to 88 % busy at 90 in that race, at a steady 2,770 MHz, without Varjo's compositor. With the compositor the card may
 be the limit before the recorder is: measure both on the real headset before speeding up the recorder further.
+
+### Where the card waits in Tokyo (2026-12-21, real headset, surrounded, one run per build)
+
+Release code: 70 to 91 pictures a second, mostly 80 to 90, card 89 to 94 % busy (the game 84 %, Varjo's compositor 4 %, the desktop 3 %).
+Eyes 1024 and sharp view 1536 instead of 1536 and 2048: 87 to 91, card 78 to 89 %.
+
+Diagnostics build with `SHADGT_DIAG_GPU_TIME=1` (its recorder is 97 % busy, so the starved share is larger than in a release), a picture:
+
+- 9.2 ms of card time in lists: 4.7 the eyes' scene, 1.4 in 133 segments without a draw or a dispatch (barriers, copies), 0.45 dispatches,
+  0.3 the large shadow map, 0.2 mirrors.
+- Between lists the card stands still: 16 to 22 % of the time because the next list was not recorded yet, 6 to 13 % although it was
+  (30 to 60 lists a picture).
+- Development build's timeline: recording takes 11.3 ms in pictures with mirrors, 8.2 in those without; 11.1 are there at 90.
+
+Tools: `tlreal.sh`, `gapwhy.py`, `gpulist.py` in the test folder.
