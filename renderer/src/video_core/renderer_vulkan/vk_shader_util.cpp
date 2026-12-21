@@ -227,7 +227,7 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool k
     }
 #ifdef RYTY_GPU
     std::vector<u32> placed; // GFX-GT7-371
-    if (RytyVr::FocusPatch(code, placed)) code = placed;
+    if (RytyVr::TaaPatch(code, placed) || RytyVr::FocusPatch(code, placed)) code = placed;
 #endif
     const vk::ShaderModuleCreateInfo shader_info = {
         .codeSize = code.size() * sizeof(u32),

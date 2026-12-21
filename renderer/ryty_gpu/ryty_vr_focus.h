@@ -48,6 +48,8 @@ void FocusDropImage(VkImage image); ///< before it is destroyed, the GPU being d
 void FocusNotePipeline(VkPipeline pipeline, const std::string& name, bool window_places = false);
 /// A pixel shader that can be told the wide view's places (GFX-GT7-371); false if it needs no change.
 bool FocusPatch(std::span<const u32> code, std::vector<u32>& out);
+/// GFX-GT7-430: vr_taa.frag for the game's TAA (ps cfa125dd); false for any other shader.
+bool TaaPatch(std::span<const u32> code, std::vector<u32>& out);
 void FocusFlip(bool eyes); ///< at each flip; whether the game draws the eyes' pictures
 /// This fragment shader's descriptors have to be pushed: the second run exchanges some.
 bool FocusPushes(u64 fragment_hash);
@@ -70,6 +72,9 @@ inline void FocusNoteImage(VkImage, const VkImageCreateInfo&) {}
 inline void FocusDropImage(VkImage) {}
 inline void FocusNotePipeline(VkPipeline, const std::string&, bool = false) {}
 inline bool FocusPatch(std::span<const u32>, std::vector<u32>&) {
+    return false;
+}
+inline bool TaaPatch(std::span<const u32>, std::vector<u32>&) {
     return false;
 }
 inline void FocusFlip(bool) {}

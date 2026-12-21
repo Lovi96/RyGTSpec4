@@ -57,6 +57,7 @@ add_host_shader(hud_bar.comp hud_bar_comp) # FEAT-SGT-235
 add_host_shader(vr_focus.comp vr_focus_comp) # FEAT-GT7-300
 add_host_shader(vr_focus.comp vr_focus_aa_comp VR_AA=1) # GFX-GT7-362
 add_host_shader(vr_aa.comp vr_aa_comp) # GFX-GT7-362
+add_host_shader(vr_taa.frag vr_taa_frag) # GFX-GT7-430
 add_host_shader(vr_panel.comp vr_panel_comp) # FEAT-GT7-318
 
 foreach(BPP IN ITEMS 8 16 32 64 96 128)

@@ -38,6 +38,7 @@
 
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_focus.h"
+#include "video_core/host_shaders/vr_taa_frag.h"
 
 namespace Vulkan::RytyVr {
 namespace {
@@ -1044,7 +1045,7 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
         }
         ++number;
     }
-    if (static u32 told = 0, frames = 0; draw.step == Step::Smooth && ++frames > 6000 && told < 4) {
+    if (static u32 told = 0, frames = 0; draw.step == Step::Smooth && ++frames > 1500 && told < 4) {
         ++told;
         std::string text;
         std::scoped_lock images{g_images_mutex};
@@ -1567,7 +1568,7 @@ void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
         std::scoped_lock images{g_images_mutex};
         return g_views.at(first).info.format;
     };
-    if (g_shot_left > 0 && twin && (!g_steps_on || !pass.steps.empty() || format_of() == VK_FORMAT_A2B10G10R10_UNORM_PACK32)) {
+    if (g_shot_left > 0 && !g_word("taashot") && twin && (!g_steps_on || !pass.steps.empty() || format_of() == VK_FORMAT_A2B10G10R10_UNORM_PACK32)) {
         VkImage original{};
         VkFormat format{};
         {
@@ -1779,16 +1780,45 @@ void FocusNotePipeline(VkPipeline pipeline, const std::string& name, bool window
     }
 }
 
+// GFX-GT7-430: known by four of its numbers, which no other of GT7's shaders holds together.
+bool TaaPatch(std::span<const u32> code, std::vector<u32>& out) {
+    static const bool wanted = FocusWanted() && TaaShareWanted() > 0.0f;
+    if (!wanted || code.size() <= 5 || code[0] != 0x07230203) return false;
+    constexpr std::array<u32, 4> kNumbers{std::bit_cast<u32>(-1000.0f), std::bit_cast<u32>(0.05f),
+                                          std::bit_cast<u32>(0.01f), std::bit_cast<u32>(-65000.0f)};
+    u32 seen = 0;
+    for (size_t at = 5; at < code.size();) {
+        const u32 words = code[at] >> 16, op = code[at] & 0xffff;
+        if (words == 0 || words > code.size() - at || op == 54) break; // constants come before the first function
+        for (u32 i = 0; op == 43 && words == 4 && i < 4; ++i) {
+            if (code[at + 3] == kNumbers[i]) seen |= 1u << i;
+        }
+        at += words;
+    }
+    if (seen != 15) return false;
+    out.assign(std::begin(::VR_TAA_FRAG), std::end(::VR_TAA_FRAG));
+    return true;
+}
+
 // GFX-GT7-371: the game's materials take from the pixel's number where on the screen they are: for the motion
 // they write (this place less the one before), their lights (a grid of 16 pixels), the ambient light. The sharp
 // view's pixels have other numbers, so there nearly everything seemed to move and the game's TAA dropped its
 // history. Here a pixel shader's own place becomes the wide view's when the push constants 2 and 3 (else half
 // the viewport's size, 0.5 at least, of use to some vertex shaders only) say how: place * [2, 3] + [0, 1].
+// GFX-GT7-429: but not in the noise that shadows, reflections and lights are softened with, fract(52.98 *
+// fract(dot(place, (0.0671, 0.00584)))): it evens out over neighbouring pixels only by their own numbers. From
+// the wide view's it was a weave over road, walls and lines that the TAA kept, and that crawled along the
+// white lines. There the pixel's own place goes in. SHADGT_VR_NOISE=0: as before.
 bool FocusPatch(std::span<const u32> code, std::vector<u32>& out) {
     static const bool wanted = [] {
         const char* const env = std::getenv("SHADGT_VR_PLACES");
         return FocusWanted() && !(env && env[0] == '0');
     }();
+    static const bool own_noise = [] {
+        const char* const env = std::getenv("SHADGT_VR_NOISE");
+        return !(env && env[0] == '0');
+    }();
+    constexpr u32 kNoiseX = std::bit_cast<u32>(0.06711056f), kNoiseY = std::bit_cast<u32>(0.00583715f);
     constexpr u32 kHeader = 5;
     if (!wanted || code.size() <= kHeader || code[0] != 0x07230203) return false;
     u32 place = 0, f32_type = 0, u32_type = 0, bool_type = 0, pointer = 0, block = 0, functions = 0;
@@ -1797,6 +1827,14 @@ bool FocusPatch(std::span<const u32> code, std::vector<u32>& out) {
     std::array<u32, 4> index{};
     std::unordered_map<u32, u32> chains; // to an element of the place
     std::vector<std::pair<size_t, u32>> loads;
+    struct Noise {
+        size_t at;
+        u32 operand, load;
+        bool direct; ///< the place itself, else a sum with it
+    };
+    std::vector<Noise> noises;
+    std::unordered_map<u32, std::pair<u32, bool>> placed; // value: its load, whether the place itself
+    std::array<u32, 2> noise_numbers{};
     for (size_t at = kHeader; at < code.size();) {
         const u32 words = code[at] >> 16, op = code[at] & 0xffff;
         if (words == 0 || words > code.size() - at) return false;
@@ -1816,6 +1854,8 @@ bool FocusPatch(std::span<const u32> code, std::vector<u32>& out) {
             }
             break;
         case 43:
+            if (words == 4 && w[1] == f32_type && w[3] == kNoiseX) noise_numbers[0] = w[2];
+            if (words == 4 && w[1] == f32_type && w[3] == kNoiseY) noise_numbers[1] = w[2];
             if (words == 4 && w[1] == u32_type) {
                 numbers[w[2]] = w[3];
                 if (w[3] < 4) index[w[3]] = w[2];
@@ -1836,7 +1876,24 @@ bool FocusPatch(std::span<const u32> code, std::vector<u32>& out) {
             }
             break;
         case 61: // OpLoad
-            if (const auto chain = chains.find(w[3]); chain != chains.end() && w[1] == f32_type) loads.emplace_back(at, chain->second);
+            if (const auto chain = chains.find(w[3]); chain != chains.end() && w[1] == f32_type) {
+                placed[w[2]] = {static_cast<u32>(loads.size()), true};
+                loads.emplace_back(at, chain->second);
+            }
+            break;
+        case 129: // OpFAdd
+            for (const u32 i : {3u, 4u}) {
+                if (const auto one = placed.find(w[i]); one != placed.end() && one->second.second) placed[w[2]] = {one->second.first, false};
+            }
+            break;
+        case 133: // OpFMul
+            for (const u32 i : {3u, 4u}) {
+                const auto one = placed.find(w[i]);
+                const u32 by = w[7 - i];
+                if (own_noise && one != placed.end() && by != 0 && by == noise_numbers[loads[one->second.first].second]) {
+                    noises.push_back({at, i, one->second.first, one->second.second});
+                }
+            }
             break;
         default: break;
         }
@@ -1859,12 +1916,34 @@ bool FocusPatch(std::span<const u32> code, std::vector<u32>& out) {
     put(43, {f32_type, zero, std::bit_cast<u32>(0.0f)});
     put(43, {f32_type, half, std::bit_cast<u32>(0.5f)});
     size_t from = functions;
-    for (const auto& [at, axis] : loads) {
+    std::vector<u32> raws(loads.size());
+    size_t noise = 0;
+    const auto own_places = [&](size_t before) {
+        for (; noise < noises.size() && noises[noise].at < before; ++noise) {
+            const Noise& one = noises[noise];
+            const u32 words = code[one.at] >> 16, value = code[one.at + one.operand], placed_as = code[loads[one.load].first + 2];
+            out.insert(out.end(), code.begin() + from, code.begin() + one.at);
+            u32 own = raws[one.load];
+            if (!one.direct) {
+                const u32 off = next++, sum = next++;
+                put(131, {f32_type, off, own, placed_as}); // OpFSub
+                put(129, {f32_type, sum, value, off});
+                own = sum;
+            }
+            out.insert(out.end(), code.begin() + one.at, code.begin() + one.at + words);
+            out[out.size() - words + one.operand] = own;
+            from = one.at + words;
+        }
+    };
+    for (size_t load = 0; load < loads.size(); ++load) {
+        const auto [at, axis] = loads[load];
+        own_places(at);
         const u32 words = code[at] >> 16, result = code[at + 2];
         out.insert(out.end(), code.begin() + from, code.begin() + at + words);
         from = at + words;
         const u32 raw = next++;
         out[out.size() - words + 2] = raw;
+        raws[load] = raw;
         const u32 scale_at = next++, scale = next++, start_at = next++, start = next++;
         put(65, {pointer, scale_at, block, index[axis + 2]});
         put(61, {f32_type, scale, scale_at});
@@ -1878,6 +1957,7 @@ bool FocusPatch(std::span<const u32> code, std::vector<u32>& out) {
         put(129, {f32_type, moved, product, start});
         put(169, {f32_type, result, is, moved, raw}); // OpSelect
     }
+    own_places(code.size());
     out.insert(out.end(), code.begin() + from, code.end());
     out[3] = next;
     return true;
@@ -1970,7 +2050,7 @@ void FocusFlip(bool eyes) {
 #ifdef RYGT_VR_DEV
     std::scoped_lock lock{g_shots_mutex};
     static bool shot = false;
-    const bool wanted = g_word("twinshot") || g_word("mirrorshot");
+    const bool wanted = g_word("twinshot") || g_word("taashot") || g_word("mirrorshot");
     if (wanted && !shot && g_word("mirrorshot")) {
         g_mirror_shots = 200;
         g_shot_wait = 60;
@@ -1978,7 +2058,7 @@ void FocusFlip(bool eyes) {
         g_shot_left = 40;
         g_shot_wait = 60;
     } else if (g_shot_wait > 0) {
-        g_shot_left = 0; // one frame's passes
+        if (g_shot_wait <= 57) g_shot_left = 0; // three flips: the recorder's frame ends elsewhere
         if (g_shot_wait == 54) g_mirror_shots = 0;
         if (--g_shot_wait == 0) {
             for (Shot& one : g_shots) {

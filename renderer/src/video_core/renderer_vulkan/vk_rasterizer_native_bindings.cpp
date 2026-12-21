@@ -795,6 +795,13 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                                     const std::array<float, 2> back{half[0] * c[0], half[1] * c[1]};
                                     std::memcpy(at + 96, back.data(), sizeof(back));
                                 }
+                                // GFX-GT7-430: told to vr_taa.frag in constants of the game's own way.
+                                if (float share, falloff; RytyVr::TaaShare(share, falloff)) {
+                                    const auto set = [at](u32 index, float value) {
+                                        std::memcpy(at + index * 4, &value, sizeof(value));
+                                    };
+                                    set(5, 2.0f), set(10, falloff), set(22, share);
+                                }
                                 break;
                             }
                         }

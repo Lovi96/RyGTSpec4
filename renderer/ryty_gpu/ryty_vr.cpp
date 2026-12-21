@@ -2253,6 +2253,29 @@ bool FrameJitter(float& x, float& y) {
     return true;
 }
 
+float TaaShareWanted() {
+    static const float wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_TAA_SHARE");
+        return env && *env ? std::clamp(static_cast<float>(std::atof(env)), 0.0f, 1.0f) : 0.12f;
+    }();
+    return wanted;
+}
+
+// GFX-GT7-430: how vr_taa.frag, which stands in for the game's TAA, blends: the share of a new picture and how
+// fast a sample counts less with its distance from the pixel's middle (0: only the nearest one counts).
+bool TaaShare(float& share, float& falloff) {
+    static const float wanted = TaaShareWanted();
+    share = wanted, falloff = 3.0f;
+#ifdef RYGT_VR_DEV
+    if (Dev("taagame")) return false;
+    if (Dev("taa08")) share = 0.08f;
+    if (Dev("taa18")) share = 0.18f;
+    if (Dev("taaplain")) falloff = 0.0f;
+    if (Dev("taasoft")) falloff = 1.0f;
+#endif
+    return share > 0.0f;
+}
+
 // --- Foveated rendering ---------------------------------------------------------------------------
 // The GPU's shading rate image: one texel for each 16x16 pixels of each eye. It is written at a flip,
 // between two frames, so one image serves all of them.

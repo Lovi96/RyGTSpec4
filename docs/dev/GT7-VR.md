@@ -548,13 +548,35 @@ different ones: the world stood still, then jumped. Smooth on a monitor, uncomfo
   constants 2 and 3 are below 0.5, the place read is `place * [2, 3] + [0, 1]`: the wide view's. Those four values are
   otherwise the viewport's, for vertex shaders without clipping only; `FocusNotePipeline` is told which pipelines have
   one, and they and the known steps (`kSteps`) keep the values as pushed. `SHADGT_VR_PLACES=0` turns it off.
-- Count up `vr-places-1` in `PrecompiledFingerprint` when `FocusPatch` writes something else: the startup build must
+- Count up `vr-places-3` in `PrecompiledFingerprint` when `FocusPatch` or `vr_taa.frag` writes something else: the startup build must
   then run again.
 - The jitter is one of the sharp view's own pixels there (`OwnJitter`), and the history is looked up without it
   (constants 24 and 25, in both views).
 - Measured parked at Lago Maggiore, sharp view: motion 0.13 pixels (median); steps between neighbouring pixels 21.8
   before, 10.6 now; change from picture to picture 8.8 before, 5.1 now.
 - Test words (developer builds): `rawplace` (without the fix), `oldhist`, `widejit`, `nojit`, `lodfine`, `lodrough`.
+
+## Thin lines and shadow grain: the TAA written anew (GFX-GT7-429, GFX-GT7-430, 2026-12-21)
+
+The white lines along the road shimmered in the headset: in the scene before the TAA they are solid, after it dotted, with
+35 to 65 % of their light left. Recreated offline from captured inputs (word `taashot`), the game's formula gives the very
+same picture (correlation 0.997 to 0.999), so motion, look-up and jitter are right and the formula itself is the cause:
+
+- Its share of the new picture is 0.01 where the picture before is as bright as the brightest or darkest neighbour and up
+  to about 0.4 in between: a vote. A line one pixel thin loses it where it passes between two rows of pixels.
+- The plain look-up blurs a moving line a little each picture, and the limits from four neighbours cut the blurred part off.
+  An even share alone (constants 5, 7, 9, 22) therefore makes moving lines darker still.
+
+`vr_taa.frag` stands in for ps cfa125dd (`TaaPatch`, known by four of its constants: 1 of 6218 shaders): Catmull-Rom look-up,
+limits from eight neighbours, samples weighted by distance (exp(-3 d2)), the same share everywhere. `SHADGT_VR_TAA_SHARE`
+(0.12; 0 = the game's shader). `RytyVr::TaaShare` tells it by constants 5, 10 and 22. Only with `SHADGT_VR_JITTER`.
+
+- Tokyo, sharp view, parked: noise in one picture 2.05 -> 1.27. Lines continuous parked and at 135 km/h, no trails behind cars.
+- Price: 16 % less of the detail 4 to 7 pixels wide on a concrete wall, more of the finest, which holds the stair-steps and grain.
+- Words: `taagame` (the game's formula), `taaplain` (nearest sample only: 9 % instead of 16 %, but a line still breaks up in
+  some pictures), `taasoft`, `taa08`, `taa18`.
+- GFX-GT7-429 (`SHADGT_VR_NOISE`): the noise that softens shadows is fract(52.98 * fract(dot(place, ...))) in 3788 shaders. The
+  sharp view gave it the wide view's place, which wove a pattern over road and walls; now it gets the pixel's own.
 
 ## Cars' detail, small flat pictures, honest measuring (2026-12-21)
 

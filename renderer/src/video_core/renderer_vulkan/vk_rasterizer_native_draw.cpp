@@ -5319,7 +5319,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 std::fprintf(stderr, "[vr]   TAA reads %p %ux%u layers %u\n", (const void*)in, in ? in->info.size.width : 0,
                              in ? in->info.size.height : 0, in ? u32(in->info.resources.layers) : 0);
             }
-            std::array<float, 24> k{};
+            std::array<float, 29> k{};
             for (const auto& desc : fs->buffers) {
                 if (desc.IsSpecial()) continue;
                 const auto vsharp = desc.GetSharp(*fs);
@@ -5328,6 +5328,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 }
                 break;
             }
+            std::string all;
+            for (u32 i = 0; i < k.size(); ++i) all += fmt::format(" {}:{:g}", i, k[i]);
+            std::fprintf(stderr, "[vr] game AA constants%s\n", all.c_str());
             std::fprintf(stderr, "[vr] game AA %#x #%u frame %llu target %ux%u (%p) result %ux%u (%p) layers %u/%u, viewport-layer %u, c14 %g c15 %g c20 %g c21 %g c22 %g c23 %g c24 %g c25 %g c12 %g c13 %g c16 %g c17 %g\n",
                          u32(fs->pgm_hash), n, (unsigned long long)frame, c ? c->info.size.width : 0,
                          c ? c->info.size.height : 0, (const void*)c, r ? r->info.size.width : 0,
