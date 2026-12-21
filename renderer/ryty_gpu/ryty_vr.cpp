@@ -79,6 +79,7 @@ void Log(const char* format, Args... args) {
 #ifdef RYGT_VR_DEV
 /// Development builds: SHADGT_VR_TEST names a file, read four times a second, that holds words:
 /// "keep" never turns stereo off, "off" turns it off, "shots" writes the headset's pictures beside it.
+float Jitter();
 bool Dev(const char* word) {
     static const char* const path = std::getenv("SHADGT_VR_TEST");
     if (!path) {
@@ -146,6 +147,7 @@ std::atomic<bool> g_running{}; // the session shows frames
 
 std::mutex g_views_mutex;
 Views g_views;                     // the newest from the headset
+std::atomic<float> g_frame_jitter_x{}, g_frame_jitter_y{}; // GFX-GT7-366: the frame now recorded, of the eye picture
 std::array<Views, 3> g_drawn_with; // by eye picture: what the game was told for it
 
 /// Asks the game for its headset-less VR mode or for its normal one, the way its own switch
@@ -605,6 +607,45 @@ bool SmoothEdges() {
     return on;
 }
 
+/// GFX-GT7-365 (SHADGT_VR_SHARPEN=0.01..1): contrast-adaptive sharpening of both views, after the
+/// smoothing if that is on. 0 or unset: off.
+float Sharpen() {
+    static const float amount = [] {
+        const char* env = std::getenv("SHADGT_VR_SHARPEN");
+        return env && *env ? std::clamp(std::strtof(env, nullptr), 0.0f, 1.0f) : 0.0f;
+    }();
+    return amount;
+}
+/// GFX-GT7-366 (SHADGT_VR_JITTER=0.01..2): how far, in eye pixels, the eye cameras move from frame to
+/// frame for the game's TAA (SHADGT_VR_GAME_TAA=3). 0 or unset: off.
+float Halton(u32 i, u32 base) {
+    float f = 1.0f, r = 0.0f;
+    for (; i > 0; i /= base) {
+        f /= static_cast<float>(base);
+        r += f * static_cast<float>(i % base);
+    }
+    return r;
+}
+/// GFX-GT7-366 (SHADGT_VR_JITTER=pixels, 0 off): the size of the scene's sub-pixel jitter in the eyes.
+float Jitter() {
+    static const float amount = [] {
+        const char* env = std::getenv("SHADGT_VR_JITTER");
+        return env && *env ? std::clamp(std::strtof(env, nullptr), 0.0f, 2.0f) : 0.0f;
+    }();
+    return amount;
+}
+/// The eyes' post pass (smoothing and/or sharpening) instead of the plain copy.
+bool PostPass() {
+    return SmoothEdges() || Sharpen() > 0.0f;
+}
+struct PostConstants {
+    float sharpen;
+    u32 smooth_edges;
+};
+PostConstants Post() {
+    return {Sharpen(), SmoothEdges() ? 1u : 0u};
+}
+
 struct Retired {
     VkImage image;
     VmaAllocation memory;
@@ -647,7 +688,7 @@ bool MakePicture(Picture& picture, u32 width, u32 height, u32 layers, vk::Format
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                 (layers == 2 && format == vk::Format::eR8G8B8A8Unorm && SmoothEdges() ? VK_IMAGE_USAGE_STORAGE_BIT : 0u),
+                 (layers == 2 && format == vk::Format::eR8G8B8A8Unorm && PostPass() ? VK_IMAGE_USAGE_STORAGE_BIT : 0u),
     };
     const VmaAllocationCreateInfo allocation{.usage = VMA_MEMORY_USAGE_AUTO};
     if (vmaCreateImage(g_vulkan->GetAllocator(), &info, &allocation, &picture.image, &picture.memory,
@@ -1425,7 +1466,7 @@ private:
         static u32 number = 0;
         static std::chrono::steady_clock::time_point last{};
         const auto now = std::chrono::steady_clock::now();
-        if (!with_last && (!Dev("shots") || now - last < std::chrono::milliseconds(1500))) {
+        if (!with_last && (!Dev("shots") || now - last < std::chrono::milliseconds(Dev("burst") ? 0 : 1500))) {
             return false;
         }
         last = now;
@@ -1793,6 +1834,13 @@ private:
 
 } // namespace
 
+bool FrameJitter(float& x, float& y) {
+    if (Jitter() <= 0.0f) return false;
+    x = g_frame_jitter_x.load(std::memory_order_relaxed);
+    y = g_frame_jitter_y.load(std::memory_order_relaxed);
+    return true;
+}
+
 // --- Foveated rendering ---------------------------------------------------------------------------
 // The GPU's shading rate image: one texel for each 16x16 pixels of each eye. It is written at a flip,
 // between two frames, so one image serves all of them.
@@ -2023,7 +2071,7 @@ std::optional<FocusShown> AimSharpView() {
 vk::PipelineLayout g_smooth_layout;
 vk::Pipeline g_smooth_pipeline;
 bool SmoothingReady(Picture& picture, u32 width, u32 height) {
-    if (!SmoothEdges() || picture.layers != 2 || picture.format != vk::Format::eR8G8B8A8Unorm) {
+    if (!PostPass() || picture.layers != 2 || picture.format != vk::Format::eR8G8B8A8Unorm) {
         return false;
     }
     const vk::Device device = g_vulkan->GetDevice();
@@ -2042,7 +2090,9 @@ bool SmoothingReady(Picture& picture, u32 width, u32 height) {
             .pBindings = bindings.data()};
         const vk::ShaderModule module = CompileSPV(VR_AA_COMP, device);
         if (module && device.createDescriptorSetLayout(&set_info, nullptr, &set_layout) == vk::Result::eSuccess) {
-            const vk::PipelineLayoutCreateInfo layout_info{.setLayoutCount = 1, .pSetLayouts = &set_layout};
+            const vk::PushConstantRange post_range{vk::ShaderStageFlagBits::eCompute, 0, sizeof(PostConstants)};
+            const vk::PipelineLayoutCreateInfo layout_info{.setLayoutCount = 1, .pSetLayouts = &set_layout,
+                                                           .pushConstantRangeCount = 1, .pPushConstantRanges = &post_range};
             if (device.createPipelineLayout(&layout_info, nullptr, &layout) == vk::Result::eSuccess) {
                 const vk::ComputePipelineCreateInfo info{
                     .stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = "main"},
@@ -2051,7 +2101,8 @@ bool SmoothingReady(Picture& picture, u32 width, u32 height) {
             }
         }
         device.destroyShaderModule(module);
-        Log(pipeline ? "the eyes' edges are smoothed" : "the eyes' smoothing could not be built");
+        Log(pipeline ? "the eyes' post pass: smoothing %s, sharpening %.2f" : "the eyes' post pass could not be built",
+            SmoothEdges() ? "on" : "off", Sharpen());
     }
     if (!pipeline) {
         return false;
@@ -2132,6 +2183,8 @@ void SmoothedCopy(vk::CommandBuffer commands, Picture& picture, vk::Image eyes, 
          {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &to}}};
     commands.bindPipeline(vk::PipelineBindPoint::eCompute, g_smooth_pipeline);
     commands.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, g_smooth_layout, 0, writes);
+    const PostConstants post = Post();
+    commands.pushConstants(g_smooth_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(post), &post);
     commands.dispatch((width + 7) / 8, (height + 7) / 8, 2);
 }
 
@@ -2156,9 +2209,11 @@ void CopySharpView(vk::CommandBuffer commands, Picture& picture, vk::Image wide)
             .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
             .bindingCount = 2,
             .pBindings = bindings.data()};
-        const vk::ShaderModule module = SmoothEdges() ? CompileSPV(VR_FOCUS_AA_COMP, device) : CompileSPV(VR_FOCUS_COMP, device);
+        const vk::ShaderModule module = PostPass() ? CompileSPV(VR_FOCUS_AA_COMP, device) : CompileSPV(VR_FOCUS_COMP, device);
         if (module && device.createDescriptorSetLayout(&set_info, nullptr, &set_layout) == vk::Result::eSuccess) {
-            const vk::PipelineLayoutCreateInfo layout_info{.setLayoutCount = 1, .pSetLayouts = &set_layout};
+            const vk::PushConstantRange post_range{vk::ShaderStageFlagBits::eCompute, 0, sizeof(PostConstants)};
+            const vk::PipelineLayoutCreateInfo layout_info{.setLayoutCount = 1, .pSetLayouts = &set_layout,
+                                                           .pushConstantRangeCount = 1, .pPushConstantRanges = &post_range};
             if (device.createPipelineLayout(&layout_info, nullptr, &layout) == vk::Result::eSuccess) {
                 const vk::ComputePipelineCreateInfo info{
                     .stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = "main"},
@@ -2223,6 +2278,8 @@ void CopySharpView(vk::CommandBuffer commands, Picture& picture, vk::Image wide)
          {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &to}}};
     commands.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
     commands.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+    const PostConstants post = Post();
+    commands.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(post), &post);
     commands.dispatch((shown.side + 7) / 8, (shown.side + 7) / 8, 2);
     picture.shown = shown;
 }
@@ -3836,9 +3893,18 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
     picture->shown = {};
     if (layers == 2) {
         if (const auto aim = AimSharpView()) {
-            commands.Invoke([picture, source, aim = *aim](vk::CommandBuffer list) {
+            // GFX-GT7-366: the sub-pixel jitter of the frame recorded next (Halton 2,3 over 8 frames),
+            // set where the sharp view is aimed for it, between two frames' draws.
+            std::array<float, 2> shift{};
+            if (const float jitter = Jitter(); jitter > 0.0f && !Dev("nojit")) {
+                static u32 step = 0;
+                step = step % 8 + 1;
+                shift = {(Halton(step, 2) - 0.5f) * jitter / 2048.0f, (Halton(step, 3) - 0.5f) * jitter / 2048.0f};
+            }
+            commands.Invoke([picture, source, aim = *aim, shift](vk::CommandBuffer list) {
                 CopySharpView(list, *picture, source);
                 FocusAim(aim.x, aim.y, aim.zoom_x, aim.zoom_y);
+                g_frame_jitter_x = shift[0], g_frame_jitter_y = shift[1];
             });
         }
     }

@@ -505,6 +505,17 @@ Northern Isle at noon (the slowest place), one run each, pictures a second over 
   for the eye by the game itself. 87.7 -> 86.7. The flag +0x5f9 must stay as the game sets it: 1 sends the
   frame down a scaled path without the pass (values 1 and 2 of the switch, flat picture lost too).
   Not yet seen: ghosting with a real head and gaze, and the sharp view's own history when the gaze moves.
+- `SHADGT_VR_JITTER=1` (GFX-GT7-366): the game jitters only its flat camera, so in the eyes its TAA saw
+  the same picture each frame and smoothed nothing still. The scene's draws into the eyes (2-layer depth
+  target) now move their viewports by a Halton(2,3) sub-pixel offset of the 2048 eye, chosen between two
+  frames where the sharp view is aimed; the sharp view follows by its own viewport. The TAA (ps cfa125dd)
+  un-jitters by its constants 20/21: they get c20 = -2 jx, c21 = 2 jy, written into the copy the draw
+  binds (its constants skip the prepared bindings, the memo and the frame shadow, and are snapshotted).
+  Jittering the eye cameras instead (their tangents) flickered twice as much: their motion vectors carry
+  the jitter. Parked, same scene with jitter off then on: edge flicker 7.8 -> 8.5 (2.1 -> 11.3 with the
+  constants left at zero); fence posts, the dash line and the sky lose their stair-steps. Northern Isle
+  noon: 86.4 -> 86.1. Test word `nojit` turns it off for a moment (burst shots: `burst`).
+- `SHADGT_VR_SHARPEN=0..1` (GFX-GT7-365): contrast-adaptive sharpening in the eyes' post pass; untested.
 - `SHADGT_VR_AA=1`: an FXAA-like pass (vr_fxaa.glsl) on the wide view and in the sharp view's copy.
   87.6 -> 87.0; with the game's TAA 86.8. Softens the stair-steps on the A-pillar against the sky.
 - PS5 values in the game file: the preset table names PS5 and Trinity but builds only the PS4 ones; ray

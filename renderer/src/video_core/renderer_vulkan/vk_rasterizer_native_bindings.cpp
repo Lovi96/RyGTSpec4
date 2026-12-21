@@ -1,6 +1,22 @@
 // REFACTOR-SGT-308: NativeRenderer's buffer and texture bindings, long-lived sets and late binding, moved from vk_rasterizer_native.cpp.
 #include <map>
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "ryty_gpu/ryty_vr.h"
+#ifdef RYGT_VR_DEV
+namespace Vulkan {
+// GFX-GT7-366: who reads the game's TAA result in VR (set by the TAA pass's log in _draw.cpp).
+std::atomic<const void*> g_vr_taa_result{};
+std::atomic<u32> g_vr_taa_reads{};
+inline void VrTaaRead(const void* entry, bool storage) {
+    if (entry && entry == g_vr_taa_result.load(std::memory_order_relaxed) &&
+        g_vr_taa_reads.fetch_add(1) < 16) {
+        std::fprintf(stderr, "[vr] the TAA result %p is %s by a later pass\n", entry, storage ? "stored to" : "read");
+    }
+}
+} // namespace Vulkan
+#else
+#define VrTaaRead(entry, storage) ((void)0)
+#endif
 
 namespace Vulkan {
 
@@ -352,6 +368,11 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             BufferBindMemo* memo_set = nullptr;
             BufferBindMemo* memo_found = nullptr; // the entry holding this key
             bool memo_hit = false, memo_bound = false;
+            // GFX-GT7-366: with the eye cameras jittered, the game's TAA constants are copied
+            // when bound (not remembered, mirrored or read in place) and the jitter written in.
+            float taa_jx = 0.0f, taa_jy = 0.0f;
+            const bool taa_jitter = u32(stage.pgm_hash) == 0xcfa125dd && !desc.is_written &&
+                                    RytyVr::FrameJitter(taa_jx, taa_jy);
             bool memo_in_view = false, memo_mirror_try = false;
             u32 memo_adjust = 0;
             const u64 memo_key = (sharp_size << 8) | 0x80 |
@@ -369,7 +390,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             const u32 memo_frame = static_cast<u32>(frame) & 0x7fffffffu;
             // PERF-GT7-303: a read of GT7's per-frame memory comes from its video-memory copy. An unbounded
             // one needs the bytes a draw can reach from its start; the rest of its range is only bound.
-            if (!desc.is_written && base != 0 && sharp_size != 0 && stage.pgm_hash != 0x8aa6e00c) {
+            if (!desc.is_written && base != 0 && sharp_size != 0 && stage.pgm_hash != 0x8aa6e00c && !taa_jitter) {
                 if (auto* shadow = FrameShadow(base)) {
                     const u64 needed = sharp_size <= PerFrameShadow::MaxRange
                                            ? sharp_size
@@ -406,7 +427,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                             (memo_found->frame_try & 0x7fffffffu) == memo_frame) &&
                            memo_found->info.range - memo_found->adjust >
                                std::max(small_copy_bytes, SnapshotBelow());
-                if (memo_hit && memo_mode == 1) {
+                if (memo_hit && memo_mode == 1 && !taa_jitter) {
                     const u64 size = memo_found->info.range - memo_found->adjust;
                     if ((memo_found->frame_try & 0x7fffffffu) != memo_frame) {
                         memo_found->frame_try = memo_frame;
@@ -556,8 +577,8 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 // PERF-SGT-462: a small read-only buffer no GPU work touched lately is copied
                 // when recorded, as below the menus' limit: no mirror, no read in place.
                 const u64 menu_below = SnapshotBelow();
-                const bool copy_small = !desc.is_written && size > menu_below &&
-                    size <= small_copy_bytes && !GpuWroteLately(frame, base, size);
+                const bool copy_small = taa_jitter || (!desc.is_written && size > menu_below &&
+                    size <= small_copy_bytes && !GpuWroteLately(frame, base, size));
                 const u64 snapshot_below = copy_small ? size : menu_below;
                 const bool mirrored_read = !freeze_fill_args && !desc.is_written &&
                     size <= mirror_storage && size > snapshot_below &&
@@ -729,12 +750,28 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     NoteGraphicsUse(base, size); // PERF-GT7-318
                 } else if (const auto found = freeze_fill_args
                                                   ? SnapshotRange(base, 12)
+                                                  : taa_jitter ? SnapshotRange(base, size)
                                                   : (in_view ? in_view : GuestBuffer(
                                                         base, size, desc.is_written, mirror_bound,
                                                         copy_small))) {
                     log_buffer(Ctx().last_bound == Bound::Region   ? "region"
                                : Ctx().last_bound == Bound::Mirror ? "mirror"
                                                              : "in place");
+                    // GFX-GT7-366: the game's TAA (ps cfa125dd) un-jitters by its constants 20/21;
+                    // with the eye cameras jittered by RyGT they become that jitter (c20 = -2 jx,
+                    // c21 = 2 jy). Written into the copy the draw reads: the game's memory was
+                    // copied already.
+                    if (const float jx = taa_jx, jy = taa_jy; taa_jitter && size >= 88) {
+                        for (const auto& chunk : Ctx().stream.chunks) {
+                            if (chunk.buffer->Mapped() &&
+                                vk::Buffer{Handle<VkBuffer_T>(chunk.buffer->NativeHandle())} == found->first &&
+                                found->second + 88 <= chunk.buffer->Size()) {
+                                const std::array<float, 2> c{-2.0f * jx, 2.0f * jy};
+                                std::memcpy(chunk.buffer->Mapped() + found->second + 80, c.data(), sizeof(c));
+                                break;
+                            }
+                        }
+                    }
                     // A transfer fill may only use the exact CPU-owned argument snapshot
                     // already bound to this dispatch, never a later read of guest memory.
                     if (stage.pgm_hash == 0x8aa6e00c && !desc.is_written && size >= 12) {
@@ -1153,7 +1190,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                 for (u32 i = 0; i < num_bindings; ++i) {
                     b.images.push_back({VK_NULL_HANDLE, memo->views[i], vk::ImageLayout::eGeneral});
                 }
-                (storage ? b.stored : b.sampled).push_back(entry);
+                (storage ? b.stored : b.sampled).push_back(entry); VrTaaRead(entry, storage); // GFX-GT7-366 (test builds)
                 if (!storage && one_off_observer) one_off_observer->Sampled(entry->info.guest_address);
                 note_entry(entry);
                 slot_text([&] {
@@ -1433,7 +1470,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                 std::max(desc.info.guest_address + std::max<u64>(desc.info.guest_size, 1),
                          entry->info.guest_address + std::max<u64>(entry->info.guest_size, 1));
         }
-        (storage ? b.stored : b.sampled).push_back(entry);
+        (storage ? b.stored : b.sampled).push_back(entry); VrTaaRead(entry, storage); // GFX-GT7-366 (test builds)
         if (!storage && one_off_observer) one_off_observer->Sampled(entry->info.guest_address);
         note_entry(entry);
         slot_text([&] {

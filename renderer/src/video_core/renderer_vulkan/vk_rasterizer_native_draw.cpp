@@ -1832,7 +1832,14 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     bool from_prepared = false;
     bool buffer_freshness_certified = false;
     u64 buffer_freshness_seq = 0;
-    if (prepared && !widen_flat) {
+    // GFX-GT7-366: the game's TAA binds its constants here, not ahead, while the eyes are
+    // jittered: the jitter of this frame is written into them as they are bound.
+    const bool taa_jittered = [&] {
+        float x, y;
+        const Shader::Info* taa = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        return taa && u32(taa->pgm_hash) == 0xcfa125dd && RytyVr::FrameJitter(x, y);
+    }();
+    if (prepared && !widen_flat && !taa_jittered) {
         PhaseClock clock{stats.phase_ns[2]};
         from_prepared = CommitPrepared(*prepared, *pipeline, regs, trusted);
         if (from_prepared) {
@@ -1858,6 +1865,22 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     if (from_prepared) {
         Native::OrderedTiming::NotePrepared(Native::OrderedTiming::PreparedUsed);
+    }
+    // GFX-GT7-366: the game's TAA (ps cfa125dd) un-jitters by its constants 20/21; with the eyes
+    // jittered by RyGT (SHADGT_VR_JITTER) they are set to that jitter: c20 = -2 jx, c21 = 2 jy.
+    if (float jx, jy; RytyVr::FrameJitter(jx, jy)) {
+        if (const Shader::Info* taa = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+            taa && u32(taa->pgm_hash) == 0xcfa125dd) {
+            for (const auto& desc : taa->buffers) {
+                if (desc.IsSpecial()) continue;
+                const auto vsharp = desc.GetSharp(*taa);
+                if (vsharp.base_address && vsharp.GetSize() >= 88) {
+                    const std::array<float, 2> c{-2.0f * jx, 2.0f * jy};
+                    Core::RytyMemory::GuardedCopy(reinterpret_cast<void*>(vsharp.base_address + 80), c.data(), sizeof(c));
+                }
+                break;
+            }
+        }
     }
     DrawBindings& b = from_prepared ? prepared->bindings : NextBindings();
     binding_prepared = from_prepared ? prepared : nullptr; // FEAT-SGT-022: its binds may go to the binder
@@ -4515,6 +4538,19 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 s.cmd.setViewportWithCount(vk::ArrayProxy<const vk::Viewport>(u32(vps.size()), vps.data()));
                 issue();
                 s.cmd.setViewportWithCount(vk::ArrayProxy<const vk::Viewport>(u32(viewports.size()), viewports.data()));
+            } else if (float jx, jy; targets.depth &&
+                       targets.depth->info.resources.layers == 2 && targets.depth->info.size.width >= 1024 &&
+                       !s.dynamic.viewports.empty() && RytyVr::FrameJitter(jx, jy)) {
+                // GFX-GT7-366: the scene's draws into the eyes moved by this frame's sub-pixel
+                // jitter, as the game moves its flat view for its TAA (the motion stays as it is).
+                const auto viewports = s.dynamic.viewports;
+                auto vps = viewports;
+                const float px = jx * float(targets.depth->info.size.width);
+                const float py = jy * float(targets.depth->info.size.height);
+                for (auto& v : vps) v.x += px, v.y += py;
+                s.cmd.setViewportWithCount(vk::ArrayProxy<const vk::Viewport>(u32(vps.size()), vps.data()));
+                issue();
+                s.cmd.setViewportWithCount(vk::ArrayProxy<const vk::Viewport>(u32(viewports.size()), viewports.data()));
             } else {
                 issue();
             }
@@ -4919,10 +4955,28 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     if (const Shader::Info* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         fs && (fs->pgm_hash == 0xcfa125dd || fs->pgm_hash == 0xaa3822a3)) {
         static std::atomic<u32> seen{};
-        if (const u32 n = seen.fetch_add(1); n < 12 || n % 2000 == 0) {
+        if (const u32 n = seen.fetch_add(1); n < 12 || (n > 4000 && n < 4012)) {
             const auto* c = targets.colors[0];
-            std::fprintf(stderr, "[vr] game AA %#x #%u frame %llu target %ux%u\n", u32(fs->pgm_hash), n,
-                         (unsigned long long)frame, c ? c->info.size.width : 0, c ? c->info.size.height : 0);
+            const auto* r = targets.colors[1];
+            extern std::atomic<const void*> g_vr_taa_result;
+            if (c && c->info.size.width == 2048) g_vr_taa_result = r;
+            for (const auto* in : b.sampled) {
+                std::fprintf(stderr, "[vr]   TAA reads %p %ux%u layers %u\n", (const void*)in, in ? in->info.size.width : 0,
+                             in ? in->info.size.height : 0, in ? u32(in->info.resources.layers) : 0);
+            }
+            std::array<float, 24> k{};
+            for (const auto& desc : fs->buffers) {
+                if (desc.IsSpecial()) continue;
+                const auto vsharp = desc.GetSharp(*fs);
+                if (vsharp.base_address && vsharp.GetSize() >= sizeof(k)) {
+                    Core::RytyMemory::GuardedCopy(k.data(), reinterpret_cast<const void*>(vsharp.base_address), sizeof(k));
+                }
+                break;
+            }
+            std::fprintf(stderr, "[vr] game AA %#x #%u frame %llu target %ux%u (%p) result %ux%u (%p) layers %u/%u, viewport-layer %u, c14 %g c15 %g c20 %g c21 %g c22 %g c23 %g c24 %g c25 %g c12 %g c13 %g c16 %g c17 %g\n",
+                         u32(fs->pgm_hash), n, (unsigned long long)frame, c ? c->info.size.width : 0,
+                         c ? c->info.size.height : 0, (const void*)c, r ? r->info.size.width : 0,
+                         r ? r->info.size.height : 0, (const void*)r, c ? u32(c->info.resources.layers) : 0, r ? u32(r->info.resources.layers) : 0, u32(targets.color_ranges[0].layer), k[14], k[15], k[20], k[21], k[22], k[23], k[24], k[25], k[12], k[13], k[16], k[17]);
         }
     }
 #endif

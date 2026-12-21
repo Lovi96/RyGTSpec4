@@ -25,6 +25,10 @@ class Scheduler;
 
 namespace Vulkan::RytyVr {
 
+/// GFX-GT7-366: the sub-pixel jitter of the frame now recorded (of the eye picture's width and height),
+/// by which the scene's draws into the eyes are moved and the game's TAA un-jitters; false when off.
+bool FrameJitter(float& x, float& y);
+
 /// Around a draw's stars in the picture's units, -1 to 1 (PERF-GT7-336).
 struct StarBox {
     float left = 0.0f, right = 0.0f, low = 0.0f, high = 0.0f;
