@@ -386,7 +386,7 @@ u64 PS4_SYSV_ABI SubmitTickHook(int ticks, u64 from) {
     const bool at_once = on && EndsAtDecode() && !Dev("tickwait");
 #ifdef RYGT_VR_DEV
     // The words "tickwait" and "noruns" (PERF-GT7-426): as before. Frames a second of each stretch, to compare within a run.
-    const int words = Dev("tickwait") + 2 * Dev("noruns");
+    const int words = Dev("tickwait") + 2 * Dev("noruns") + 4 * Dev("carmid") + 8 * (Dev("carfine") + 2 * Dev("carlow") + 4 * Dev("carmix"));
     g_no_runs.store(words & 2, std::memory_order_relaxed);
     static int was = 0;
     static u64 frames = 0, early = 0;
@@ -396,7 +396,8 @@ u64 PS4_SYSV_ABI SubmitTickHook(int ticks, u64 from) {
     if (words != was) {
         const auto now = std::chrono::steady_clock::now();
         const double seconds = std::chrono::duration<double>(now - since).count();
-        static constexpr const char* names[]{"-", "tickwait", "noruns", "both"};
+        static constexpr const char* names[]{"-", "tickwait", "noruns", "both", "carmid", "5", "6", "7", "carfine", "9", "10", "11", "12", "13", "14", "15", "carlow",
+            "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "carmix"};
         Log("submit at once %s: %llu frames in %.2f s, %.1f a second; %llu came before their tick (of %d)",
             names[was], static_cast<unsigned long long>(frames), seconds, double(frames) / seconds,
             static_cast<unsigned long long>(early), ticks);
@@ -3131,33 +3132,40 @@ void OpenTracks(u8* game) {
 
 /// GFX-GT7-380 (SHADGT_VR_CAR_LOD): how far away cars keep their finer models, a factor. The game divides its
 /// distances by 3.4 for the headset (lodVR.discreteBase; 1 on a screen, 1.5 on a PS4 Pro in VR). 0x2570890 picks a
-/// car's level, 0x25763d0 does the same sums for many cars.
+/// car's level, 0x25755ab does the same sums for many cars; both start from the view's number at +0x34.
+/// GFX-GT7-431: only for the eyes, whose views LeanSideViews marks by that number's lowest bit. Mirrors and the
+/// cars' reflections, too small and blurred to show it, keep the game's models.
 void FinerCars(Native::NearCode& code, u8* game) {
     const char* const env = std::getenv("SHADGT_VR_CAR_LOD");
     const float factor = env && *env ? std::clamp(std::strtof(env, nullptr), 0.5f, 10.0f) : 1.0f;
 #ifndef RYGT_VR_DEV
     if (factor == 1.0f) return;
 #endif
-    static constexpr std::array<u8, 5> one{0xc5, 0xfa, 0x59, 0x4d, 0xd0};         // vmulss xmm1, xmm0, [rbp-0x30]
-    static constexpr std::array<u8, 6> many{0x41, 0xb8, 0x04, 0x00, 0x00, 0x00}; // mov r8d, 4
-    if (!Matches(game, 0x257099a, one, "a car's detail") || !Matches(game, 0x25763d0, many, "the cars' detail")) return;
-    u8* const cave = code.Alloc(64);
+    static constexpr std::array<u8, 5> one{0xc5, 0xfa, 0x10, 0x42, 0x34};        // vmovss xmm0, [rdx+0x34]
+    static constexpr std::array<u8, 6> many{0xc4, 0xc1, 0x7a, 0x10, 0x40, 0x34}; // vmovss xmm0, [r8+0x34]
+    if (!Matches(game, 0x25708e0, one, "a car's detail") || !Matches(game, 0x25755ab, many, "the cars' detail")) return;
+    u8* const cave = code.Alloc(128);
     if (!cave) return;
-    std::memcpy(cave, &factor, 4);
+    const std::array<float, 2> factors{factor, 1.0f}; // the eyes, other views
+    std::memcpy(cave, factors.data(), sizeof(factors));
 #ifdef RYGT_VR_DEV
     g_car_lod = reinterpret_cast<float*>(cave);
 #endif
-    const auto make = [&](u8* at, std::span<const u8> was, u8 a, u8 b) { // was; vmulss xmmN, xmmN, [factor]; ret
-        std::memcpy(at, was.data(), was.size());
-        at += was.size();
-        const u8 mul[4]{0xc5, a, 0x59, b};
-        const s32 d = s32(cave - (at + 8));
-        std::memcpy(at, mul, 4), std::memcpy(at + 4, &d, 4);
-        at[8] = 0xc3;
+    const auto make = [&](u8* at, std::span<const u8> was, std::initializer_list<u8> marked) {
+        const auto times = [&](const u8* by) { // vmulss xmm0, xmm0, [by]; ret
+            static constexpr u8 mul[4]{0xc5, 0xfa, 0x59, 0x05};
+            const s32 d = s32(by - (at + 8));
+            std::memcpy(at, mul, 4), std::memcpy(at + 4, &d, 4);
+            at[8] = 0xc3, at += 9;
+        };
+        std::memcpy(at, was.data(), was.size()), at += was.size();
+        for (const u8 b : marked) *at++ = b; // test byte [the number], 1
+        *at++ = 0x74, *at++ = 9;             // jz to the second
+        times(cave), times(cave + 4);
     };
-    make(cave + 16, one, 0xf2, 0x0d);
-    make(cave + 40, many, 0xea, 0x15);
-    FlushInstructionCache(GetCurrentProcess(), cave, 64);
+    make(cave + 16, one, {0xf6, 0x42, 0x34, 0x01});
+    make(cave + 64, many, {0x41, 0xf6, 0x40, 0x34, 0x01});
+    FlushInstructionCache(GetCurrentProcess(), cave, 128);
     const auto patch = [&](u64 where, size_t size, const u8* to) {
         u8* const p = game + where;
         DWORD old = 0;
@@ -3166,8 +3174,8 @@ void FinerCars(Native::NearCode& code, u8* game) {
         p[0] = 0xe8, std::memcpy(p + 1, &d, 4), std::memset(p + 5, 0x90, size - 5);
         VirtualProtect(p, size, old, &old), FlushInstructionCache(GetCurrentProcess(), p, size);
     };
-    patch(0x257099a, one.size(), cave + 16);
-    patch(0x25763d0, many.size(), cave + 40);
+    patch(0x25708e0, one.size(), cave + 16);
+    patch(0x25755ab, many.size(), cave + 64);
 }
 void LeanSideViews(Native::NearCode& code, u8* game) {
     static constexpr std::array<u8, 13> lod{0xc5, 0xfa, 0x11, 0x4e, 0x34, 0xc5, 0xfa, 0x10, 0x8d, 0x50, 0xfe, 0xff, 0xff};
@@ -3205,7 +3213,11 @@ void LeanSideViews(Native::NearCode& code, u8* game) {
         put({0xc5, 0xf2, 0x59, 0x0d}), rel(cave + 24);                 // vmulss xmm1, xmm1, [cave + 24]
     }
     for (u8 b : lod) *at++ = b;
-    put({0xc3});
+    // GFX-GT7-431: the eyes' views have the number's lowest bit set, others not.
+    put({0x41, 0x83, 0xfb, 0x00, 0x75, 0x0e});                         // cmp r11d, 0; jne to the and
+    put({0x80, 0xbd, 0x9c, 0xfe, 0xff, 0xff, 0x00, 0x75, 0x05});       // cmp byte [rbp-0x164], 0; jne to the and
+    put({0x80, 0x4e, 0x34, 0x01, 0xc3});                               // or byte [rsi+0x34], 1; ret
+    put({0x80, 0x66, 0x34, 0xfe, 0xc3});                               // and byte [rsi+0x34], 0xfe; ret
     u8* const do_mirror_far = at;
     for (u8 b : mirror_far) *at++ = b;
     put({0xc5, 0xda, 0x59, 0x25}), rel(cave + 8), put({0xc3});         // vmulss xmm4, xmm4, [word 2]; ret
@@ -3218,7 +3230,7 @@ void LeanSideViews(Native::NearCode& code, u8* game) {
     u8* const do_env_world = at;
     for (u8 b : env_world) *at++ = b;
     put({0xc5, 0xf2, 0x59, 0x0d}), rel(cave + 12), put({0xc3});        // vmulss xmm1, xmm1, [word 3]; ret
-    FlushInstructionCache(GetCurrentProcess(), cave, 128);
+    FlushInstructionCache(GetCurrentProcess(), cave, 256);
     const auto patch = [&](u64 where, size_t size, u8 op, const u8* to) { // op: 0xe8 call, 0xe9 jmp
         u8* const p = game + where; DWORD old = 0;
         if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) return;
@@ -4557,7 +4569,15 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
                 const float own = Dev("widejit") ? 0.0f : 1.0f;
 #ifdef RYGT_VR_DEV
                 if (g_eye_lod) *g_eye_lod = Dev("eyefine") ? 3.4f : Dev("eyemid") ? 2.27f : 1.0f;
-                if (g_car_lod) *g_car_lod = Dev("carfine") ? 3.4f : Dev("carmid") ? 2.27f : 1.0f;
+                if (g_car_lod) {
+                    // "carlow": only the rougher models' borders; "carmix": those, and the full model somewhat.
+                    g_car_lod[0] = Dev("carfine") ? 3.4f : Dev("carmid") ? 2.27f : Dev("carmix") ? 1.7f : 1.0f;
+                    const float low = Dev("carlow") ? 3.4f : Dev("carmix") ? 2.0f : 1.0f;
+                    auto* const borders = reinterpret_cast<volatile float*>(g_late.game + 0x63c5680);
+                    static bool told = false;
+                    if (!std::exchange(told, true)) Log("cars' borders %g %g %g", borders[0], borders[1], borders[2]);
+                    borders[0] = 3.0f * low, borders[1] = 20.0f * low, borders[2] = 500.0f * low;
+                }
 #endif
                 FocusAim(aim.x, aim.y, aim.zoom_x, aim.zoom_y, shift[0] * own, shift[1] * own);
                 g_frame_jitter_x = shift[0], g_frame_jitter_y = shift[1];
