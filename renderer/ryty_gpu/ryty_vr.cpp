@@ -2888,8 +2888,25 @@ void AutoDrive(u8* race) {
         const auto ask = [&](int method) { return (*reinterpret_cast<bool(PS4_SYSV_ABI***)(u8*)>(object))[method / 8](object); };
         kinds += std::to_string(slot) + ":" + std::to_string(entry_index) + "=" + std::to_string(kind) +
                  (ask(0x88) ? "x" : "") + (ask(0x90) ? "+ " : "- ");
-        if (kind == 0 && player < 0) player = slot;
     }
+    // The drivers themselves: which kind drives each slot now, and which it has.
+    if (u8* const holder = *reinterpret_cast<u8**>(race + 0x2558)) {
+        if (u8* const drivers = *reinterpret_cast<u8**>(holder + 0x90)) {
+            for (int slot = 0; slot < 16; ++slot) {
+                const int now = *reinterpret_cast<s8*>(drivers + 0x608 + slot);
+                kinds += "| " + std::to_string(slot) + " now " + std::to_string(now) + " has ";
+                for (int kind = 0; kind < 4; ++kind) {
+                    kinds += *reinterpret_cast<u64*>(drivers + 8 + 0x20 * slot + 8 * kind) ? '1' : '0';
+                }
+                // Only the player's car has both its own driver and the computer's (kinds 0 and 1).
+                if (now == 0 && *reinterpret_cast<u64*>(drivers + 8 + 0x20 * slot) &&
+                    *reinterpret_cast<u64*>(drivers + 16 + 0x20 * slot)) {
+                    player = slot;
+                }
+            }
+        }
+    }
+    if (const char* const env = std::getenv("RYGT_VR_AUTODRIVE_SLOT")) player = std::atoi(env);
     Log("drivers %s: the player's is %d", kinds.c_str(), player);
     if (player >= 0) change(race, taken = player, 1, false);
 }
