@@ -603,3 +603,24 @@ Together 80-86 in the pack. `sampler.py`/`symprof.py` in the test folder show wh
   core less: Tokyo's last ten seconds 78 -> 87 pictures a second, a race start 83 -> 75. So it is tried while driving (1.5 s
   between two such stretches without) and kept only when 3 % faster. `SHADGT_VR_RECORDER_CORE`: 0 never, 1 always. A core
   for the decoder as well, or sharing the recorder's with one of its partners, gained nothing.
+- **What limited Tokyo in traffic**: a chain of about five answers a frame. The game's jobs spin on labels that its particles'
+  ring (guest queue 4) and a second ring (queue 6) write, one after the other. Each answer took 1.5 to 3.5 ms: behind the
+  graphics work waiting for the recorder, then behind graphics on the card. On the card's compute queue one takes 0.1-0.2 ms.
+- **PERF-GT7-393/394**: user data is asked for ahead of the decoder; the read-ahead window follows its use.
+- **PERF-GT7-395** (`SHADGT_VR_END_AT_DECODE`): a stereo frame ends for the game when it is decoded.
+- **PERF-GT7-396** (`SHADGT_VR_CHOICES`): the pipeline chosen for a register state is remembered, with a hash of the user
+  data words that decide. 80 % are found again; checked: 8.2 million, 0 differ.
+- **PERF-GT7-397** (`SHADGT_VR_BUILD_EARLY`): the game's builder starts when the frame before is recorded.
+- **PERF-GT7-398** (`SHADGT_VR_FAST_LANE`): work of the two rings passes the graphics jobs in the recorder's queue, except
+  those whose results it may wait for (`fast_after`).
+- **PERF-GT7-399** (`SHADGT_VR_SECOND_RING`): the second ring (program 1c0f802e) on the compute queue too, with the
+  1024x1024x4 map its programs read. A bound picture that was not foreseen switches the compute queue off for good: it did
+  when that map became allowed, until the check knew it.
+- **PERF-GT7-400**: a fence of those rings waits for the last graphics fence of its label, not for all graphics.
+- **PERF-GT7-404** (`SHADGT_VR_REPEAT_INDICES`): in traffic the recorder was 93 % busy; 1,900 of 5,300 jobs a frame were full
+  draws into the eyes at 2.4 us. 36 % of all draws change nothing but the index buffer and its count (the next piece of
+  mesh): the decoder now takes them as repeats, and `RepeatDraw` binds other indices, vertex buffers and pictures. 1,750 ->
+  3,550 repeats a frame at 1.2 us. Checked: 11 million, 0 differ. Tokyo in traffic 72-85 -> 84-91.
+- Test builds print `[jobs]`: the recorder's jobs by kind (d draw, r repeat, c dispatch, o other) and picture size, with
+  share, number a second and ns each. The usage profile may be recorded in Tokyo now (`SHADGT_VR_DEV_ALL_TRACKS` works in
+  the training build); a new one changed nothing measurable.

@@ -458,6 +458,8 @@ private:
     /// PERF-GT7-384: the registers as of the last draw or dispatch, and that draw's job.
     std::unique_ptr<Regs> sent_regs;
     u64 sent_job = ~u64{1};
+    /// PERF-GT7-396: a hash of sent_regs' registers a pipeline depends on, kept up with each delta.
+    u64 pipeline_state = 0;
     decltype(last_cb_extent) sent_cb_extent{};
     decltype(last_db_extent) sent_db_extent{};
     u32 verify_interval{};
@@ -619,6 +621,8 @@ private:
     std::optional<u32> staged_index_offset;
     /// Waits for the recorder thread to finish, before the command thread uses the rasterizer.
     bool WaitsYieldToRecorder() const; ///< PERF-GT7-046
+    bool InFastLane() const;
+    u64 fast_after{}; ///< PERF-GT7-398: jobs that come before the fast lane's next
     void SyncRecorder(std::string_view reason);
     /// Whether [address, address + size) overlaps a command buffer being decoded.
     bool WritesLiveCommands(VAddr address, u64 size) const;

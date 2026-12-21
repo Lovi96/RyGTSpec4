@@ -42,8 +42,12 @@ inline bool HiddenNow(u64 hash) {
     if (!path) return false;
     static std::atomic<u64> range{~u64{0} >> 32 << 32}; // first above, last below: none
     static std::atomic<s64> read{};
-    const s64 now = std::chrono::steady_clock::now().time_since_epoch() / std::chrono::milliseconds(200);
-    if (read.exchange(now) != now) {
+    static std::atomic<u32> turns{}; // the clock costs more than the rest of this: read every 1024th draw
+    const u32 turn = turns.load(std::memory_order_relaxed);
+    turns.store(turn + 1, std::memory_order_relaxed);
+    const s64 now = turn & 1023 ? read.load(std::memory_order_relaxed)
+                                : std::chrono::steady_clock::now().time_since_epoch() / std::chrono::milliseconds(200);
+    if (read.load(std::memory_order_relaxed) != now && read.exchange(now) != now) {
         char text[256]{};
         if (std::FILE* file = std::fopen(path, "rb")) {
             std::fread(text, 1, sizeof(text) - 1, file);
@@ -103,6 +107,8 @@ inline bool On(u64 frame) { // the recorder's thread only
         }
         lines.clear();
     }
+    static u32 turn = 0;
+    if (++turn & 1023) return false;
     const auto now = std::chrono::steady_clock::now();
     if (now - read < std::chrono::milliseconds(200)) return false;
     read = now;

@@ -192,6 +192,7 @@ static Rasterizer::RepeatRules MakeRepeatRules(const Shader::Info& info, const G
 bool Rasterizer::RepeatSelection(SelectedPipeline& selected, bool& other_textures) {
     other_textures = false;
     bool pictures = false;
+    bool vertices = false;
     const auto& regs = liverpool->DrawRegs();
     auto& last = last_selection;
     const auto& stages = last.pipeline->CanonicalStages();
@@ -208,6 +209,7 @@ bool Rasterizer::RepeatSelection(SelectedPipeline& selected, bool& other_texture
         info->user_data = program->user_data;
         info->pgm_base = program->template Address<VAddr>();
         info->RefreshFlatBuf();
+        refreshed[stage] = info;
         auto& flat = info->flattened_ud_buf;
         auto& before = last.flat[stage];
         if (flat.size() != before.size() || flat.size() != rules->same.size()) return false;
@@ -216,7 +218,7 @@ bool Rasterizer::RepeatSelection(SelectedPipeline& selected, bool& other_texture
             differs |= (flat[i] ^ before[i]) & rules->same[i];
             tables |= (flat[i] ^ before[i]) & rules->tables[i];
         }
-        if (tables != 0) return false;
+        vertices |= tables != 0; // PERF-GT7-404
         pictures |= differs != 0;
         for (const auto& [low, high] : rules->addresses) {
             if (((flat[low] | (flat[high] & 0xff)) == 0) != ((before[low] | (before[high] & 0xff)) == 0)) return false;
@@ -227,7 +229,8 @@ bool Rasterizer::RepeatSelection(SelectedPipeline& selected, bool& other_texture
         std::ranges::copy(info->user_data, out.user_data.begin());
         out.flattened = flat;
     }
-    if (pictures) { // the program variant may be another one: selected in full
+    selected.other_vertices = vertices;
+    if (pictures || vertices) { // the program variant may be another one: selected in full
         other_textures = true;
         return false;
     }
@@ -236,8 +239,251 @@ bool Rasterizer::RepeatSelection(SelectedPipeline& selected, bool& other_texture
     return true;
 }
 
+// --- PERF-GT7-396: choices remembered by register state (SHADGT_VR_CHOICES=0: off) ---
+
+static std::array<u64, 3> g_choice_misses{}; ///< DIAG-GT7-396: no such state; too old; other words
+
+static bool RemembersChoices() {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_VR_CHOICES");
+        return !(env && env[0] == '0');
+    }();
+    return on && Rasterizer::RepeatsDraws();
+}
+
+static Rasterizer::ChoiceRules MakeChoiceRules(const Shader::Info& info) {
+    Rasterizer::ChoiceRules rules{.identity = info.identity};
+    rules.flat_words = u32(info.flattened_ud_buf.size());
+    std::vector<u32> same(info.flattened_ud_buf.size(), 0);
+    // `bits`: what counts of each word; `zero`: the bits that count only as zero or not.
+    const auto mark = [&](const auto& fetch, const auto& bits, const auto& zero) {
+        using Fetch = std::decay_t<decltype(fetch)>;
+        Rasterizer::ChoiceRules::Zeros zeros{};
+        bool any = false, whole = true;
+        std::array<int, Fetch::N> at{};
+        for (u32 i = 0; i < Fetch::N; ++i) {
+            at[i] = fetch.summary == Fetch::Summary::SingleLoad ? int(fetch.offsets[0] + i)
+                    : fetch.summary == Fetch::Summary::Invalid || !((fetch.load_mask >> i) & 1) ? -1
+                                                                                                : int(fetch.offsets[i]);
+            whole &= at[i] < 0 || size_t(at[i]) < same.size(); // a word not loaded is a constant of the shader
+        }
+        for (u32 i = 0; i < Fetch::N; ++i) {
+            if (at[i] < 0 || size_t(at[i]) >= same.size()) {
+                continue;
+            }
+            same[at[i]] |= whole ? bits[i] : ~0u;
+            if (whole && zero[i] != 0) {
+                zeros.at[i] = u16(at[i]);
+                zeros.bits[i] = zero[i];
+                any = true;
+            }
+        }
+        if (any) {
+            rules.zeros.push_back(zeros);
+        }
+    };
+    const auto words = [](auto sharp) {
+        std::array<u32, sizeof(sharp) / 4> result;
+        std::memcpy(result.data(), &sharp, sizeof(sharp));
+        return result;
+    };
+    for (const auto& desc : info.images) {
+        AmdGpu::Image bits{}, zero{};
+        bits.data_format = bits.num_format = ~0ull;
+        bits.dst_sel_x = bits.dst_sel_y = bits.dst_sel_z = bits.dst_sel_w = ~0ull;
+        bits.type = ~0ull;
+        if (desc.mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex) {
+            bits.base_level = bits.last_level = ~0ull;
+        }
+        zero.base_address = ~0ull;
+        mark(desc.sharp_fetch, words(bits), words(zero));
+    }
+    for (const auto& desc : info.samplers) {
+        const std::array<u32, 4> bits{1u << 15 | 1u << 20, 0, 0, 0}, zero{~0u, ~0u, ~0u, ~0u};
+        mark(desc.sharp_fetch, bits, zero);
+    }
+    for (const auto& desc : info.fmasks) {
+        std::array<u32, 8> bits, zero{};
+        bits.fill(~0u);
+        mark(desc.sharp_fetch, bits, zero);
+    }
+    for (const auto& desc : info.buffers) {
+        if (!desc.IsSpecial()) {
+            const std::array<u32, 4> bits{0, ~0xffu, ~0u, ~0u}, zero{~0u, 0xffu, 0, 0};
+            mark(desc.sharp_fetch, bits, zero);
+        }
+    }
+    if (info.has_fetch_shader) { // the same fetch code
+        for (u32 i = 0; i < 2; ++i) {
+            if (info.fetch_shader_sgpr_base + i < same.size()) {
+                same[info.fetch_shader_sgpr_base + i] = ~0u;
+            }
+        }
+    }
+    for (u32 i = 0; i < same.size(); ++i) {
+        if (same[i] != 0) {
+            rules.same.emplace_back(i, same[i]);
+        }
+    }
+    return rules;
+}
+
+/// What the variant takes of a vertex attribute (StageSpecialization::SetVertexAttributeSpec).
+static u32 AttributeWord(const Shader::Gcn::VertexAttribute& attribute, const Shader::Info& info) {
+    const auto sharp = attribute.GetSharp(info);
+    if (!sharp) {
+        return 0;
+    }
+    if (Shader::Gcn::VertexAttribute::IsGarbage(sharp)) {
+        return 1;
+    }
+    const auto select = sharp.DstSelect();
+    return 2 | u32(AmdGpu::GetNumberClass(sharp.GetNumberFmt())) << 4 | u32(select.array[0]) << 16 |
+           u32(select.array[1]) << 20 | u32(select.array[2]) << 24 | u32(select.array[3]) << 28;
+}
+
+/// A hash of what the rules (and a vertex stage's attributes) take of a stage's words.
+static u64 ChoiceHash(const Rasterizer::ChoiceRules& rules, const Shader::Info& info,
+                      const GraphicsPipeline& pipeline) {
+    const u32* const flat = info.flattened_ud_buf.data();
+    u64 hash = 0, factor = 0x9E3779B97F4A7C15ull;
+    const auto add = [&](u32 word) { // a sum: no step waits for the one before it
+        hash += (u64{word} + 0x243F6A88ull) * factor;
+        factor += 0xD1B54A32D192ED02ull * 2;
+    };
+    for (const auto& [at, bits] : rules.same) {
+        add(flat[at] & bits);
+    }
+    for (const auto& zeros : rules.zeros) {
+        u32 any = 0;
+        for (u32 i = 0; i < 4; ++i) {
+            any |= flat[zeros.at[i]] & zeros.bits[i];
+        }
+        add(any != 0);
+    }
+    if (info.sw_stage == Shader::SwStage::Vertex) {
+        for (const auto& attribute : pipeline.GetFetchShader().attributes) {
+            add(AttributeWord(attribute, info));
+        }
+    }
+    return hash ^ hash >> 32;
+}
+
+static s64 ChoiceClock() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool Rasterizer::RememberedSelection(SelectedPipeline& selected, u64 state) {
+    const auto found = choices.find(state);
+    if (found == choices.end()) {
+        ++g_choice_misses[0];
+        return false;
+    }
+    const auto& regs = liverpool->DrawRegs();
+    auto& ways = found->second;
+    const s64 now = ChoiceClock();
+    const u64 unmaps = g_guest_unmaps.load(std::memory_order_acquire);
+    // Chosen anew now and then: the cache keeps the pipelines it is asked for.
+    std::erase_if(ways, [&](const Choice& choice) { return now - choice.made > 2000 || choice.unmaps != unmaps; });
+    g_choice_misses[1] += ways.empty();
+    g_choice_misses[2] += !ways.empty(); // less those that fit
+    const auto fits = [&](Choice& choice) {
+        const auto& stages = choice.pipeline->CanonicalStages();
+        for (u32 stage = 0; stage < Shader::MaxStageTypes; ++stage) {
+            auto* const info = const_cast<Shader::Info*>(stages[stage]);
+            if (!info) {
+                continue;
+            }
+            const auto* const program = regs.ProgramForStage(u32(info->hw_stage));
+            const ChoiceRules* const rules = choice.rules[stage];
+            if (!program || !rules || rules->identity != info->identity ||
+                choice.repeat_rules[stage]->identity != info->identity) {
+                return false;
+            }
+            if (refreshed[stage] != info) { // else RepeatSelection has read them for this very draw
+                info->user_data = program->user_data;
+                info->pgm_base = program->template Address<VAddr>();
+                info->RefreshFlatBuf();
+                refreshed[stage] = info;
+            }
+            if (info->flattened_ud_buf.size() != rules->flat_words ||
+                ChoiceHash(*rules, *info, *choice.pipeline) != choice.hash[stage]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    for (size_t way = 0; way < ways.size(); ++way) {
+        if (!fits(ways[way])) {
+            continue;
+        }
+        if (way != 0) {
+            std::swap(ways[way], ways[0]);
+        }
+        --g_choice_misses[2];
+        const Choice& choice = ways[0];
+        const auto& stages = choice.pipeline->CanonicalStages();
+        for (u32 stage = 0; stage < Shader::MaxStageTypes; ++stage) {
+            auto& out = selected.stages[stage];
+            const Shader::Info* const info = stages[stage];
+            out.present = info != nullptr;
+            out.seed.reset();
+            last_selection.rules[stage] = info ? choice.repeat_rules[stage] : nullptr;
+            if (!info) {
+                continue;
+            }
+            out.pgm_base = info->pgm_base;
+            out.num_user_data = static_cast<u32>(info->user_data.size());
+            std::ranges::copy(info->user_data, out.user_data.begin());
+            out.flattened = info->flattened_ud_buf;
+            last_selection.flat[stage] = info->flattened_ud_buf;
+        }
+        selected.pipeline = last_selection.pipeline = choice.pipeline;
+        selected.keepalive[0] = last_selection.keepalive = choice.keepalive;
+        return true;
+    }
+    return false;
+}
+
+void Rasterizer::RememberSelection(const SelectedPipeline& selected, u64 state) {
+    if (choices.size() > 8192) {
+        choices.clear();
+    }
+    Choice choice;
+    choice.pipeline = selected.pipeline;
+    choice.keepalive = selected.keepalive[0];
+    choice.made = ChoiceClock();
+    choice.unmaps = g_guest_unmaps.load(std::memory_order_acquire);
+    const auto& stages = selected.pipeline->CanonicalStages();
+    for (u32 stage = 0; stage < Shader::MaxStageTypes; ++stage) {
+        if (!stages[stage]) {
+            continue;
+        }
+        if (!selected.stages[stage].present || !last_selection.rules[stage]) {
+            return;
+        }
+        const Shader::Info& info = *stages[stage];
+        auto& rules = choice_rules[&info];
+        if (rules.identity != info.identity) {
+            rules = MakeChoiceRules(info);
+        }
+        choice.rules[stage] = &rules;
+        choice.repeat_rules[stage] = last_selection.rules[stage];
+        if (info.flattened_ud_buf.size() != rules.flat_words) {
+            return;
+        }
+        choice.hash[stage] = ChoiceHash(rules, info, *selected.pipeline);
+    }
+    auto& ways = choices[state];
+    if (ways.size() >= 4) {
+        ways.pop_back();
+    }
+    ways.insert(ways.begin(), std::move(choice));
+}
+
 Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
-    const DrawIndirectParams* indirect, bool repeats) {
+    const DrawIndirectParams* indirect, bool repeats, u64 state) {
     // The command thread's registers are those of the draw it is decoding.
     const auto& regs = liverpool->DrawRegs();
     bool depth_copy;
@@ -265,10 +511,11 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     selected.vertex_sgpr_offset = indirect ? indirect->vertex_sgpr_offset : 0;
     selected.instance_sgpr_offset = indirect ? indirect->instance_sgpr_offset : 0;
     selected.quad_tess_pipeline = nullptr;
-    selected.repeats = selected.other_textures = false;
+    selected.repeats = selected.other_textures = selected.other_vertices = false;
     bool other_textures = false;
     const GraphicsPipeline* const pipeline_before = last_selection.pipeline;
     std::unique_lock lk{pipeline_cache.LookupMutex()};
+    refreshed = {};
     if (repeats && last_selection.pipeline && RepeatSelection(selected, other_textures)) { // PERF-GT7-384
         selected.repeats = true;
         if (ChecksRepeats()) {
@@ -286,6 +533,46 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
         }
         return snapshot;
     }
+#ifdef RYGT_VR_DEV
+    static u64 long_way = 0, remembered = 0; // DIAG-GT7-396
+    if ((long_way + remembered) >= 500000) {
+        std::fprintf(stderr, "[vr] pipelines remembered: %llu, chosen the long way: %llu (new state %llu, old %llu, other words %llu)\n",
+                     (unsigned long long)remembered, (unsigned long long)long_way, (unsigned long long)g_choice_misses[0],
+                     (unsigned long long)g_choice_misses[1], (unsigned long long)g_choice_misses[2]);
+        g_choice_misses = {};
+        long_way = remembered = 0;
+    }
+#endif
+    const bool plain = RemembersChoices() && !quad_list && !regs.stage_enable.hs_en && !regs.stage_enable.gs_en;
+    if (indirect) { // these are in the pipeline's key too
+        state ^= (u64{indirect->vertex_sgpr_offset} << 32 | indirect->instance_sgpr_offset | 1ull << 63) * 0x9E3779B97F4A7C15ull;
+    }
+    if (plain && RememberedSelection(selected, state)) { // PERF-GT7-396
+#ifdef RYGT_VR_DEV
+        ++remembered;
+#endif
+        selected.other_textures = other_textures && selected.pipeline == pipeline_before;
+        if (indirect) {
+            last_selection.pipeline = nullptr;
+        }
+        if (ChecksRepeats()) {
+            static u64 checked = 0, wrong = 0;
+            const auto* const own = pipeline_cache.GetGraphicsPipelineUnlocked(indirect ? *indirect : DrawIndirectParams{
+                .vertex_sgpr_offset = 0, .instance_sgpr_offset = 0, .tessellate_quads = false}, lk);
+            if (own != selected.pipeline && wrong++ < 40) {
+                std::fprintf(stderr, "[vr] remembered pipeline check: %p, not %p\n", (const void*)selected.pipeline,
+                             (const void*)own);
+            }
+            if (++checked % 200000 == 0) {
+                std::fprintf(stderr, "[vr] remembered pipeline check: %llu checked, %llu differ\n",
+                             (unsigned long long)checked, (unsigned long long)wrong);
+            }
+        }
+        return snapshot;
+    }
+#ifdef RYGT_VR_DEV
+    ++long_way;
+#endif
     selected.pipeline = pipeline_cache.GetGraphicsPipelineUnlocked(indirect ? *indirect : DrawIndirectParams{
         .vertex_sgpr_offset = 0,
         .instance_sgpr_offset = 0,
@@ -297,7 +584,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     }
     selected.other_textures = other_textures && selected.pipeline && selected.pipeline == pipeline_before; // PERF-GT7-389
     last_selection.pipeline = nullptr;
-    if (RepeatsDraws() && selected.pipeline && !quad_list && !indirect && !regs.stage_enable.hs_en &&
+    if (RepeatsDraws() && selected.pipeline && !quad_list && !regs.stage_enable.hs_en &&
         !regs.stage_enable.gs_en) { // PERF-GT7-384
         const auto& stages = selected.pipeline->CanonicalStages();
         for (u32 stage = 0; stage < Shader::MaxStageTypes; ++stage) {
@@ -312,6 +599,12 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
         }
         last_selection.keepalive = selected.keepalive[0];
         last_selection.pipeline = selected.pipeline;
+        if (plain) {
+            RememberSelection(selected, state);
+        }
+        if (indirect) {
+            last_selection.pipeline = nullptr;
+        }
     }
     if (quad_list) {
         selected.quad_tess_pipeline = pipeline_cache.GetGraphicsPipelineUnlocked({

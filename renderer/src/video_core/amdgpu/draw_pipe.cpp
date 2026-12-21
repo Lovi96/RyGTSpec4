@@ -5,7 +5,9 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include <immintrin.h>
 #include <string>
@@ -440,7 +442,7 @@ void DrawPipe::RunDispatcher(std::stop_token stop) {
 
 bool DrawPipe::QueueIdle() {
     std::scoped_lock lk{mutex};
-    return finished == pushed && !recorder_callback_running;
+    return finished == pushed && fast_finished == fast_pushed && !recorder_callback_running;
 }
 
 void DrawPipe::Drain() {
@@ -449,7 +451,7 @@ void DrawPipe::Drain() {
     }
     std::unique_lock lk{mutex};
     ++stats.drains;
-    if (finished == pushed && !recorder_callback_running) {
+    if (finished == pushed && fast_finished == fast_pushed && !recorder_callback_running) {
         exclusive = true;
         return;
     }
@@ -458,7 +460,10 @@ void DrawPipe::Drain() {
     const auto start = std::chrono::steady_clock::now(); // PERF-SGT-025: the report's only
 #endif
     const u64 target = pushed;
-    done_cv.wait(lk, [this, target] { return finished >= target && !recorder_callback_running; });
+    const u64 fast_target = fast_pushed;
+    done_cv.wait(lk, [this, target, fast_target] {
+        return finished >= target && fast_finished >= fast_target && !recorder_callback_running;
+    });
     exclusive = true;
 #ifndef NDEBUG
     stats.drain_wait_us += MicrosecondsSince(start);
@@ -470,6 +475,40 @@ void DrawPipe::PushUrgent(Work&& work) {
     urgent.push_back(std::move(work));
     has_urgent.store(true, std::memory_order_release);
     work_cv.notify_all();
+}
+
+void DrawPipe::PushFast(Work&& work, u64 after) {
+    std::scoped_lock lk{mutex};
+    exclusive = false;
+    ++fast_pushed;
+    if (fast.empty()) {
+        fast_after.store(after, std::memory_order_release);
+    }
+    fast.push_back({std::move(work), after});
+    has_work.store(true, std::memory_order_release); // ends the recorder's look for work
+    if (recorder_waiting) {
+        work_cv.notify_one();
+    }
+}
+
+void DrawPipe::RunFast() {
+    while (finished_jobs.load(std::memory_order_relaxed) >= fast_after.load(std::memory_order_acquire)) {
+        Work work;
+        {
+            std::scoped_lock lk{mutex};
+            if (fast.empty() || fast.front().after > finished_jobs.load(std::memory_order_relaxed)) {
+                return;
+            }
+            work = std::move(fast.front().run);
+            fast.pop_front();
+            fast_after.store(fast.empty() ? ~u64{0} : fast.front().after, std::memory_order_release);
+        }
+        work();
+        ++fast_ran;
+        std::scoped_lock lk{mutex};
+        ++fast_finished;
+        done_cv.notify_all();
+    }
 }
 
 void DrawPipe::RunUrgent() {
@@ -533,6 +572,14 @@ DrawPipe::Stats DrawPipe::TakeStats() {
     return taken;
 }
 
+#ifdef RYGT_VR_DEV
+struct JobCost {
+    u64 jobs = 0, ticks = 0;
+    void Add(u64 t) { ++jobs, ticks += t; }
+};
+static std::unordered_map<u64, JobCost> job_kinds; // the recorder's thread only
+#endif
+
 void DrawPipe::Run(std::stop_token stop) {
     SCOPE_EXIT { Common::UpdateCoreOwner(1, false); };
 #ifdef RYTY_GPU
@@ -559,6 +606,7 @@ void DrawPipe::Run(std::stop_token stop) {
         {
             RecorderParts::Running running; // DIAG-GT7-005
             RunUrgent();
+            RunFast();
         }
         {
             std::unique_lock lk{mutex};
@@ -606,12 +654,13 @@ void DrawPipe::Run(std::stop_token stop) {
                 lk.lock();
             }
             if (queue.empty()) {
+                has_work.store(false, std::memory_order_relaxed);
                 recorder_waiting = true;
 #ifndef NDEBUG
                 const auto idle_from = std::chrono::steady_clock::now(); // DIAG-114
 #endif
                 work_cv.wait(lk, [&] {
-                    return !queue.empty() || (!urgent.empty() && !exclusive) ||
+                    return !queue.empty() || !fast.empty() || (!urgent.empty() && !exclusive) ||
                            stop.stop_requested();
                 });
                 recorder_waiting = false;
@@ -625,8 +674,8 @@ void DrawPipe::Run(std::stop_token stop) {
 #endif
             }
             if (queue.empty()) {
-                if (!urgent.empty() && !stop.stop_requested()) {
-                    continue; // urgent work only
+                if ((!urgent.empty() || !fast.empty()) && !stop.stop_requested()) {
+                    continue; // urgent or fast work only
                 }
                 return; // Stopped with nothing left to do.
             }
@@ -649,6 +698,7 @@ void DrawPipe::Run(std::stop_token stop) {
         Common::Nvtx::Scope nvtx{"recording"}; // DIAG-056
         RecorderParts::Running running;        // DIAG-GT7-005
         while (!batch.empty()) {
+            RunFast(); // PERF-GT7-398: all of it that was pushed before this job
             Work work = std::move(batch.front());
             batch.pop_front();
             // PERF-GT7-124 (SHADGT_JOB_PREFETCH=0 off): the next job's captures were written by the
@@ -673,7 +723,14 @@ void DrawPipe::Run(std::stop_token stop) {
             }
             static Common::SlowStage slow{Common::SlowSetting("SHADGT_SLOW_RECORDER")}; // DIAG-GT7-322
             slow.Begin();
+#ifdef RYGT_VR_DEV
+            g_job_kind = 0;
+            const u64 tsc = __rdtsc();
+#endif
             work();
+#ifdef RYGT_VR_DEV
+            job_kinds[g_job_kind == 0 ? 0 : u64{g_job_kind} << 32 | g_job_width << 16 | g_job_height].Add(__rdtsc() - tsc);
+#endif
             slow.End();
             ++ran;
 #ifndef NDEBUG
@@ -715,6 +772,18 @@ void DrawPipe::Run(std::stop_token stop) {
                         text += " " + std::to_string(jobs ? ns / jobs : 0) + "/" + std::to_string(jobs / 1000) + "k/" + std::to_string(ns / 10000000);
                     }
                     std::fprintf(stderr, "[vr] recorder, ns a job/jobs/%% busy, in each second:%s\n", text.c_str());
+                    u64 all = 1;
+                    for (const auto& [key, kind] : job_kinds) all += kind.ticks;
+                    std::vector<std::pair<u64, JobCost>> sorted(job_kinds.begin(), job_kinds.end());
+                    std::ranges::sort(sorted, [](const auto& a, const auto& b) { return a.second.ticks > b.second.ticks; });
+                    if (sorted.size() > 24) sorted.resize(24);
+                    text.clear();
+                    for (const auto& [key, kind] : sorted) {
+                        text += fmt::format(" {}{}x{} {:.1f}% {}/s {:.0f};", "odrc"[key >> 32 & 3], key >> 16 & 0xffff, key & 0xffff,
+                                            100.0 * kind.ticks / all, kind.jobs / 10, double(kind.ticks) / kind.jobs / 4.3);
+                    }
+                    std::fprintf(stderr, "[jobs]%s\n", text.c_str());
+                    job_kinds.clear();
                     seconds = {};
                     second = 0;
                 }

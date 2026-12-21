@@ -815,7 +815,7 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
     if (!last.pipeline || !trusted || !selected || selected->is_compute || selected->indirect ||
         selected->is_quad_list || last.job + 1 != r.Rec().job || last.frame != frame || last.list != s.list ||
         last.stream_serial != s.serial || last.recording_serial != s.resource_recording_serial || !s.rendering ||
-        last.generation != ReuseGeneration() || last.is_indexed != is_indexed || last.index_offset != index_offset ||
+        last.generation != ReuseGeneration() || last.is_indexed != is_indexed ||
         !binder || !s.cmd.Ring() || temporal.hud_batch_open || in_async || s.fb_held ||
         RytyVr::t_star_box.known || !late_bound_done.empty() || !binder_held.empty()) {
         REPEAT_END(NothingBefore);
@@ -854,6 +854,11 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
     // The new words go into the stages; the selection takes the old ones (and gives them back below).
     if (!r.InstallDrawStages(pipeline, selected->stages, true)) return false;
     const auto& regs = r.liverpool->DrawRegs();
+    const u64 index_base = regs.index_base_address.Address<VAddr>();
+    const bool other_indices = last.index_base != index_base || last.num_indices != regs.num_indices ||
+                               last.index_offset != index_offset; // PERF-GT7-404
+    const bool other_vertices = other_textures && selected->other_vertices;
+    static thread_local VertexIndexState indices; // its index half only, but for other vertex buffers
     DropDuePerFrameRegions();
     const auto taken_in = regions_taken_in;
     DrawBindings& before = *last.bindings;
@@ -878,7 +883,19 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
             BindTextures(*stage, regs, binding, b);
         }
     }
-    bool good = !b.failed && !b.writes_buffers && b.gpu_writes.empty() && !b.region_writeback &&
+    if (other_vertices && !b.failed) {
+        indices.attributes.clear();
+        indices.input_bindings.clear();
+        indices.buffers.clear();
+        indices.offsets.clear();
+        indices.sizes.clear();
+        indices.strides.clear();
+        indices.index_buffer = vk::Buffer{};
+        ResolveVertexBuffers(*pipeline, regs, indices);
+    }
+    const bool indices_found =
+        !other_indices || b.failed || ResolveIndices(regs, is_indexed, index_offset, false, indices);
+    bool good = !b.failed && indices_found && !b.writes_buffers && b.gpu_writes.empty() && !b.region_writeback &&
                 taken_in == regions_taken_in && before.writes.size() >= buffers &&
                 b.buffers.size() == before.buffers.size() && last.list == s.list && s.rendering &&
                 last.recording_serial == s.resource_recording_serial && last.generation == ReuseGeneration();
@@ -936,6 +953,22 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
     PushBindings(*pipeline, vk::PipelineBindPoint::eGraphics, b);
     if (last.moved_viewports) {
         s.cmd.setViewportWithCount(vk::ArrayProxy<const vk::Viewport>(u32(last.viewports.size()), last.viewports.data()));
+    }
+    if (other_vertices) {
+        if (!other_indices) indices.index_buffer = vk::Buffer{}; // stays bound
+        RecordVertexIndex(indices);
+    }
+    if (other_indices) {
+        if (is_indexed && (s.index_buffer != indices.index_buffer || s.index_offset != indices.index_offset ||
+                           s.index_type != indices.index_type)) {
+            CmdBuf{s.cmd}.bindIndexBuffer(indices.index_buffer, indices.index_offset, indices.index_type);
+            s.index_buffer = indices.index_buffer;
+            s.index_offset = indices.index_offset;
+            s.index_type = indices.index_type;
+        }
+        last.index_base = index_base;
+        last.num_indices = regs.num_indices;
+        last.index_offset = index_offset;
     }
     {
         const auto [vertex_offset, instance_offset] =
@@ -1195,7 +1228,17 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
 
 #endif
     r.scheduler.PopPendingOperations();
+#ifdef RYGT_VR_DEV
+    SCOPE_EXIT { // DIAG-GT7-402
+        if (AmdGpu::g_job_kind == 0) AmdGpu::g_job_kind = 1;
+        AmdGpu::g_job_width = Ctx().stream.render.width;
+        AmdGpu::g_job_height = Ctx().stream.render.height;
+    };
+#endif
     if (!indirect && !world_hud && r.Rec().same_registers && RepeatDraw(is_indexed, index_offset)) {
+#ifdef RYGT_VR_DEV
+        AmdGpu::g_job_kind = 2;
+#endif
         return; // PERF-GT7-384
     }
     repeated.pipeline = nullptr;
@@ -5274,6 +5317,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         repeated.frame = frame;
         repeated.generation = ReuseGeneration();
         repeated.index_offset = index_offset;
+        repeated.num_indices = regs.num_indices;
+        repeated.index_base = regs.index_base_address.Address<VAddr>();
         repeated.is_indexed = is_indexed;
         std::ranges::copy(targets.colors, repeated.targets.begin());
         repeated.targets[8] = targets.depth;

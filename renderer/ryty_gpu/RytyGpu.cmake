@@ -13,7 +13,7 @@ if (RYGT_PGO_TRAIN)
     if (NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR NOT CMAKE_CXX_FLAGS MATCHES "fprofile-generate")
         message(FATAL_ERROR "RYGT_PGO_TRAIN requires Clang with -fprofile-generate")
     endif()
-    set_property(SOURCE ryty_gpu/ryty_entry.cpp APPEND PROPERTY COMPILE_DEFINITIONS RYGT_PGO_TRAIN=1)
+    set_property(SOURCE ryty_gpu/ryty_entry.cpp ryty_gpu/ryty_vr.cpp APPEND PROPERTY COMPILE_DEFINITIONS RYGT_PGO_TRAIN=1)
 endif()
 
 # PERF-SGT-122: Release builds of the libraries below with ThinLTO and the checked-in profile
@@ -273,7 +273,9 @@ if (RYGT_OPENXR_SDK)
             src/video_core/renderer_vulkan/vk_rasterizer_native_passes.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_native_bindings.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_native_images.cpp
-            src/video_core/renderer_vulkan/vk_rasterizer_native_draw.cpp APPEND PROPERTY COMPILE_DEFINITIONS RYGT_VR_DEV)
+            src/video_core/renderer_vulkan/vk_rasterizer_native_draw.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_ahead.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_async.cpp APPEND PROPERTY COMPILE_DEFINITIONS RYGT_VR_DEV)
     endif()
 endif()
 

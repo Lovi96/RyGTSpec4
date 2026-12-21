@@ -3,6 +3,9 @@
 
 // FEAT-GT7-300: the compute lists that run on the card's own compute queue (vk_async_compute.h).
 #include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_times.h"
+#include <map>
+#include <string>
 #include "video_core/amdgpu/guest_dispatch.h"
 #include "video_core/renderer_vulkan/gpu_markers.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
@@ -25,11 +28,24 @@ u32 AsyncQueues() {
 /// the queue that last ran the ring's first program.
 std::atomic<u32> g_ring{0};
 constexpr u64 kRingProgram = 0xe91f7a6f;
+/// PERF-GT7-399: a second queue the same job chain waits for, found by its only program.
+std::atomic<u32> g_second_ring{0};
+constexpr u64 kSecondProgram = 0x1c0f802e;
+bool SecondRing() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_VR_SECOND_RING");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
 
 u32 CurrentAsyncQueue() {
     const u32 queue = AmdGpu::t_guest_queue;
     if (AsyncQueues() == 0) {
-        return queue == g_ring.load(std::memory_order_relaxed) ? queue : 0;
+        return queue == g_ring.load(std::memory_order_relaxed) ||
+                       queue == g_second_ring.load(std::memory_order_relaxed)
+                   ? queue
+                   : 0;
     }
     return queue < 32 && (AsyncQueues() >> queue & 1) ? queue : 0;
 }
@@ -81,6 +97,11 @@ bool NativeRenderer::AsyncRangeOk(VAddr address, u64 size, u64& wait) {
     }
     if (const Region* region = RegionOver(address, size)) {
         if (address < region->begin || address + size > region->end) {
+#ifdef RYGT_VR_DEV
+            if (static u32 shown = 0; shown++ % 500 < 6) {
+                std::fprintf(stderr, "[ring] grow %llx +%llx region %llx..%llx frame %llu\n", (unsigned long long)address, (unsigned long long)size, (unsigned long long)region->begin, (unsigned long long)region->end, (unsigned long long)frame);
+            }
+#endif
             async_why = "a region would grow";
             ++async_stats.region; // it would be merged, with what the graphics list writes to it
             return false;
@@ -128,6 +149,11 @@ bool NativeRenderer::AsyncWriteOk(VAddr address, u64 size, u64& wait) {
     if (InPerFrameMemory(address, size)) {
         return true;
     }
+    // PERF-GT7-399: by whole blocks. The particles' lists alternate between two fixed places but start a little
+    // further along each frame: every one of them was new here.
+    constexpr u64 Block = 256ull << 10;
+    size = Common::AlignUp(address + size, Block) - Common::AlignDown(address, Block);
+    address = Common::AlignDown(address, Block);
     bool known = false;
     for (const auto& range : async_ranges) {
         if (address >= range.end || range.begin >= address + size) {
@@ -142,6 +168,12 @@ bool NativeRenderer::AsyncWriteOk(VAddr address, u64 size, u64& wait) {
             ++async_stats.held;
             return false;
         }
+#ifdef RYGT_VR_DEV
+        if (static u32 shown = 0; shown++ % 700 < 14) {
+            std::fprintf(stderr, "[ring] wait %llx +%llx used %llu now %llu done %llu frame %llu\n", (unsigned long long)address, (unsigned long long)size, (unsigned long long)range.used,
+                         (unsigned long long)r.scheduler.CurrentTick(), (unsigned long long)r.scheduler.GetWorkSemaphore()->KnownGpuTick(), (unsigned long long)frame);
+        }
+#endif
         wait = std::max(wait, range.used);
     }
     if (known) {
@@ -154,6 +186,11 @@ bool NativeRenderer::AsyncWriteOk(VAddr address, u64 size, u64& wait) {
     async_ranges.push_back({address, address + size, r.scheduler.CurrentTick()});
     async_lowest = std::min(async_lowest, address);
     async_highest = std::max(async_highest, address + size);
+#ifdef RYGT_VR_DEV
+    if (static u32 shown = 0; shown++ % 600 < 30) {
+        std::fprintf(stderr, "[ring] first %llx +%llx frame %llu known %zu\n", (unsigned long long)address, (unsigned long long)size, (unsigned long long)frame, async_ranges.size());
+    }
+#endif
     async_why = "a range written for the first time";
     ++async_stats.held;
     return false;
@@ -163,13 +200,28 @@ bool NativeRenderer::AsyncWriteOk(VAddr address, u64 size, u64& wait) {
 /// work would belong to the graphics list), and the graphics work that filled it must be submitted.
 bool NativeRenderer::AsyncPictureOk(const Shader::ImageResource& image, const Shader::Info& cs,
                                     u64& wait) {
-    async_why = "a kind of picture";
-    if (image.is_written || image.is_atomic || image.is_depth ||
-        image.mip_fallback_mode != Shader::MipStorageFallbackMode::None) {
+    async_why = "a picture it writes";
+    if (image.is_written || image.is_atomic || image.mip_fallback_mode != Shader::MipStorageFallbackMode::None) {
         return false;
     }
+    async_why = "a depth picture";
+    if (image.is_depth) {
+        return false;
+    }
+    async_why = "a kind of picture";
     const auto tsharp = image.GetSharp(cs);
-    if (tsharp.Address() == 0 || tsharp.width + 1 > 256 || tsharp.height + 1 > 256 ||
+#ifdef RYGT_VR_DEV
+    if (static u32 shown = 0; cs.pgm_hash == 0xf0ea2249 && shown++ % 400 < 4) {
+        const VideoCore::TextureCache::ImageDesc shown_desc{tsharp, image};
+        auto* const at = tsharp.Address() ? registry->Find(shown_desc.info, false, frame, false) : nullptr;
+        std::fprintf(stderr, "[ring] picture %llx %ux%ux%u type %u fmt %u/%u mips %u found %d made %d written %lld upload %lld frame %llu usage\n",
+                     (unsigned long long)tsharp.Address(), tsharp.width + 1, tsharp.height + 1, tsharp.depth + 1, u32(tsharp.GetType()),
+                     u32(tsharp.GetDataFmt()), u32(tsharp.GetNumberFmt()), u32(tsharp.last_level), at != nullptr,
+                     at && at->image, at ? (long long)at->written_frame.load() : -1, at ? (long long)at->upload_frame.load() : -1,
+                     (unsigned long long)frame);
+    }
+#endif
+    if (tsharp.Address() == 0 || tsharp.width + 1 > 1024 || tsharp.height + 1 > 1024 ||
         !r.memory->IsValidGpuMapping(tsharp.Address(), 0) ||
         VideoCore::CheckImageDescriptorGeometry(tsharp, r.instance.GetImageLimits()) !=
             VideoCore::ImageDescriptorGeometryError::None ||
@@ -184,7 +236,9 @@ bool NativeRenderer::AsyncPictureOk(const Shader::ImageResource& image, const Sh
         return false;
     }
     const auto& made = entry->image->Desc();
-    if (made.samples > 1 || made.width > 256 || made.height > 256) {
+    async_why = "a large picture";
+    const bool four_maps = made.width == 1024 && made.height == 1024 && made.layers == 4 && made.mips == 1;
+    if (made.samples > 1 || ((made.width > 256 || made.height > 256) && !four_maps)) {
         return false; // not shared between the queues
     }
     async_why = "a picture with work to do";
@@ -238,7 +292,9 @@ bool NativeRenderer::AsyncShaderOk(const Shader::Info& cs, u64& wait) {
         if (sharp.base_address == 0 || sharp.GetSize() == 0) {
             continue;
         }
-        if (!AsyncRangeOk(sharp.base_address, sharp.GetSize(), wait) ||
+        // PERF-GT7-399: a pointer it only reads through has no end ("to the end of memory"): what lies at its start.
+        const u64 reach = !buffer.is_written && sharp.GetSize() > (64ull << 20) ? 64ull << 10 : sharp.GetSize();
+        if (!AsyncRangeOk(sharp.base_address, reach, wait) ||
             (buffer.is_written && !AsyncWriteOk(sharp.base_address, sharp.GetSize(), wait))) {
             return false;
         }
@@ -258,7 +314,17 @@ NativeRenderer::AsyncScope::AsyncScope(NativeRenderer& native_, const Shader::In
         g_ring.store(now, std::memory_order_relaxed);
         // What it left with the graphics was not noted so far: this time it goes there too.
         native.async_after[now] = native.r.scheduler.CurrentTick();
+        AsyncCompute::guest_queues.store(1u << now | 1u << g_second_ring.load(), std::memory_order_relaxed);
     }
+    if (const u32 now = AmdGpu::t_guest_queue; cs && cs->pgm_hash == kSecondProgram && AsyncQueues() == 0 &&
+                                               SecondRing() && now != 0 && now < 32 &&
+                                               now != g_second_ring.load(std::memory_order_relaxed)) {
+        LOG_WARNING(Render_Vulkan, "PERF-GT7-399: the second ring is guest queue {}", now);
+        g_second_ring.store(now, std::memory_order_relaxed);
+        native.async_after[now] = native.r.scheduler.CurrentTick();
+        AsyncCompute::guest_queues.store(1u << now | 1u << g_ring.load(), std::memory_order_relaxed);
+    }
+    if (cs) RYVR_TIME('p', u64(AmdGpu::t_guest_queue) << 48 | (cs->pgm_hash & 0xffffffff));
     queue = CurrentAsyncQueue();
     if (queue == 0 || !AsyncOn()) {
         return;
@@ -272,6 +338,19 @@ NativeRenderer::AsyncScope::AsyncScope(NativeRenderer& native_, const Shader::In
     }
     // Once for each shader and reason, so a log tells which ring this is and what holds it back.
     const auto told = [&](const char* how) {
+#ifdef RYGT_VR_DEV
+        static std::map<std::pair<u64, std::string>, u32> counts; // DIAG-GT7-398
+        static u32 total = 0;
+        ++counts[{cs ? cs->pgm_hash : 0, how}];
+        if (++total == 6000) {
+            for (const auto& [key, n] : counts) {
+                std::fprintf(stderr, "[ring] %llx %s: %u\n", (unsigned long long)key.first, key.second.c_str(), n);
+            }
+            std::fprintf(stderr, "[ring] --\n");
+            counts.clear();
+            total = 0;
+        }
+#endif
         static std::vector<std::pair<u64, const char*>> said;
         const std::pair<u64, const char*> line{cs ? cs->pgm_hash : 0, how};
         if (said.size() < 64 && std::ranges::find(said, line) == said.end()) {

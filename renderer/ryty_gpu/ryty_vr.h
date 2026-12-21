@@ -78,6 +78,9 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
 /// of pipe event; true: signal it now, and call FrameEndOnGpu when the GPU gets there.
 bool TakeEarlyFrameEnd();
 void FrameEndOnGpu();
+void FrameEndRecorded(); ///< the recorder got to it (PERF-GT7-397)
+/// PERF-GT7-395: whether a stereo frame's end is signaled once it is decoded, not only when recorded.
+bool EndsAtDecode();
 
 /// In stereo the car's mirrors are drawn every other frame (SHADGT_VR_MIRROR_HALF, on by default): they
 /// take a fifth of the frame's draws, for both eyes. Asked by the command processor before it spends
@@ -156,6 +159,10 @@ inline bool TakeEarlyFrameEnd() {
     return false;
 }
 inline void FrameEndOnGpu() {}
+inline void FrameEndRecorded() {}
+inline bool EndsAtDecode() {
+    return false;
+}
 inline bool WantsFoveation() {
     return false;
 }

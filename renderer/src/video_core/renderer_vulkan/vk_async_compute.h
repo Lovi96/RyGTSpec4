@@ -27,6 +27,9 @@ class Instance;
 /// results, and whatever they use can retire with the graphics timeline.
 class AsyncCompute {
 public:
+    /// PERF-GT7-398: the guest queues (bits, vqid + 1) whose work goes to this queue in a race.
+    static inline std::atomic<u32> guest_queues{0};
+
     AsyncCompute(const Instance& instance, Semaphore& graphics);
     /// PERF-GT7-342: the lists go to the graphics queue, between its own.
     bool SameQueue() const;

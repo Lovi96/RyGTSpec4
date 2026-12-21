@@ -112,6 +112,7 @@ public:
         /// vertex buffers and shader variants.
         bool repeats{};
         bool other_textures{}; ///< PERF-GT7-389: the same but for pictures and samplers
+        bool other_vertices{}; ///< PERF-GT7-404: and for the vertex buffers
         u16 vertex_sgpr_offset{};
         u32 instance_sgpr_offset{};
     };
@@ -127,7 +128,7 @@ public:
     /// PERF-GT7-031: `indirect`: for an indirect draw, with its parameters.
     /// PERF-GT7-384: `repeats`: only user data was written since the draw before it.
     SelectedPipelinePtr SelectPipelineAhead(
-        const DrawIndirectParams* indirect = nullptr, bool repeats = false);
+        const DrawIndirectParams* indirect = nullptr, bool repeats = false, u64 state = 0);
     /// PERF-GT7-384 (command thread, under the lookup lock): the last selection for this draw's user
     /// data; false: another variant, picture or vertex buffer (selected the usual way).
     bool RepeatSelection(SelectedPipeline& selected, bool& other_textures);
@@ -144,6 +145,34 @@ public:
         std::array<const RepeatRules*, Shader::MaxStageTypes> rules{};
         std::unordered_map<const Shader::Info*, RepeatRules> known;
     } last_selection;
+    /// PERF-GT7-396: what of a stage's flat words decides which variant and pipeline a draw gets: formats and
+    /// kinds, not which picture or buffer.
+    struct ChoiceRules {
+        struct Zeros { ///< a value over up to four words that is zero in both or in neither
+            std::array<u16, 4> at{};
+            std::array<u32, 4> bits{};
+        };
+        u64 identity = 0;
+        u32 flat_words = 0;
+        std::vector<std::pair<u32, u32>> same; ///< a word's place and its bits that count
+        std::vector<Zeros> zeros;
+    };
+    /// A pipeline chosen for a state of the registers, with a hash of the words it was chosen by.
+    struct Choice {
+        const GraphicsPipeline* pipeline = nullptr;
+        std::shared_ptr<const void> keepalive;
+        std::array<const RepeatRules*, Shader::MaxStageTypes> repeat_rules{};
+        std::array<const ChoiceRules*, Shader::MaxStageTypes> rules{};
+        std::array<u64, Shader::MaxStageTypes> hash{};
+        s64 made = 0;
+        u64 unmaps = 0;
+    };
+    std::unordered_map<u64, std::vector<Choice>> choices;
+    std::array<const Shader::Info*, Shader::MaxStageTypes> refreshed{}; ///< whose user data was read for this draw
+    std::unordered_map<const Shader::Info*, ChoiceRules> choice_rules;
+    /// Command thread, under the lookup lock: a choice made in the last half second for this state.
+    bool RememberedSelection(SelectedPipeline& selected, u64 state);
+    void RememberSelection(const SelectedPipeline& selected, u64 state);
     /// PERF-055: the same for a direct dispatch it is decoding (-DisablePerf 66: none).
     SelectedPipelinePtr SelectComputePipelineAhead();
     /// NAT-030: on a game job thread whose registers Liverpool::SetThreadDrawState installed,
@@ -782,6 +811,12 @@ private:
     std::unordered_map<VAddr, std::pair<u32, u64>> graphics_fence_ticks;
     std::unordered_map<VAddr, u64> async_fence_numbers;
     std::array<std::atomic<u32>, 32> async_graphics_fences{}; ///< by guest queue
+    /// PERF-GT7-400: fences that wait for graphics work, counted as they are deferred and as they ran (in that
+    /// order); the last one of each queue and label, for a fence of the compute queue that comes after it.
+    u64 graphics_fences_made{};
+    std::atomic<u64> graphics_fences_ran{};
+    std::array<u64, 32> last_graphics_fence{};
+    std::unordered_map<VAddr, u64> last_label_fence;
     Shader::FlatSourcesProbe flat_sources_probe{&FlatSourcesMayChange, this}; // FIX-SGT-115
     u64 gpu_constant_refresh_count{};
     u64 next_gpu_constant_refresh_report{1000};

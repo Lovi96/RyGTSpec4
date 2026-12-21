@@ -663,6 +663,9 @@ void NativeRenderer::DispatchDirect() {
 #ifdef RYGT_VR_DEV
     if (RytyVr::LeaveProgramOut('c', pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, frame)) return; // DIAG-GT7-348
 #endif
+#ifdef RYGT_VR_DEV
+    AmdGpu::g_job_kind = 3, AmdGpu::g_job_width = AmdGpu::g_job_height = 0;
+#endif
     MetaClearDispatch(pipeline->GetStage(Shader::SwStage::Compute));
     const AsyncScope async_scope{*this, &pipeline->GetStage(Shader::SwStage::Compute)}; // FEAT-GT7-300
     if (r.FrameDumpActive()) {
@@ -681,7 +684,9 @@ void NativeRenderer::DispatchDirect() {
     BindStagesStable(pipeline->GetStages(), regs, true, b);
     WritebacksBefore(b);
     if (in_async && std::ranges::any_of(b.sampled, [](const Native::ImageEntry* e) {
-            return e && (e->info.size.width > 256 || e->info.size.height > 256 ||
+            const bool four_maps = e && e->info.size.width == 1024 && e->info.size.height == 1024 &&
+                                   e->info.resources.layers == 4 && e->info.resources.levels == 1; // PERF-GT7-399
+            return e && (((e->info.size.width > 256 || e->info.size.height > 256) && !four_maps) ||
                          e->needs_upload.load(std::memory_order_relaxed));
         })) { // PERF-GT7-318: not the picture AsyncPictureOk looked at
         LOG_ERROR(Render_Vulkan, "PERF-GT7-318: another picture was bound; the compute queue is off from now on");

@@ -23,6 +23,10 @@ namespace AmdGpu {
 /// DIAG-GT7-005 (SHADGT_NATIVE_AB=1 or SHADGT_DIAG_RECORDER_PARTS=1): the recorder thread's time
 /// while it runs jobs, by part. Each part counts its own time only (a draw inside a draw job is
 /// the draw's); the time waiting for jobs is not counted.
+#ifdef RYGT_VR_DEV
+/// DIAG-GT7-402: what the recorder's present job is: 1 a draw, 2 a repeated one, 3 a dispatch; and the picture's size.
+inline u32 g_job_kind = 0, g_job_width = 0, g_job_height = 0; // the recorder's thread only
+#endif
 namespace RecorderParts {
 enum class Part : u32 {
     Jobs,       ///< jobs outside the parts below (copies, waits, events...)
@@ -183,6 +187,13 @@ public:
     /// Any thread; does not wait.
     void PushUrgent(Work&& work);
 
+    /// PERF-GT7-398: work that need not stand behind the graphics jobs pushed before it: the recorder runs it
+    /// between two jobs, in the order of its own kind, once `after` jobs have finished. Whatever is pushed
+    /// later runs after it, as ever.
+    void PushFast(Work&& work, u64 after);
+    u64 FastRan() const noexcept { ///< recorder thread
+        return fast_ran;
+    }
     /// Recorder thread, at a point where no job is half done: runs the queued urgent work.
     void RunUrgent();
 
@@ -290,6 +301,16 @@ private:
     // PERF-050
     std::deque<Work> urgent;
     std::atomic<bool> has_urgent{};
+    struct FastJob {
+        Work run;
+        u64 after;
+    };
+    void RunFast();
+    std::deque<FastJob> fast; // PERF-GT7-398
+    std::atomic<u64> fast_after{~u64{0}}; ///< the first one's `after`; ~0: none
+    u64 fast_pushed{};
+    u64 fast_finished{};
+    u64 fast_ran{};
     std::atomic<bool> has_work{}; ///< PERF-GTS-382: jobs are queued (the recorder looks before sleeping)
     bool exclusive{};
     bool recorder_callback_running{}; // an urgent job or the idle hook is using the caches

@@ -198,6 +198,10 @@ public:
         return last != 0 && NowNs() - last <= window.count();
     }
 
+    u64 Misses() const {
+        return misses.load(std::memory_order_relaxed);
+    }
+
     u64 TakeOffered() {
         return offered.exchange(0, std::memory_order_relaxed);
     }

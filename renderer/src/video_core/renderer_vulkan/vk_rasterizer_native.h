@@ -1421,7 +1421,8 @@ private:
         DrawBindings* bindings = nullptr;
         const void* list = nullptr;
         u64 stream_serial = 0, recording_serial = 0, job = 0, frame = 0, generation = 0;
-        u32 index_offset = 0;
+        u32 index_offset = 0, num_indices = 0;
+        u64 index_base = 0; ///< PERF-GT7-404: other indices are bound anew
         bool is_indexed = false;
         bool moved_viewports = false; ///< drawn with `viewports`, not the dynamic state's
         boost::container::static_vector<vk::Viewport, 16> viewports, own_viewports;

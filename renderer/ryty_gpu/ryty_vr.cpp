@@ -197,6 +197,7 @@ std::condition_variable g_ends_cv;
 u64 g_ends_early{};
 std::atomic<u64> g_frames_begun{};
 u64 g_ends_done{};
+u64 g_ends_recorded{}; // PERF-GT7-397
 bool g_end_may_be_early{}; // one per frame the game builds in stereo
 
 // PERF-GT7-316 (SHADGT_VR_LATE_COMPLETION=1): the end interrupt lets the game's submit thread go on, but in
@@ -214,6 +215,7 @@ struct LateCompletion {
     bool end_early{};                          ///< the newest end was early
     std::vector<std::pair<u64, u64*>> frames;  ///< early end, the game's render frame
     u64 held{}, completed{}, builder_needs{};  ///< counts of completions
+    u64 builder_recorded{};                    ///< PERF-GT7-397: the early end to be recorded before it builds
     // The submit thread's.
     bool waiting{};
     u64 end{}, context{}, numbers[2]{};
@@ -221,6 +223,14 @@ struct LateCompletion {
     u64(PS4_SYSV_ABI* build)(void*, void*){};
 };
 LateCompletion g_late;
+
+bool BuildsEarly() { // SHADGT_VR_BUILD_EARLY=0: off
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_VR_BUILD_EARLY");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
 
 template <typename... Args>
 u64 CallGame(u64 address, Args... args) {
@@ -351,6 +361,7 @@ u64 PS4_SYSV_ABI LatePopHook(u8* queue, void* out) {
     {
         std::scoped_lock lock{g_ends_mutex};
         g_late.builder_needs = g_late.held;
+        g_late.builder_recorded = g_ends_early;
     }
     return CallGame(0x304f400, queue, out);
 }
@@ -359,7 +370,13 @@ u64 PS4_SYSV_ABI LateBuildHook(void* loop, void* entry) {
     {
         std::unique_lock lock{g_ends_mutex};
         g_ends_cv.wait_for(lock, std::chrono::seconds(6),
-                           [] { return g_late.completed >= g_late.builder_needs; });
+                           [] {
+                               // PERF-GT7-397: the card's last work on a frame no longer holds the one after the next
+                               // up: its arenas stay until it is done, and what the recorder copied it has copied.
+                               return g_late.completed >= g_late.builder_needs ||
+                                      (BuildsEarly() && g_late.completed + 1 >= g_late.builder_needs &&
+                                       g_ends_recorded >= g_late.builder_recorded);
+                           });
     }
     static const unsigned slow_us = Common::SlowSetting("SHADGT_SLOW_SUBMIT"); // DIAG-GT7-322
     if (slow_us) [[unlikely]] {
@@ -794,7 +811,7 @@ int RecorderCoreMode() {
 /// of the present one; kept when it was 3 % better than both together.
 class CoreTrial {
     static constexpr double Stretch = 1.5, Rest = 5.0;
-    double from = 0;
+    double from = 0, rest = Rest; ///< a trial costs pictures: each that changes nothing doubles the time to the next
     u64 begun = 0;
     int stage = -1; // -1 at rest, 0 to 2 the stretches
     std::array<double, 3> rates{};
@@ -802,10 +819,10 @@ class CoreTrial {
 public:
     void Step(double now, u64 pictures, bool racing) {
         if (RecorderCoreMode() >= 0 || !racing || g_recorder_core.core.empty()) {
-            stage = -1, from = now, begun = pictures;
+            stage = -1, from = now, begun = pictures, rest = Rest;
             return;
         }
-        if (now - from < (stage < 0 ? Rest : Stretch)) {
+        if (now - from < (stage < 0 ? rest : Stretch)) {
             return;
         }
         const double rate = double(pictures - begun) / (now - from);
@@ -823,6 +840,7 @@ public:
             stage = 2;
         } else {
             const bool better = rates[1] > 1.03 * 0.5 * (rates[0] + rates[2]);
+            rest = better ? Rest : std::min(rest * 2.0, 120.0);
             if (better) {
                 g_recorder_core.Set(!g_recorder_core.own);
             }
@@ -3013,7 +3031,7 @@ float* g_side_views{};
 float* g_eye_lod{};
 float* g_car_lod{};
 #endif
-#ifdef RYGT_VR_DEV
+#if defined(RYGT_VR_DEV) || defined(RYGT_PGO_TRAIN)
 /// SHADGT_VR_DEV_ALL_TRACKS=1: every place and event of the world map is open, to test on them.
 void OpenTracks(u8* game) {
     if (!std::getenv("SHADGT_VR_DEV_ALL_TRACKS")) return;
@@ -3311,7 +3329,7 @@ void UseCpuHalfButHelpers(DWORD_PTR half) {
             LocalFree(name);
             return false;
         });
-    if (half != 0 && RecorderCoreMode() > 0) {
+    if (half != 0 && RecorderCoreMode() != 0) { // by trial: on at first
         g_recorder_core.Set(true);
     }
     Log("CPU half %#llx by CPU sets: %s, %u helper threads %s, the recorder %s", static_cast<unsigned long long>(half),
@@ -4029,7 +4047,7 @@ void InstallGamePatches(u8* exe_base) {
         HookRaceSteps(code, exe_base, game);
         LeanSideViews(code, game);
         FinerCars(code, game);
-#ifdef RYGT_VR_DEV
+#if defined(RYGT_VR_DEV) || defined(RYGT_PGO_TRAIN)
         OpenTracks(game);
 #endif
         Ps5Textures(code, game);
@@ -4251,6 +4269,23 @@ bool TakeEarlyFrameEnd() {
     }
     ++g_ends_early;
     return true;
+}
+
+bool EndsAtDecode() {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_VR_END_AT_DECODE");
+        return !(env && env[0] == '0');
+    }();
+    return on && g_late.ready && g_game && g_game[kVrOn] && !g_game[kVrFlat] &&
+           g_running.load(std::memory_order_relaxed);
+}
+
+void FrameEndRecorded() {
+    {
+        std::scoped_lock lock{g_ends_mutex};
+        ++g_ends_recorded;
+    }
+    g_ends_cv.notify_all();
 }
 
 void FrameEndOnGpu() {

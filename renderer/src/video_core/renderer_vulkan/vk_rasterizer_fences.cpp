@@ -184,14 +184,15 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
 #ifdef RYTY_GPU
     // FEAT-GT7-300: a fence behind work on the compute queue waits for that queue only.
     const u32 async_queue = native && compute_queue ? native->AsyncQueueNow() : 0;
-    if (async_queue != 0 && !readbacks_pending &&
-        async_graphics_fences[async_queue].load(std::memory_order_acquire) == 0) {
-        bool graphics_label;
-        {
-            std::scoped_lock lk{deferred_fences_mutex};
-            graphics_label = graphics_fence_ticks.contains(address);
+    if (async_queue != 0 && !readbacks_pending) {
+        // PERF-GT7-400: one behind graphics work went first, of this queue or over this label: this one is told
+        // after it. It went the same way before, and so did the next: under load none ever came back.
+        u64 behind = last_graphics_fence[async_queue];
+        if (const auto it = last_label_fence.find(address); it != last_label_fence.end()) {
+            behind = std::max(behind, it->second);
         }
-        if (const u64 after = graphics_label ? 0 : native->AsyncFenceValue(); after != 0) {
+        if (const u64 after = native->AsyncFenceValue(); after != 0) {
+            RYVR_TIME('a', address);
             auto token = Common::GuestMappingWritebackGate().Capture(
                 address, value.empty() ? 8 : value.size());
             std::scoped_lock lk{deferred_fences_mutex};
@@ -203,8 +204,11 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
             }
             ++deferred_fences;
             async_fence_numbers[address] = native->Async()->Defer(
-                after, [this, address, mapping_token = std::move(token),
+                after, [this, address, behind, mapping_token = std::move(token),
                         signal = std::move(signal)]() mutable {
+                    while (graphics_fences_ran.load(std::memory_order_acquire) < behind) {
+                        std::this_thread::yield();
+                    }
                     Common::ScopedMappingWritebackToken mapping_scope{mapping_token};
                     signal();
                     {
@@ -334,6 +338,14 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
                 async_before = it->second;
             }
             ++async_graphics_fences[async_queue];
+            ++graphics_fences_made;
+            last_graphics_fence[async_queue] = graphics_fences_made;
+            if (last_label_fence.size() > 4096) {
+                std::erase_if(last_label_fence, [&](const auto& entry) {
+                    return entry.second <= graphics_fences_ran.load(std::memory_order_acquire);
+                });
+            }
+            last_label_fence[address] = graphics_fences_made;
         }
 #endif
     }
@@ -351,7 +363,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
     scheduler.DeferPriorityOperation(
         [this, address,
 #ifdef RYTY_GPU
-         mapping_token = std::move(mapping_token), async_before, async_queue,
+         mapping_token = std::move(mapping_token), async_before, async_queue, counted = native && native->Async(),
 #endif
 #ifndef NDEBUG
          deferred_at,
@@ -367,6 +379,11 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
             Common::ScopedMappingWritebackToken mapping_scope{mapping_token};
 #endif
             signal();
+#ifdef RYTY_GPU
+            if (counted) {
+                graphics_fences_ran.fetch_add(1, std::memory_order_release);
+            }
+#endif
 #ifndef NDEBUG
             RecordDeferredFenceLatency(deferred_at);
 #endif
