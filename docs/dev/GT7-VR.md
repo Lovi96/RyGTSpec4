@@ -925,6 +925,14 @@ the race). Both motions would have to be kept, the mesh's and that of what is be
 Speed of 452 to 455, release builds on the stand-in headset at 90, the car driving itself, one run each: Lago Maggiore 88 to 91 pictures a second after the start (without these changes 82 to 91), Tokyo
 83 to 91 and 74 for two seconds near the end (85 to 91); 75 to 195 MB more video memory in use.
 
+Build 584 (with 456) at Lago Maggiore: 71 to 84 in the pack for the first 16 s, then 85 to 91, on the Varjo itself (`fpsv.sh`); 75 to 84, then 84 to 90, on the stand-in. The stand-in is no
+faster than the headset in the same race. Races differ by more than builds do: 570, 86 to 91 in one run, did 67 to 83 in the next.
+
+### Open: a start that ends by itself (2026-12-21)
+
+One start of 104 since the wheel code of GT7-450 ended within a second, without an error or a crash event, the last line of its log being the wheel's settings ("[wheel] strength ..."). So between that and
+the hooks in `dinput8.dll` (`ryty_wheel.cpp`, `Start`), or something else at the same time. The same start worked twice right after.
+
 ### Open: the card is lost now and then (2026-12-21)
 
 A run of build 547 at Lago Maggiore, some seconds into the race, stopped with "the GPU did not finish a frame in 5 s" and a lost device; another did at 04:59 the same day in a test in Tokyo. Both
