@@ -23,6 +23,7 @@
 #include "core/libraries/kernel/process.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/card_writes.h"
 #include "video_core/renderer_vulkan/gpu_markers.h"
 #include "video_core/renderer_vulkan/gpu_memory_placement.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
@@ -2254,6 +2255,25 @@ void Instance::LogDeviceFault() const {
                              entry.vendorFaultCode, entry.vendorFaultData, entry.description);
             }
         }
+    }
+    // DIAG-GT7-458: a draw whose arguments the GPU wrote runs for ever when they were overwritten.
+    // Read while the recorder may still write: a torn line is possible, and good enough here.
+    LOG_CRITICAL(Render_Vulkan,
+                 "DIAG-GT7-458: {} pages of guest memory copied in around {} words the GPU wrote (last in frame {}); "
+                 "{} without a copy of the page before the CPU's write, put over what the GPU wrote; draws with "
+                 "arguments in memory: {}",
+                 CardWrites::g_pages_kept, CardWrites::g_words_kept, CardWrites::g_last_kept, CardWrites::g_unknown,
+                 CardWrites::g_draw_count);
+    LOG_CRITICAL(Render_Vulkan,
+                 "DIAG-GT7-459: the per-frame copy, while the GPU was still at their frame: {} pages due again, {} ranges "
+                 "the GPU wrote due to go, {} more changed by the game, the last in frame {}; {} read a frame later, {} "
+                 "of them kept when their page was copied again",
+                 CardWrites::g_early_pages, CardWrites::g_early_owned, CardWrites::g_early_changed,
+                 CardWrites::g_last_early, CardWrites::g_next_reads, CardWrites::g_saved_count);
+    for (u64 back = 0; back < CardWrites::g_draws.size() && back < CardWrites::g_draw_count; ++back) {
+        const auto& draw = CardWrites::g_draws[(CardWrites::g_draw_count - 1 - back) % CardWrites::g_draws.size()];
+        LOG_CRITICAL(Render_Vulkan, "DIAG-GT7-458:   draw -{}: frame {}, vs {:#x}, arguments {:#x}", back, draw.frame,
+                     draw.vertex_program, draw.arguments);
     }
     // DIAG-243: the draws recorded last, newest first (the GPU was somewhere among them or
     // before).

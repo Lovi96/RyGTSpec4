@@ -1,6 +1,8 @@
 // REFACTOR-SGT-308: NativeRenderer's regions, mirrors and region writebacks, moved from vk_rasterizer_native.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "ryty_gpu/ryty_vr.h"
+#include "video_core/renderer_vulkan/card_writes.h"
+#include "video_core/renderer_vulkan/cull_watch.h" // DIAG-GT7-457
 
 namespace Vulkan {
 
@@ -1656,6 +1658,9 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         // copy executes. Upload exactly the bytes compared below from storage
         // retained by this stream until GPU completion, not from the live pages.
         const u64 offset = from - pages[index];
+#ifdef RYGT_VR_DEV
+        CullWatch::Over(from, bytes, cpu_copy.get() + index * 4096 + offset, CullWatch::g_why); // DIAG-GT7-457
+#endif
         s.cmd.copyBuffer(refresh[index].upload, dst,
                          vk::BufferCopy{.srcOffset = refresh[index].upload_offset + offset,
                                         .dstOffset = from - region.begin,
@@ -1673,8 +1678,12 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
             continue;
         }
         const auto recent = region.cpu_pages->find(page);
-        const bool was_recent = recent != region.cpu_pages->end() && frame >= recent->second &&
-                                frame - recent->second <= 600;
+        bool was_recent = recent != region.cpu_pages->end() && frame >= recent->second &&
+                          frame - recent->second <= 600;
+#ifdef RYGT_VR_DEV
+        static const bool never_recent = std::getenv("RYGT_CULL_FORCE") != nullptr; // DIAG-GT7-457: the rare case, often
+        if (never_recent) was_recent = false;
+#endif
         const bool gpu_wrote = region.gpu_pages->erase(page) != 0;
         static const bool compare_all = [] {
             const char* env = std::getenv("SHADGT_NATIVE_REGION_COMPARE");
@@ -1696,12 +1705,37 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         if (refresh[i].remapped) { copy_imported(page, refresh[i].whole); copy_downloads(); continue; }
         if (opened_ahead[i] && !was_recent && !before) { copy_downloads(); continue; }
         const u8* now = cpu_copy.get() + i * 4096; // PERF-GTS-390: not the upload memory
+        static const bool keep_card_writes = [] { // FIX-GT7-458
+            const char* env = std::getenv("SHADGT_KEEP_CARD_WRITES");
+            return env ? env[0] != '0' : Common::IsGt7();
+        }();
+        if (keep_card_writes && !force_whole && page_bytes % 4 == 0 && CardWrites::MayTouch(page, frame)) {
+            const bool changed_only = !NativeRegionWritebackEnabled() || opened_ahead[i] ||
+                                      (was_recent && (gpu_wrote || compare_all));
+#ifdef RYGT_VR_DEV
+            CullWatch::g_why = "FIX-GT7-458";
+#endif
+            if (!before) {
+                ++CardWrites::g_unknown;
+            } else if (CardWrites::CopyAround(page, page_bytes, frame, now, before->data(), changed_only,
+                                              [&](u64 at, u64 bytes) { copy_snapshot(i, page + at, bytes); })) {
+                if (std::memcmp(now, before->data(), page_bytes) != 0) (*region.cpu_pages)[page] = frame;
+                copy_downloads();
+                continue;
+            }
+        }
         if (force_whole || !before || (NativeRegionWritebackEnabled() && !opened_ahead[i] &&
                                       (!was_recent || (!gpu_wrote && !compare_all)))) {
+#ifdef RYGT_VR_DEV
+            CullWatch::g_why = !before ? "whole, no copy of before" : !was_recent ? "whole, page not written lately" : "whole, no write of the card noted";
+#endif
             copy_snapshot(i, page, page_bytes);
             copy_downloads();
             continue;
         }
+#ifdef RYGT_VR_DEV
+        CullWatch::g_why = "part";
+#endif
         // The runs of 16-byte pieces the CPU changed (gaps under 64 bytes joined).
         constexpr u64 Piece = 16;
         u64 run_begin = 0, run_end = 0, changed = 0;

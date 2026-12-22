@@ -17,8 +17,10 @@
 #include "core/memory.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/region_definitions.h"
+#include "video_core/renderer_vulkan/card_writes.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_semaphore.h"
 
 #include <xxhash.h>
 
@@ -34,12 +36,20 @@ namespace Vulkan {
 // draws' bytes as they were, as in guest memory itself.
 //
 // What the GPU writes there (culled instances, indirect arguments) goes to the same buffer; those
-// bytes are left out of the copies until the ring comes round: two frames later, or sooner when
-// the guest's own bytes there change.
+// bytes are left out of the copies until the ring comes round: two frames later (counted from their
+// last reader, FIX-GT7-459), or sooner when the guest's own bytes there change.
 //
 // The Vulkan command thread does the copying (PERF-GT7-304): the recorder, the thread the frame waits
 // for, only says which bytes, in the command ring. They are copied before the submit that follows,
 // and stay the same until the GPU has passed it.
+//
+// FIX-GT7-459: GT7's compute queues run ahead: more than half of the instance counts the GPU makes for its
+// draws are recorded before the flip of the frame before. Counted from the frame they were written in they were
+// given up while the GPU could still be at the draws that read them. When their page was then copied again
+// (something else in it, or a read that reaches past its end), the guest's old bytes went over them: a draw of
+// up to billions of instances, and the GPU was lost. They now stay for a frame after the one that read them,
+// and a page is copied again only when the GPU is done with the frame before last, which the copying, done by
+// the CPU, does not wait for by itself. SHADGT_GT7_FRAME_COPY_WAIT=0: it doesn't wait.
 //
 // SHADGT_GT7_FRAME_COPY: 0 off, 1 reads only (pages the GPU writes are read in guest memory), 2 all
 // (the default in VR).
@@ -69,8 +79,10 @@ public:
         return reach;
     }
 
-    PerFrameShadow(const Instance& instance, VAddr begin_, CommandRing* ring_)
-        : begin{begin_}, ring{ring_},
+    using WaitFor = void (*)(Scheduler&, u64 tick);
+    PerFrameShadow(const Instance& instance, VAddr begin_, CommandRing* ring_, Scheduler& scheduler_, Semaphore& gpu_,
+                   WaitFor wait_for_)
+        : begin{begin_}, ring{ring_}, scheduler{scheduler_}, gpu{gpu_}, wait_for{wait_for_},
           buffer{instance, 0, Capacity, VideoCore::MemoryType::Stream, "GT7 per-frame memory"},
           pages(Capacity >> PageBits), fresh((Capacity >> PageBits) / 64), owner{std::this_thread::get_id()} {
         usable = !buffer.mapped_data.empty() && buffer.is_coherent;
@@ -83,6 +95,7 @@ public:
         const u64 offset = address - begin;
         if (!Usable(address, size)) return std::nullopt;
         if (!Refresh(offset, size, frame)) return std::nullopt;
+        if (pages[offset >> PageBits].owned) KeepForNext(offset, offset + size, frame);
         ++reads;
         return std::pair{buffer.Handle(), offset};
     }
@@ -98,7 +111,7 @@ public:
         if (address < begin || size == 0 || offset >= Capacity) return std::nullopt;
         const u64 last = (std::min(offset + size, Capacity) - 1) >> PageBits;
         if (Mode() >= 2 && Usable(address, size) && Refresh(offset, size, frame)) {
-            owned.push_back({offset, offset + size, frame, Hash(address, size)});
+            owned.push_back({offset, offset + size, frame, frame, Hash(address, size)});
             for (u64 page = offset >> PageBits; page <= last; ++page) pages[page].owned = true;
             ++writes;
             return std::pair{buffer.Handle(), offset};
@@ -118,7 +131,8 @@ private:
         bool owned = false;
     };
     struct Owned {
-        u64 begin, end, frame, hash;
+        u64 begin, end, frame, last, hash; ///< last: the frame that read it last
+        bool told = false;
     };
 
     bool Usable(VAddr address, u64 size) {
@@ -135,7 +149,42 @@ private:
         return XXH3_64bits(reinterpret_cast<const void*>(address), size);
     }
 
+    /// FIX-GT7-459: has the GPU done all work of a frame that read this copy?
+    bool Finished(u64 frame) {
+        const auto& [of, tick] = last_use[frame % last_use.size()];
+        if (of != frame || gpu.IsFree(tick)) return true;
+        gpu.Refresh();
+        return gpu.IsFree(tick);
+    }
+
+    /// FIX-GT7-459: what the GPU wrote for one frame can be read in the next (its compute queues run ahead).
+    void KeepForNext(u64 from, u64 to, u64 frame) {
+        for (Owned& o : owned) {
+            if (o.frame + 1 == frame && o.begin <= from && o.end >= to && o.last != frame) {
+                o.last = frame;
+                ++CardWrites::g_next_reads;
+            }
+        }
+    }
+
+    /// FIX-GT7-459: before a page last copied for frame `of` is copied again in `frame`.
+    void AwaitReaders(u64 of, u64 frame) {
+        if (of == ~u64{0} || of + 1 >= frame || Finished(of)) return;
+        ++CardWrites::g_early_pages;
+        Await(of, frame);
+    }
+
+    void Await(u64 of, u64 frame) {
+        CardWrites::g_last_early = frame;
+        static const bool wait = [] {
+            const char* env = std::getenv("SHADGT_GT7_FRAME_COPY_WAIT");
+            return !(env && env[0] == '0');
+        }();
+        if (wait) wait_for(scheduler, last_use[of % last_use.size()].second);
+    }
+
     bool Refresh(u64 offset, u64 size, u64 frame) {
+        last_use[frame % last_use.size()] = {frame, gpu.CurrentTick()};
         // Read first: what is copied after it is at least as new as this epoch's.
         const u32 epoch = VideoCore::g_upload_epoch.load(std::memory_order_acquire);
         if (epoch != fresh_epoch) {
@@ -153,6 +202,7 @@ private:
             Poison(page, frame);
 #endif
             const u64 from = page << PageBits, to = from + PageBytes;
+            AwaitReaders(at.frame, frame); // FIX-GT7-459
             if (at.frame == ~u64{0}) { // its first copy is made here: is the memory there?
                 if (!CopyPart(run_from, run_to) || !CopyNow(from, to)) return false;
                 run_from = run_to = 0;
@@ -211,9 +261,22 @@ private:
 
     /// A page without the bytes the GPU wrote.
     bool CopyUnowned(u64 from, u64 to, Page& at, u64 frame) {
-        std::erase_if(owned, [&](const Owned& o) {
-            return o.frame + 1 < frame ||
-                   (o.begin < to && o.end > from && Hash(begin + o.begin, o.end - o.begin) != o.hash);
+        std::erase_if(owned, [&](Owned& o) {
+            const bool old = o.last + 1 < frame;
+            if (o.begin >= to || o.end <= from) return old && Finished(o.last);
+            const bool changed = !old && Hash(begin + o.begin, o.end - o.begin) != o.hash;
+            if (!old && !changed) {
+                if (o.frame + 1 < frame && !o.told && !Finished(o.last)) { // lost before KeepForNext
+                    o.told = true;
+                    CardWrites::NoteSaved(begin + o.begin, o.end - o.begin, o.frame, frame);
+                }
+                return false;
+            }
+            if (o.last < frame && !Finished(o.last)) { // FIX-GT7-459: its draws are still to come
+                ++(old ? CardWrites::g_early_owned : CardWrites::g_early_changed);
+                Await(o.last, frame);
+            }
+            return true;
         });
         kept.clear();
         for (const Owned& o : owned) {
@@ -268,6 +331,10 @@ private:
 
     const VAddr begin;
     CommandRing* const ring;
+    Scheduler& scheduler;
+    Semaphore& gpu;
+    const WaitFor wait_for;
+    std::array<std::pair<u64, u64>, 8> last_use{}; ///< by frame: the last list that read or wrote the copy
     VideoCore::Buffer buffer;
     std::vector<Page> pages;
     std::vector<u64> fresh; ///< A bit for each page copied in fresh_epoch and not refused.

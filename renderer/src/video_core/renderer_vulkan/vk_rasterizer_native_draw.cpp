@@ -3,6 +3,8 @@
 #include "ryty_gpu/ryty_vr_programs.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "video_core/renderer_vulkan/glass_motion.h"
+#include "video_core/renderer_vulkan/card_writes.h"
+#include "video_core/renderer_vulkan/cull_watch.h"
 
 #ifdef RYGT_VR_DEV
 void RytyVrNoteFarMap(u64 image, u32 side); // DIAG-GT7-454: ryty_vr.cpp, word `farmap`
@@ -1760,6 +1762,16 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             ++stats.skipped;
             return;
         }
+        const auto* const arguments_vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+        CardWrites::NoteDraw(frame, arguments_vs ? arguments_vs->pgm_hash : 0, indirect->address); // DIAG-GT7-458
+#ifdef RYGT_VR_DEV
+        static const bool cull_watch = std::getenv("RYGT_CULL_WATCH") != nullptr; // DIAG-GT7-457
+        if (cull_watch && !in_async && arguments_vs &&
+            !CullWatch::Draw(indirect->address, arguments->args, arguments->args_offset, arguments_vs->pgm_hash, frame)) {
+            ++stats.skipped; // the card would be lost
+            return;
+        }
+#endif
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
         // DIAG-211 (diagnosis): a watched shader's arguments as the GPU reads them.
         static const bool watching = Common::DiagEnv("SHADGT_WATCH_SHADERS") != nullptr;

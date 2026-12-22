@@ -248,6 +248,10 @@ static void NoteBoundBytes(VAddr address, u64 size, bool write, int kind, u64 fr
     since = now;
 }
 
+static void WaitForTick(Scheduler& scheduler, u64 tick) { // FIX-GT7-459
+    scheduler.Wait(tick);
+}
+
 PerFrameShadow* NativeRenderer::FrameShadow(VAddr address) {
     if (PerFrameShadow::Mode() == 0) return nullptr;
     const VAddr begin = PerFrameListed().first;
@@ -256,7 +260,8 @@ PerFrameShadow* NativeRenderer::FrameShadow(VAddr address) {
     static PerFrameShadow* const shadow = [&] {
         const char* env = std::getenv("SHADGT_GT7_FRAME_COPY_THREAD"); // PERF-GT7-304, 0: the recorder copies
         return new PerFrameShadow(r.instance, begin,
-                                  env && env[0] == '0' ? nullptr : r.scheduler.CommandThreadRing());
+                                  env && env[0] == '0' ? nullptr : r.scheduler.CommandThreadRing(), r.scheduler,
+                                  *r.scheduler.GetWorkSemaphore(), WaitForTick);
     }();
     return shadow;
 }
@@ -273,7 +278,8 @@ PerFrameShadow* NativeRenderer::RewrittenShadow(VAddr address) {
         if (at == begin) return shadow;
     }
     if (windows.size() >= 4) return nullptr;
-    windows.emplace_back(begin, new PerFrameShadow(r.instance, begin, r.scheduler.CommandThreadRing()));
+    windows.emplace_back(begin, new PerFrameShadow(r.instance, begin, r.scheduler.CommandThreadRing(), r.scheduler,
+                                                   *r.scheduler.GetWorkSemaphore(), WaitForTick));
     return windows.back().second;
 }
 

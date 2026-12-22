@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: NativeRenderer's image writebacks, upload chunks and descriptor pools, moved from vk_rasterizer_native.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "video_core/renderer_vulkan/card_writes.h"
 
 namespace Vulkan {
 
@@ -100,6 +101,7 @@ void NativeRenderer::WritebacksBefore(DrawBindings& b) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::WritebacksBefore}; // DIAG-SGT-023
     if (b.failed) return;
     if (b.gpu_writes.empty()) return;
+    for (const auto& [address, size] : b.gpu_writes) CardWrites::Note(address, size, frame); // FIX-GT7-458
     bool needs_region_writeback = false;
     if (NativeRegionWritebackEnabled()) for (const auto [address, size] : b.gpu_writes) {
         if (!size) continue;

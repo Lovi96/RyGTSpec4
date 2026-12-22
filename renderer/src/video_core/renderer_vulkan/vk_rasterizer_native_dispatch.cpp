@@ -4,6 +4,7 @@
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "ryty_gpu/ryty_vr_programs.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "video_core/renderer_vulkan/cull_watch.h"
 
 namespace Vulkan {
 
@@ -744,11 +745,51 @@ void NativeRenderer::DispatchDirect() {
     const std::optional<u64> texel = b.stored.size() == 1
         ? SameTexelKey(pipeline->GetStage(Shader::SwStage::Compute), b.image_entries)
         : std::nullopt;
-    if (RunNeedsBarrier(s, b, pipeline->GetStage(Shader::SwStage::Compute), recorded, texel)) {
+    const bool run_barrier = RunNeedsBarrier(s, b, pipeline->GetStage(Shader::SwStage::Compute), recorded, texel);
+    if (run_barrier) {
         if (!ComputeBarrier(s, recorded)) GlobalBarrier(); // PERF-GT7-319
     } else {
         EndRendering();
     }
+#ifdef RYGT_VR_DEV
+    // DIAG-GT7-457: the counters before and after the culling, and the arguments made of them.
+    const auto cull_copy = [&](u32 kind, bool written, u32 stride) {
+        const auto& stage = pipeline->GetStage(Shader::SwStage::Compute);
+        std::optional<AmdGpu::Buffer> found;
+        for (const auto& desc : stage.buffers) {
+            if (desc.IsSpecial() || desc.is_written != written) continue;
+            const auto sharp = desc.GetSharp(stage);
+            if (sharp.GetStride() != stride || !sharp.base_address || !sharp.GetSize()) continue;
+            if (!found || sharp.GetSize() < found->GetSize()) found = sharp;
+        }
+        if (!found) return;
+        if (!CullWatch::g_none) CullWatch::g_none = device->CreateBuffer({.size = u64{CullWatch::SlotSize} * CullWatch::Slots,
+            .usage = Native::Rhi::BufferUsageStorage | Native::Rhi::BufferUsageTransferDst, .memory = Native::Rhi::MemoryKind::Readback, .name = "cull watch"});
+        const u32 size = std::min<u64>(found->GetSize(), CullWatch::SlotSize) & ~3u;
+        const auto from = GuestBuffer(found->base_address, size, false);
+        if (!from || !CullWatch::g_none || !CullWatch::g_none->Mapped() || CullWatch::g_copies.size() >= CullWatch::Slots) return;
+        const u32 slot = CullWatch::g_next++ % CullWatch::Slots;
+        s.cmd.copyBuffer(from->first, vk::Buffer{Handle<VkBuffer_T>(CullWatch::g_none->NativeHandle())},
+                         vk::BufferCopy{.srcOffset = from->second, .dstOffset = u64{slot} * CullWatch::SlotSize, .size = size});
+        CullWatch::g_copies.push_back({slot, kind, r.scheduler.CurrentTick() + 1, frame, CullWatch::g_round, CullWatch::g_groups, VAddr(found->base_address), size});
+        if (kind == 2) CullWatch::g_ranges[CullWatch::g_range++ % CullWatch::g_ranges.size()] = {VAddr(found->base_address), found->GetSize(), frame, CullWatch::g_round, from->first, from->second};
+        if (kind == 1) CullWatch::g_counters = {VAddr(found->base_address), found->GetSize(), frame, CullWatch::g_round, from->first, from->second};
+    };
+    static const bool cull_watch = std::getenv("RYGT_CULL_WATCH") != nullptr;
+    if (cull_watch && !in_async) {
+        if (CullWatch::Is(program) || program == CullWatch::Fill) CullWatch::Order(program, run_barrier, AmdGpu::t_guest_dispatch.unsynced);
+        if (program == CullWatch::Cull) {
+            if (CullWatch::g_none) CullWatch::Read(CullWatch::g_none->Mapped(), r.scheduler.GetWorkSemaphore()->KnownGpuTick(), frame);
+            ++CullWatch::g_round, CullWatch::g_groups = cs_program.dim_x;
+            cull_copy(0, true, 8);
+        } else if (program == CullWatch::Sum) {
+            cull_copy(1, true, 8);
+        } else if (program == CullWatch::Args) {
+            for (const auto& desc : pipeline->GetStage(Shader::SwStage::Compute).buffers)
+                if (!desc.IsSpecial() && !desc.is_written) CullWatch::Counters(VAddr(desc.GetSharp(pipeline->GetStage(Shader::SwStage::Compute)).base_address), frame);
+        }
+    }
+#endif
     s.run_texels.Note(texel ? b.stored[0]->info.guest_address : 0, texel, !b.stored.empty());
     if (IsSameTexelProgram(program)) {
         for (const auto* entry : b.sampled) {
@@ -1127,6 +1168,12 @@ void NativeRenderer::DispatchDirect() {
                         stored->write_version.load(), static_cast<const void*>(stored), words);
         }
     }
+#ifdef RYGT_VR_DEV
+    if (cull_watch && !in_async && program == CullWatch::Args) {
+        GlobalBarrier();
+        cull_copy(2, true, 20);
+    }
+#endif
     StripDispatch(b); // DIAG-173 (diagnosis)
 #if !defined(NDEBUG)
     if (Native::g_dump_request.exchange(false)) {
