@@ -52,7 +52,9 @@ static bool GameSupportsHdr() {
             // tried on it.
             const auto path = mounted ? Common::RytyParamSfoPath()
                                       : game_info.GetGameFolder() / "sce_sys" / "param.sfo";
-            if (param_sfo.Open(path) && param_sfo.GetString("TITLE_ID") == "CUSA24769") {
+            const auto title_id = param_sfo.Open(path) ? param_sfo.GetString("TITLE_ID") : std::nullopt;
+            // FEAT-GT7-315: the European edition too.
+            if (title_id == "CUSA24769" || title_id == "CUSA24767") {
                 if (const auto attributes = param_sfo.GetInteger("ATTRIBUTE")) {
                     Common::PSFAttributes game_attributes{};
                     game_attributes.raw = static_cast<u32>(*attributes);

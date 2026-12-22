@@ -29,9 +29,17 @@ namespace RyGT
             return row;
         }
 
+        string SaveSubtitle()
+        {
+            string update, edition = Gt7Edition(true, out update);
+            return "Gran Turismo 7    /    " + (edition == GameLayout.EuropeanTitleId ? "Europe" : "US") + "    /    " + edition;
+        }
+
         void BuildSavePage()
         {
-            var page = NewPage(SavePage, SavePage, "Gran Turismo 7    /    US    /    CUSA24769");
+            // FEAT-GT7-315: the selected edition, read again with the save each time the page opens.
+            var page = NewPage(SavePage, SavePage, SaveSubtitle());
+            var subtitle = page.Controls[0].Controls[1];
             var card = new Card(Dark.Card) { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 Padding = new Padding(20, 15, 20, 14), Margin = new Padding(0, 8, 0, 0) };
             page.Controls.Add(card);
@@ -84,6 +92,7 @@ namespace RyGT
                 refresh.Enabled = false;
                 primary.Visible = reset.Visible = false;
                 move.Visible = true;
+                subtitle.Text = SaveSubtitle();
                 title.Text = "Checking your save...";
                 hint.Text = folder.Text = infoBox.Text = "";
                 infoBox.Visible = false;

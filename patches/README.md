@@ -59,6 +59,10 @@ rotation or debug entry. Equivalent effects on 1.73 remain unverified.
 No separate public source or explicit redistribution terms for the 1.73
 adaptation have been verified.
 
+The European edition (CUSA24767) uses the same 1.73 group (FEAT-GT7-315). The original
+bytes under its 70 entries are the same in both editions. Set up checks the European
+executable against its own fingerprints and accepts only the unmodified dump.
+
 Run **Set up** when switching game versions. The `Offline mode` patch applies to
 the working copy of `eboot.bin`. It leaves RyGT's [Online play](../loader/GT7-LAUNCHER.md#online)
 setting alone. Switch Online play on or off before **Play** without running setup

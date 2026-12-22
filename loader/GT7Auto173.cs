@@ -96,9 +96,9 @@ namespace RyGT
             CheckContainer(bytes);
             byte[] elf = Self.RelroToLoad(Self.ToElf(bytes,"eboot.bin"));
             string identity = GameLayout.Sha256(elf);
-            if (identity == Original || identity == Extended)
+            if (identity == Original || identity == Extended || identity == EuropeanOriginal)
             {
-                log("Verified original GT7 1.73 payload. Preparing conversion copy.");
+                log("Verified original " + (identity == EuropeanOriginal ? "European " : "") + "GT7 1.73 payload. Preparing conversion copy.");
                 return Prepare(elf,patch);
             }
             NormalizeModule(elf);

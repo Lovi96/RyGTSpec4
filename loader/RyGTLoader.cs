@@ -2715,18 +2715,12 @@ namespace RyGT
             {
                 // FIX-RT-011: GT7's update from the game's param.sfo (01.71 -> UPDATE 1.71), else PS4.
                 // FIX-RT-147: the higher of VERSION and APP_VER, as Set up reads it.
-                string update = null;
-                try
-                {
-                    string sfo = ready ? GameFile("sce_sys\\param.sfo") : null;
-                    string value = sfo != null ? GameLayout.UpdateLevel(GameLayout.ReadSfo(sfo)) : null;
-                    if (value != null) update = value.TrimStart('0');
-                }
-                catch { }
-                home.Caption = Dark.Spaced("CUSA24769   " + (char)183 + "   " + (update != null ? "UPDATE " + update : "PS4"));
+                // FEAT-GT7-315: with the title ID of the edition that is selected.
+                string update, edition = Gt7Edition(ready, out update);
+                home.Caption = Dark.Spaced(edition + "   " + (char)183 + "   " + (update != null ? "UPDATE " + update : "PS4"));
                 string release = ready ? Updater.ReleaseVersion(root) : null;
                 home.Version = "RyGT Launcher " + LauncherVersion.Value + "  " + (char)183 + "  RyGT" + (release == null ? "" : " " + Updater.Display(release)) +
-                               "  " + (char)183 + "  GT7" + (update != null ? " " + update : "") + " " + (char)183 + " CUSA24769";
+                               "  " + (char)183 + "  GT7" + (update != null ? " " + update : "") + " " + (char)183 + " " + edition;
                 try { home.PlayerLogo = gameIcon ?? Icon.ToBitmap(); } catch { }
             }
             else
@@ -2905,7 +2899,7 @@ namespace RyGT
             }
             else
             {
-                boxes[1] = AddRow(files, "Base game (CUSA24769)", s.Game);
+                boxes[1] = AddRow(files, "Base game (US or Europe)", s.Game);
                 boxes[2] = AddRow(files, "Update 1.71 or 1.73 (if separate)", s.Update); // FIX-RT-034
                 boxes[3] = AddRow(files, "System modules", s.Modules);
                 boxes[4] = AddRow(files, "Fonts", s.Fonts);
@@ -2914,6 +2908,24 @@ namespace RyGT
             {
                 boxes[i].Enabled = ready;
                 boxes[i].Leave += delegate { CommitPaths(game); };
+            }
+            if (game == GameKind.GT7 && ready)
+            {
+                // FEAT-GT7-315: which edition and update the selected folders hold, and what can be selected.
+                var found = Hint("");
+                Action describe = delegate
+                {
+                    bool usable;
+                    found.Text = GameLayout.Describe(boxes[1].Text.Trim(), boxes[2].Text.Trim(), out usable) ?? "Select the folder of your own Gran Turismo 7 dump.";
+                    found.ForeColor = usable ? Dark.DimText : Dark.Text;
+                };
+                boxes[1].TextChanged += delegate { describe(); };
+                boxes[2].TextChanged += delegate { describe(); };
+                describe();
+                files.Controls.Add(found);
+                files.Controls.Add(Hint("Supported: US (CUSA24769) with update 1.73 or 1.71, and Europe (CUSA24767) with update 1.73. " +
+                                        "1.73 is recommended if you have it. The launcher recognizes your version from the folders: base game and update " +
+                                        "must be the same edition. Leave the update empty when your dump already includes it. Use a separate RyGT folder for each version, and run Set up after a change."));
             }
             string former = game == GameKind.GT7 ? state.FormerGt7Root() : null;
             if (!ready)
@@ -3420,6 +3432,7 @@ namespace RyGT
                     busy = false;
                     RefreshState();
                     if (failure is OperationCanceledException) { status.Text = "Cancelled. Save unchanged."; return; }
+                    if (ok && target == game) ShowGameOnHome(false);
                     if (ok) status.Text = "Set up finished. Press Play.";
                     else
                     {
@@ -3572,6 +3585,7 @@ namespace RyGT
         public void ShowHome(bool animate = true)
         {
             if (home.Visible) return;
+            ShowGameOnHome(false); // FEAT-GT7-315: Set up or new folders can change the edition and update shown.
             Fade(settingsView, delegate { settingsView.Visible = false; home.Visible = true; }, home, animate);
         }
 
@@ -5477,6 +5491,26 @@ namespace RyGT
                 if (File.Exists(path)) return path;
             }
             return null;
+        }
+
+        /// FEAT-GT7-315: the title ID of the selected GT7 edition, TitleId when nothing says otherwise, and its update or null.
+        string Gt7Edition(bool ready, out string update)
+        {
+            string edition = GameLayout.TitleId;
+            update = null;
+            try
+            {
+                string file = ready ? GameFile("sce_sys\\param.sfo") : null;
+                if (file != null)
+                {
+                    var sfo = GameLayout.ReadSfo(file);
+                    string id, value = GameLayout.UpdateLevel(sfo);
+                    if (sfo.TryGetValue("TITLE_ID", out id) && GameLayout.IsTitle(id)) edition = id;
+                    if (value != null) update = value.TrimStart('0');
+                }
+            }
+            catch { }
+            return edition;
         }
 
 

@@ -45,6 +45,12 @@ namespace RyGT
             foreach (string name in new[] { "eboot.bin", "contents\\gt.idx", "contents\\gt01.vol", "sce_module\\libc.prx", "sce_module\\libSceFios2.prx", "contents\\base-only.dat", "nested\\base.txt" })
                 Put(folder, name, "base:" + name);
         }
+        static string WithEboot(string folder, string id, string version)
+        {
+            Sfo(folder, id, version);
+            Put(folder, "eboot.bin", "update");
+            return folder;
+        }
         static string PatchXml(string title, string group, string lines)
         {
             return "<?xml version=\"1.0\"?><Patch><TitleID><ID>" + title + "</ID></TitleID>" +
@@ -116,6 +122,27 @@ namespace RyGT
             Check(Gt7Update173.Selected(game, update) && !Gt7Update173.Selected(game, null), "Update precedence");
             Sfo(update, "CUSA03220", "01.73");
             Reject(() => Gt7Update173.Selected(game, update), "Unexpected title accepted");
+            // FEAT-GT7-315: the European edition, with 1.73 only and never mixed with the American one.
+            Sfo(update, GameLayout.EuropeanTitleId, "01.73");
+            Check(Gt7Update173.Selected(game, update), "European 1.73 selected");
+            string europe = Path.Combine(root, "europe173"), runtime = Path.Combine(root, "runtime173");
+            Dump(europe);
+            Sfo(europe, GameLayout.EuropeanTitleId, "01.73");
+            Check(new GameLayout(europe, null, runtime).Edition == GameLayout.EuropeanTitleId, "European 1.73 dump accepted");
+            bool usable;
+            Check(GameLayout.Describe(europe, "", out usable) == "Found: Europe (CUSA24767), update 1.73." && usable, "European 1.73 described");
+            Sfo(update, GameLayout.TitleId, "01.73");
+            Check(GameLayout.Describe(europe, update, out usable).Contains("same edition") && !usable, "Mixed editions described");
+            Check(GameLayout.Describe(update, "", out usable) == "Found: US (CUSA24769), update 1.73." && usable, "American 1.73 described");
+            Sfo(update, GameLayout.TitleId, "01.71");
+            Check(GameLayout.Describe(update, "", out usable) == "Found: US (CUSA24769), update 1.71." && usable, "American 1.71 described");
+            Sfo(update, GameLayout.TitleId, "01.55");
+            Check(GameLayout.Describe(update, "", out usable).EndsWith("not supported.") && !usable, "Another update described");
+            Check(GameLayout.Describe("", update, out usable) == null && !usable, "No game selected");
+            Reject(() => new GameLayout(europe, WithEboot(update, GameLayout.TitleId, "01.73"), runtime), "Mixed editions accepted");
+            Sfo(europe, GameLayout.EuropeanTitleId, "01.71");
+            Reject(() => new GameLayout(europe, null, runtime), "European 1.71 accepted");
+            Check(GameLayout.Describe(europe, "", out usable).EndsWith("not supported.") && !usable, "European 1.71 described");
             var elf = new byte[64];
             elf[0] = 0x7f; elf[1] = 69; elf[2] = 76; elf[3] = 70; elf[4] = 2; elf[5] = 1;
             elf[62] = 41;

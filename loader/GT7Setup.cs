@@ -121,6 +121,12 @@ namespace RyGT
     internal sealed class GameLayout
     {
         public const string TitleId = "CUSA24769";
+        // FEAT-GT7-315: the European edition. Its dump is accepted for 1.73 only (Gt7Update173 has its fingerprints);
+        // GT7's folders, saves, settings and patch files keep the name TitleId whichever edition is set up.
+        public const string EuropeanTitleId = "CUSA24767";
+        internal static bool IsTitle(string id) { return id == TitleId || id == EuropeanTitleId; }
+        /// The dump's own title ID, TitleId or EuropeanTitleId.
+        public readonly string Edition;
         public readonly Dictionary<string, string> Files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public readonly string Version;
         public string Get(string relative)
@@ -134,6 +140,7 @@ namespace RyGT
             ValidateSource(baseFolder, runtime);
             var baseSfo = ReadSfo(Path.Combine(baseFolder, "sce_sys", "param.sfo"));
             ValidateTitle(baseSfo, "Base game");
+            Edition = Value(baseSfo, "TITLE_ID");
             if (!File.Exists(Path.Combine(baseFolder, "eboot.bin")) ||
                 !Directory.Exists(Path.Combine(baseFolder, "contents")) ||
                 !Directory.EnumerateFiles(Path.Combine(baseFolder, "contents"), "*.vol").Any())
@@ -144,6 +151,8 @@ namespace RyGT
                 ValidateSource(updateFolder, runtime);
                 var updateSfo = ReadSfo(Path.Combine(updateFolder, "sce_sys", "param.sfo"));
                 ValidateTitle(updateSfo, "Update");
+                if (Value(updateSfo, "TITLE_ID") != Edition)
+                    throw new InvalidDataException("The base game is " + Edition + " and the update " + Value(updateSfo, "TITLE_ID") + ". Select both from the same edition.");
                 if (!File.Exists(Path.Combine(updateFolder, "eboot.bin")))
                     throw new InvalidDataException("The update folder needs its decrypted eboot.bin.");
                 Version baseVersion, updateVersion;
@@ -159,6 +168,8 @@ namespace RyGT
             var sfo = ReadSfo(Get("sce_sys\\param.sfo"));
             Version = Value(sfo, "APP_VER");
             Update = UpdateLevel(sfo);
+            if (Edition == EuropeanTitleId && !Gt7Update173.Candidate(Update))
+                throw new InvalidDataException("The European Gran Turismo 7 (" + EuropeanTitleId + ") can be set up with update 1.73 only; this dump has " + (Update ?? "no version") + ".");
         }
 
         /// FIX-RT-147: the update level is the higher of the sfo's VERSION and APP_VER. A merged dump keeps
@@ -186,10 +197,47 @@ namespace RyGT
         static string Value(Dictionary<string, string> values, string key)
         { string value; return values.TryGetValue(key, out value) ? value : "unknown"; }
 
+        /// What the Game page says under GT7's folders: the edition and update found in them, or what is
+        /// wrong. Null while no game is selected. Set up makes the full checks.
+        internal static string Describe(string baseFolder, string updateFolder, out bool usable)
+        {
+            usable = false;
+            if (String.IsNullOrWhiteSpace(baseFolder)) return null;
+            try
+            {
+                Dictionary<string, string> sfo = null;
+                string title = null;
+                foreach (string folder in new[] { baseFolder, updateFolder })
+                {
+                    if (String.IsNullOrWhiteSpace(folder)) continue;
+                    string file = Path.Combine(folder, "sce_sys", "param.sfo");
+                    if (!File.Exists(file)) return "Not a game dump: sce_sys\\param.sfo is missing in " + folder + ".";
+                    sfo = ReadSfo(file);
+                    string id = Value(sfo, "TITLE_ID");
+                    if (!IsTitle(id)) return "Not a supported Gran Turismo 7: " + folder + " has title ID " + id + ".";
+                    if (title != null && id != title)
+                        return "The base game is " + title + " and the update " + id + ". Select both from the same edition.";
+                    title = id;
+                }
+                string level = UpdateLevel(sfo);
+                bool newer = Gt7Update173.Candidate(level);
+                string update = newer ? "1.73" : level == null ? null : level.TrimStart('0');
+                usable = newer || (title == TitleId && update == "1.71");
+                return "Found: " + (title == TitleId ? "US" : "Europe") + " (" + title + "), " +
+                       (update == null ? "unknown update" : "update " + update) + (usable ? "." : ". This version is not supported.");
+            }
+            catch (Exception e)
+            {
+                if (!(e is IOException || e is InvalidDataException || e is UnauthorizedAccessException ||
+                      e is ArgumentException || e is NotSupportedException)) throw;
+                return "The selected folder can't be read: " + e.Message;
+            }
+        }
+
         static void ValidateTitle(Dictionary<string, string> sfo, string label)
         {
-            if (Value(sfo, "TITLE_ID") != TitleId)
-                throw new InvalidDataException(label + " must be Gran Turismo 7 (" + TitleId + "), but its title ID is " + Value(sfo, "TITLE_ID") + ".");
+            if (!IsTitle(Value(sfo, "TITLE_ID")))
+                throw new InvalidDataException(label + " must be Gran Turismo 7 (" + TitleId + ", or " + EuropeanTitleId + " with update 1.73), but its title ID is " + Value(sfo, "TITLE_ID") + ".");
         }
 
         static void ValidateSource(string source, string runtime)
@@ -283,6 +331,10 @@ namespace RyGT
         // FEAT-GT7-312: verify the local image before choosing the standard save names.
         const string Prepatched = "AF63AE3BD85ED204EA7BDBBFF541551883EB85C0720719C830648B6E13F47973";
         const string Profile = "81BBC63E0BB4C30759127D7017C5FD6EFF8FEB52B18414938E5867B8E49D3B25";
+        // FEAT-GT7-315: the European eboot (CUSA24767), with its relro segment made loadable, and prepared. Its
+        // segments and the original bytes under the offline profile are the same as CUSA24769's.
+        const string EuropeanOriginal = "AC6DBB1222B937D90D76A73614148E37F899FE5B586ED84C4F8F897693C23B26";
+        const string EuropeanPrepared = "7912497A72D4E91648178F689B0F37FBB1657F5AE74C29E3BAB8619F861038F8";
         internal const string Stamp = "GT7-01.73-" + Prepared;
         const int Code = 0x4000, Split = 0x5238000, Page = 0x4000, CodeSize = 0x5237540;
 
@@ -300,8 +352,8 @@ namespace RyGT
                 if (!File.Exists(path)) continue;
                 var sfo = GameLayout.ReadSfo(path);
                 string title;
-                if (!sfo.TryGetValue("TITLE_ID", out title) || title != GameLayout.TitleId)
-                    throw new InvalidDataException("The selected folder is not GT7 CUSA24769.");
+                if (!sfo.TryGetValue("TITLE_ID", out title) || !GameLayout.IsTitle(title))
+                    throw new InvalidDataException("The selected folder is not GT7 (CUSA24769 or CUSA24767).");
                 return Candidate(GameLayout.UpdateLevel(sfo));
             }
             return false;
@@ -355,11 +407,11 @@ namespace RyGT
         internal static byte[] Prepare(byte[] elf, OfflinePatch patch)
         {
             string hash = GameLayout.Sha256(elf);
-            if (hash != Original && hash != Extended)
+            if (hash != Original && hash != Extended && hash != EuropeanOriginal)
                 throw new InvalidDataException("The executable is not a verified GT7 1.73 image.");
             if (patch == null || patch.Version != "1.73")
                 throw new InvalidDataException("GT7 1.73 needs its matching group in CUSA24769.xml.");
-            if (hash == Original) elf = Grow173(elf);
+            if (hash != Extended) elf = Grow173(elf);
             else elf = (byte[])elf.Clone();
             NormalizeModule(elf);
             BitConverter.GetBytes((long)CodeSize).CopyTo(elf, 96);
@@ -377,7 +429,7 @@ namespace RyGT
         static void Verify(byte[] elf, OfflinePatch patch)
         {
             string hash = GameLayout.Sha256(elf);
-            if (!ReadyImage(hash) || Self.HeaderProblem(elf) != null)
+            if ((!ReadyImage(hash) && hash != EuropeanPrepared) || Self.HeaderProblem(elf) != null)
                 throw new InvalidDataException("Mismatched GT7 1.73 executable or offline profile.");
             CheckProfile(patch);
             if (!Embedded(elf, patch))
