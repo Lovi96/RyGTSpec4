@@ -5624,6 +5624,66 @@ void Install(u8* base) {
 }
 } // namespace Gt7ShadowMapSize
 
+// FEAT-GT7-462: GT7's Power Pack for players who own it. The PS4 game 1.71 has all of it, but asks
+// the store whether it is owned, which cannot answer here, and shows its ship on the world map only
+// after Menu Book 9. SHADGT_GT7_POWER_PACK=1 answers both; the other buildings keep their own state.
+// All three places are checked before the first is changed. Memory only, no file is touched.
+namespace Gt7PowerPack {
+constexpr u64 kOwned = 0x3b56e20;     // bool: the entitlement is there
+constexpr u64 kOwnedFlag = 0x3caa673; // mov bl, [rbx+0x29]: the flag the store service keeps
+constexpr u64 kStatus = 0x3b7ff90;    // int (const std::string& building): 0 hidden, 1 appears, 2 shown
+constexpr u8 kOwnedBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53};
+constexpr u8 kOwnedFlagBytes[] = {0x8a, 0x5b, 0x29};
+constexpr u8 kStatusBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
+constexpr s32 kShown = 2;
+using StatusFn = s32(PS4_SYSV_ABI*)(const u8*);
+StatusFn status_original = nullptr;
+
+// The game's std::string: characters (or a pointer to them from 16 on) at +8, size +0x18, room +0x20.
+std::string_view GameString(const u8* text) {
+    const u64 size = *reinterpret_cast<const u64*>(text + 0x18);
+    const u64 room = *reinterpret_cast<const u64*>(text + 0x20);
+    const char* chars = room < 16 ? reinterpret_cast<const char*>(text + 8)
+                                  : *reinterpret_cast<const char* const*>(text + 8);
+    return {chars, size};
+}
+
+s32 PS4_SYSV_ABI StatusHook(const u8* building) {
+    const std::string_view name = GameString(building);
+    if (name == "special_events") { // the ship; the map asks for each building by name
+        static std::once_flag once;
+        std::call_once(once, [] {
+            std::fprintf(stderr, "[patch] FEAT-GT7-462: the Power Pack's ship is shown\n");
+        });
+        return kShown;
+    }
+    return status_original(building);
+}
+
+void Install(u8* base) {
+    const char* env = std::getenv("SHADGT_GT7_POWER_PACK");
+    if (!(env && env[0] == '1')) return;
+    const auto matches = [&](u64 va, const auto& bytes) {
+        const u8* at = base + va + Native::kEbootToExe;
+        return ReadableRange(at, sizeof(bytes)) && std::memcmp(at, bytes, sizeof(bytes)) == 0;
+    };
+    if (!matches(kOwned, kOwnedBytes) || !matches(kOwnedFlag, kOwnedFlagBytes) ||
+        !matches(kStatus, kStatusBytes)) {
+        std::fprintf(stderr, "[patch] FEAT-GT7-462: not GT7 1.71, the Power Pack is left alone\n");
+        return;
+    }
+    static Native::NearCode code{base};
+    status_original = reinterpret_cast<StatusFn>(
+        Native::HookEntry(code, base, kStatus, kStatusBytes, reinterpret_cast<void*>(&StatusHook),
+                          "FEAT-GT7-462 map building state"));
+    if (!status_original) return;
+    Apply(base, {kOwned + Native::kEbootToExe, {0x55, 0x48, 0x89}, {0xb0, 0x01, 0xc3}, // mov al, 1; ret
+                 "FEAT-GT7-462 Power Pack owned"});
+    Apply(base, {kOwnedFlag + Native::kEbootToExe, {0x8a, 0x5b, 0x29}, {0xb3, 0x01, 0x90}, // mov bl, 1
+                 "FEAT-GT7-462 Power Pack owned flag"});
+}
+} // namespace Gt7PowerPack
+
 void RytyApplyGamePatches() {
     Gt7CarSign::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallPhotoExport();
@@ -5664,6 +5724,7 @@ void RytyApplyGamePatches() {
     Gt7Cipher::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));     // PERF-GT7-113
     Gt7RaceContextGuard::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FIX-GT7-162
     Gt7JobXmmCopy::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));       // FIX-GT7-201
+    Gt7PowerPack::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));       // FEAT-GT7-462
     Vulkan::RytyVr::InstallGamePatches(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-GT7-300
     RytyWheel::Start(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));                    // FEAT-GT7-450
 #ifndef NDEBUG
