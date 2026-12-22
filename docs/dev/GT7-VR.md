@@ -831,3 +831,6 @@ The same detector shows the sun's glare going on or off for a single picture, at
 
 Headset, Tokyo's traffic, steps the race missed in 10 s: 1 to 5 with FIX-GT7-435, 5 and 6 without; the refresh clock's own thread makes no difference there (0 to 8).
 With PERF-GT7-397 off: 0 and 5.
+
+Release builds on the headset, before (511) and with everything of this day (534), last 30 s of one drive each: the same within a picture a second,
+Tokyo's traffic and Lago Maggiore's start.
