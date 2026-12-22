@@ -7,6 +7,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <span>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -46,10 +47,12 @@ namespace Vulkan {
 // FIX-GT7-459: GT7's compute queues run ahead: more than half of the instance counts the GPU makes for its
 // draws are recorded before the flip of the frame before. Counted from the frame they were written in they were
 // given up while the GPU could still be at the draws that read them. When their page was then copied again
-// (something else in it, or a read that reaches past its end), the guest's old bytes went over them: a draw of
-// up to billions of instances, and the GPU was lost. They now stay for a frame after the one that read them,
-// and a page is copied again only when the GPU is done with the frame before last, which the copying, done by
-// the CPU, does not wait for by itself. SHADGT_GT7_FRAME_COPY_WAIT=0: it doesn't wait.
+// (something else in it, or a read that reaches past its end), the guest's bytes went over them: for some 100
+// buffers of arguments in the first 40 s at Lago Maggiore. Those bytes were 0 or 1 whenever they were looked at, so
+// objects were left out of a picture. But the game soon puts floats there, and -1.0 as an instance count is 3.2
+// billion: that may be how the device was lost (FIX-GT7-460), which is not shown. They now stay for a frame after
+// the one that read them, and a page is copied again only when the GPU is done with the frame before last, which
+// the copying, done by the CPU, does not wait for by itself. SHADGT_GT7_FRAME_COPY_WAIT=0: it doesn't wait.
 //
 // SHADGT_GT7_FRAME_COPY: 0 off, 1 reads only (pages the GPU writes are read in guest memory), 2 all
 // (the default in VR).
@@ -98,6 +101,10 @@ public:
         if (Page& page = pages[offset >> PageBits]; page.owned && page.kept != frame) KeepForNext(page, offset >> PageBits, frame);
         ++reads;
         return std::pair{buffer.Handle(), offset};
+    }
+
+    std::span<const u8> Mapped() const {
+        return buffer.mapped_data;
     }
 
     /// The bytes left from `address` to the end of the copy.
@@ -272,13 +279,17 @@ private:
             if (!old && !changed) {
                 if (o.frame + 1 < frame && !o.told && !Finished(o.last)) { // lost before KeepForNext
                     o.told = true;
-                    CardWrites::NoteSaved(begin + o.begin, o.end - o.begin, o.frame, frame);
+                    CardWrites::NoteSaved(begin + o.begin, o.end - o.begin, o.frame, frame, 0);
                 }
                 return false;
             }
             if (o.last < frame && !Finished(o.last)) { // FIX-GT7-459: its draws are still to come
                 ++(old ? CardWrites::g_early_owned : CardWrites::g_early_changed);
+                if (changed) CardWrites::NoteSaved(begin + o.begin, o.end - o.begin, o.frame, frame, 1);
                 Await(o.last, frame);
+            } else if (changed && o.last == frame) { // this frame's own draws may read it: no waiting for those
+                ++CardWrites::g_changed_now;
+                CardWrites::NoteSaved(begin + o.begin, o.end - o.begin, o.frame, frame, 2);
             }
             return true;
         });

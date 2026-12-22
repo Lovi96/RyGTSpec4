@@ -44,6 +44,8 @@
 #include "ryty_gpu/native/entry_hook.h"
 #include "ryty_gpu/ryty_vr_focus.h"
 #include "ryty_gpu/ryty_vr_times.h"
+#include "core/memory.h"
+#include "video_core/renderer_vulkan/card_writes.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -273,6 +275,14 @@ void CompleteLate(bool wait) {
         // Not for good: a lost device signals nothing any more.
         if (!g_ends_cv.wait_for(lock, std::chrono::seconds(5), done)) {
             Log("the GPU did not finish a frame in 5 s; the game goes on");
+            const u32 read = CardWrites::TellLargest( // DIAG-GT7-460: before a reset clears them
+                [](void* to, const void* from, size_t bytes) { return Core::RytyMemory::GuardedCopy(to, from, bytes); },
+                [](const CardWrites::IndirectDraw& draw, const std::array<u32, 5>& words) {
+                    Log("  frame %llu, vs %llx, arguments %llx: %u indices, %u instances, first %u %u %u",
+                        static_cast<unsigned long long>(draw.frame), static_cast<unsigned long long>(draw.vertex_program),
+                        static_cast<unsigned long long>(draw.arguments), words[0], words[1], words[2], words[3], words[4]);
+                });
+            Log("  the largest of %u draws the GPU was not done with, with the arguments it wrote as they are in video memory", read);
         }
         for (auto it = l.frames.begin(); it != l.frames.end(); ++it) {
             if (it->first == l.end) {

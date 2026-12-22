@@ -6,6 +6,7 @@
 #include <bitset>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 #include "common/types.h"
 
@@ -14,9 +15,9 @@
 // it for 600 frames: guest memory never got what the GPU wrote there (FIX-194 writes back into recently written
 // pages only). GT7 culls instances on the GPU and draws them with arguments the GPU wrote (cs 0x5972569e,
 // 0x542d1c1c). Were the CPU's first write to such a page to fall between the culling and its draw, the draw
-// would read old bytes as its instance count. Found by reading the code while looking for the lost device of
-// FIX-GT7-459 (per_frame_shadow.h, the same fault in another copy, and that one was seen); in the runs since no
-// page with arguments or counters in a region was copied again in time to do harm.
+// would read old bytes as its instance count. Found by reading the code while looking for the lost device
+// (FIX-GT7-460); in the runs since no page with arguments or counters in a region was copied again in time to do
+// harm. FIX-GT7-459 (per_frame_shadow.h) is the same fault in another copy, and there it did happen.
 // SHADGT_KEEP_CARD_WRITES=0: as before.
 namespace Vulkan::CardWrites {
 
@@ -34,6 +35,7 @@ inline std::array<Frame, 2> g_frames;
 /// that were due to go then for their age or for a change of the guest's bytes, the frame of the last, and ranges
 /// read a frame after they were written.
 inline u64 g_early_pages = 0, g_early_owned = 0, g_early_changed = 0, g_last_early = 0, g_next_reads = 0;
+inline u64 g_changed_now = 0; ///< changed by the game in the frame that reads them
 inline u64 g_pages_kept = 0, g_words_kept = 0, g_last_kept = 0, g_unknown = 0;
 
 /// DIAG-GT7-459: a range the GPU wrote in frame `written` for draws of the next one, which it had still to do in
@@ -41,29 +43,67 @@ inline u64 g_pages_kept = 0, g_words_kept = 0, g_last_kept = 0, g_unknown = 0;
 struct Saved {
     VAddr base = 0;
     u64 size = 0, written = 0, frame = 0;
+    u32 kind = 0;  ///< 0: due to go for its age, 1: changed by the game, 2: changed in the frame that reads it
     u32 worst = 0; ///< test builds: the largest second word of five in those bytes, a draw's instance count
 };
 inline std::array<Saved, 64> g_saved;
 inline u64 g_saved_count = 0;
 
-inline void NoteSaved(VAddr base, u64 size, u64 written, u64 frame) {
+inline void NoteSaved(VAddr base, u64 size, u64 written, u64 frame, u32 kind) {
     u32 worst = 0;
 #ifdef RYGT_VR_DEV
     for (u64 at = 4; at + 4 <= size; at += 20) worst = std::max(worst, *reinterpret_cast<const u32*>(base + at));
 #endif
-    g_saved[g_saved_count++ % g_saved.size()] = {base, size, written, frame, worst};
+    g_saved[g_saved_count++ % g_saved.size()] = {base, size, written, frame, kind, worst};
 }
 
 /// DIAG-GT7-458: the last draws with arguments in memory, for the report of a lost device.
 struct IndirectDraw {
     u64 frame = 0, vertex_program = 0;
     VAddr arguments = 0;
+    u64 tick = 0; ///< the GPU is done with it at this one
 };
-inline std::array<IndirectDraw, 24> g_draws;
+inline std::array<IndirectDraw, 4096> g_draws; ///< some eight frames
+/// The per-frame copy, mapped: the arguments as the GPU has them can be read there while it hangs.
+inline const u8* g_copy = nullptr;
+inline VAddr g_copy_begin = 0;
+inline u64 g_copy_size = 0;
+inline u64 (*g_done_tick)() = nullptr; ///< how far the GPU is, as last known; 0: not known
 inline u64 g_draw_count = 0;
 
-inline void NoteDraw(u64 frame, u64 vertex_program, VAddr arguments) {
-    g_draws[g_draw_count++ % g_draws.size()] = {frame, vertex_program, arguments};
+inline void NoteDraw(u64 frame, u64 vertex_program, VAddr arguments, u64 tick) {
+    g_draws[g_draw_count++ % g_draws.size()] = {frame, vertex_program, arguments, tick};
+}
+
+/// DIAG-GT7-460: the largest draws the GPU is not done with, by indices times instances, with their arguments as they
+/// are in video memory now (of those it is done with the game has the memory again, for other things).
+/// `read(to, from, bytes)`: false if it can't be read. `say(draw, words)`, the largest first. Returns how many
+/// could be read.
+template <typename Read, typename Say>
+u32 TellLargest(Read&& read, Say&& say) {
+    struct Found {
+        u64 work = 0;
+        IndirectDraw draw;
+        std::array<u32, 5> words{};
+    };
+    std::array<Found, 8> most{};
+    u32 seen = 0;
+    const u64 done = g_done_tick ? g_done_tick() : 0, count = std::min<u64>(g_draw_count, g_draws.size());
+    for (u64 back = 0; back < count; ++back) {
+        Found f{.draw = g_draws[(g_draw_count - 1 - back) % g_draws.size()]};
+        if (f.draw.tick <= done) break;
+        const u64 at = f.draw.arguments - g_copy_begin;
+        if (!g_copy || f.draw.arguments < g_copy_begin || at + 20 > g_copy_size || !read(f.words.data(), g_copy + at, 20)) continue;
+        ++seen;
+        f.work = u64{f.words[0]} * f.words[1];
+        for (Found& m : most) {
+            if (f.work > m.work) std::swap(f, m);
+        }
+    }
+    for (const Found& m : most) {
+        if (m.work) say(m.draw, m.words);
+    }
+    return seen;
 }
 
 /// A shader's write of [address, address + size), noted before it is recorded.

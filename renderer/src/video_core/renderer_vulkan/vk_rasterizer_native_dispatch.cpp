@@ -780,6 +780,7 @@ void NativeRenderer::DispatchDirect() {
         if (CullWatch::Is(program) || program == CullWatch::Fill) CullWatch::Order(program, run_barrier, AmdGpu::t_guest_dispatch.unsynced);
         if (program == CullWatch::Cull) {
             if (CullWatch::g_none) CullWatch::Read(CullWatch::g_none->Mapped(), r.scheduler.GetWorkSemaphore()->KnownGpuTick(), frame);
+            CullWatch::Reused(*r.scheduler.GetWorkSemaphore(), frame);
             ++CullWatch::g_round, CullWatch::g_groups = cs_program.dim_x;
             cull_copy(0, true, 8);
         } else if (program == CullWatch::Sum) {

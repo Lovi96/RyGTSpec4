@@ -2,6 +2,7 @@
 #pragma once
 #ifdef RYGT_VR_DEV
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -26,6 +27,8 @@ inline std::array<Range, 256> g_ranges{};
 inline Range g_counters{};
 inline const char* g_why = "";
 inline std::array<VAddr, 1024> g_counter_base{};
+inline u64 g_guest_counts = 0, g_guest_huge = 0;
+inline u32 g_guest_worst = 0;
 inline u64 g_overs = 0, g_over_draws = 0;
 inline u64 g_round = 0, g_groups = 0, g_next = 0, g_range = 0, g_said = 0;
 inline std::map<u64, std::array<u64, 3>> g_order; ///< program: barrier before it, none, unsynced
@@ -71,6 +74,16 @@ inline bool Draw(VAddr at, vk::Buffer buffer, u64 offset, u64 vs, u64 frame) {
     for (const auto& x : g_ranges)
         if (x.size && at >= x.base && at + 20 <= x.base + x.size && (!best || x.round > best->round)) best = &x;
     if (!best) { ++g_draws_unknown, ++v[1]; return true; }
+    // What the draw would get if the guest's bytes went over its arguments.
+    if (const u32* old = reinterpret_cast<const u32*>(at); old[1] != 0) {
+        ++g_guest_counts;
+        g_guest_worst = std::max(g_guest_worst, old[1]);
+        if (old[1] > 100'000) {
+            ++g_guest_huge;
+            static u32 lines = 0;
+            if (lines++ < 60) std::fprintf(stderr, "[cull] GUEST BYTES: frame %llu draw vs %llx, arguments %llx of frame %llu: in guest memory %08x %08x %08x %08x %08x, %u instances\n", (unsigned long long)frame, (unsigned long long)vs, (unsigned long long)at, (unsigned long long)best->frame, old[0], old[1], old[2], old[3], old[4], old[1]);
+        }
+    }
     const bool over = best->over_to > at && best->over_from < at + 20;
     if (over) {
         ++g_over_draws;
@@ -86,6 +99,33 @@ inline bool Draw(VAddr at, vk::Buffer buffer, u64 offset, u64 vs, u64 frame) {
         if (Say()) std::fprintf(stderr, "[cull] frame %llu draw vs %llx reads arguments %llx from another buffer than round %llu wrote (frame %llu)\n", (unsigned long long)frame, (unsigned long long)vs, (unsigned long long)at, (unsigned long long)best->round, (unsigned long long)best->frame);
     }
     return !over;
+}
+
+/// Does the game put something else where the arguments of a draw are while the card is not done with it? Once this
+/// memory is used again it holds floats: -1.0 as an instance count is 3.2 billion.
+inline u64 g_new_seen = 0, g_new_early = 0, g_new_other = 0;
+inline std::array<u64, 10> g_new_after{}; ///< by frames since the draw
+inline std::array<u64, 4096> g_new_id{};
+inline void Reused(Semaphore& gpu, u64 frame) {
+    static u64 whole = 0;
+    const bool all = std::exchange(whole, frame) != frame;
+    const u64 done = gpu.KnownGpuTick(), count = std::min<u64>(CardWrites::g_draw_count, CardWrites::g_draws.size());
+    for (u64 back = 0; back < count; ++back) {
+        const u64 id = CardWrites::g_draw_count - 1 - back, slot = id % CardWrites::g_draws.size();
+        const auto d = CardWrites::g_draws[slot];
+        if (!all && d.tick <= done) break;
+        if (g_new_id[slot] == id + 1) continue;
+        std::array<u32, 5> w{};
+        if (!Core::RytyMemory::GuardedCopy(w.data(), reinterpret_cast<const void*>(d.arguments), 20)) continue;
+        if (d.tick > done && (w[0] | w[1] | w[2] | w[3] | w[4])) ++g_new_other;
+        if (w[1] <= 100'000) continue;
+        g_new_id[slot] = id + 1;
+        ++g_new_seen, ++g_new_after[std::min<u64>(frame - d.frame, 9)];
+        if (d.tick <= done) continue;
+        gpu.Refresh();
+        if (d.tick <= gpu.KnownGpuTick()) continue;
+        if (g_new_early++ < 60) std::fprintf(stderr, "[cull] USED AGAIN TOO EARLY: frame %llu, vs %llx of frame %llu, arguments %llx, now %08x %08x %08x %08x %08x in guest memory, the card is %llu lists behind\n", (unsigned long long)frame, (unsigned long long)d.vertex_program, (unsigned long long)d.frame, (unsigned long long)d.arguments, w[0], w[1], w[2], w[3], w[4], (unsigned long long)(d.tick - gpu.KnownGpuTick()));
+    }
 }
 
 inline void Read(const u8* mapped, u64 done, u64 frame) {
@@ -119,9 +159,10 @@ inline void Read(const u8* mapped, u64 done, u64 frame) {
     for (saved = std::max(saved, CardWrites::g_saved_count - std::min<u64>(CardWrites::g_saved_count, CardWrites::g_saved.size())); saved < CardWrites::g_saved_count; ++saved) {
         const auto& x = CardWrites::g_saved[saved % CardWrites::g_saved.size()];
         const bool args = std::ranges::any_of(g_ranges, [&](const Range& a) { return a.size && a.base == x.base; });
+        static constexpr const char* names[]{"SAVED", "CHANGED BY THE GAME", "CHANGED IN ITS OWN FRAME"};
         saved_args += args;
         if (args) saved_worst = std::max(saved_worst, x.worst);
-        if (Say()) std::fprintf(stderr, "[cull] SAVED: %s %llx+%llx of frame %llu, page copied again in frame %llu before the card was done; largest count in the guest's bytes %u\n", args ? "arguments" : "other data", (unsigned long long)x.base, (unsigned long long)x.size, (unsigned long long)x.written, (unsigned long long)x.frame, x.worst);
+        if (x.kind != 0 || Say()) std::fprintf(stderr, "[cull] %s: %s %llx+%llx of frame %llu, page copied again in frame %llu before the card was done; largest count in the guest's bytes %u\n", names[x.kind], args ? "arguments" : "other data", (unsigned long long)x.base, (unsigned long long)x.size, (unsigned long long)x.written, (unsigned long long)x.frame, x.worst);
     }
     static u64 told = 0;
     if (frame < told + 600) return;
@@ -129,7 +170,20 @@ inline void Read(const u8* mapped, u64 done, u64 frame) {
     std::fprintf(stderr, "[cull] frame %llu: %llu rounds read, most instances %llu, highest first %llu; indirect draws %llu, unknown %llu, old %llu, moved %llu; refreshed over %llu, drawn from such %llu\n", (unsigned long long)frame, (unsigned long long)g_rounds_read, (unsigned long long)g_max_instances, (unsigned long long)g_max_first, (unsigned long long)g_draws, (unsigned long long)g_draws_unknown, (unsigned long long)g_draws_old, (unsigned long long)g_draws_moved, (unsigned long long)g_overs, (unsigned long long)g_over_draws);
     std::fprintf(stderr, "[cull]   FIX-GT7-458: %llu pages kept %llu words of the card, last in frame %llu; %llu pages without a copy of before\n", (unsigned long long)CardWrites::g_pages_kept, (unsigned long long)CardWrites::g_words_kept, (unsigned long long)CardWrites::g_last_kept, (unsigned long long)CardWrites::g_unknown);
     std::fprintf(stderr, "[cull]   FIX-GT7-459: before the card was done with their frame: %llu pages due, %llu ranges of the card due to go, %llu changed by the game, last in frame %llu; %llu read a frame later; %llu draws with arguments of the frame before\n", (unsigned long long)CardWrites::g_early_pages, (unsigned long long)CardWrites::g_early_owned, (unsigned long long)CardWrites::g_early_changed, (unsigned long long)CardWrites::g_last_early, (unsigned long long)CardWrites::g_next_reads, (unsigned long long)g_draws_next);
+    std::fprintf(stderr, "[cull]   GUEST BYTES under these draws' arguments: a count that is not 0 for %llu draws, over 100000 for %llu, the largest %u\n", (unsigned long long)g_guest_counts, (unsigned long long)g_guest_huge, g_guest_worst);
     std::fprintf(stderr, "[cull]   SAVED so far: %llu ranges, %llu of them arguments of these draws, largest count in the guest's bytes there %u\n", (unsigned long long)CardWrites::g_saved_count, (unsigned long long)saved_args, saved_worst);
+    std::fprintf(stderr, "[cull]   USED AGAIN: %llu draws' arguments hold a count over 100000 in guest memory later, %llu while the card was not done with them; not 0 before it was done: %llu looks; frames after the draw 0..9+:", (unsigned long long)g_new_seen, (unsigned long long)g_new_early, (unsigned long long)g_new_other);
+    for (const u64 n : g_new_after) std::fprintf(stderr, " %llu", (unsigned long long)n);
+    std::fprintf(stderr, "\n");
+    static u32 largest = 0; // DIAG-GT7-460: the log of a lost device, tried now and then in a run that goes well
+    const auto start = std::chrono::steady_clock::now();
+    const u32 read = CardWrites::TellLargest(
+        [](void* to, const void* from, size_t bytes) { return Core::RytyMemory::GuardedCopy(to, from, bytes); },
+        [](const CardWrites::IndirectDraw& d, const std::array<u32, 5>& w) {
+            largest = std::max(largest, w[1]);
+            std::fprintf(stderr, "[cull]     LARGEST frame %llu vs %llx at %llx: %u indices %u instances, first %u %u %u\n", (unsigned long long)d.frame, (unsigned long long)d.vertex_program, (unsigned long long)d.arguments, w[0], w[1], w[2], w[3], w[4]);
+        });
+    std::fprintf(stderr, "[cull]   LARGEST: %u draws read in %.1f ms, most instances in one so far %u\n", read, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), largest);
     for (const auto& [p, o] : g_order) std::fprintf(stderr, "[cull]   %llx: %llu with a barrier, %llu without, %llu unsynced\n", (unsigned long long)p, (unsigned long long)o[0], (unsigned long long)o[1], (unsigned long long)o[2]);
     for (const auto& [p, o] : g_vs) std::fprintf(stderr, "[cull]   vs %llx: %llu draws, %llu unknown, %llu old\n", (unsigned long long)p, (unsigned long long)o[0], (unsigned long long)o[1], (unsigned long long)o[2]);
 }

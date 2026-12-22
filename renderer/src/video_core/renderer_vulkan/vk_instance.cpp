@@ -14,6 +14,7 @@
 
 #include "common/assert.h"
 #include "common/game_title.h"
+#include "core/memory.h"
 #include "common/path_util.h"
 #include "common/ryty_config.h"
 #include "common/debug.h"
@@ -2267,10 +2268,20 @@ void Instance::LogDeviceFault() const {
     LOG_CRITICAL(Render_Vulkan,
                  "DIAG-GT7-459: the per-frame copy, while the GPU was still at their frame: {} pages due again, {} ranges "
                  "the GPU wrote due to go, {} more changed by the game, the last in frame {}; {} read a frame later, {} "
-                 "of them kept when their page was copied again",
+                 "kept or waited for when their page was copied again; {} changed by the game in the frame that reads them",
                  CardWrites::g_early_pages, CardWrites::g_early_owned, CardWrites::g_early_changed,
-                 CardWrites::g_last_early, CardWrites::g_next_reads, CardWrites::g_saved_count);
-    for (u64 back = 0; back < CardWrites::g_draws.size() && back < CardWrites::g_draw_count; ++back) {
+                 CardWrites::g_last_early, CardWrites::g_next_reads, CardWrites::g_saved_count,
+                 CardWrites::g_changed_now);
+    const u32 read = CardWrites::TellLargest(
+        [](void* to, const void* from, size_t bytes) { return Core::RytyMemory::GuardedCopy(to, from, bytes); },
+        [](const CardWrites::IndirectDraw& draw, const std::array<u32, 5>& words) {
+            LOG_CRITICAL(Render_Vulkan,
+                         "DIAG-GT7-460:   frame {}, vs {:#x}, arguments {:#x}: {} indices, {} instances, first {} {} {}",
+                         draw.frame, draw.vertex_program, draw.arguments, words[0], words[1], words[2], words[3], words[4]);
+        });
+    LOG_CRITICAL(Render_Vulkan, "DIAG-GT7-460: the largest draws the card was not done with, above; {} could be read (all 0 or "
+                                "0xffffffff: the reset cleared them)", read);
+    for (u64 back = 0; back < 24 && back < CardWrites::g_draw_count; ++back) {
         const auto& draw = CardWrites::g_draws[(CardWrites::g_draw_count - 1 - back) % CardWrites::g_draws.size()];
         LOG_CRITICAL(Render_Vulkan, "DIAG-GT7-458:   draw -{}: frame {}, vs {:#x}, arguments {:#x}", back, draw.frame,
                      draw.vertex_program, draw.arguments);

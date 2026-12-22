@@ -259,9 +259,18 @@ PerFrameShadow* NativeRenderer::FrameShadow(VAddr address) {
     // Never freed: submitted work may still read it when the game quits.
     static PerFrameShadow* const shadow = [&] {
         const char* env = std::getenv("SHADGT_GT7_FRAME_COPY_THREAD"); // PERF-GT7-304, 0: the recorder copies
-        return new PerFrameShadow(r.instance, begin,
-                                  env && env[0] == '0' ? nullptr : r.scheduler.CommandThreadRing(), r.scheduler,
-                                  *r.scheduler.GetWorkSemaphore(), WaitForTick);
+        auto* const made = new PerFrameShadow(r.instance, begin,
+                                              env && env[0] == '0' ? nullptr : r.scheduler.CommandThreadRing(),
+                                              r.scheduler, *r.scheduler.GetWorkSemaphore(), WaitForTick);
+        static Semaphore* const gpu = r.scheduler.GetWorkSemaphore(); // DIAG-GT7-460
+        CardWrites::g_done_tick = [] { // a lost device may say that all is done, or more
+            const u64 done = gpu->KnownGpuTick();
+            return done + 1 < gpu->CurrentTick() ? done : 0;
+        };
+        CardWrites::g_copy_begin = begin;
+        CardWrites::g_copy_size = made->Mapped().size();
+        CardWrites::g_copy = made->Mapped().data();
+        return made;
     }();
     return shadow;
 }

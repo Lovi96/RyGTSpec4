@@ -1763,7 +1763,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             return;
         }
         const auto* const arguments_vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
-        CardWrites::NoteDraw(frame, arguments_vs ? arguments_vs->pgm_hash : 0, indirect->address); // DIAG-GT7-458
+        CardWrites::NoteDraw(frame, arguments_vs ? arguments_vs->pgm_hash : 0, indirect->address,
+                             r.scheduler.CurrentTick()); // DIAG-GT7-458
 #ifdef RYGT_VR_DEV
         static const bool cull_watch = std::getenv("RYGT_CULL_WATCH") != nullptr; // DIAG-GT7-457
         if (cull_watch && !in_async && arguments_vs &&
