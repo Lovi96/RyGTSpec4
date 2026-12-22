@@ -2608,12 +2608,39 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         const char* env = std::getenv("SHADGT_VR_MIRROR_FULL");
         return !(env && env[0] == '0');
     }();
-    targets.state.full_detail =
+    // FIX-GT7-745: and a step over the whole screen, which may come with the depth attached for its stencil test: the fog
+    // (ps 0xfe46fd51) at Deep Forest, Daytona and others. It reads the finished picture and writes it anew, so 2x2 pixels for
+    // one shader run made blocks of all the left eye showed, its outlines too. SHADGT_VR_STEPS_FULL=0: as before.
+    static const bool steps_full = [] {
+        const char* env = std::getenv("SHADGT_VR_STEPS_FULL");
+        return !(env && env[0] == '0');
+    }();
+    const bool whole_step = steps_full && targets.state.depth_stencil_attachment.has_depth && !regs.depth_control.depth_enable &&
+        !regs.depth_control.depth_write_enable && !indirect && regs.num_indices <= 4 && targets.state.num_layers == 2 &&
+        targets.state.width == targets.state.height && RytyVr::InStereo();
+    targets.state.full_detail = whole_step ||
         mirror_full && targets.state.num_layers == 2 && targets.state.width == targets.state.height && RytyVr::InStereo() &&
         std::ranges::any_of(b.sampled, [](const Native::ImageEntry* entry) {
             return entry && RytyVr::IsMirrorPicture(entry->info.size.width, entry->info.size.height,
                                                     entry->info.resources.layers);
         });
+#ifdef RYGT_VR_DEV
+    if (targets.state.num_layers == 2 && targets.state.width == targets.state.height && RytyVr::InStereo() && !regs.depth_control.depth_enable) {
+        // DIAG-GT7-744: draws in the eyes' passes without a depth test, once for each kind: do they take the shading rates?
+        const Shader::Info* const ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        static std::mutex mutex;
+        static std::map<std::array<u64, 3>, u32> kinds;
+        const auto& ds = targets.state.depth_stencil_attachment;
+        const std::array<u64, 3> kind{ps ? ps->pgm_hash : 0, u64(ds.has_depth) | u64(ds.has_stencil) << 1 | u64(targets.state.full_detail) << 2 |
+            u64(bool(regs.depth_control.stencil_enable)) << 3, u64(targets.state.width) << 8 | (regs.viewports[0].xoffset > float(targets.state.width) ? 1 : 0)};
+        std::scoped_lock lock{mutex};
+        if (++kinds[kind] == 40) {
+            std::fprintf(stderr, "[vr] no depth test: ps %llx %u: depth %u stencil %u full %u stencil test %u, %u indices, colours %u, first %p\n", (unsigned long long)kind[0],
+                         targets.state.width, u32(ds.has_depth), u32(ds.has_stencil), u32(targets.state.full_detail), u32(bool(regs.depth_control.stencil_enable)),
+                         regs.num_indices, targets.state.num_color_attachments, (void*)targets.colors[0]);
+        }
+    }
+#endif
     const bool sampled_depth = targets.depth &&
         std::ranges::find(b.sampled, targets.depth) != b.sampled.end();
     const auto& db_feedback = targets.state.depth_stencil_attachment;

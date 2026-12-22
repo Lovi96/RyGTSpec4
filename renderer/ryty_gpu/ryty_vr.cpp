@@ -2561,6 +2561,8 @@ float SunAsGame() {
 #ifdef RYGT_VR_DEV
     if (Dev("suntaa")) return 0.0f;
     if (Dev("turnpaint")) return 2.0f;
+    if (Dev("taaparts")) return 3.0f;
+    if (Dev("taaold")) return 4.0f;
     if (Dev("noturns")) return -1.0f;
 #endif
     return wanted;

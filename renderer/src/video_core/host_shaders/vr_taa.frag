@@ -218,7 +218,11 @@ void main() {
     }
     kept = vec4(Packed(speed, swing, side, clamp(round(1.0 / total), 1.0, 8.0)), colour.bgr);
     shown = vec4(colour, 1.0);
-    if (C(23) > 1.5) { // word "turnpaint"
+    if (C(23) > 3.5) { // word "taaold": the old picture as it was read
+        shown.rgb = Light(old);
+    } else if (C(23) > 2.5) { // word "taaparts": share of the new picture, motion, the old picture's distance to the limits
+        shown.rgb = 0.5 * vec3(total, clamp(length(moved) / 32.0, 0.0, 1.0), clamp(4.0 * off, 0.0, 1.0));
+    } else if (C(23) > 1.5) { // word "turnpaint"
         shown.rgb = shown.rgb * 0.3 + 0.03 * flicker * vec3(1.0, 0.0, 1.0);
     }
 }

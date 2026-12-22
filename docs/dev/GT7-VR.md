@@ -776,6 +776,15 @@ The glass of the left eye was then painted in blocks of 4x4 pixels: at the edge 
 two layers only, which spared the right eye's. `RenderState::full_detail` leaves the rates out for draws that show the mirror picture.
 `SHADGT_VR_MIRROR_FULL=0`: as before.
 
+### The left eye in blocks at some tracks (FIX-GT7-745, 2026-12-22)
+
+At Deep Forest, Daytona, Grand Valley, Tokyo Expressway and Route X, weaker at Eiger and Trial Mountain, everything in the left eye's wide view outside the middle had steps two pixels
+high, outlines too, as if the smoothing over time were missing. It was not the smoothing: the fog (ps `fe46fd51`) reads the finished picture and writes it anew, and there it comes
+with the depth attached, for a stencil test. Passes with a depth take the shading rates, so 2x2 pixels got one run of it. A step over the whole screen without a depth test now has
+full detail (`SHADGT_VR_STEPS_FULL=0`: as before). `lr2.py <run>` measures it: differences across even against odd pixel borders, 0.6 before, 0.97 to 1.00 after, in both eyes.
+Words `taaparts` (share of the new picture, motion, distance to the limits as red, green, blue) and `taaold` (the old picture as read) paint the smoothing.
+The right eye did not show it, nor anything with `allrates` (every pass takes the rates): its layer of the rates has no effect.
+
 Tools: word `mirrorshot` (dev builds) writes the mirror picture after each of its passes, `mirshot.sh` and `mirdraw.py` show it; `mireyes.sh` and `mireyes.py` the
 eyes' pictures as sent to the headset.
 

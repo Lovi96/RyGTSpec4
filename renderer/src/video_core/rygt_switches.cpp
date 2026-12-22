@@ -78,6 +78,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_VR_BLOOM_FINE|flag|VR|off|1 = on|GT7 in the headset: the glow round bright lights is made from a picture as fine as on a monitor, not from one of half the sides (GFX-GT7-733).",
     "RYGTSW1|SHADGT_VR_FOG|choice|VR|unset|0 = as the game does, but log what the course asks for; 1 = always 48 slices|GT7 in the headset: the light in the fog has 48 slices of depth also where the course asks for 32 in VR (GFX-GT7-733).",
     "RYGTSW1|SHADGT_VR_MIRROR_FULL|flag|VR|on|0 = off|GT7 in the headset: the glass of the car's mirrors is drawn in full detail also away from where the eyes look (GFX-GT7-428).",
+    "RYGTSW1|SHADGT_VR_STEPS_FULL|flag|VR|on|0 = off|GT7 in the headset: steps over the whole screen are drawn in full detail also away from where the eyes look (FIX-GT7-745).",
     "RYGTSW1|SHADGT_VR_RESOLVE_LAYERS|flag|VR|on|0 = off|GT7 in the headset: the left eye's mirrors are resolved into the picture the mirror's glass shows (FIX-GT7-427).",
     "RYGTSW1|SHADGT_VR_SUBMIT_AT_ONCE|flag|VR|on|0 = off|GT7 in the headset: a finished frame goes to the card at once, not at the next refresh (PERF-GT7-425).",
     "RYGTSW1|SHADGT_VR_END_AT_DECODE|flag|VR|on|0 = off|GT7 in the headset: a frame ends for the game when its commands are read, not when they are recorded (PERF-GT7-395).",
