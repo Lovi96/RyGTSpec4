@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's GPU fills, rewrites and dispatches, moved from vk_rasterizer_native.cpp.
+#include "ryty_gpu/native/cascade_side.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_times.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
@@ -9,6 +10,57 @@
 namespace Vulkan {
 
 namespace {
+
+/// PERF-GT7-734 (SHADGT_VR_SKY_HALF): GT7's program a39432c1 makes the sky as a cube of 64 texels (8x8x6 groups, one
+/// dispatch) and then as one of 512 (64x64x1 groups, face by face); two sets take turns. The small cube is always made.
+/// Of the big one every second round rests, counted for each picture by itself, so both sets stay as fresh as each other.
+/// The first 150 rounds after a break are all made (a new track or time of day).
+bool SkyRoundRests(u32 x, u32 y, u32 z, VAddr address, bool empty, u64 frame) {
+    struct Cube {
+        VAddr address = 0;
+        u64 serial = 0, rounds = 0, seen = 0, made = 0;
+        bool rests = false;
+    };
+    static std::array<Cube, 4> cubes{};
+    static u64 serial = 1;
+    if (z == 6) ++serial;
+    if (x != 64 || y != 64 || z != 1) return false;
+    auto cube = std::ranges::find(cubes, address, &Cube::address);
+    if (cube == cubes.end()) {
+        cube = std::ranges::min_element(cubes, {}, &Cube::seen);
+        *cube = {.address = address};
+    }
+    if (frame > cube->seen + 8) cube->rounds = 0;
+    cube->seen = frame;
+    if (cube->serial != serial) {
+        cube->serial = serial;
+        if (empty) cube->rounds = 0; // the picture was made anew at this address
+        cube->rests = ++cube->rounds > 150 && (cube->rounds & 1) != 0;
+    }
+    if (frame > cube->made + 8) cube->rests = false; // never old for long, whatever the order
+    if (!cube->rests) cube->made = frame;
+    return cube->rests;
+}
+
+/// PERF-GT7-734: GT7's d4886db6 writes one tile of the circuit's shadow map: 8x8 texels a group from the corner in
+/// words 0x24 and 0x25 on, every texel of it, and reads nothing of that picture (its GCN code, read 2026-12-22).
+constexpr u64 ShadowTileProgram = 0xd4886db6;
+
+/// The tile, or none if anything is not as expected.
+std::optional<vk::Rect2D> ShadowTileOf(const Shader::Info& cs, const Native::ImageEntry& target, u32 groups_x, u32 groups_y) {
+    const auto& words = cs.flattened_ud_buf;
+    const auto& info = target.info;
+    if (words.size() <= 0x25 || info.props.is_depth || info.num_bits != 16 || info.num_samples != 1 ||
+        info.resources.levels > 1 || info.resources.layers > 1 || !target.image || target.image->Desc().width != info.size.width ||
+        ((u64(words[25] & 0x3f) << 32 | words[24]) << 8) != info.guest_address) {
+        return std::nullopt;
+    }
+    const u32 x = words[0x24], y = words[0x25];
+    if (x >= info.size.width || y >= info.size.height || groups_x == 0 || groups_y == 0 || groups_x > 2048 || groups_y > 2048) {
+        return std::nullopt;
+    }
+    return vk::Rect2D{{s32(x), s32(y)}, {std::min(groups_x * 8, info.size.width - x), std::min(groups_y * 8, info.size.height - y)}};
+}
 
 constexpr u64 GridLastProgram = 0xebdbf166;
 struct SameTexelProgram {
@@ -762,10 +814,23 @@ void NativeRenderer::DispatchDirect() {
     bind_phase.emplace(Native::OrderedTiming::BindPhase);
     b.Clear();
     b.push = UserData(regs);
+    // PERF-GT7-734: the depth map is not copied into a picture of which only a tile is written.
+    const u64 bound_program = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
+    const int tile_mode = bound_program == ShadowTileProgram ? ShadowTileMode() : 0;
+    struct TileScope {
+        bool& on;
+        ~TileScope() {
+            on = false;
+        }
+    } tile_scope{tile_dispatch};
+    tile_dispatch = tile_mode == 1 && !in_async && RytyVr::InStereo() && cs_program.dim_z == 1 && cs_program.start_x == 0 &&
+                    cs_program.start_y == 0 && cs_program.start_z == 0 && cs_program.num_thread_x.full == 8 &&
+                    cs_program.num_thread_y.full == 8 && cs_program.num_thread_z.full == 1;
+    std::optional<vk::Rect2D> shadow_tile;
     BindStagesStable(pipeline->GetStages(), regs, true, b);
     WritebacksBefore(b);
     if (in_async && std::ranges::any_of(b.sampled, [](const Native::ImageEntry* e) {
-            const bool four_maps = e && e->info.size.width == 1024 && e->info.size.height == 1024 &&
+            const bool four_maps = e && e->info.size.width == ::Native::cascade_side && e->info.size.height == ::Native::cascade_side &&
                                    e->info.resources.layers == 4 && e->info.resources.levels == 1; // PERF-GT7-399
             return e && (((e->info.size.width > 256 || e->info.size.height > 256) && !four_maps) ||
                          e->needs_upload.load(std::memory_order_relaxed));
@@ -776,6 +841,37 @@ void NativeRenderer::DispatchDirect() {
     if (b.failed) {
         NATIVE_DIAGNOSTIC(++stats.skipped);
         return;
+    }
+    if (bound_program == 0xa39432c1) { // PERF-GT7-734
+        static const bool sky_half = [] {
+            const char* env = std::getenv("SHADGT_VR_SKY_HALF");
+            return env && env[0] == '1';
+        }();
+        if (sky_half && RytyVr::InStereo() && !b.stored.empty() && b.stored[0] &&
+            SkyRoundRests(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z, b.stored[0]->info.guest_address,
+                          b.stored[0]->write_version.load(std::memory_order_relaxed) == 0, frame)) {
+            NATIVE_DIAGNOSTIC(++stats.skipped);
+            return;
+        }
+    }
+    if (tile_mode != 0 && b.stored.size() == 1 && b.stored[0]) { // PERF-GT7-734
+        const auto& target = *b.stored[0];
+        const auto tile = ShadowTileOf(pipeline->GetStage(Shader::SwStage::Compute), target, cs_program.dim_x, cs_program.dim_y);
+        static u32 told = 0;
+        if (told < 40) {
+            ++told;
+            std::fprintf(stderr, "[vr] shadow map tile: %ux%u groups into %llx %ux%u, %s %d,%d %ux%u, frame %llu\n", u32(cs_program.dim_x),
+                         u32(cs_program.dim_y), (unsigned long long)target.info.guest_address, target.info.size.width, target.info.size.height,
+                         tile ? "tile" : "not a tile as expected", tile ? tile->offset.x : 0, tile ? tile->offset.y : 0,
+                         tile ? tile->extent.width : 0, tile ? tile->extent.height : 0, (unsigned long long)frame);
+        }
+        if (tile_dispatch && tile && ShadowTileReady(target)) shadow_tile = tile;
+    }
+    if (tile_dispatch && !shadow_tile) { // the whole copy after all
+        tile_dispatch = false;
+        for (const auto* stored : b.stored) {
+            if (stored) SyncDepthTwin(*const_cast<Native::ImageEntry*>(stored));
+        }
     }
     NoteSkippedReads(b, &pipeline->GetStage(Shader::SwStage::Compute)); // FIX-SGT-048
     ReadFillShader(pipeline->GetStage(Shader::SwStage::Compute), b); // NAT-120
@@ -1231,6 +1327,7 @@ void NativeRenderer::DispatchDirect() {
     SceneTrace::GpuEnd(s.cmd);
     if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-compute-path id={} transfer_rewrite={}",SceneTrace::Id(),transferred));
     NoteWrites(nullptr, b);
+    if (shadow_tile) NoteShadowTile(*b.stored[0], *shadow_tile); // PERF-GT7-734
     for (const auto* stored : b.stored) {
         if (SeqTraced(stored)) {
             // DIAG-208 (diagnosis): with the flattened user data the shader reads its cube and

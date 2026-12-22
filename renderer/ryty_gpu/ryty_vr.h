@@ -94,9 +94,12 @@ bool DepthReadRuns(); ///< PERF-GT7-426: false with the test word "noruns"
 /// anything on a draw, with the size of its target; true: leave the draw out, the mirrors keep their
 /// picture.
 bool SkipMirrorDraw(u32 width, u32 height);
+/// The size of each eye's picture of the car's mirrors: 1024x256 times SHADGT_VR_MIRROR_SCALE (GFX-GT7-733). Set once
+/// before the game starts.
+inline u32 mirror_width = 1024, mirror_height = 256;
 /// The picture of the car's mirrors, a layer an eye.
-constexpr bool IsMirrorPicture(u32 width, u32 height, u32 layers) {
-    return width == 1024 && height == 256 && layers == 2;
+inline bool IsMirrorPicture(u32 width, u32 height, u32 layers) {
+    return width == mirror_width && height == mirror_height && layers == 2;
 }
 /// The game draws the night sky's 123160 stars at any hour, by day too, a few stars a draw: some 280 draws for
 /// each eye, most of them behind the viewer or under the ground. True: none of this draw's stars can be seen

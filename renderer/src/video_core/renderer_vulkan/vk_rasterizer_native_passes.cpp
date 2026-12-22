@@ -3,6 +3,7 @@
 #include <atomic>
 
 #include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_ab.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -1317,6 +1318,16 @@ bool NativeRenderer::ComputeBarrier(Stream& s, bool recorded) {
 void NativeRenderer::PassBarrier(std::source_location where) {
     Stream& s = Ctx().stream;
     EndRendering(0, where);
+    // PERF-GT7-734 (SHADGT_TARGET_ORDER): NVIDIA's cards draw into a picture in the order of the commands, across passes too.
+    // The pictures stay marked as drawn, so whatever reads them still waits. Vulkan itself asks for the barrier.
+    static const bool order_only = [this] {
+        const char* env = std::getenv("SHADGT_TARGET_ORDER");
+        return env && env[0] == '1' && r.instance.GetVendorID() == 0x10DE;
+    }();
+    if (order_only && RytyVr::InStereo() && RytyVr::Ab::Side()) {
+        NATIVE_DIAGNOSTIC(++stats.passes_unblocked);
+        return;
+    }
     constexpr auto stages = vk::PipelineStageFlagBits2::eColorAttachmentOutput |
                             vk::PipelineStageFlagBits2::eEarlyFragmentTests |
                             vk::PipelineStageFlagBits2::eLateFragmentTests;

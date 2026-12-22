@@ -1897,6 +1897,24 @@ private:
     /// D32/R32) are one picture: the other's newer one is copied in before either is used
     /// (SHADGT_NATIVE_DEPTH_TWINS=0 off).
     void SyncDepthTwin(Native::ImageEntry& entry);
+    /// PERF-GT7-734 (SHADGT_VR_SHADOW_TILE): the R16 picture holds only these tiles newer than its depth twin;
+    /// the rest of it is old. Any other use of it first brings the depth picture up to date.
+    struct ShadowTiles {
+        const Native::ImageEntry* color = nullptr;
+        Native::ImageEntry* depth = nullptr;
+        u64 version = 0; ///< the R16 picture's after the last tile
+        u32 uploads = 0;
+        u32 count = 0;
+        std::array<vk::Rect2D, 4> rects{};
+    };
+    std::array<ShadowTiles, 4> shadow_tiles{};
+    bool tile_dispatch = false; ///< the dispatch being bound writes one tile and reads nothing of its target
+    static int ShadowTileMode();
+    Native::ImageEntry* DepthTwinOf(const Native::ImageEntry& entry);
+    ShadowTiles* PendingTiles(const Native::ImageEntry& color);
+    bool ShadowTileReady(const Native::ImageEntry& color);
+    void NoteShadowTile(const Native::ImageEntry& color, const vk::Rect2D& rect);
+    void CarryShadowTiles(Native::ImageEntry& depth, Native::ImageEntry& color, ShadowTiles& tiles);
     /// FIX-210: before a draw into a target that is mips or layers of a larger one (FIX-197),
     /// the subresources of the drawn view that the larger one holds newer pictures for are
     /// copied in (SHADGT_NATIVE_PART_SYNC=0 off).

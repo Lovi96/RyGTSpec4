@@ -137,7 +137,7 @@ std::atomic<bool> g_on{}, g_compute{}, g_log{}, g_steps_on{};
 enum class Step : u8 { None, Fog, Smooth, Final, Depth };
 // GFX-GT7-367: cfa125dd is the game's full TAA (SHADGT_VR_GAME_TAA=3), with 5ab75ff4's constants; unknown
 // here, the sharp view read the wide view's TAA result, enlarged: no sharper than the rest.
-constexpr std::array<std::pair<u32, Step>, 11> kSteps{{{0xfe46fd51, Step::Fog},
+constexpr std::array<std::pair<u32, Step>, 12> kSteps{{{0xfe46fd51, Step::Fog},
                                                        {0x5ab75ff4, Step::Smooth},
                                                        {0xcfa125dd, Step::Smooth},
                                                        {0xdf75f23b, Step::Final},
@@ -147,7 +147,8 @@ constexpr std::array<std::pair<u32, Step>, 11> kSteps{{{0xfe46fd51, Step::Fog},
                                                        {0x4b710c53, Step::Depth},
                                                        {0xf74903c8, Step::Depth},
                                                        {0x05ba82c6, Step::Depth},
-                                                       {0xeaba226d, Step::Depth}}};
+                                                       {0xeaba226d, Step::Depth},
+                                                       {0xe21aace6, Step::Depth}}}; // GFX-GT7-735
 /// A descriptor push with what it points to.
 struct Kept {
     VkPipelineLayout layout{};
@@ -496,6 +497,15 @@ VkImageAspectFlags AspectOf(VkFormat format) {
     }
 }
 
+/// PERF-GT7-734 (SHADGT_VR_PLAIN_TWINS): the sharp view's pictures without storage use; nothing writes them so.
+bool PlainTwins() {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_VR_PLAIN_TWINS");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
 /// The twin of a target's view, made at its first use; null if the view is not one to copy.
 VkImageView TwinOf(VkCommandBuffer cmd, VkImageView view, VkImage* image = nullptr) {
     if (!view) return {};
@@ -528,7 +538,11 @@ VkImageView TwinOf(VkCommandBuffer cmd, VkImageView view, VkImage* image = nullp
     if (!found->second.twin) {
         VkImageViewCreateInfo info = found->second.info;
         info.image = from.twin.image;
-        if (Real.vkCreateImageView(g_device, &info, nullptr, &found->second.twin) != VK_SUCCESS) return {};
+        if (Real.vkCreateImageView(g_device, &info, nullptr, &found->second.twin) != VK_SUCCESS) {
+            static u32 failed = 0;
+            if (PlainTwins() && failed++ < 8) std::fprintf(stderr, "[vr] SHADGT_VR_PLAIN_TWINS: no view of format %d\n", info.format);
+            return {};
+        }
         g_wide_of[found->second.twin] = found->second.info.image;
     }
     return found->second.twin;
@@ -585,16 +599,16 @@ void TakeMirror(VkCommandBuffer cmd, VkImageView view) {
     const int left = --g_mirror_shots;
     if (left < 0) return;
     const u32 bytes = format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
-    const VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = u64{1024} * 512 * bytes,
+    const VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = u64{mirror_width} * mirror_height * 2 * bytes,
                                   .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     const VmaAllocationCreateInfo host{.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
                                        .usage = VMA_MEMORY_USAGE_AUTO};
-    Shot shot{.format = format, .side = 1024, .name = "mirror" + std::to_string(200 - left) + "-" + std::to_string(u64(image) & 0xffffff)};
+    Shot shot{.format = format, .side = mirror_width, .name = "mirror" + std::to_string(200 - left) + "-" + std::to_string(u64(image) & 0xffffff)};
     VmaAllocationInfo mapped{};
     if (vmaCreateBuffer(g_allocator, &info, &host, &shot.buffer, &shot.memory, &mapped) != VK_SUCCESS) return;
     shot.data = mapped.pMappedData;
     Barrier(cmd, nullptr);
-    const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2}, .imageExtent = {1024, 256, 1}};
+    const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2}, .imageExtent = {mirror_width, mirror_height, 1}};
     Real.vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL, shot.buffer, 1, &region);
     std::scoped_lock lock{g_shots_mutex};
     g_shots.push_back(std::move(shot));
@@ -955,6 +969,13 @@ std::shared_ptr<Kept> WithTwins(VkCommandBuffer cmd, const Kept& wide) {
         auto* const images = const_cast<VkDescriptorImageInfo*>(write.pImageInfo);
         for (u32 i = 0; i < write.descriptorCount; ++i) {
             if (const VkImageView twin = TwinOf(cmd, images[i].imageView)) {
+                if (write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && PlainTwins()) { // PERF-GT7-734: not expected
+                    static std::atomic<u32> kept{};
+                    if (kept.fetch_add(1, std::memory_order_relaxed) < 8) {
+                        std::fprintf(stderr, "[vr] SHADGT_VR_PLAIN_TWINS: a sharp draw stores into a picture; it gets the wide one\n");
+                    }
+                    continue;
+                }
                 images[i].imageView = twin;
                 images[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             }
@@ -1731,7 +1752,7 @@ void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info)
 #endif
     Real.vkCmdBeginRendering(cmd, info);
 #ifdef RYGT_VR_DEV
-    ListOf(cmd).mirror = info->renderArea.extent.width == 1024 && info->renderArea.extent.height == 256 && info->colorAttachmentCount != 0
+    ListOf(cmd).mirror = info->renderArea.extent.width == mirror_width && info->renderArea.extent.height == mirror_height && info->colorAttachmentCount != 0
                              ? info->pColorAttachments[0].imageView : VkImageView{};
     if (g_count.load(std::memory_order_relaxed)) {
         CountPass(std::to_string(info->renderArea.extent.width) + "x" + std::to_string(info->renderArea.extent.height) +
@@ -2031,6 +2052,7 @@ void FocusNoteImage(VkImage image, const VkImageCreateInfo& info) {
         source.info.extent.width = source.info.extent.height = g_sharp;
         source.info.queueFamilyIndexCount = 0;
         source.info.pQueueFamilyIndices = nullptr;
+        if (PlainTwins()) source.info.usage &= ~VkImageUsageFlags{VK_IMAGE_USAGE_STORAGE_BIT}; // PERF-GT7-734
         source.info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         g_images[image] = source;
     }
@@ -2930,7 +2952,7 @@ void FocusFlip(bool eyes) {
                 if (std::FILE* file = std::fopen(path.c_str(), "wb")) {
                     const u32 head[2]{one.side, static_cast<u32>(one.format)};
                     std::fwrite(head, sizeof(head), 1, file);
-                    std::fwrite(one.data, u64{one.side} * (one.name.starts_with("mirror") ? 512 : one.side) * (one.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4),
+                    std::fwrite(one.data, u64{one.side} * (one.name.starts_with("mirror") ? mirror_height * 2 : one.side) * (one.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4),
                                 1, file);
                     std::fclose(file);
                 }

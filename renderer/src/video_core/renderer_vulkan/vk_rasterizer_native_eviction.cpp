@@ -821,6 +821,9 @@ void NativeRenderer::EvictImages() {
         pending_linear_downloads.erase(&entry);
         std::erase(frame_writebacks, &entry);
         std::erase(dump_entries, &entry);
+        for (auto& tiles : shadow_tiles) { // PERF-GT7-734
+            if (tiles.color == &entry || tiles.depth == &entry) tiles = {};
+        }
         std::erase_if(dump_textures, [&](const auto& sampled) { return sampled.second == &entry; });
         for (auto it = stencil_owners.begin(); it != stencil_owners.end();) {
             auto& owners = it->second;

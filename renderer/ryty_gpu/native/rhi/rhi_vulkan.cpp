@@ -1,4 +1,5 @@
 #include "ryty_gpu/native/rhi/completed_owner_release.h"
+#include "ryty_gpu/native/cascade_side.h"
 #include "ryty_gpu/native/pending_image_work.h"
 #include "ryty_gpu/native/descriptor_dead_handles.h"
 #include "ryty_gpu/native/descriptor_update_batch.h"
@@ -1435,7 +1436,7 @@ std::unique_ptr<Image> VulkanDevice::CreateImage(const ImageDesc& desc) {
     const bool shared = ctx.compute_family != ~0u && ctx.compute_family != ctx.queue_family && desc.samples <= 1 &&
                         ((desc.width <= 256 && desc.height <= 256) ||
                          // PERF-GT7-399: and the four-layer map one of the particles' programs reads.
-                         (desc.width == 1024 && desc.height == 1024 && desc.layers == 4 && desc.mips == 1));
+                         (desc.width == ::Native::cascade_side && desc.height == ::Native::cascade_side && desc.layers == 4 && desc.mips == 1));
     const VkImageCreateInfo image_ci = static_cast<VkImageCreateInfo>(vk::ImageCreateInfo{
         .flags = flags,
         .imageType = desc.dim == ImageDim::D1   ? vk::ImageType::e1D

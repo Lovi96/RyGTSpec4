@@ -46,6 +46,7 @@
 #include "common/types.h"
 #include "core/debug_state.h"
 #include "core/memory.h"
+#include "ryty_gpu/native/cascade_side.h"
 #include "ryty_gpu/native/entry_hook.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_wheel.h"
@@ -5613,6 +5614,7 @@ void Install(u8* base) {
             grow(site.pro, "FEAT-SGT-477 GT7 render target pool (Pro)") &&
             Apply(base, Patch{site.target, original, replacement,
                               "FEAT-SGT-477 GT7 shadow cascades"})) {
+            if (Vulkan::RytyVr::Requested()) Native::cascade_side = size; // GFX-GT7-733
             std::fprintf(stderr, "[patch] GT7 shadow cascades: %ux%u, pools +%llu MB\n", size,
                          size, static_cast<unsigned long long>(extra >> 20));
         }

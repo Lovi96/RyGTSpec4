@@ -132,7 +132,6 @@ constexpr u64 kEyeFov = 0x640c1b0;      // left eye, then right: left, right, up
 constexpr u64 kFovHeight = 0x640c1d0;   // (up - down) / 2
 constexpr u64 kEyePictures = 0x62df3e0; // three descriptors of 0x40 bytes, used in turn
 constexpr u64 kManager = 0x6da01e8;     // -> object, +0xc8 -> the frame manager
-constexpr u32 kMirrorWidth = 1024, kMirrorHeight = 256; // each eye's picture of the car's mirrors
 constexpr u64 kVrOn = 0x62df608, kVrFlat = 0x62df609, kNoHeadset = 0x62df60a;
 // In the frame manager: the requests its loop takes, and the state that guards them.
 constexpr u64 kState = 0x160, kDisplayRequest = 0x164, kNoHeadsetRequest = 0x174;
@@ -3898,6 +3897,144 @@ void SmoothGlow(Native::NearCode& code, u8* game) {
     Log("the glow keeps %.0f %% of the picture before", 100.0 * (1.0 - GlowShare()));
 }
 
+/// GFX-GT7-733: other bytes in the game's code or data. False: nothing was changed.
+bool Overwrite(u8* at, std::span<const u8> bytes) {
+    DWORD old = 0;
+    if (!VirtualProtect(at, bytes.size(), PAGE_EXECUTE_READWRITE, &old)) return false;
+    std::memcpy(at, bytes.data(), bytes.size());
+    VirtualProtect(at, bytes.size(), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, bytes.size());
+    return true;
+}
+
+/// GFX-GT7-733: more room in the block all of a race's pictures lie in (see SetEyeSize, which runs before this).
+bool MoreRaceRoom(u8* game, u32 mib, const char* what) {
+    static constexpr std::array<u64, 2> places{0x27ba9f2, 0x27baa03}; // mov ecx (a Pro), mov eax
+    static constexpr std::array<u8, 2> codes{0xb9, 0xb8};
+    std::array<u32, 2> sizes{};
+    for (size_t i = 0; i < places.size(); ++i) {
+        std::memcpy(&sizes[i], game + places[i] + 1, sizeof(u32));
+        if (game[places[i]] != codes[i] || u64{sizes[i]} + (u64{mib} << 20) > 0x7fe00000) {
+            Log("no more room for the race's pictures: %s stays as it was", what);
+            return false;
+        }
+        sizes[i] += mib << 20;
+    }
+    for (size_t i = 0; i < places.size(); ++i) {
+        std::array<u8, 4> bytes;
+        std::memcpy(bytes.data(), &sizes[i], sizeof(u32));
+        if (!Overwrite(game + places[i] + 1, bytes)) return false;
+    }
+    Log("%u MiB more for the race's pictures (%s): %u, on a Pro %u", mib, what, sizes[1] >> 20, sizes[0] >> 20);
+    return true;
+}
+
+/// GFX-GT7-733 (SHADGT_VR_MIRROR_SCALE, 1.5 or 2): the size of the car's mirrors in stereo, times 1024x256 an eye. The
+/// game has a factor for it, 1.0 at 0x5904e10, which only the mirrors read (0x25ac14d, 0x25af43c): pictures, view,
+/// light grid and shader constants all go by it.
+void LargerMirrors(u8* game) {
+    const char* const env = std::getenv("SHADGT_VR_MIRROR_SCALE");
+    if (!env || !*env) return;
+    const float scale = std::strtof(env, nullptr);
+    if (scale == 1.0f) return;
+    if (scale != 1.5f && scale != 2.0f) {
+        Log("SHADGT_VR_MIRROR_SCALE takes 1, 1.5 or 2: the mirrors keep their size");
+        return;
+    }
+    static constexpr std::array<u8, 4> one{0x00, 0x00, 0x80, 0x3f};
+    static constexpr std::array<u8, 8> grid{0xc5, 0xfa, 0x10, 0x05, 0xbb, 0x8c, 0x35, 0x03};
+    static constexpr std::array<u8, 9> pass{0xc4, 0xe2, 0x79, 0x18, 0x05, 0xcb, 0x59, 0x35, 0x03};
+    if (!Matches(game, 0x5904e10, one, "the mirrors' scale") || !Matches(game, 0x25ac14d, grid, "the mirrors' light grid") ||
+        !Matches(game, 0x25af43c, pass, "the mirrors' pictures") ||
+        !MoreRaceRoom(game, scale == 2.0f ? 72 : 32, "larger mirrors")) {
+        return;
+    }
+    if (!Overwrite(game + 0x5904e10, std::bit_cast<std::array<u8, 4>>(scale))) return;
+    mirror_width = static_cast<u32>(1024 * scale), mirror_height = static_cast<u32>(256 * scale);
+    Log("car mirrors of %ux%u an eye", mirror_width, mirror_height);
+}
+
+/// GFX-GT7-733 (SHADGT_VR_BLOOM_FINE=1): in stereo the game makes its glow from a picture of half the sides a monitor
+/// gets (0x27ad9db goes to the halving at 0x27b1514). Now it goes past it. The blur's radius (0x27adc35) and how far it
+/// reads (r12d, used at 0x27ada07) are in pixels of that picture: both are doubled, so the glow stays as wide.
+void FineBloom(Native::NearCode& code, u8* game) {
+    const char* const env = std::getenv("SHADGT_VR_BLOOM_FINE");
+    if (!env || env[0] != '1') return;
+    static constexpr u64 kHalve = 0x27ad9d2, kJump = 0x27ad9db, kRadius = 0x27adc2f, kCave = 0x27adc35, kBack = 0x27adc3f,
+                         kFull = 0x27ada03;
+    static constexpr std::array<u8, 15> halve{0x75, 0x0d, 0x80, 0x3d, 0x2e, 0x1c, 0xb3, 0x03, 0x00,
+                                              0x0f, 0x84, 0x33, 0x3b, 0x00, 0x00};
+    static constexpr std::array<u8, 16> radius{0x75, 0x04, 0xc5, 0xfa, 0x58, 0xc0, 0x8b, 0x40,
+                                               0x34, 0x4c, 0x8d, 0x8d, 0x60, 0xf2, 0xff, 0xff};
+    if (!Matches(game, kHalve, halve, "the glow's size") || !Matches(game, kRadius, radius, "the glow's radius")) return;
+    u8* const cave = code.Alloc(64);
+    if (!cave || !MoreRaceRoom(game, 16, "a finer glow")) return;
+    size_t at = 0;
+    const auto put = [&](std::initializer_list<u8> bytes) {
+        for (const u8 byte : bytes) cave[at++] = byte;
+    };
+    const auto distance = [&](const u8* to, size_t rest) { // `rest`: bytes of the instruction after the distance
+        const s32 value = static_cast<s32>(to - (cave + at + 4 + rest));
+        std::memcpy(cave + at, &value, 4);
+        at += 4;
+    };
+    put({0x80, 0x3d}), distance(game + kVrOn, 1), put({0x01});   // cmp byte [stereo], 1
+    put({0x75, 0x0d});                                           // jne over the addition
+    put({0x80, 0x3d}), distance(game + kVrFlat, 1), put({0x00}); // cmp byte [flat picture], 0
+    put({0x75, 0x04});                                           // jne over the addition
+    put({0xc5, 0xfa, 0x58, 0xc0});                               // vaddss xmm0, xmm0, xmm0
+    for (size_t i = 6; i < radius.size(); ++i) cave[at++] = radius[i]; // mov eax, [rax+0x34]; lea r9, [rbp-0xda0]
+    put({0xe9}), distance(game + kBack, 0);
+    u8* const reach = cave + at;       // in place of the halving; 0x27ad9db comes here in stereo only
+    put({0x45, 0x01, 0xe4});           // add r12d, r12d
+    put({0xe9}), distance(game + kFull, 0);
+    FlushInstructionCache(GetCurrentProcess(), cave, at);
+
+    std::array<u8, 10> jump{0xe9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90};
+    const s32 to = static_cast<s32>(cave - (game + kCave + 5));
+    std::memcpy(jump.data() + 1, &to, 4);
+    std::array<u8, 6> past{0x0f, 0x84, 0, 0, 0, 0}; // je reach
+    const s32 to_reach = static_cast<s32>(reach - (game + kJump + 6));
+    std::memcpy(past.data() + 2, &to_reach, 4);
+    if (!Overwrite(game + kJump, past)) return;
+    if (!Overwrite(game + kCave, jump)) { // both or neither
+        Overwrite(game + kJump, std::span{halve}.subspan(9));
+        return;
+    }
+    Log("the glow is made from a picture as fine as on a monitor");
+}
+
+/// GFX-GT7-733 (SHADGT_VR_FOG): in stereo with the course's vrQuality at 0 the light in the fog gets 32 slices of depth
+/// instead of 48 (0x1bd66ec); the 3D pictures are made with that number (0x27e0de7). 1: always 48. Any value, 0 too:
+/// what the course asks for is logged when it changes; no line: the game made no such fog.
+u64(PS4_SYSV_ABI* g_fog_setup)(u8*, const u8*, const u8*){};
+u64 PS4_SYSV_ABI FogSetupHook(u8* out, const u8* course, const u8* light) {
+    const u64 result = g_fog_setup(out, course, light);
+    u32 quality, slices;
+    std::memcpy(&quality, course + 0x18, 4);
+    std::memcpy(&slices, out + 0x18, 4);
+    const bool stereo = g_game && g_game[kVrOn] && !g_game[kVrFlat];
+    static std::atomic<u64> seen{~0ull};
+    const u64 now = u64{quality} << 32 | u64{course[0x1c]} << 16 | (slices & 0xff) << 8 | (stereo ? 1 : 0);
+    if (seen.exchange(now, std::memory_order_relaxed) != now) {
+        Log("light in the fog: stereo %d, vrQuality %u, vrEnable %u, %u slices", stereo ? 1 : 0, quality, course[0x1c], slices);
+    }
+    return result;
+}
+void FogSlices(Native::NearCode& code, u8* exe_base, u8* game) {
+    const char* const env = std::getenv("SHADGT_VR_FOG");
+    if (!env || !*env) return;
+    static constexpr std::array<u8, 6> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x56};
+    static constexpr std::array<u8, 12> count{0x83, 0xe0, 0x01, 0xc1, 0xe0, 0x04, 0x83, 0xc8, 0x20, 0x89, 0x43, 0x18};
+    static constexpr std::array<u8, 9> always{0xb8, 0x30, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90}; // mov eax, 48
+    if (!Matches(game, 0x1bd6650, entry, "the fog's setup") || !Matches(game, 0x1bd6701, count, "the fog's slices")) return;
+    g_fog_setup = reinterpret_cast<decltype(g_fog_setup)>(
+        Native::HookEntry(code, exe_base, 0x1bd6650, entry, reinterpret_cast<void*>(&FogSetupHook), "GT7 fog setup"));
+    if (env[0] == '1' && MoreRaceRoom(game, 16, "finer fog") && Overwrite(game + 0x1bd6701, always)) {
+        Log("the light in the fog has 48 slices");
+    }
+}
+
 /// GFX-GT7-710 (SHADGT_VR_CROWD): in stereo the game takes no more than 0.6 of the spectators a stand asks for
 /// (0x33e312f) and thins them out besides (0x33da2a0), which it does not do on a monitor. 0: as the game does,
 /// 1: as many as on a monitor, 2: not thinned out either.
@@ -3920,6 +4057,254 @@ void FullStands(u8* game) {
     nops(0x33e12ff, cut.size());
     if (wanted > 1) nops(0x33da2a0, 2);
     Log("the stands are as full as on a monitor%s", wanted > 1 ? ", and not thinned out" : "");
+}
+
+bool PutCode(u8* p, std::span<const u8> bytes) {
+    DWORD old = 0;
+    if (!VirtualProtect(p, bytes.size(), PAGE_EXECUTE_READWRITE, &old)) return false;
+    std::memcpy(p, bytes.data(), bytes.size());
+    VirtualProtect(p, bytes.size(), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, bytes.size());
+    return true;
+}
+
+/// GFX-GT7-731 (SHADGT_VR_GRASS): in stereo the game takes the course's grass_emit_coef_VR (view settings +0x154): from
+/// 0 up it replaces the density of the near grass, and the bands behind get none (0x23bc4ce). On a monitor it is -1, not
+/// used. 1: -1 in stereo too, where the course is updated (0x23a446f) and where its grass is loaded (0x2248e95). Above 1
+/// (test, up to 1.5): that density as well; the game takes no more than 1 a patch, the room for all the blades is not known.
+/// The monitor's rule has one more factor from the grass's file (0x23bb7ea): below the VR value, the near grass gets thinner.
+float g_thick_grass{}; ///< the density for stereo, 0: the game's own
+void FullGrass(u8* game) {
+    const char* const env = std::getenv("SHADGT_VR_GRASS");
+    const float wanted = env && *env ? std::strtof(env, nullptr) : 0.0f;
+    static constexpr std::array<u8, 6> update{0x0f, 0x84, 0xa7, 0x31, 0x00, 0x00};
+    static constexpr std::array<u8, 6> load{0x0f, 0x84, 0xdd, 0x00, 0x00, 0x00};
+    static constexpr std::array<u8, 6> nop{0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00};
+    if (!(wanted >= 1.0f) || !Matches(game, 0x23a446f, update, "the grass's share") ||
+        !Matches(game, 0x2248e95, load, "the loaded grass's share")) {
+        return;
+    }
+    if (!PutCode(game + 0x23a446f, nop) || !PutCode(game + 0x2248e95, nop)) return;
+    g_thick_grass = wanted > 1.0f ? std::min(wanted, 1.5f) : 0.0f;
+    Log("the grass is as on a monitor, density %g", g_thick_grass > 0.0f ? g_thick_grass : 1.0f);
+}
+
+/// Once a picture: the density of the game's preset (0x5906d40 -> +0x184) in stereo, its own value again outside.
+/// The game compares it itself and sets its grass up anew (0x23a44af).
+void ThickGrass() {
+    if (g_thick_grass <= 0.0f || !g_game) return;
+    u8* const preset = *reinterpret_cast<u8**>(g_game + 0x5906d40);
+    if (!preset) return;
+    static u8* held{};
+    static float own{};
+    float now;
+    std::memcpy(&now, preset + 0x184, sizeof(now));
+    if (InStereo()) {
+        if (now == g_thick_grass) return;
+        own = now, held = preset;
+        std::memcpy(preset + 0x184, &g_thick_grass, sizeof(now));
+    } else if (std::exchange(held, nullptr) == preset && now == g_thick_grass) {
+        std::memcpy(preset + 0x184, &own, sizeof(own));
+    }
+}
+
+/// GFX-GT7-731 (SHADGT_VR_TREES=1): a Pro on a 1080p screen takes the trees' distances ending in _hs (view settings +0xec,
+/// +0xfc, +0x10c) where they are above 0; in stereo never (0x23a3dea). Now any Pro does. Compare two starts of the game.
+void FarTrees(u8* game) {
+    const char* const env = std::getenv("SHADGT_VR_TREES");
+    static constexpr std::array<u8, 4> ask{0x34, 0x01, 0x84, 0xc2}; // xor al, 1; test dl, al
+    static constexpr std::array<u8, 4> yes{0xb0, 0x01, 0x31, 0xd2}; // mov al, 1; xor edx, edx
+    if (!env || env[0] != '1' || !Matches(game, 0x23a3dea, ask, "the trees' distances")) return;
+    if (PutCode(game + 0x23a3dea, yes)) Log("the trees take the Pro's distances");
+}
+
+/// GFX-GT7-732 (SHADGT_VR_MIRROR_GLARE=1): the glare of lamps is left out of the car's mirrors in stereo only
+/// (0x24e9630); now they have it as on a monitor, where the course wants it there (0x63c07e2).
+void MirrorGlare(u8* game) {
+    const char* const env = std::getenv("SHADGT_VR_MIRROR_GLARE");
+    static constexpr std::array<u8, 16> ask{0x80, 0x7c, 0x24, 0x34, 0x00, 0x74, 0x16, 0x80,
+                                            0x3d, 0xca, 0x5f, 0xdf, 0x03, 0x01, 0x75, 0x0d};
+    static constexpr std::array<u8, 1> always{0xeb}; // je -> jmp
+    if (!env || env[0] != '1' || !Matches(game, 0x24e9630, ask, "the mirrors' glare")) return;
+    if (PutCode(game + 0x24e9635, always)) Log("the mirrors show the glare of lamps");
+}
+
+/// GFX-GT7-732 (SHADGT_VR_FAR_HEADLIGHTS=1): seen from the cockpit, other cars' headlights light the road less far (course
+/// +0x1a04, +0x1a08) than seen from outside (+0x1a24, +0x1a28), and in stereo the second value may be 0 (0x235dc34).
+/// Now the cockpit has the outside view's values, in stereo too.
+void FarHeadlights(u8* game) {
+    const char* const env = std::getenv("SHADGT_VR_FAR_HEADLIGHTS");
+    static constexpr std::array<u8, 8> first{0xc5, 0xfa, 0x10, 0x81, 0x04, 0x1a, 0x00, 0x00};
+    static constexpr std::array<u8, 8> second{0xc5, 0xfa, 0x10, 0x81, 0x08, 0x1a, 0x00, 0x00};
+    static constexpr std::array<u8, 6> none{0x0f, 0x84, 0x95, 0xfc, 0xff, 0xff};
+    static constexpr std::array<u8, 8> far_first{0xc5, 0xfa, 0x10, 0x81, 0x24, 0x1a, 0x00, 0x00};
+    static constexpr std::array<u8, 8> far_second{0xc5, 0xfa, 0x10, 0x81, 0x28, 0x1a, 0x00, 0x00};
+    static constexpr std::array<u8, 6> keep{0x90, 0xe9, 0x95, 0xfc, 0xff, 0xff}; // je -> jmp
+    if (!env || env[0] != '1' || !Matches(game, 0x235db91, first, "the other cars' headlights") ||
+        !Matches(game, 0x235db9e, second, "the other cars' headlights") ||
+        !Matches(game, 0x235dc34, none, "the other cars' headlights in VR")) {
+        return;
+    }
+    if (PutCode(game + 0x235db91, far_first) && PutCode(game + 0x235db9e, far_second) && PutCode(game + 0x235dc34, keep)) {
+        Log("the other cars' headlights reach as far as from outside");
+    }
+}
+
+/// GFX-GT7-732 (SHADGT_VR_SMOOTH_WET=1): some courses turn their smooth road meshes off in stereo when it is wet
+/// (course +0x19c2, disableSmoothMeshIfVRWet, asked in three places); now they stay.
+void SmoothWet(u8* game) {
+    const char* const env = std::getenv("SHADGT_VR_SMOOTH_WET");
+    static constexpr std::array<u8, 6> one{0x0f, 0x85, 0xb6, 0x02, 0x00, 0x00};
+    static constexpr std::array<u8, 6> two{0x0f, 0x85, 0x3c, 0x02, 0x00, 0x00};
+    static constexpr std::array<u8, 6> three{0x0f, 0x85, 0x5b, 0x03, 0x00, 0x00};
+    static constexpr std::array<u8, 6> nop{0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00};
+    if (!env || env[0] != '1' || !Matches(game, 0x23d73f4, one, "the wet road's meshes") ||
+        !Matches(game, 0x23d786f, two, "the wet road's meshes") || !Matches(game, 0x276f152, three, "the wet road's meshes")) {
+        return;
+    }
+    if (PutCode(game + 0x23d73f4, nop) && PutCode(game + 0x23d786f, nop) && PutCode(game + 0x276f152, nop)) {
+        Log("smooth meshes in the wet too");
+    }
+}
+
+/// GFX-GT7-732 (SHADGT_VR_DARK_GAIN, in stops): how far the game may brighten a dark place, Tokyo's tunnel by day, in
+/// stereo. Two limits hold its gain: the exposure's maxCameraGainEV (read at 0x1bffc56), and a second one around a slower
+/// gain (0x1bf4d99), for which stereo has its own range and offset (0x632f734: 1.5, 0x632f738: -1 stop). Both ceilings
+/// rise by this much; the floors stay, so bright places are as before.
+struct DarkGainPlace {
+    float stops;        ///< added to maxCameraGainEV
+    float pad[3];
+    float times[4];     ///< 2^stops, for the second ceiling
+    u8 *effects, *set;  ///< development builds: the post-effects and the exposure in use, when last set up
+};
+DarkGainPlace* g_dark_gain{};
+float DarkGainWanted() {
+    static const float wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_DARK_GAIN");
+        const float stops = env && *env ? std::strtof(env, nullptr) : 0.0f;
+        return stops > 0.0f ? std::min(stops, 4.0f) : 0.0f;
+    }();
+    return wanted;
+}
+void DarkGain(Native::NearCode& code, u8* game) {
+#ifndef RYGT_VR_DEV
+    if (DarkGainWanted() <= 0.0f) return;
+#else
+    if (DarkGainWanted() <= 0.0f && !std::getenv("SHADGT_VR_TEST")) return; // the words need it
+#endif
+    static constexpr std::array<u8, 7> most{0xc4, 0xc1, 0x7a, 0x10, 0x44, 0x24, 0x30}; // vmovss xmm0, [r12 + 0x30]
+    static constexpr std::array<u8, 8> ceiling{0xc5, 0xe0, 0x59, 0xf8,                 // vmulps xmm7, xmm3, xmm0
+                                               0xc5, 0x68, 0x59, 0xc8};                // vmulps xmm9, xmm2, xmm0
+    if (!Matches(game, 0x1bffc56, most, "the exposure's limit") || !Matches(game, 0x1bf4d99, ceiling, "the gain's ceiling")) {
+        return;
+    }
+    u8* const cave = code.Alloc(192);
+    if (!cave) return;
+    auto* const place = reinterpret_cast<DarkGainPlace*>(cave);
+    *place = {.times = {1.0f, 1.0f, 1.0f, 1.0f}};
+    u8* at = cave + 128; // away from the values, which change
+    const auto put = [&](std::span<const u8> bytes) { for (u8 b : bytes) *at++ = b; };
+    const auto rel = [&](const void* to) {
+        const s32 d = s32(static_cast<const u8*>(to) - (at + 4));
+        std::memcpy(at, &d, 4);
+        at += 4;
+    };
+    // Neither may change the flags: the game tests them behind both places.
+    const u8* const go_most = at;
+#ifdef RYGT_VR_DEV
+    put(std::array<u8, 3>{0x48, 0x89, 0x1d}), rel(&place->effects); // mov [effects], rbx
+    put(std::array<u8, 3>{0x4c, 0x89, 0x25}), rel(&place->set);     // mov [set], r12
+#endif
+    put(most);
+    put(std::array<u8, 4>{0xc5, 0xfa, 0x58, 0x05}), rel(&place->stops); // vaddss xmm0, xmm0, [stops]
+    *at++ = 0xe9, rel(game + 0x1bffc5d);
+    const u8* const go_ceiling = at;
+    put(ceiling);
+    put(std::array<u8, 4>{0xc5, 0xc0, 0x59, 0x3d}), rel(place->times); // vmulps xmm7, xmm7, [times]
+    *at++ = 0xe9, rel(game + 0x1bf4da1);
+    FlushInstructionCache(GetCurrentProcess(), cave, 192);
+    const auto jump = [&](u64 where, size_t size, const u8* to) {
+        std::array<u8, 8> bytes;
+        bytes.fill(0x90);
+        const s32 d = s32(to - (game + where + 5));
+        bytes[0] = 0xe9;
+        std::memcpy(bytes.data() + 1, &d, 4);
+        return PutCode(game + where, std::span{bytes}.first(size));
+    };
+    if (!jump(0x1bffc56, most.size(), go_most) || !jump(0x1bf4d99, ceiling.size(), go_ceiling)) return;
+    g_dark_gain = place;
+    if (DarkGainWanted() > 0.0f) Log("dark places may be %g stops brighter", DarkGainWanted());
+}
+
+#ifdef RYGT_VR_DEV
+/// The word "gainlog": once a second, what holds the game's gain. Only right after the game set its effects up, so
+/// their memory is still there.
+void LogGain() {
+    u8* const effects = std::atomic_ref{g_dark_gain->effects}.exchange(nullptr);
+    u8* const set = std::atomic_ref{g_dark_gain->set}.load();
+    static std::chrono::steady_clock::time_point last{};
+    const auto now = std::chrono::steady_clock::now();
+    if (!effects || set < effects || set > effects + 0x4000 || !Dev("gainlog") || now - last < std::chrono::seconds(1)) return;
+    last = now;
+    const auto f = [](const u8* p, u32 o) { float v; std::memcpy(&v, p + o, 4); return v; };
+    s32 mix;
+    std::memcpy(&mix, set + 0x68, 4);
+    const bool vr = g_game[kVrOn] != 0;
+    const float vr_range = f(g_game, 0x632f734), vr_offset = f(g_game, 0x632f738);
+    const float range = vr ? vr_range : f(set, 0xa4), offset = vr ? vr_offset : f(set, 0xd0);
+    Log("gain: stereo %d, %g stops more; exposure: aim %g inside %g, speed %g, gain EV %g to %g, start %g, mix %d: %g %g %g %g",
+        int(InStereo()), g_dark_gain->stops, f(set, 0xc), f(set, 0x10), f(set, 0x14), f(set, 0x34), f(set, 0x30),
+        f(set, 0x38), mix, f(set, 0x6c), f(set, 0x70), f(set, 0x74), f(set, 0x78));
+    Log("gain, second limit: on %u, range %g (VR %g), offset %g (VR %g), aim %g, EV %g to %g, correction %g", set[0x94],
+        f(set, 0xa4), vr_range, f(set, 0xd0), vr_offset, f(set, 0xb0), f(set, 0xb8), f(set, 0xb4), f(set, 0xa8));
+    u8* eye{}; // the adaptation
+    std::memcpy(&eye, effects + 0x1938, 8);
+    if (!eye) return;
+    const float slow = f(eye, 0x444);
+    Log("gain in use %g; aimed at %g; second limit %g to %g around %g; light mixed %g, seen %g, for the limit %g; around %g, "
+        "sun %g, near %g",
+        f(effects, 0x2e50), f(eye, 0x434), slow * std::exp2(offset - range),
+        slow * std::exp2(offset + range + g_dark_gain->stops), slow, f(eye, 0x454), f(eye, 0x464), f(eye, 0x478),
+        f(effects, 0x2ea4), f(effects, 0x2eb0), f(effects, 0x2ebc));
+}
+#endif
+
+/// Once a picture. The words "gain1" and "gain2" stand for 1 and 2 stops.
+void SetDarkGain() {
+    if (!g_dark_gain || !g_game) return;
+    const float stops = !InStereo() ? 0.0f : Dev("gain2") ? 2.0f : Dev("gain1") ? 1.0f : DarkGainWanted();
+    if (stops != g_dark_gain->stops) {
+        g_dark_gain->stops = stops;
+        std::ranges::fill(g_dark_gain->times, std::exp2(stops));
+    }
+#ifdef RYGT_VR_DEV
+    LogGain();
+#endif
+}
+
+/// PERF-GT7-734 (SHADGT_VR_WET_ROAD): the game's own disableSmoothMeshIfVRWet, the course's byte +0x19c2. Its three
+/// readers are reached in stereo only, and in what is taken to be the wet; 1: they act as if every course had it set.
+/// SHADGT_VR_SMOOTH_WET=1 (GFX-GT7-732) goes past all three: with both on, that one counts.
+void WetRoad(u8* game) {
+    const char* const env = std::getenv("SHADGT_VR_WET_ROAD");
+    if (!env || env[0] != '1') return;
+    static constexpr std::array<u8, 13> first{0x80, 0xba, 0xc2, 0x19, 0x00, 0x00, 0x00, 0x74, 0x04, 0xc5, 0xf8, 0x28, 0xc1};
+    static constexpr std::array<u8, 17> third{0x80, 0xbf, 0xc2, 0x19, 0x00, 0x00, 0x00, 0x0f, 0x84,
+                                              0x81, 0xfc, 0xff, 0xff, 0xc5, 0xf8, 0x28, 0xc1};
+    if (!Matches(game, 0x23d76cf, first, "the wet road (1)") || !Matches(game, 0x23d7ad0, first, "the wet road (2)") ||
+        !Matches(game, 0x276f4ca, third, "the wet road (3)")) {
+        return;
+    }
+    const auto nops = [&](u64 where, size_t size) {
+        u8* const p = game + where;
+        DWORD old = 0;
+        if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) return false;
+        std::memset(p, 0x90, size);
+        VirtualProtect(p, size, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), p, size);
+        return true;
+    };
+    if (nops(0x23d76d6, 2) && nops(0x23d7ad7, 2) && nops(0x276f4d1, 6)) Log("no smooth meshes in the wet, on any course");
 }
 
 /// GFX-GT7-363 (SHADGT_VR_GAME_TAA, test): the game's own temporal anti-aliasing in VR. Its post-effect
@@ -3951,6 +4336,16 @@ void GameTaa(u8* game) {
 }
 
 #ifdef RYGT_VR_DEV
+/// GFX-GT7-731: the game's switches the course's values go with. hs trees: on a Pro without 4K, in stereo with SHADGT_VR_TREES=1.
+void LogGameValues(const char* when) {
+    if (!g_game) return;
+    const u8* const preset = *reinterpret_cast<u8**>(g_game + 0x5906d40);
+    float density = -1.0f;
+    if (preset) std::memcpy(&density, preset + 0x184, sizeof(density));
+    Log("game values %s: stereo %d, Pro %u, 4K %u, glare %u, in mirrors %u, grass density %g row %d", when, int(InStereo()),
+        g_game[0x62df250], g_game[0x62e5518], g_game[0x63c07e1], g_game[0x63c07e2], density, preset ? preset[0x188] : -1);
+}
+
 /// The course's values for both consoles, whenever the course has changed.
 void LogCourseValues() {
     u8* const a = g_course_misc.load(); u8* const b = g_course_limits.load();
@@ -3958,8 +4353,11 @@ void LogCourseValues() {
     u8 *misc{}, *course{};
     std::memcpy(&misc, a, 8), std::memcpy(&course, b, 8);
     static u8 *last_misc{}, *last_course{};
+    static u32 later{}; // some of the game's switches are set after the course; only pictures in stereo count
+    if (later != 0 && InStereo() && --later == 0) LogGameValues("600 stereo pictures on");
     if (!misc || !course || (misc == last_misc && course == last_course)) return;
     last_misc = misc, last_course = course;
+    Log("course flags: +0x19c2 %u, +0x19c3 %u", course[0x19c2], course[0x19c3]); // PERF-GT7-734
     const auto f = [&](u32 o) { float v; std::memcpy(&v, misc + o, 4); return v; };
     s32 l[2]; std::memcpy(l, course + 0x1abc, 8);
     Log("course values: texture distance PS4 %g PS5 %g, aggressive %u, limit PS4 %d PS5 %d, VR Pro detail of PS4 %u, "
@@ -3967,10 +4365,27 @@ void LogCourseValues() {
         f(0x16c), f(0x168), misc[0x170], l[0], l[1], misc[0x1a4], f(0x740), f(0x750), f(0x760), f(0x770), f(0x780),
         f(0x784), f(0x788), f(0x134), f(0x63c), f(0x640), f(0x644), f(0x648), f(0x6ac), f(0x6b0), f(0x6b4), f(0x6b8),
         f(0x6bc), f(0x6c0), f(0x6c4), f(0x6c8));
+    // GFX-GT7-731: a line holds 511 characters.
+    const auto c = [&](u32 o) { return u32(course[o]); };
+    const auto cf = [&](u32 o) { float v; std::memcpy(&v, course + o, 4); return v; };
+    Log("course grass and trees: grass VR %g; trees far %g hs %g, 1 %g, 2 %g; cube far %g hs %g, 1 %g, 2 %g; mirror far %g "
+        "hs %g, 1 %g, 2 %g; fewer in the cube %u; cube near %g far %g world %g",
+        f(0x154), f(0xe8), f(0xec), f(0xf0), f(0xf4), f(0xf8), f(0xfc), f(0x100), f(0x104), f(0x108), f(0x10c), f(0x110),
+        f(0x114), misc[0x118], f(0x18), f(0x1c), f(0x20));
+    Log("course switches: smooth meshes off in the wet %u (%u), shadow VR %u, virtual probe VR %u Pro %u, photo detail %u, "
+        "reflection %u %u %u %u %u %u %u %u %u",
+        c(0x19c2), c(0x19c3), c(0x1ab0), c(0x1ab1), c(0x1ab2), c(0x1ad0), c(0x18e4), c(0x18e5), c(0x18e6), c(0x18e7),
+        c(0x18e8), c(0x18e9), c(0x18ea), c(0x18eb), c(0x18ec));
+    Log("course car lights: %u %u %u %u; %g %g %g %g, %g %g %g %g, %g %g %g %g, %g %g %g %g", c(0x19f0), c(0x19f1),
+        c(0x19f2), c(0x19f3), cf(0x19f4), cf(0x19f8), cf(0x19fc), cf(0x1a00), cf(0x1a04), cf(0x1a08), cf(0x1a0c),
+        cf(0x1a10), cf(0x1a14), cf(0x1a18), cf(0x1a1c), cf(0x1a20), cf(0x1a24), cf(0x1a28), cf(0x1a2c), cf(0x1a30));
+    LogGameValues("at the course");
+    later = 600;
 }
 #endif
 
 bool MonitorPictureDue() {
+    SetDarkGain(); // GFX-GT7-732
 #ifdef RYGT_VR_DEV
     LogCourseValues();
 #endif
@@ -4478,9 +4893,13 @@ void LeanEffects(Native::NearCode& code, u8* exe_base, u8* game) {
     };
     static constexpr std::array<u8, 6> probes{0x8a, 0x91, 0xb1, 0x1a, 0x00, 0x00}; // mov dl, [rcx+0x1ab1]
     static constexpr std::array<u8, 6> no_probes{0xb2, 0x00, 0x0f, 0x1f, 0x40, 0x00};
+    static constexpr std::array<u8, 6> all_probes{0xb2, 0x01, 0x0f, 0x1f, 0x40, 0x00}; // GFX-GT7-732
     if (wanted("SHADGT_VR_NO_VIRTUAL_PROBES") && Matches(game, 0x235fca1, probes, "the virtual probes' switch") &&
         write(game + 0x235fca1, no_probes.data(), no_probes.size())) {
         Log("no virtual light probes in stereo");
+    } else if (wanted("SHADGT_VR_VIRTUAL_PROBES") && Matches(game, 0x235fca1, probes, "the virtual probes' switch") &&
+               write(game + 0x235fca1, all_probes.data(), all_probes.size())) {
+        Log("virtual light probes in stereo on every course");
     }
     static constexpr std::array<u8, 13> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
     if (waits) {
@@ -4794,7 +5213,17 @@ void InstallGamePatches(u8* exe_base) {
         GameTaa(game);
         NoGameJitter(code, game);
         SmoothGlow(code, game);
+        LargerMirrors(game); // GFX-GT7-733, after SetEyeSize
+        FineBloom(code, game);
+        FogSlices(code, exe_base, game);
         FullStands(game);
+        WetRoad(game);
+        MirrorGlare(game);
+        FarHeadlights(game);
+        SmoothWet(game);
+        DarkGain(code, game);
+        FullGrass(game);
+        FarTrees(game);
     SkipPasses(code, exe_base, game);
     LeanShadowsAndProbes(code, exe_base, game);
     LeanEffects(code, exe_base, game);
@@ -4892,7 +5321,7 @@ bool SkipMirrorDraw(u32 width, u32 height) {
     // 3400 others: the first one after a longer stretch of others starts a frame's mirrors.
     static u32 others = 0;
     static bool skip = false;
-    if (width != kMirrorWidth || height != kMirrorHeight) {
+    if (width != mirror_width || height != mirror_height) {
         ++others;
         return false;
     }
@@ -5049,6 +5478,7 @@ void FrameEndOnGpu() {
 void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display, u32 width,
                  u32 height, vk::Format format, vk::Format view_format) {
     FocusFlip(g_game && g_game[kVrOn] && !g_game[kVrFlat] && g_running.load(std::memory_order_relaxed));
+    ThickGrass(); // GFX-GT7-731
 #ifdef RYGT_VR_DEV
     RyVr::g_compute_not_held = Dev("nohold");
     if (Dev("timesall") && !RyVr::g_times_file.load()) {

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // FEAT-GT7-300: the compute lists that run on the card's own compute queue (vk_async_compute.h).
+#include "ryty_gpu/native/cascade_side.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_times.h"
 #include <map>
@@ -228,7 +229,7 @@ bool NativeRenderer::AsyncPictureOk(const Shader::ImageResource& image, const Sh
                      (unsigned long long)frame);
     }
 #endif
-    if (tsharp.Address() == 0 || tsharp.width + 1 > 1024 || tsharp.height + 1 > 1024 ||
+    if (tsharp.Address() == 0 || tsharp.width + 1 > ::Native::cascade_side || tsharp.height + 1 > ::Native::cascade_side ||
         !r.memory->IsValidGpuMapping(tsharp.Address(), 0) ||
         VideoCore::CheckImageDescriptorGeometry(tsharp, r.instance.GetImageLimits()) !=
             VideoCore::ImageDescriptorGeometryError::None ||
@@ -244,7 +245,7 @@ bool NativeRenderer::AsyncPictureOk(const Shader::ImageResource& image, const Sh
     }
     const auto& made = entry->image->Desc();
     async_why = "a large picture";
-    const bool four_maps = made.width == 1024 && made.height == 1024 && made.layers == 4 && made.mips == 1;
+    const bool four_maps = made.width == ::Native::cascade_side && made.height == ::Native::cascade_side && made.layers == 4 && made.mips == 1;
     if (made.samples > 1 || ((made.width > 256 || made.height > 256) && !four_maps)) {
         return false; // not shared between the queues
     }
