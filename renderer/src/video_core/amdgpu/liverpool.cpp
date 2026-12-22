@@ -1533,7 +1533,9 @@ void Liverpool::SyncRecorder(std::string_view reason) {
 #ifndef NDEBUG
     const auto start = std::chrono::steady_clock::now();
 #endif
+    RYVR_TIME('f', reason.empty() ? 0 : u64(reason[0]) << 16 | u64(reason[reason.size() / 2]) << 8 | reason.back()); // DIAG-GT7-759
     draw_pipe->Drain();
+    RYVR_TIME('F');
 #ifndef NDEBUG
     auto& entry = sync_reasons[reason];
     ++entry.first;
@@ -1688,6 +1690,8 @@ void Liverpool::RecorderWaitRegMem(const PM4CmdWaitRegMem& wait) {
 #ifndef NDEBUG
     const auto start = std::chrono::steady_clock::now();
 #endif
+    RYVR_TIME('u', reinterpret_cast<uintptr_t>(wait.Address<u32*>())); // DIAG-GT7-759
+    SCOPE_EXIT { RYVR_TIME('U', reinterpret_cast<uintptr_t>(wait.Address<u32*>())); };
     rasterizer->FlushForDeferredFences();
     while (!wait.Test(state_regs) && !SatisfiedByPendingFence(rasterizer, &wait)) {
         draw_pipe->RunUrgent(); // PERF-050: no job is half done here

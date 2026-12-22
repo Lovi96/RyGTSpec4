@@ -248,6 +248,7 @@ LateCompletion g_late;
 bool BuildsEarly() {
 #ifdef RYGT_VR_DEV
     if (Dev("buildearly")) return true;
+    if (Ab::g_on && Ab::g_what == 'b') return Ab::Side('b'); // DIAG-GT7-760
 #endif
     static const bool on = [] {
         const char* const env = std::getenv("SHADGT_VR_BUILD_EARLY");

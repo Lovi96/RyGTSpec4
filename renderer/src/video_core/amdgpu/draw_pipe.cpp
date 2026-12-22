@@ -244,7 +244,11 @@ void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) 
     ++pushed;
     pushed_jobs.store(pushed, std::memory_order_release);
     ++stats.pushed;
+#ifdef RYGT_VR_DEV
+    if (pushed % 128 == 0) RYVR_TIME('s', pushed); // DIAG-GT7-759
+#endif
     if (queue.size() >= max_pending) {
+        RYVR_TIME('o', pushed);
         ++stats.push_waits;
         done_cv.wait(lk, [this] { return queue.size() < max_pending; });
     }
@@ -807,6 +811,9 @@ void DrawPipe::Run(std::stop_token stop) {
             // between giving its target and its last look (WaitFinished).
 #ifdef _WIN32
             const u64 done = finished_jobs.load(std::memory_order_relaxed) + 1;
+#ifdef RYGT_VR_DEV
+            if (done % 64 == 0) RYVR_TIME('J', done); // DIAG-GT7-759
+#endif
             finished_jobs.store(done, std::memory_order_release);
             std::atomic_signal_fence(std::memory_order_seq_cst);
 #else
