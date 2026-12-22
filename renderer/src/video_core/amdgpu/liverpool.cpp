@@ -929,7 +929,10 @@ static u64 PipelineStateChange(std::span<const u32> delta, std::span<const u32, 
     static const auto marks = [] {
         std::array<u32, Delta::NumBlocks> result{};
         for (u32 reg = 0; reg < Regs::NumRegs; ++reg) {
-            if (ReadAheadStates::AffectsPipeline(reg, 1) && reg != offsetof(Regs, num_instances) / sizeof(u32)) {
+            // PERF-GT7-719: nor 0xC248, read by nothing, nor the programs of the geometry and tessellation stages
+            // (0x2C80 to 0x2D7F): only draws without them are remembered, and the stages in use are hashed.
+            if (ReadAheadStates::AffectsPipeline(reg, 1) && reg != offsetof(Regs, num_instances) / sizeof(u32) &&
+                reg != 0xC248 && (reg < 0x2C80 || reg >= 0x2D80)) {
                 result[reg / 32] |= 1u << (reg % 32);
             }
         }

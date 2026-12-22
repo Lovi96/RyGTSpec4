@@ -158,6 +158,7 @@ public:
         u32 flat_words = 0;
         std::vector<std::pair<u32, u32>> same; ///< a word's place and its bits that count
         std::vector<Zeros> zeros;
+        std::vector<std::array<u16, 3>> sizes; ///< PERF-GT7-719: a buffer's first three words: none, bound empty or neither
     };
     /// A pipeline chosen for a state of the registers, with a hash of the words it was chosen by.
     struct Choice {
@@ -169,7 +170,10 @@ public:
         s64 made = 0;
         u64 unmaps = 0;
     };
-    std::unordered_map<u64, std::vector<Choice>> choices;
+    struct StateHash { ///< a register state's hash is one already
+        size_t operator()(u64 state) const noexcept { return size_t(state); }
+    };
+    tsl::robin_map<u64, std::vector<Choice>, StateHash> choices;
     std::array<const Shader::Info*, Shader::MaxStageTypes> refreshed{}; ///< whose user data was read for this draw
     std::unordered_map<const Shader::Info*, ChoiceRules> choice_rules;
     /// Command thread, under the lookup lock: a choice made in the last half second for this state.
