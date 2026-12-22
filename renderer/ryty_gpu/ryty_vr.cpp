@@ -1859,6 +1859,15 @@ private:
         std::rotate(last.begin(), last.begin() + 1, last.end());
         last[2] = std::move(now);
         ++pictures;
+        if (Dev("flashall")) { // DIAG-GT7-444: every picture, for flashtrace.py
+            static std::FILE* const all = std::fopen("D:/RyGT-dev/vrtest/flashall.bin", "wb");
+            if (all) {
+                const u32 head[2]{pictures, u32(picture.sequence)};
+                std::fwrite(head, sizeof(head), 1, all);
+                std::fwrite(last[2].data(), last[2].size(), 1, all);
+                std::fflush(all);
+            }
+        }
         if (last[0].empty() || last[1].empty()) return;
         u32 odd = 0;
         for (size_t at = 0; at < last[2].size(); ++at) {
@@ -2371,6 +2380,18 @@ float TaaShareWanted() {
         const char* const env = std::getenv("SHADGT_VR_TAA_SHARE");
         return env && *env ? std::clamp(static_cast<float>(std::atof(env)), 0.0f, 1.0f) : 0.12f;
     }();
+    return wanted;
+}
+
+/// GFX-GT7-445: 1: beside the sun vr_taa.frag blends as the game does; SHADGT_VR_SUN_TAA=0, word "suntaa": 0, not so.
+float SunAsGame() {
+    static const float wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_SUN_TAA");
+        return env && env[0] == '0' ? 0.0f : 1.0f;
+    }();
+#ifdef RYGT_VR_DEV
+    if (Dev("suntaa")) return 0.0f;
+#endif
     return wanted;
 }
 
@@ -3525,6 +3546,36 @@ void NoGameJitter(Native::NearCode& code, u8* game) {
     Log("the eyes are drawn without the game's own jitter");
 }
 
+/// GFX-GT7-444: on a monitor the game blends its glow with the picture before's (currentBlendWeight); in stereo it loads
+/// 1 instead (0x27b001e), so the sun's glare, which hangs on a few pixels at the roof's edge, went on and off for single
+/// pictures over the whole view. Now that instruction reads this: the share of the new picture in the glow.
+/// SHADGT_VR_GLOW_SHARE, 1: as the game does.
+float* g_glow_share{};
+float GlowShare() {
+    static const float wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_GLOW_SHARE");
+        return env && *env ? std::clamp(std::strtof(env, nullptr), 0.02f, 1.0f) : 0.25f;
+    }();
+    return wanted;
+}
+void SmoothGlow(Native::NearCode& code, u8* game) {
+    // vmovss xmm0, [1.0]; cmp byte [0x62df609], 0
+    static constexpr std::array<u8, 15> load{0xc5, 0xfa, 0x10, 0x05, 0x9e, 0x99, 0x5a, 0x01,
+                                             0x80, 0x3d, 0xdc, 0xf5, 0xb2, 0x03, 0x00};
+    if (GlowShare() >= 1.0f || !Matches(game, 0x27b001e, load, "the glow's share")) return;
+    u8* const place = code.Alloc(16);
+    u8* const at = game + 0x27b0022;
+    DWORD old = 0;
+    if (!place || !VirtualProtect(at, 4, PAGE_EXECUTE_READWRITE, &old)) return;
+    g_glow_share = reinterpret_cast<float*>(place);
+    *g_glow_share = GlowShare();
+    const s32 distance = s32(place - (at + 4));
+    std::memcpy(at, &distance, 4);
+    VirtualProtect(at, 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, 4);
+    Log("the glow keeps %.0f %% of the picture before", 100.0 * (1.0 - GlowShare()));
+}
+
 /// GFX-GT7-363 (SHADGT_VR_GAME_TAA, test): the game's own temporal anti-aliasing in VR. Its post-effect
 /// setup (from 0x1bfdd80) keeps the mode at 0 in stereo (je at 0x1bfe7e8) and clears the history
 /// flag, record +0x5f9 (and r12b, !VR, at 0x1bfdf9d); 1 undoes both, 2 also the flag +0x5fa (0x1bfdfa0);
@@ -4396,6 +4447,7 @@ void InstallGamePatches(u8* exe_base) {
         }
         GameTaa(game);
         NoGameJitter(code, game);
+        SmoothGlow(code, game);
     SkipPasses(code, exe_base, game);
     LeanShadowsAndProbes(code, exe_base, game);
     LeanEffects(code, exe_base, game);
@@ -4814,6 +4866,7 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
                 const float own = Dev("widejit") ? 0.0f : 1.0f;
 #ifdef RYGT_VR_DEV
                 if (g_no_game_jitter) *g_no_game_jitter = Dev("gamejit") ? 0 : 1;
+                if (g_glow_share) *g_glow_share = Dev("glownow") ? 1.0f : Dev("glow15") ? 0.15f : Dev("glow40") ? 0.4f : GlowShare();
                 if (g_eye_lod) *g_eye_lod = Dev("eyefine") ? 3.4f : Dev("eyemid") ? 2.27f : 1.0f;
                 if (g_car_lod) {
                     // "carlow": only the rougher models' borders; "carmix": those, and the full model somewhat.

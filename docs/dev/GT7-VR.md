@@ -825,7 +825,28 @@ Test builds look for them: word `flash` (DIAG-GT7-443, `flash2.sh`, `flashkind.p
 All three came with PERF-GT7-397 on (`SHADGT_VR_BUILD_EARLY`), none in about as much driving without: too few to prove it. That setting lets the game write a frame while
 the card still draws the one whose memory it reuses. On the headset in Tokyo's traffic it gains nothing now (on 88.3 to 89.5 pictures a second, off 89.1 and 89.8), so it is off.
 
-The same detector shows the sun's glare going on or off for a single picture, at times in the left eye only: 45 times in 72 s with it, 9 without. Not solved.
+The same detector shows the sun's glare going on or off for a single picture, at times in the left eye only: 45 times in 72 s with it, 9 without: that was chance, how long the sun was in view. Solved below.
+
+### The sun's glare going on and off (GFX-GT7-444, 445, 2026-12-21)
+
+The wide glare is the game's bloom (0x27ad390), made from what the TAA leaves in the wide view, where the sun is about 4 pixels wide and in Tokyo sits at the roof's edge.
+Not the cause: the tested lamp glares (words `glareall`, `glarenone`), our jitter (`nojit`), the lens flare's fade (cs 517c1de8, off in stereo).
+
+- **GFX-GT7-445** (`SHADGT_VR_SUN_TAA`, 0 off): vr_taa.frag averages nine samples in pressed brightness, y / (1 + y). A sun pixel with one darker neighbour lost nearly all
+  its light, so a tenth of a pixel switched the whole glare. Jumps with our formula 63, with the game's 16 (2,850 pictures each). Now, only where one of the nine is over
+  y = 500, it goes over to the game's formula: middle sample, limits of four neighbours, share by contrast. Lines, fences and shadows stay on ours.
+- **GFX-GT7-444** (`SHADGT_VR_GLOW_SHARE`, 0.25; 1 = the game's): the bloom blends with the picture before on a monitor; in stereo 0x27b001e loads the share 1. It reads ours now.
+  With a turning head no trail is to be seen.
+
+Two drives through Tokyo on the stand-in headset, words in turn, jumps of the glare in as many pictures (4,363 new, 4,380 old): 2 with both, 57 without. In one of the drives
+each alone (1,460 and 1,490 pictures): 445 alone 0, 444 alone 7. The glare now fades in and out; at its peak it can be brighter than the old one's.
+Tools: `glare.sh` (words in turn, every picture's rows kept), `flashtrace.py`, `glareplot.py`.
+
+Found on the way:
+- **GFX-GT7-446**: the sharp view repeats a pass without its conditional rendering, so glares of lamps the test found hidden showed there and not in the wide view. Repeated too now
+  (word `allglares`: as before).
+- **FIX-GT7-447**: the occlusion counts could be copied in the compute queue's list; the graphics list then never did and the glare read an old answer. Not there any more.
+- Left: the game asks for test points of 2 x 2 pixels, we draw 1.
 
 ### The race's steps (FIX-GT7-435, 439, 2026-12-21)
 

@@ -32,6 +32,7 @@ bool FrameJitter(float& x, float& y);
 /// GFX-GT7-430: how the TAA in the headset blends (vr_taa.frag); false: as the game does.
 bool TaaShare(float& share, float& falloff);
 float TaaShareWanted(); ///< SHADGT_VR_TAA_SHARE; 0: the game's TAA stays as it is
+float SunAsGame(); ///< GFX-GT7-445: 1: vr_taa.frag blends as the game does beside the sun
 
 /// Around a draw's stars in the picture's units, -1 to 1 (PERF-GT7-336).
 struct StarBox {

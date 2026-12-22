@@ -869,10 +869,18 @@ void NativeRenderer::EndRendering(u32 reason, [[maybe_unused]] std::source_locat
         Ctx().stream.rendering = false;
     }
     HoldOpenFeedback(Ctx().stream); // PERF-GT7-426
-    if (occlusion && occlusion->book.HasPending()) {
+    // FIX-GT7-447: not into the compute queue's list (PERF-GT7-318): the graphics list, which counted, would never copy
+    // them, and its glares read an old answer.
+    if (occlusion && !in_async && occlusion->book.HasPending()) {
         FlushOcclusion(); // FIX-SGT-314
     }
 }
+
+#ifdef RYGT_VR_DEV
+namespace RytyVr {
+bool DevWord(const char* word);
+}
+#endif
 
 namespace {
 /// FIX-SGT-357: set by the renderer before its first OcclusionPredicationOn: false on AMD GPUs.
@@ -909,6 +917,15 @@ void NativeRenderer::SetPredication(const GuestPredication& predication) {
     }
     auto& o = *occlusion;
     o.predicate = OcclusionQueryBook::NoSlot;
+#ifdef RYGT_VR_DEV
+    // DIAG-GT7-444: every tested glare drawn (word "glareall") or none (word "glarenone").
+    if (RytyVr::DevWord("glareall")) return;
+    if (predication.op == 1 && RytyVr::DevWord("glarenone")) {
+        o.predicate = OcclusionPredication::Slots;
+        o.inverted = false;
+        return;
+    }
+#endif
     // Only a ZPASS count is followed; a continued predication (several queries combined) or
     // another operation draws as before.
     if (predication.op != 1 || predication.continued) {
@@ -933,12 +950,15 @@ void NativeRenderer::SetPredication(const GuestPredication& predication) {
 void NativeRenderer::FlushOcclusion() {
     auto& o = *occlusion;
     const Stream& s = Ctx().stream;
-    if (!s.list || s.rendering || s.hud) {
+    if (!s.list || s.rendering || s.hud || in_async) {
         return;
     }
     o.book.TakePending(o.flushes);
     const CmdBuf cmd{s.cmd};
     const vk::Buffer words{Handle<VkBuffer_T>(o.words->NativeHandle())};
+#ifdef RYGT_VR_DEV
+    cmd.fillBuffer(words, u64{OcclusionPredication::Slots} * sizeof(u32), sizeof(u32), 0); // DIAG-GT7-444
+#endif
     const auto barrier = [&](vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
                              vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access) {
         const vk::MemoryBarrier2 memory{.srcStageMask = src_stage,

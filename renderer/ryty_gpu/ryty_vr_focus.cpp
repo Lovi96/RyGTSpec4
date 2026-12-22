@@ -211,6 +211,7 @@ struct List {
     VkPipelineLayout push_layout{}; ///< of the last push of them
     VkShaderStageFlags push_stages = 0;
     bool not_wide = false; ///< PERF-GT7-319: the bound program is left out of the wide view
+    bool condition = false; ///< GFX-GT7-446: a kept condition is open
     VkImageView mirror{}; ///< "mirrorshot"
     Pushed pushed; ///< the last push to set 0
     std::array<u8, 256> constants{};
@@ -669,6 +670,7 @@ VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBuffe
     list.pass.steps.clear();
     list.step = Step::None;
     list.pushed = {};
+    list.condition = false;
     list.room.Clear();
     list.vertices = {};
     return Real.vkBeginCommandBuffer(cmd, info);
@@ -1504,6 +1506,28 @@ void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info)
     for (const auto& set : list.state) pass.commands.push_back(set.command);
 }
 
+/// GFX-GT7-446: a lamp's glare is drawn only when its test point was seen (FIX-SGT-314). The sharp view left that
+/// condition out and showed the glares of lamps behind cars too. The answers do not change before the pass is repeated.
+/// Word "allglares": as before.
+void VKAPI_CALL BeginCondition(VkCommandBuffer cmd, const VkConditionalRenderingBeginInfoEXT* info) {
+    Real.vkCmdBeginConditionalRenderingEXT(cmd, info);
+    List& list = ListOf(cmd);
+#ifdef RYGT_VR_DEV
+    if (g_word && g_word("allglares")) return;
+#endif
+    if (!list.tracked || !list.pass.active) return;
+    list.condition = true;
+    list.pass.commands.push_back(list.room.Keep([kept = *info](VkCommandBuffer to) {
+        Real.vkCmdBeginConditionalRenderingEXT(to, &kept);
+    }));
+}
+void VKAPI_CALL EndCondition(VkCommandBuffer cmd) {
+    Real.vkCmdEndConditionalRenderingEXT(cmd);
+    List& list = ListOf(cmd);
+    if (!std::exchange(list.condition, false) || !list.pass.active) return;
+    list.pass.commands.push_back(list.room.Keep([](VkCommandBuffer to) { Real.vkCmdEndConditionalRenderingEXT(to); }));
+}
+
 void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
     Real.vkCmdEndRendering(cmd);
 #ifdef RYGT_VR_DEV
@@ -2208,6 +2232,10 @@ void FocusStart(VmaAllocator allocator, VkDevice device, u32 side, bool (*word)(
     Drawing<&Table::vkCmdDrawIndexedIndirectCount>();
     d.vkCmdBeginRendering = BeginRendering;
     d.vkCmdEndRendering = EndRendering;
+    if (d.vkCmdBeginConditionalRenderingEXT && d.vkCmdEndConditionalRenderingEXT) {
+        d.vkCmdBeginConditionalRenderingEXT = BeginCondition;
+        d.vkCmdEndConditionalRenderingEXT = EndCondition;
+    }
     d.vkCmdClearDepthStencilImage = ClearDepth;
     d.vkCmdClearColorImage = ClearColor;
 #ifdef RYGT_VR_DEV

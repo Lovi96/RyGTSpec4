@@ -800,7 +800,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                                     const auto set = [at](u32 index, float value) {
                                         std::memcpy(at + index * 4, &value, sizeof(value));
                                     };
-                                    set(5, 2.0f), set(10, falloff), set(22, share);
+                                    set(5, 2.0f), set(10, falloff), set(22, share), set(23, RytyVr::SunAsGame());
                                 }
                                 break;
                             }

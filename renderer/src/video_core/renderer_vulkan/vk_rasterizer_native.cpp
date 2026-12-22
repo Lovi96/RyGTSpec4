@@ -882,7 +882,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
                 .queryCount = OcclusionPredication::Slots,
             });
             made->words = device->CreateBuffer(
-                {.size = OcclusionPredication::Slots * sizeof(u32),
+                {.size = (OcclusionPredication::Slots + 1) * sizeof(u32), // the last one: DIAG-GT7-444
                  .usage = Native::Rhi::BufferUsageConditionalRendering |
                           Native::Rhi::BufferUsageTransferDst,
                  .memory = Native::Rhi::MemoryKind::DeviceLocal,

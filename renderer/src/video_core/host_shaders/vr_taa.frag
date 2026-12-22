@@ -7,6 +7,8 @@
 // thin loses half its light that way and falls into dots where it passes between two rows of pixels, and grainy shadows
 // get new grain each picture. Here the look-up is sharper (Catmull-Rom), the limits come from eight neighbours and the
 // share is the same everywhere. c[5] > 1 says so; else everything is as the game does it.
+// GFX-GT7-445: but beside the sun it is the game's way again. Mixing nine pressed samples there leaves a pixel its light
+// only while all nine are sun, and the whole glow hangs on those few: it went on and off for single pictures. c[23] = 0: not so.
 
 #version 450
 #extension GL_EXT_fragment_shader_barycentric : require
@@ -30,6 +32,19 @@ layout(location = 1) out vec4 shown;
 
 float C(uint index) {
     return uintBitsToFloat(words[index + (bitfieldExtract(offsets.x, 0, 8) >> 2)]);
+}
+
+vec3 Light(vec3 c) { // Pressed's other way
+    c.x = min(c.x, 0.99998);
+    c *= 0.25 / (1.0 - c.x);
+    return min(vec3(c.x - c.z + c.y, c.x + c.z, c.x - c.z - c.y), vec3(65000.0));
+}
+
+// The game's share of the new picture, by how near the old one is to the limits.
+float GameShare(float old, float low, float high, float most) {
+    const float range = high - low, off = min(abs(low - old), abs(high - old));
+    const float share = range + off > 0.0 ? clamp(C(9) * off / (range + off) * mix(most, 1.0, clamp(range * C(11), 0.0, 1.0)), 0.0, 1.0) : 0.0;
+    return clamp(0.01 + share, 0.0, 1.0);
 }
 
 // Brightness, orange to blue, green to purple; bright values pressed below 1.
@@ -79,7 +94,7 @@ void main() {
     const bool own = C(5) > 1.0;
     const ivec2 texel = ivec2(place);
     const float falloff = own ? C(10) : 0.0;
-    vec3 sum = vec3(0.0), middle = vec3(0.0), low = vec3(1e9), high = vec3(-1e9);
+    vec3 sum = vec3(0.0), middle = vec3(0.0), low = vec3(1e9), high = vec3(-1e9), low4 = low, high4 = high;
     float weights = 0.0, beside = 0.0;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
@@ -88,6 +103,10 @@ void main() {
             const vec3 c = Pressed(texelFetch(now, clamp(texel + ivec2(x, y), ivec2(0), size - 1), 0).rgb);
             low = min(low, c);
             high = max(high, c);
+            if (!corner) {
+                low4 = min(low4, c);
+                high4 = max(high4, c);
+            }
             if (x == 0 && y == 0) middle = c;
             else if (!corner) beside += 0.25 * c.x;
             if (falloff > 0.0) { // by the distance of what it shows to this pixel's middle
@@ -112,21 +131,21 @@ void main() {
     if (C(3) > 0.0 && 1.0 + 1.0 / (1.0 - beside) < 1.0 / (1.0 - middle.x)) { // a spark
         fresh.x = mix(fresh.x, beside, clamp(0.05 * plain.a * speed, 0.0, 1.0));
     }
-    const float range = high.x - low.x, off = min(abs(low.x - old.x), abs(high.x - old.x));
     float share;
     if (own) {
         share = C(22);
     } else {
-        share = range + off > 0.0 ? clamp(C(9) * off / (range + off) * mix(C(10), 1.0, clamp(range * C(11), 0.0, 1.0)), 0.0, 1.0) : 0.0;
-        share = clamp(0.01 + share, 0.0, 1.0);
+        share = GameShare(old.x, low.x, high.x, C(10));
         const vec2 still = vec2(C(20), C(21)) + motion;
         if (dot(still, still) <= C(5)) share *= 1.0 + (C(22) - 1.0) * (1.0 - C(7) * dot(still, still));
     }
-    const vec3 kept_back = mix(held, fresh, clamp(0.01 * C(4) * abs(speed - plain.a), 0.0, 1.0));
-    vec3 c = outside ? fresh : mix(kept_back, fresh, share);
-    c.x = min(c.x, 0.99998);
-    c *= 0.25 / (1.0 - c.x);
-    const vec3 colour = min(vec3(c.x - c.z + c.y, c.x + c.z, c.x - c.z - c.y), vec3(65000.0));
+    const float faster = clamp(0.01 * C(4) * abs(speed - plain.a), 0.0, 1.0);
+    vec3 colour = Light(outside ? fresh : mix(mix(held, fresh, faster), fresh, share));
+    const float sun = own ? C(23) * clamp((high.x - 0.998) * 2000.0, 0.0, 1.0) : 0.0;
+    if (sun > 0.0) {
+        const vec3 last = Pressed(plain.rgb), kept4 = mix(clamp(last, low4, high4), middle, faster);
+        colour = mix(colour, Light(outside ? middle : mix(kept4, middle, GameShare(last.x, low4.x, high4.x, 4.0))), sun);
+    }
     kept = vec4(speed, colour.bgr);
     shown = vec4(colour, 1.0);
 }
