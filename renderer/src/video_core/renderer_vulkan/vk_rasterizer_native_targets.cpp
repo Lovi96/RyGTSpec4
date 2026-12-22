@@ -548,6 +548,15 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
             NATIVE_DIAGNOSTIC(++stats.null_images);
         }
     }
+    if (out.depth && !out.colors[0]) { // GFX-GT7-454, as in the draw
+        const auto& map = out.depth->info;
+        if (IsKeptShadowMapShape(map.pixel_format == vk::Format::eD16Unorm, map.pitch, map.size.height, map.resources.layers, map.num_samples)) {
+            g_far_shadow.Drawn(map.size.width, frame);
+        }
+        const u32 larger = std::max(out.depth->image->Desc().width / std::max(out.depth->info.size.width, 1u), 1u);
+        width *= larger;
+        height *= larger;
+    }
     state.width = static_cast<u16>(std::min<u32>(width, 0xffff));
     state.height = static_cast<u16>(std::min<u32>(height, 0xffff));
     state.num_layers = static_cast<u16>(

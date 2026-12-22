@@ -3,6 +3,10 @@
 #include "ryty_gpu/ryty_vr_programs.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
+#ifdef RYGT_VR_DEV
+void RytyVrNoteFarMap(u64 image, u32 side); // DIAG-GT7-454: ryty_vr.cpp, word `farmap`
+#endif
+
 namespace Vulkan {
 
 #if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
@@ -848,7 +852,7 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
     }
 #ifdef RYGT_VR_DEV
     if (const Shader::Info* const fs = stages[u32(Shader::SwStage::Fragment)]; fs && !(DrawRepeatMode() == 2)) {
-        if (RytyVr::LeaveProgramOut('p', fs->pgm_hash, frame)) return true;
+        if (RytyVr::LeaveProgramOut('p', fs->pgm_hash, frame, r.liverpool->DrawRegs().depth_control.depth_enable && r.liverpool->DrawRegs().num_indices > 6)) return true;
     }
 #endif
     // The new words go into the stages; the selection takes the old ones (and gives them back below).
@@ -1673,7 +1677,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         const auto& stages = pipeline->GetStages();
         const Shader::Info* const fs = stages[u32(Shader::SwStage::Fragment)];
         const Shader::Info* const vs = stages[u32(Shader::SwStage::Vertex)];
-        if (RytyVr::LeaveProgramOut(fs ? 'p' : 'v', fs ? fs->pgm_hash : vs ? vs->pgm_hash : 0, frame)) return;
+        if (RytyVr::LeaveProgramOut(fs ? 'p' : 'v', fs ? fs->pgm_hash : vs ? vs->pgm_hash : 0, frame, fs && r.liverpool->DrawRegs().depth_control.depth_enable && r.liverpool->DrawRegs().num_indices > 6)) return;
     }
 #endif
 #if !defined(NDEBUG)
@@ -4186,7 +4190,36 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // DLSS-GT7-001 (GT7's temporal path; nothing elsewhere: the scale stays 1 and no shift is
     // asked for): the viewports and scissors of a record into the HUD's larger pictures, and of a
     // menu's interface drawn shifted by the frame's jitter. After UpdateViewportScissorState.
+#ifdef RYGT_VR_DEV
+    for (const auto* const entry : b.sampled) { // DIAG-GT7-454
+        if (entry && entry->image && entry->info.pixel_format == vk::Format::eD16Unorm && entry->info.size.width >= 2048) {
+            RytyVrNoteFarMap(entry->image->NativeHandle(), entry->image->Desc().width);
+        }
+    }
+#endif
+    // GFX-GT7-454: a far shadow map held larger than the game's.
+    const u32 far_shadow = targets.depth && !targets.colors[0]
+                               ? std::max(targets.depth->image->Desc().width / std::max(targets.depth->info.size.width, 1u), 1u)
+                               : 1u;
     const auto hud_view_state = [&] {
+        if (far_shadow > 1) {
+            auto viewports = s.dynamic.viewports;
+            for (auto& viewport : viewports) {
+                viewport.x *= far_shadow;
+                viewport.y *= far_shadow;
+                viewport.width *= far_shadow;
+                viewport.height *= far_shadow;
+            }
+            s.dynamic.SetViewports(viewports);
+            auto scissors = s.dynamic.scissors;
+            for (auto& scissor : scissors) {
+                scissor.offset.x *= s32(far_shadow);
+                scissor.offset.y *= s32(far_shadow);
+                scissor.extent.width *= far_shadow;
+                scissor.extent.height *= far_shadow;
+            }
+            s.dynamic.SetScissors(scissors);
+        }
         if (hud_scale > 1 && hud_black_state && !hud_unscaled) {
             // The HUD's pictures are hud_scale times the display's size.
             const float k = static_cast<float>(hud_scale);

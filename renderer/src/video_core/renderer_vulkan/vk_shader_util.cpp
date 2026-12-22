@@ -228,6 +228,9 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool k
 #ifdef RYTY_GPU
     std::vector<u32> placed; // GFX-GT7-371
     if (RytyVr::TaaPatch(code, placed) || RytyVr::FocusPatch(code, placed)) code = placed;
+    std::vector<u32> glass; // GFX-GT7-452
+    const u32 glass_binding = RytyVr::GlassPatch(code, glass);
+    if (glass_binding != ~0u) code = glass;
 #endif
     const vk::ShaderModuleCreateInfo shader_info = {
         .codeSize = code.size() * sizeof(u32),
@@ -238,6 +241,9 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool k
     ASSERT_MSG(module_result == vk::Result::eSuccess, "Failed to compile SPIR-V shader: {}",
                vk::to_string(module_result));
     RememberModuleHash(module, code); // FIX-SGT-192
+#ifdef RYTY_GPU
+    RytyVr::GlassNoteModule(module, glass_binding);
+#endif
     if (keep_code) {
         try {
             std::scoped_lock lock{code_mutex};

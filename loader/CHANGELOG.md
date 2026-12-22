@@ -11,6 +11,7 @@ release here and `Version.cs` disagree.
 
 * FIX-RT-169: a Simucube 3 (Simucube Link Hub) is recognised as a wheel, with its force feedback, without setting
   anything by hand.
+* GFX-GT7-452 to 455: GT7 in VR: clear lamp covers show the lamp behind them in the sharp view (the Prius's rear lights were scrambled), opponents' turning rims blur instead of flickering, what a quick glance uncovers no longer starts as streaks, and trees on distant hills throw shadows in their own shape instead of squares (`SHADGT_GT7_FAR_SHADOW`, about 128 MB of video memory a map).
 * FEAT-GT7-450: GT7's wheel page has Smoothing, for the force the renderer now plays without steps.
 * FEAT-GT7-275, FIX-GT7-276: experimental setup for verified GT7 CUSA24769 1.73 dumps. Set up
   applies a local Offline mode profile to the converted executable and requires the MOZA placeholder.

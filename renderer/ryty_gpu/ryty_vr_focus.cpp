@@ -188,6 +188,7 @@ struct Pass {
     VkRenderingAttachmentInfo depth{}, stencil{};
     std::vector<Command> commands;
     std::vector<std::shared_ptr<StepDraw>> steps;
+    std::vector<std::pair<VkImage, VkImageLayout>> glass; ///< GFX-GT7-452: what its glass looks at
     u32 draws = 0;
     bool active = false;
 };
@@ -214,6 +215,12 @@ struct List {
     bool condition = false; ///< GFX-GT7-446: a kept condition is open
     VkImageView mirror{}; ///< "mirrorshot"
     Pushed pushed; ///< the last push to set 0
+    struct Bound {
+        VkDescriptorSet set{};
+        std::vector<u32> offsets;
+    };
+    std::array<Bound, 8> bound; ///< the graphics sets
+    std::shared_ptr<const GlassSet> glass; ///< the bound program's, if it is one of glass
     std::array<u8, 256> constants{};
     Vertices vertices;
 };
@@ -243,6 +250,7 @@ List& ListOf(VkCommandBuffer cmd) {
 Command StepCommand(Room& room, std::shared_ptr<StepDraw> draw, Command command);
 Command OwnPlaces(Room& room, const std::array<u8, 16>& own, VkPipelineLayout layout, VkShaderStageFlags stages, Command command);
 std::shared_ptr<const Kept> KeptOf(const Pushed& pushed);
+Command GlassCommand(List& list, VkImageView seen, VkImageLayout layout, Command command);
 
 template <typename F>
 void State(VkCommandBuffer cmd, u32 kind, u64 part, F&& function) {
@@ -264,10 +272,13 @@ Span<T> Hold(VkCommandBuffer cmd, const T* from, u32 count) {
     return {ListOf(cmd).room.Array(from, count), from ? count : 0};
 }
 /// GFX-GT7-371: what a pixel of the sharp view is in the wide one: place * [2, 3] + [0, 1] (FocusPatch).
-std::array<float, 4> WidePlaces() {
+std::array<float, 4> PlacesOf(const Aim& aim) {
     const float side = static_cast<float>(g_side), grown = static_cast<float>(g_sharp) / side;
-    return {side * (g_aim.x - 0.5f / g_aim.zoom_x), side * (g_aim.y - 0.5f / g_aim.zoom_y),
-            1.0f / (g_aim.zoom_x * grown), 1.0f / (g_aim.zoom_y * grown)};
+    return {side * (aim.x - 0.5f / aim.zoom_x), side * (aim.y - 0.5f / aim.zoom_y),
+            1.0f / (aim.zoom_x * grown), 1.0f / (aim.zoom_y * grown)};
+}
+std::array<float, 4> WidePlaces() {
+    return PlacesOf(g_aim);
 }
 bool PlacesMoved() {
 #ifdef RYGT_VR_DEV
@@ -275,11 +286,14 @@ bool PlacesMoved() {
 #endif
     return true;
 }
+thread_local std::pair<VkImageView, VkImageLayout> t_next_glass; ///< of the next draw this thread replays
 template <typename F>
 void Draw(VkCommandBuffer cmd, u32 base, u32 instances, u32 first_instance, F&& function) {
+    const auto [seen, seen_layout] = std::exchange(t_next_glass, {});
     List& list = ListOf(cmd);
     if (!list.pass.active) return;
     Command command = list.room.Keep(std::forward<F>(function));
+    if (list.glass && seen) command = GlassCommand(list, seen, seen_layout, command);
     ++list.pass.draws;
     if ((list.window_places || list.step != Step::None) && list.push_layout) {
         // These read their own pixels, or their vertices need the viewport there: as the wide view pushed them.
@@ -334,6 +348,7 @@ std::shared_mutex g_steps_mutex;
 std::unordered_map<VkPipeline, Step> g_step_of;
 std::unordered_map<VkPipeline, bool> g_not_wide; // PERF-GT7-319, under g_steps_mutex too
 std::unordered_set<VkPipeline> g_window_places; ///< GFX-GT7-371
+std::unordered_map<VkPipeline, std::shared_ptr<const GlassSet>> g_glass_of; ///< GFX-GT7-452
 /// SHADGT_VR_WIDE_WITHOUT: fragment programs the wide view is drawn without.
 const std::vector<u64>& NotWide() {
     static const std::vector<u64> programs = [] {
@@ -420,6 +435,16 @@ void Line(VkCommandBuffer cmd, std::string line) { // g_trace_mutex held
     lines.push_back(std::move(line));
 }
 void TraceDraw(VkCommandBuffer cmd) {
+    // SHADGT_VR_DEV_WATCH=<part of a pipeline's name>: what its draws read, the first few and then now and then.
+    static const char* const watched = std::getenv("SHADGT_VR_DEV_WATCH");
+    if (watched) {
+        static u32 seen = 0;
+        std::scoped_lock lock{g_trace_mutex};
+        const Reads& reads = g_traces[cmd].bound[0];
+        if (reads.pipeline.find(watched) != std::string::npos && (seen++ < 6 || seen % 2000 == 0)) {
+            std::fprintf(stderr, "[watch] %u %s\n", seen, ReadsOf(reads).c_str());
+        }
+    }
     if (!g_log.load(std::memory_order_relaxed)) return;
     std::scoped_lock lock{g_trace_mutex};
     Line(cmd, "    draw " + ReadsOf(g_traces[cmd].bound[0]));
@@ -668,6 +693,9 @@ VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBuffe
     list.pass.active = false;
     list.pass.commands.clear();
     list.pass.steps.clear();
+    list.pass.glass.clear();
+    for (auto& bound : list.bound) bound.set = {};
+    list.glass = {};
     list.step = Step::None;
     list.pushed = {};
     list.condition = false;
@@ -715,6 +743,9 @@ void VKAPI_CALL BindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkP
             const auto step = g_step_of.find(pipeline);
             ListOf(cmd).step = step == g_step_of.end() ? Step::None : step->second;
             ListOf(cmd).window_places = g_window_places.contains(pipeline);
+            const auto glass = g_glass_of.find(pipeline);
+            if (glass != g_glass_of.end()) ListOf(cmd).glass = glass->second;
+            else if (ListOf(cmd).glass) ListOf(cmd).glass = {};
             if (!NotWide().empty()) ListOf(cmd).not_wide = g_not_wide.contains(pipeline);
         }
     }
@@ -733,6 +764,12 @@ void VKAPI_CALL BindSets(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipel
     }
 #endif
     if (point != VK_PIPELINE_BIND_POINT_GRAPHICS || !Tracked(cmd)) return;
+    for (u32 i = 0; i < count && first + i < 8; ++i) {
+        auto& bound = ListOf(cmd).bound[first + i];
+        bound.set = sets[i];
+        if (count == 1 || offsets == 0) bound.offsets.assign(offset, offset + offsets);
+        else bound.set = {}; // (whose offsets are whose)
+    }
     State(cmd, 4, u64{first} << 8 | count,
           [=, s = Hold(cmd, sets, count), o = Hold(cmd, offset, offsets)](VkCommandBuffer to) {
               Real.vkCmdBindDescriptorSets(to, point, layout, first, count, s.data(), offsets, o.data());
@@ -1085,6 +1122,205 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
     }
 #endif
     draw.sharp = std::move(sharp);
+}
+
+// --- Glass (GFX-GT7-452) ----------------------------------------------------------------------------------
+// Lamp covers bend the look through them and take what is behind from the finished picture of the frame before, by its
+// place in the view. The sharp view found the wide view's there: each of its pixels some five or more of the sharp one's,
+// the Prius's lamps a heap of blocks, other ones in every picture. Here it gets its own picture before: the twin, moved to where the
+// eyes look now, with a margin of the wide view's around it. Its height, which no other picture has, tells the shader (GlassPatch).
+constexpr u32 kGlassMargin = 128, kGlassMore = 6;
+struct GlassState {
+    VkImage image{};
+    VmaAllocation memory{};
+    bool fresh = true;
+    u64 flip = 0;    ///< of what it holds
+    VkImage from{};
+    std::vector<std::pair<VkImageViewCreateInfo, VkImageView>> views;
+    std::array<VkDescriptorPool, 16> pools{};
+    u64 sets_flip = 0;
+    std::unordered_map<VkDescriptorSet, VkDescriptorSet> sets; ///< this flip's: the wide view's to the sharp one's
+};
+std::mutex g_glass_mutex;
+GlassState g_glass;
+std::unordered_map<VkShaderModule, u32> g_glass_modules; ///< under g_steps_mutex
+
+VkImageView GlassView(const VkImageViewCreateInfo& wide, const VkImageCreateInfo& from) { // g_glass_mutex held
+    GlassState& g = g_glass;
+    if (!g.image) {
+        VkImageCreateInfo info = from;
+        info.pNext = nullptr;
+        info.imageType = VK_IMAGE_TYPE_2D;
+        info.extent = {g_sharp + 2 * kGlassMargin, g_sharp + 2 * kGlassMargin + kGlassMore, 1};
+        info.arrayLayers = info.mipLevels = 1;
+        info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        const VmaAllocationCreateInfo device{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        if (vmaCreateImage(g_allocator, &info, &device, &g.image, &g.memory, nullptr) != VK_SUCCESS) {
+            g.image = {};
+            return {};
+        }
+    }
+    for (const auto& [info, view] : g.views) {
+        if (info.format == wide.format && std::memcmp(&info.components, &wide.components, sizeof(info.components)) == 0) return view;
+    }
+    VkImageViewCreateInfo info = wide;
+    info.pNext = nullptr;
+    info.image = g.image;
+    info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageView view{};
+    if (Real.vkCreateImageView(g_device, &info, nullptr, &view) != VK_SUCCESS) return {};
+    g.views.emplace_back(info, view);
+    return view;
+}
+/// A copy of the bound set with the sharp view's picture in it; null if it cannot be.
+VkDescriptorSet GlassSetFor(const GlassSet& glass, VkDescriptorSet wide, VkImageView view) { // g_glass_mutex held
+    GlassState& g = g_glass;
+    const u64 flip = g_flips;
+    VkDescriptorPool& pool = g.pools[flip % g.pools.size()];
+    if (g.sets_flip != flip) {
+        g.sets_flip = flip;
+        g.sets.clear();
+        if (pool) Real.vkResetDescriptorPool(g_device, pool, 0);
+    }
+    if (const auto made = g.sets.find(wide); made != g.sets.end()) return made->second;
+    if (!pool) {
+        constexpr u32 kSets = 256;
+        const std::array<VkDescriptorPoolSize, 5> sizes{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, kSets * 12},
+                                                         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSets * 12},
+                                                         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kSets * 32},
+                                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kSets * 2},
+                                                         {VK_DESCRIPTOR_TYPE_SAMPLER, kSets * 16}}};
+        const VkDescriptorPoolCreateInfo info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                              .maxSets = kSets,
+                                              .poolSizeCount = static_cast<u32>(sizes.size()),
+                                              .pPoolSizes = sizes.data()};
+        if (Real.vkCreateDescriptorPool(g_device, &info, nullptr, &pool) != VK_SUCCESS) {
+            pool = {};
+            return {};
+        }
+    }
+    const VkDescriptorSetAllocateInfo allocate{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                               .descriptorPool = pool,
+                                               .descriptorSetCount = 1,
+                                               .pSetLayouts = &glass.layout};
+    VkDescriptorSet set{};
+    if (Real.vkAllocateDescriptorSets(g_device, &allocate, &set) != VK_SUCCESS) return {};
+    std::vector<VkCopyDescriptorSet> copies;
+    copies.reserve(glass.bindings.size());
+    for (const auto& binding : glass.bindings) {
+        if (binding.binding == glass.binding || binding.descriptorCount == 0) continue;
+        copies.push_back({.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+                          .srcSet = wide,
+                          .srcBinding = binding.binding,
+                          .dstSet = set,
+                          .dstBinding = binding.binding,
+                          .descriptorCount = binding.descriptorCount});
+    }
+    const VkDescriptorImageInfo picture{.imageView = view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+    const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                     .dstSet = set,
+                                     .dstBinding = glass.binding,
+                                     .descriptorCount = 1,
+                                     .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                     .pImageInfo = &picture};
+    Real.vkUpdateDescriptorSets(g_device, 1, &write, static_cast<u32>(copies.size()), copies.data());
+    g.sets[wide] = set;
+    return set;
+}
+Command GlassCommand(List& list, VkImageView seen, VkImageLayout layout, Command command) {
+#ifdef RYGT_VR_DEV
+    if (g_word && g_word("oldglass")) return command;
+#endif
+    const GlassSet& glass = *list.glass;
+    if (glass.set >= list.bound.size() || !list.bound[glass.set].set) return command;
+    VkImageViewCreateInfo view;
+    VkImageCreateInfo from;
+    {
+        std::scoped_lock lock{g_images_mutex};
+        const auto found = g_views.find(seen);
+        if (found == g_views.end()) return command;
+        view = found->second.info;
+        const auto source = g_images.find(view.image);
+        if (source == g_images.end() || AspectOf(source->second.info.format) != VK_IMAGE_ASPECT_COLOR_BIT ||
+            source->second.twin.flip == 0) {
+            return command;
+        }
+        from = source->second.info;
+    }
+    VkDescriptorSet sharp{};
+    {
+        std::scoped_lock lock{g_glass_mutex};
+        if (const VkImageView own = GlassView(view, from)) sharp = GlassSetFor(glass, list.bound[glass.set].set, own);
+    }
+    if (!sharp) return command;
+    const std::pair picture{view.image, layout};
+    if (std::ranges::find(list.pass.glass, picture) == list.pass.glass.end()) list.pass.glass.push_back(picture);
+#ifdef RYGT_VR_DEV
+    if (static std::atomic<u32> told{}; told++ < 3) std::fprintf(stderr, "[vr] glass of the sharp view: binding %u of set %u\n", glass.binding, glass.set);
+#endif
+    const auto& bound = list.bound[glass.set];
+    const u32 count = static_cast<u32>(bound.offsets.size());
+    return list.room.Keep([command, sharp, wide = bound.set, pipeline_layout = glass.pipeline_layout, at = glass.set, count,
+                           offsets = list.room.Array(bound.offsets.data(), count)](VkCommandBuffer to) {
+        Real.vkCmdBindDescriptorSets(to, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, at, 1, &sharp, count, offsets);
+        command(to);
+        Real.vkCmdBindDescriptorSets(to, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, at, 1, &wide, count, offsets);
+    });
+}
+/// Before the second run begins: the picture its glass looks at.
+void PrepareGlass(VkCommandBuffer cmd, VkImage seen, VkImageLayout layout) {
+    std::scoped_lock lock{g_glass_mutex};
+    GlassState& g = g_glass;
+    if (!g.image || (g.flip == g_flips && g.from == seen)) return;
+    g.flip = g_flips, g.from = seen;
+    Twin twin;
+    {
+        std::scoped_lock images{g_images_mutex};
+        const auto source = g_images.find(seen);
+        if (source == g_images.end()) return;
+        twin = source->second.twin;
+    }
+    std::array<VkImageMemoryBarrier2, 2> before{General(g.image, VK_IMAGE_ASPECT_COLOR_BIT, g.fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL),
+                                                General(seen, VK_IMAGE_ASPECT_COLOR_BIT, layout)};
+    g.fresh = false;
+    Barrier(cmd, &before[0]);
+    if (layout != VK_IMAGE_LAYOUT_GENERAL) Barrier(cmd, &before[1]);
+    const auto now = WidePlaces();
+    const std::array<s32, 2> size{static_cast<s32>(g_sharp + 2 * kGlassMargin), static_cast<s32>(g_sharp + 2 * kGlassMargin + kGlassMore)};
+    const auto copy = [&](VkImage from, u32 side, const std::array<float, 4>& places) { // places: of its pixels in the wide view, as WidePlaces
+        VkImageBlit region{.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}};
+        std::array<std::array<s32, 2>, 2> source, target;
+        for (u32 axis = 0; axis < 2; ++axis) {
+            const float margin = static_cast<float>(kGlassMargin);
+            const auto there = [&](float at) { return (now[axis] + (at - margin) * now[axis + 2] - places[axis]) / places[axis + 2]; };
+            const auto here = [&](s32 at) {
+                const float place = (places[axis] + static_cast<float>(at) * places[axis + 2] - now[axis]) / now[axis + 2] + margin;
+                return std::clamp(static_cast<s32>(std::lround(place)), 0, size[axis]);
+            };
+            const float last = static_cast<float>(side);
+            source[axis] = {static_cast<s32>(std::ceil(std::clamp(there(0.0f), 0.0f, last))),
+                            static_cast<s32>(std::floor(std::clamp(there(static_cast<float>(size[axis])), 0.0f, last)))};
+            target[axis] = {here(source[axis][0]), here(source[axis][1])};
+            if (source[axis][0] >= source[axis][1] || target[axis][0] >= target[axis][1]) return;
+        }
+        region.srcOffsets[0] = {source[0][0], source[1][0], 0}, region.srcOffsets[1] = {source[0][1], source[1][1], 1};
+        region.dstOffsets[0] = {target[0][0], target[1][0], 0}, region.dstOffsets[1] = {target[0][1], target[1][1], 1};
+        Real.vkCmdBlitImage(cmd, from, VK_IMAGE_LAYOUT_GENERAL, g.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region, VK_FILTER_LINEAR);
+    };
+    copy(seen, g_side, {0.0f, 0.0f, 1.0f, 1.0f});
+    if (twin.image && twin.flip != 0 && twin.flip + 4 > g_flips) {
+        Barrier(cmd, nullptr);
+        copy(twin.image, g_sharp, PlacesOf(twin.aim));
+    }
+    if (layout != VK_IMAGE_LAYOUT_GENERAL) {
+        auto after = General(seen, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+        after.newLayout = layout;
+        Barrier(cmd, &after);
+    } else {
+        Barrier(cmd, nullptr);
+    }
 }
 
 void Viewports(VkCommandBuffer cmd, std::vector<VkViewport> viewports, std::vector<VkRect2D> scissors, bool moved) {
@@ -1502,6 +1738,7 @@ void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info)
     pass.draws = 0;
     pass.commands.clear();
     pass.steps.clear();
+    pass.glass.clear();
     std::ranges::sort(list.state, {}, &List::Set::sequence);
     for (const auto& set : list.state) pass.commands.push_back(set.command);
 }
@@ -1565,6 +1802,7 @@ void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
         return;
     }
     for (const auto& step : pass.steps) Prepare(cmd, *step);
+    for (const auto& [seen, layout] : pass.glass) PrepareGlass(cmd, seen, layout);
     VkRenderingInfo info = pass.info;
     info.pNext = nullptr; // full detail
     info.renderArea = {{0, 0}, {g_sharp, g_sharp}};
@@ -1794,7 +2032,23 @@ void FocusDropImage(VkImage image) {
     g_images.erase(source);
 }
 
-void FocusNotePipeline(VkPipeline pipeline, const std::string& name, bool window_places) {
+void GlassNoteModule(VkShaderModule module, u32 binding) {
+    if (g_side == 0) return;
+    std::unique_lock lock{g_steps_mutex};
+    if (binding != ~0u) g_glass_modules[module] = binding;
+    else if (!g_glass_modules.empty()) g_glass_modules.erase(module);
+}
+u32 GlassBindingOf(VkShaderModule module) {
+    if (g_side == 0 || !module) return ~0u;
+    std::shared_lock lock{g_steps_mutex};
+    const auto found = g_glass_modules.find(module);
+    return found == g_glass_modules.end() ? ~0u : found->second;
+}
+void GlassNext(VkImageView seen, VkImageLayout layout) {
+    t_next_glass = {seen, layout};
+}
+
+void FocusNotePipeline(VkPipeline pipeline, const std::string& name, bool window_places, const GlassSet* glass) {
     if (g_side == 0) return;
 #ifdef RYGT_VR_DEV
     {
@@ -1807,6 +2061,8 @@ void FocusNotePipeline(VkPipeline pipeline, const std::string& name, bool window
     g_not_wide.erase(pipeline);
     g_window_places.erase(pipeline);
     if (window_places) g_window_places.insert(pipeline);
+    if (glass) g_glass_of[pipeline] = std::make_shared<const GlassSet>(*glass);
+    else g_glass_of.erase(pipeline);
     for (const u64 shader : NotWide()) {
         char text[32];
         std::snprintf(text, sizeof(text), "fs_0x%016llx", static_cast<unsigned long long>(shader));
@@ -2025,6 +2281,154 @@ bool FocusPatch(std::span<const u32> code, std::vector<u32>& out) {
     out.insert(out.end(), code.begin() + from, code.end());
     out[3] = next;
     return true;
+}
+
+u32 GlassPatch(std::span<const u32> code, std::vector<u32>& out) {
+    static const bool wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_GLASS"); // 0: as before
+        return FocusWanted() && !(env && env[0] == '0');
+    }();
+    constexpr u32 kHeader = 5;
+    if (!wanted || g_side == 0 || code.size() <= kHeader || code[0] != 0x07230203) return ~0u;
+    // The place is a * w, b * w with one w = 1 / c.
+    std::vector<u32> made(code[3]); // value: where
+    u32 f32_type = 0, u32_type = 0, bool_type = 0, pair_type = 0, pair_whole = 0, pointer = 0, block = 0, whole_zero = 0;
+    size_t functions = 0;
+    bool asks_sizes = false;
+    std::array<u32, 4> index{};
+    std::unordered_map<u32, std::vector<u32>> structs;
+    std::unordered_map<u32, u32> points_to, binding_of;
+    std::unordered_set<u32> ones, plain; // constants 1.0; types of plain pictures
+    std::vector<std::pair<size_t, u32>> looks; // where, its picture
+    u32 binding = ~0u;
+    const auto word = [&](u32 value, u32 at) { return code[made[value] + at]; };
+    const auto is = [&](u32 value, u32 op) { return value < made.size() && made[value] != 0 && (code[made[value]] & 0xffff) == op; };
+    const auto factors = [&](u32 value) -> std::array<u32, 2> {
+        if (is(value, 124)) value = word(value, 3); // OpBitcast
+        if (is(value, 197)) { // OpBitwiseOr: its lowest bit was exchanged
+            for (const u32 side : {word(value, 3), word(value, 4)}) {
+                if (!is(side, 199)) continue; // OpBitwiseAnd
+                for (u32 one : {word(side, 3), word(side, 4)}) {
+                    if (is(one, 124)) one = word(one, 3);
+                    if (is(one, 133)) return {word(one, 3), word(one, 4)};
+                }
+            }
+        }
+        if (is(value, 133)) return {word(value, 3), word(value, 4)};
+        return {};
+    };
+    for (size_t at = kHeader; at < code.size();) {
+        const u32 words = code[at] >> 16, op = code[at] & 0xffff;
+        if (words == 0 || words > code.size() - at) return ~0u;
+        const u32* const w = &code[at];
+        switch (op) {
+        case 15: if (w[1] != 4) return ~0u; break; // OpEntryPoint: Fragment
+        case 17: asks_sizes |= w[1] == 50; break;  // OpCapability ImageQuery
+        case 71: if (words == 4 && w[2] == 33) binding_of[w[1]] = w[3]; break;
+        case 20: bool_type = w[1]; break;
+        case 21: if (w[2] == 32 && w[3] == 0) u32_type = w[1]; break;
+        case 22: if (w[2] == 32 && words == 3) f32_type = w[1]; break;
+        case 23:
+            if (w[2] == f32_type && w[3] == 2) pair_type = w[1];
+            if (w[2] == u32_type && w[3] == 2) pair_whole = w[1];
+            break;
+        case 25: if (w[2] == f32_type && w[3] == 1 && w[4] != 1 && w[5] == 0 && w[6] == 0 && w[7] == 1) plain.insert(w[1]); break;
+        case 30: structs[w[1]].assign(w + 2, w + words); break;
+        case 32:
+            if (w[2] == 9) {
+                points_to[w[1]] = w[3];
+                if (w[3] == f32_type) pointer = w[1];
+            }
+            break;
+        case 43:
+            if (words == 4 && w[1] == f32_type && w[3] == std::bit_cast<u32>(1.0f)) ones.insert(w[2]);
+            if (words == 4 && w[1] == u32_type && w[3] < 4) index[w[3]] = w[2];
+            break;
+        case 59:
+            if (w[3] == 9) {
+                const auto& members = structs[points_to[w[1]]];
+                if (members.size() == 11 && std::all_of(members.begin(), members.begin() + 4, [&](u32 one) { return one == f32_type; })) block = w[2];
+            }
+            break;
+        case 54: if (functions == 0) functions = at; break;
+        case 61: case 80: case 86: case 124: case 133: case 136: case 197: case 199:
+            if (w[2] < made.size()) made[w[2]] = static_cast<u32>(at);
+            break;
+        case 87: { // OpImageSampleImplicitLod
+            if (!is(w[4], 80) || (code[made[w[4]]] >> 16) != 5 || !is(w[3], 86)) break;
+            const u32 picture = word(w[3], 3);
+            if (!is(picture, 61) || !plain.contains(word(picture, 1))) break;
+            const auto a = factors(word(w[4], 3)), b = factors(word(w[4], 4));
+            const bool one_way = std::ranges::any_of(a, [&](u32 one) {
+                return one != 0 && (one == b[0] || one == b[1]) && is(one, 136) && ones.contains(word(one, 3));
+            });
+            const auto bound = binding_of.find(word(picture, 3));
+            if (!one_way || bound == binding_of.end() || (binding != ~0u && binding != bound->second)) break;
+            binding = bound->second;
+            looks.emplace_back(at, picture);
+            break;
+        }
+        default: break;
+        }
+        at += words;
+    }
+    if (looks.empty() || block == 0 || functions == 0 || pair_type == 0 || u32_type == 0) return ~0u;
+    u32 next = code[3];
+    out.assign(code.begin(), code.begin() + kHeader);
+    const auto put = [&](u32 op, std::initializer_list<u32> rest) {
+        out.push_back(static_cast<u32>(rest.size() + 1) << 16 | op);
+        out.insert(out.end(), rest);
+    };
+    if (!asks_sizes) put(17, {50});
+    out.insert(out.end(), code.begin() + kHeader, code.begin() + functions);
+    if (bool_type == 0) put(20, {bool_type = next++});
+    if (pair_whole == 0) put(23, {pair_whole = next++, u32_type, 2});
+    if (pointer == 0) put(32, {pointer = next++, 9, f32_type});
+    for (u32 i = 0; i < 4; ++i) {
+        if (index[i] == 0) put(43, {u32_type, index[i] = next++, i});
+    }
+    whole_zero = index[0];
+    const u32 width = g_sharp + 2 * kGlassMargin, tall = width + kGlassMore;
+    const u32 height = next++, side = next++, margin = next++;
+    const std::array<u32, 2> per{next++, next++};
+    put(43, {u32_type, height, tall});
+    put(43, {f32_type, side, std::bit_cast<u32>(static_cast<float>(g_side))});
+    put(43, {f32_type, margin, std::bit_cast<u32>(static_cast<float>(kGlassMargin))});
+    put(43, {f32_type, per[0], std::bit_cast<u32>(1.0f / static_cast<float>(width))});
+    put(43, {f32_type, per[1], std::bit_cast<u32>(1.0f / static_cast<float>(tall))});
+    size_t from = functions;
+    for (const auto& [at, picture] : looks) {
+        out.insert(out.end(), code.begin() + from, code.begin() + at);
+        from = at;
+        const u32 size = next++, high = next++, own = next++;
+        put(103, {pair_whole, size, picture, whole_zero}); // OpImageQuerySizeLod
+        put(81, {u32_type, high, size, 1});
+        put(170, {bool_type, own, high, height}); // OpIEqual
+        std::array<u32, 2> place;
+        for (u32 axis = 0; axis < 2; ++axis) {
+            const u32 was = word(code[at + 4], 3 + axis);
+            const u32 start_at = next++, start = next++, scale_at = next++, scale = next++;
+            put(65, {pointer, start_at, block, index[axis]});
+            put(61, {f32_type, start, start_at});
+            put(65, {pointer, scale_at, block, index[axis + 2]});
+            put(61, {f32_type, scale, scale_at});
+            const u32 pixel = next++, off = next++, there = next++, inside = next++, part = next++;
+            put(133, {f32_type, pixel, was, side});
+            put(131, {f32_type, off, pixel, start});
+            put(136, {f32_type, there, off, scale});
+            put(129, {f32_type, inside, there, margin});
+            put(133, {f32_type, part, inside, per[axis]});
+            put(169, {f32_type, place[axis] = next++, own, part, was}); // OpSelect
+        }
+        const u32 both = next++, words = code[at] >> 16;
+        put(80, {pair_type, both, place[0], place[1]});
+        out.insert(out.end(), code.begin() + at, code.begin() + at + words);
+        out[out.size() - words + 4] = both;
+        from = at + words;
+    }
+    out.insert(out.end(), code.begin() + from, code.end());
+    out[3] = next;
+    return binding;
 }
 
 bool FocusWanted() {

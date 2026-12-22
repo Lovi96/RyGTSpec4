@@ -45,7 +45,19 @@ void FocusStart(VmaAllocator allocator, VkDevice device, u32 side, bool (*word)(
 void FocusNoteImage(VkImage image, const VkImageCreateInfo& info); ///< each native image made
 void FocusDropImage(VkImage image); ///< before it is destroyed, the GPU being done with it
 /// Its shaders' names; whether its vertices are placed by the viewport's push constants.
-void FocusNotePipeline(VkPipeline pipeline, const std::string& name, bool window_places = false);
+struct GlassSet {
+    u32 binding = ~0u, set = 0; ///< of the picture; ~0: none
+    VkPipelineLayout pipeline_layout{};
+    VkDescriptorSetLayout layout{};
+    std::vector<VkDescriptorSetLayoutBinding> bindings;
+};
+void FocusNotePipeline(VkPipeline pipeline, const std::string& name, bool window_places = false, const GlassSet* glass = nullptr);
+/// GFX-GT7-452: a pixel shader of glass, which looks at the picture of the frame before where the bent ray hits it: made to find
+/// its place in the sharp view's own such picture too. ~0 if it is no such shader, else the picture's binding.
+u32 GlassPatch(std::span<const u32> code, std::vector<u32>& out);
+void GlassNoteModule(VkShaderModule module, u32 binding); ///< each module made
+u32 GlassBindingOf(VkShaderModule module);
+void GlassNext(VkImageView seen, VkImageLayout layout); ///< in the order of the commands: what the next draw's glass looks at
 /// A pixel shader that can be told the wide view's places (GFX-GT7-371); false if it needs no change.
 bool FocusPatch(std::span<const u32> code, std::vector<u32>& out);
 /// GFX-GT7-430: vr_taa.frag for the game's TAA (ps cfa125dd); false for any other shader.
@@ -70,7 +82,21 @@ inline bool FocusPicture(VkCommandBuffer, VkImage, FocusShown&) {
 inline void FocusStart(VmaAllocator, VkDevice, u32, bool (*)(const char*)) {}
 inline void FocusNoteImage(VkImage, const VkImageCreateInfo&) {}
 inline void FocusDropImage(VkImage) {}
-inline void FocusNotePipeline(VkPipeline, const std::string&, bool = false) {}
+struct GlassSet {
+    u32 binding = ~0u, set = 0;
+    VkPipelineLayout pipeline_layout{};
+    VkDescriptorSetLayout layout{};
+    std::vector<VkDescriptorSetLayoutBinding> bindings;
+};
+inline void FocusNotePipeline(VkPipeline, const std::string&, bool = false, const GlassSet* = nullptr) {}
+inline u32 GlassPatch(std::span<const u32>, std::vector<u32>&) {
+    return ~0u;
+}
+inline void GlassNoteModule(VkShaderModule, u32) {}
+inline u32 GlassBindingOf(VkShaderModule) {
+    return ~0u;
+}
+inline void GlassNext(VkImageView, VkImageLayout) {}
 inline bool FocusPatch(std::span<const u32>, std::vector<u32>&) {
     return false;
 }

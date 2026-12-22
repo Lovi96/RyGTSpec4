@@ -737,6 +737,10 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
     if (version == 0 || version <= entry.write_version.load(std::memory_order_relaxed)) {
         return;
     }
+    if (entry.image->Desc().width != twin->image->Desc().width && !g_far_shadow.off.exchange(true)) { // GFX-GT7-454
+        std::fprintf(stderr, "[gt7] the shadow map %ux%u is carried over: maps made from now on keep the game's size\n",
+                     info.size.width, info.size.height);
+    }
     const u32 texel = std::max<u32>(info.num_bits / 8, 1);
     const u32 mips = std::max<u32>(info.resources.levels, 1);
     const u32 layers = std::max<u32>(info.resources.layers, 1);

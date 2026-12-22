@@ -556,6 +556,7 @@ GraphicsPipeline::GraphicsPipeline(
     // user data and there are no guest buffers to read: vertex inputs and the tessellation
     // helpers come from the stored serialization data; the runtime infos are the ones stored
     // with each stage's specialization, so the pipeline is the one a draw would build.
+    glass.binding = RytyVr::GlassBindingOf(modules[u32(Shader::SwStage::Fragment)]); // GFX-GT7-452
     BuildDescSetLayout(preloading);
     const auto debug_str = GetDebugString();
     const bool window_places = std::ranges::any_of(runtime_infos, [](const auto& one) { // GFX-GT7-371
@@ -1344,7 +1345,7 @@ GraphicsPipeline::GraphicsPipeline(
             pipeline = PipelineBinaryStore::TryLoadWholeGraphics(instance, device, pipeline_info);
             if (pipeline) {
                 SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
-                RytyVr::FocusNotePipeline(*pipeline, debug_str, window_places);
+                RytyVr::FocusNotePipeline(*pipeline, debug_str, window_places, NotedGlass());
 #ifdef SHADGT_DIAGNOSTICS
                 const auto elapsed = std::chrono::steady_clock::now() - create_start;
                 LOG_INFO(Render_Vulkan, "PERF-SGT-471: {} restored from whole binary in {:.1f} ms",
@@ -1681,7 +1682,7 @@ GraphicsPipeline::GraphicsPipeline(
                    vk::to_string(link_result));
         pipeline = std::move(linked);
         SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
-        RytyVr::FocusNotePipeline(*pipeline, debug_str, window_places);
+        RytyVr::FocusNotePipeline(*pipeline, debug_str, window_places, NotedGlass());
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         const double library_ms =
             std::chrono::duration<double, std::milli>(libraries_done - create_start).count();
@@ -1816,7 +1817,7 @@ GraphicsPipeline::GraphicsPipeline(
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
-    RytyVr::FocusNotePipeline(*pipeline, debug_str, window_places);
+    RytyVr::FocusNotePipeline(*pipeline, debug_str, window_places, NotedGlass());
 }
 
 bool GraphicsPipeline::CreateShaderObjects(
@@ -2593,6 +2594,11 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
         desc_layouts[set] = std::move(layout);
         set_layouts[set] = *desc_layouts[set];
         num_sets = set + 1;
+        if (glass.binding != ~0u && set == Shader::Backend::StageSet(u32(Shader::SwStage::Fragment))) {
+            glass.set = set;
+            glass.layout = set_layouts[set];
+            glass.bindings.assign(bindings.begin(), bindings.end());
+        }
     }
     // Sets between stage sets: an empty layout.
     for (u32 set = 0; set < num_sets; ++set) {

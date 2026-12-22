@@ -2319,6 +2319,18 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
     trace.Next(1);
     if (!b.groups_ready) b.PrepareWriteGroups();
     const auto& by_set = b.grouped_writes;
+    // GFX-GT7-452: the sharp view's glass gets another picture than the one bound here.
+    if (!pipeline.IsCompute() && !parallel_binding_capture) {
+        if (const auto& glass = static_cast<const GraphicsPipeline&>(pipeline).Glass(); glass.layout) {
+            for (const auto& write : by_set[glass.set]) {
+                if (write.dstBinding != glass.binding || !write.pImageInfo) continue;
+                cmdbuf.Invoke([view = static_cast<VkImageView>(write.pImageInfo->imageView),
+                               layout = static_cast<VkImageLayout>(write.pImageInfo->imageLayout)](vk::CommandBuffer) {
+                    RytyVr::GlassNext(view, layout);
+                });
+            }
+        }
+    }
     const bool built_here = b.key_layout != pipeline.GetLayout();
     if (built_here) b.PrepareDescriptorKeys(pipeline);
     const vk::Device vk_device = r.instance.GetDevice();

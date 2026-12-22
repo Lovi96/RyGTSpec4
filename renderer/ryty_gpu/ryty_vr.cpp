@@ -5,6 +5,7 @@
 
 #include "ryty_gpu/ryty_vr_ab.h"
 #include "ryty_gpu/ryty_vr.h"
+#include "ryty_vr_programs.h"
 
 #ifdef RYGT_OPENXR
 
@@ -57,6 +58,19 @@ namespace Vulkan {
 bool RytyGt7RaceOnTrack(); // a race, from its countdown to its finish, its pause menu included
 u64 RytyGt7RaceFrames(); // the race module's frames so far
 }
+
+#ifdef RYGT_VR_DEV
+/// DIAG-GT7-454: the far shadow maps made last, for the word `farmap`.
+static std::mutex g_far_mutex;
+static std::vector<std::pair<u64, u32>> g_far_maps; // read by the scene, newest use last
+void RytyVrNoteFarMap(u64 image, u32 side) {
+    std::scoped_lock lock{g_far_mutex};
+    if (!g_far_maps.empty() && g_far_maps.back().first == image) return;
+    std::erase_if(g_far_maps, [&](const auto& one) { return one.first == image; });
+    g_far_maps.emplace_back(image, side);
+    if (g_far_maps.size() > 2) g_far_maps.erase(g_far_maps.begin());
+}
+#endif
 
 namespace Vulkan::RytyVr {
 
@@ -515,6 +529,13 @@ u64 PS4_SYSV_ABI PoseHook(GamePoses* out, s32 index, u64 time) {
             pose->rotation[0] = pose->rotation[1] = pose->rotation[2] = 0.0f, pose->rotation[3] = 1.0f;
         }
     }
+    if (Dev("headswing")) { // the head turns 20 degrees to each side, in 2.4 seconds there and back
+        const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const float half = 0.175f * float(std::sin(t * 2.6));
+        for (GamePose* pose : {&out->device, &out->left, &out->right, &out->head}) {
+            pose->rotation[0] = pose->rotation[2] = 0.0f, pose->rotation[1] = std::sin(half), pose->rotation[3] = std::cos(half);
+        }
+    }
     if (Dev("nofov")) {
         return 1;
     }
@@ -691,6 +712,9 @@ struct Picture {
     VmaAllocation sharp_memory{};
     VkImageView sharp_view{};
     FocusShown shown;
+#ifdef RYGT_VR_DEV
+    s32 code_bit = -1; ///< DIAG-GT7-451: which programs it was drawn without
+#endif
     VkImageView smooth_to{};   ///< GFX-GT7-362: the picture as a storage image
     VkImage smooth_from{};     ///< the eyes' copy the smoothing reads
     VmaAllocation smooth_from_memory{};
@@ -1885,6 +1909,51 @@ private:
             }
         }
     }
+    /// Word `farmap`: each far shadow map once, 16 bits a texel, to <SHADGT_VR_TEST>.far<n>-<side>.
+    void SaveFarMaps() {
+        static bool saved = false;
+        if (saved || !Dev("farmap")) {
+            return;
+        }
+        saved = true;
+        std::vector<std::pair<u64, u32>> maps;
+        {
+            std::scoped_lock lock{g_far_mutex};
+            maps = g_far_maps;
+        }
+        for (u32 n = 0; n < maps.size(); ++n) {
+            const auto [image, side] = maps[n];
+            const u64 size = u64{side} * side * 2;
+            const VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
+                                          .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+            const VmaAllocationCreateInfo host{
+                .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                .usage = VMA_MEMORY_USAGE_AUTO};
+            VkBuffer buffer{};
+            VmaAllocation memory{};
+            VmaAllocationInfo mapped{};
+            if (vmaCreateBuffer(g_vulkan->GetAllocator(), &info, &host, &buffer, &memory, &mapped) != VK_SUCCESS) return;
+            (void)commands.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+            commands.copyImageToBuffer(
+                vk::Image{reinterpret_cast<VkImage>(image)}, vk::ImageLayout::eGeneral, vk::Buffer{buffer},
+                vk::BufferImageCopy{.imageSubresource{.aspectMask = vk::ImageAspectFlagBits::eDepth, .layerCount = 1},
+                                    .imageExtent = {side, side, 1}});
+            (void)commands.end();
+            const vk::SubmitInfo submit{.commandBufferCount = 1, .pCommandBuffers = &commands};
+            const vk::Device device = g_vulkan->GetDevice();
+            if (queue.submit(submit, fence) == vk::Result::eSuccess &&
+                device.waitForFences(fence, true, ~0ull) == vk::Result::eSuccess) {
+                (void)device.resetFences(fence);
+                vmaInvalidateAllocation(g_vulkan->GetAllocator(), memory, 0, VK_WHOLE_SIZE);
+                const std::string path = std::string{std::getenv("SHADGT_VR_TEST")} + ".far" + std::to_string(n) + "-" + std::to_string(side);
+                if (std::FILE* file = std::fopen(path.c_str(), "wb")) {
+                    std::fwrite(mapped.pMappedData, size, 1, file);
+                    std::fclose(file);
+                }
+            }
+            vmaDestroyBuffer(g_vulkan->GetAllocator(), buffer, memory);
+        }
+    }
     /// Writes a picture as it goes to the headset: width, height, layers, then its bytes.
     bool Shoot(const Picture& picture, bool with_last = false) {
         static u32 number = 0;
@@ -1923,7 +1992,7 @@ private:
             const std::string path =
                 std::string{std::getenv("SHADGT_VR_TEST")} + "." + std::to_string(number++) + ".raw";
             if (std::FILE* file = std::fopen(path.c_str(), "wb")) {
-                const u32 head[4]{picture.width, picture.height, picture.layers, picture.swapped};
+                const u32 head[4]{picture.width, picture.height, picture.layers, u32(picture.swapped) | u32(picture.code_bit + 1) << 8};
                 std::fwrite(head, sizeof(head), 1, file);
                 std::fwrite(mapped.pMappedData, size, 1, file);
                 std::fclose(file);
@@ -2122,12 +2191,14 @@ private:
         }
 #ifdef RYGT_VR_DEV
         LookForFlash(*newest);
+        SaveFarMaps();
         if (Shoot(*newest) && newest->shown.side != 0) {
             Picture sharp;
             sharp.image = newest->sharp;
             sharp.width = sharp.height = newest->shown.side;
             sharp.layers = 2;
             sharp.swapped = newest->swapped;
+            sharp.code_bit = newest->code_bit;
             Shoot(sharp, true);
             const FocusShown& s = newest->shown;
             Log("sharp picture: around %.6f %.6f, enlarged %.4f %.4f", s.x, s.y, s.zoom_x, s.zoom_y);
@@ -2391,6 +2462,8 @@ float SunAsGame() {
     }();
 #ifdef RYGT_VR_DEV
     if (Dev("suntaa")) return 0.0f;
+    if (Dev("turnpaint")) return 2.0f;
+    if (Dev("noturns")) return -1.0f;
 #endif
     return wanted;
 }
@@ -2618,12 +2691,15 @@ std::optional<FocusShown> AimSharpView() {
     bool tracked = now - seen_at < std::chrono::seconds(1);
     XrVector3f direction = tracked ? last : XrVector3f{0, 0, -1};
 #ifdef RYGT_VR_DEV
-    tracked |= Dev("dense") || Dev("look") || Dev("gazeswing");
+    tracked |= Dev("dense") || Dev("look") || Dev("gazeswing") || Dev("gazejump");
     if (Dev("look")) {
         direction = {0.34f, 0.0f, -0.94f}; // 20 degrees to the right
     } else if (Dev("gazeswing")) {
         const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         direction = {float(0.4 * std::sin(t)), float(0.2 * std::cos(t * 0.7)), -0.9f};
+    } else if (Dev("gazejump")) { // eight jumps of 15 degrees a second
+        const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        direction = u64(t * 8.0) & 1 ? XrVector3f{0.12f, 0.05f, -0.99f} : XrVector3f{-0.12f, -0.02f, -0.99f};
     }
 #endif
     const float dense = tracked ? SharpDensity() : 1.0f;
@@ -4796,6 +4872,13 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
     }
 #endif
     picture->swapped = Swapped(format, view_format);
+#ifdef RYGT_VR_DEV
+    if (layers == 2) {
+        const s32 bit = g_code_bit.load(std::memory_order_relaxed);
+        picture->code_bit = bit;
+        g_code_bit = Dev("codes") ? (bit + 1) % 13 : -1;
+    }
+#endif
     g_recorded = picture;
 
     scheduler.EndRendering();

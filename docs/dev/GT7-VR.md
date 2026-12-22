@@ -883,3 +883,28 @@ libScePad has the better place for this, and the hub's name in its own list now,
 the launcher gives SDL2 the name.
 
 Tools: `renderer/tools/wheel/` (`wheel_replay.cpp`: a recording through both ways; `wheel_test.cpp`: the output without game or wheel); `wheeldrive.sh`, `wheelplayed.py`, `wtune.py`.
+
+### Lamp covers, spinning rims, square shadows, streaks at a glance (GFX-GT7-452 to 455, 2026-12-21)
+
+Reported from a drive at Lago Maggiore: opponents' wheels flicker, the Prius's rear lights are wrong, a sign ghosted badly in a turn, distant hills have square shadows.
+
+**Lamp covers (GFX-GT7-452).** The clear covers of lamps bend the finished picture of the frame before. The sharp view repeats the pass, and its covers read the wide view's
+picture at the sharp view's places: another part of the picture, enlarged wrongly. `GlassPatch` (`ryty_vr_focus.cpp`) gives them a picture of the sharp view's own, moved to where
+the view looks now. `SHADGT_VR_GLASS=0` or the word `oldglass`: as before.
+
+**Rims (GFX-GT7-453).** A turning rim is a new pattern in every picture, and the game's motion for it is the car's, without the turning. The smoothing limits the old colour to what is
+around the pixel now, so with dark and bright spokes in turn there was nothing left to blend: white, dark, white. `vr_taa.frag` now remembers, in the channel that keeps the speed, how
+far a pixel's colour swings from one side of its limits to the other, and lets the old colour go past them by the mean swing around it. Only for things that move by themselves, from
+about 1.5 to 130 m. A swing counts from three tenths of the contrast around it, so that edges uncovered by a moving car leave no echo. In a simulation (`taasim2.py`) a rim keeps 11 %
+of its flicker, 79 % before. Words: `turnpaint` (where the rule acts), `noturns` (without it). In full sun some grain is left.
+
+**Square shadows (GFX-GT7-454).** Past the shadow cascades the game has two maps of a whole track: the circuit's (5120) and one of the surroundings (2048), which the hills read with a
+single sample. A tree's shadow was a texel or two. The surroundings' map is now held at 8192 (`kept_shadow_map.h`, `SHADGT_GT7_FAR_SHADOW`), the shaders read it by fractions
+anyway: trees on the hill have shadows in their shape. The circuit's map keeps its size: a compute pass carries it over texel by texel (FIX-212); enlarged, only the first quarter
+was filled and the woods went dark. Word `farmap` saves the maps the scene reads (`farview.py`).
+
+**Signs that ghost when glanced at (GFX-GT7-455).** After a jump of the gaze, the part of the sharp view that the picture before did not have was drawn out into streaks for some
+pictures: `vr_taa.frag` asked whether the old place was still inside the picture before it added the view's own move, and past the edge the look-up repeats the border. Now it asks by the
+place it reads. The word `gazejump` (15 degrees, eight times a second) shows it in the first picture after a jump; with the gaze still or gliding nothing is to be seen. That this is what
+the driver saw is likely, not proven. Something else remains: at 76 to 80 pictures a second every eighth refresh or so shows a picture twice while the car turns on, and the runtime
+has no extension to fill that in (`xrext.py`).

@@ -183,11 +183,23 @@ Native::MadeImage NativeRenderer::MakeImage(const VideoCore::ImageInfo& info, bo
         }
         return made;
     }
+    // GFX-GT7-454: GT7's shadow map of the surroundings, larger than the game asks for.
+    const u32 far_shadow = render_target && Common::IsGt7() && info.pixel_format == vk::Format::eD16Unorm &&
+                                   IsKeptShadowMapShape(true, info.pitch, info.size.height, info.resources.layers, info.num_samples)
+                               ? g_far_shadow.Scale(info.size.width, frame)
+                               : 1u;
+    if (far_shadow > 1) {
+        static std::atomic<u32> told{};
+        if (told.fetch_add(1) < 8) {
+            std::fprintf(stderr, "[gt7] far shadow map %ux%u held at %ux%u\n", info.size.width, info.size.height,
+                         info.size.width * far_shadow, info.size.height * far_shadow);
+        }
+    }
     const vk::ImageCreateInfo image_ci{
         .flags = flags,
         .imageType = type,
         .format = format,
-        .extent{info.size.width, info.size.height, std::max(info.size.depth, 1u)},
+        .extent{info.size.width * far_shadow, info.size.height * far_shadow, std::max(info.size.depth, 1u)},
         .mipLevels = std::max<u32>(info.resources.levels, 1),
         .arrayLayers = type == vk::ImageType::e3D ? 1u : std::max<u32>(info.resources.layers, 1),
         .samples = LiverpoolToVK::NumSamples(

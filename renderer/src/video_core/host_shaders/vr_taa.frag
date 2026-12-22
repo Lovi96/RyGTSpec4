@@ -9,6 +9,11 @@
 // share is the same everywhere. c[5] > 1 says so; else everything is as the game does it.
 // GFX-GT7-445: but beside the sun it is the game's way again. Mixing nine pressed samples there leaves a pixel its light
 // only while all nine are sun, and the whole glow hangs on those few: it went on and off for single pictures. c[23] = 0: not so.
+// GFX-GT7-453: and what flickers may leave the limits. The game's motion of a turning wheel is its car's, so blending gives the
+// blur of a real one; but a rim is smooth and another colour each picture, the limits lie close around that and every picture
+// showed the new one as it was. Where the old colour is above the limits, then below, then above, the limits widen, up to as
+// far as it swings. A real change is on one side only: they narrow by half each picture then. How wide they are goes along in
+// the speed's channel. c[23] < 0: not so.
 
 #version 450
 #extension GL_EXT_fragment_shader_barycentric : require
@@ -27,7 +32,7 @@ layout(set = 0, binding = 7) uniform sampler motion_sampler;
 layout(set = 0, binding = 8) uniform sampler smooth_sampler;
 
 layout(location = 0) pervertexEXT in vec4 places[3];
-layout(location = 0) out vec4 kept;  // speed, blue, green, red: the next picture's "before"
+layout(location = 0) out vec4 kept;  // speed and swing, blue, green, red: the next picture's "before"
 layout(location = 1) out vec4 shown;
 
 float C(uint index) {
@@ -64,6 +69,17 @@ vec3 Sharp(vec2 at, vec2 size) { // Catmull-Rom by nine filtered looks
                (LOOK(p0.x, p3.y) * w0.x + LOOK(p12.x, p3.y) * w12.x + LOOK(p3.x, p3.y) * w3.x) * w3.y, vec3(0.0));
 }
 
+// The speed in steps of 10 %, the swing (0 to 31, steps of 17 %), and as the sign the side the old colour was on last.
+float Packed(float speed, float swing, float side) {
+    return side * (swing * 64.0 + 1.0 + round(min(7.0 * log2(1.0 + speed), 62.0)));
+}
+float SpeedOf(float code) {
+    return exp2(max(mod(abs(code), 64.0) - 1.0, 0.0) / 7.0) - 1.0;
+}
+float SwingOf(float steps) {
+    return steps > 0.0 ? 0.6 * exp2(0.23 * (steps - 31.0)) : 0.0;
+}
+
 void main() {
     const vec2 pixel = places[0].xy + (places[1].xy - places[0].xy) * gl_BaryCoordEXT.y +
                        (places[2].xy - places[0].xy) * gl_BaryCoordEXT.z;
@@ -86,7 +102,7 @@ void main() {
     const ivec2 size = textureSize(now, 0);
     if (motion.x < -1000.0) { // left out of the smoothing
         const vec4 c = textureLod(sampler2D(now, smooth_sampler), place / vec2(size), 0.0);
-        kept = c.abgr;
+        kept = vec4(Packed(0.0, 0.0, 1.0), c.bgr);
         shown = vec4(c.rgb, 1.0);
         return;
     }
@@ -120,32 +136,67 @@ void main() {
 
     const vec2 moved = motion * scale;
     const vec2 back = (place - moved) * vec2(C(18), C(19));
-    const bool outside = any(greaterThanEqual(back, vec2(C(16), C(17)))) || min(back.x, back.y) < 0.0;
-    const float speed = C(12) * length(moved);
     const vec2 before_size = vec2(textureSize(before, 0)), look = back + vec2(C(24), C(25));
+    // GFX-GT7-455: by where the old picture is read, the sharp view's own move included. Without it the part a glance uncovers
+    // took the old picture's border, drawn out into streaks.
+    const bool outside = any(greaterThanEqual(look, vec2(C(16), C(17)))) || min(look.x, look.y) < 0.0;
+    const float speed = C(12) * length(moved);
     const vec4 plain = textureLod(sampler2D(before, smooth_sampler), look / before_size, 0.0);
     const vec3 old = Pressed(own ? Sharp(look, before_size) : plain.rgb);
-    const vec3 held = clamp(old, low, high);
+    const float code = texelFetch(before, clamp(ivec2(look), ivec2(0), ivec2(before_size) - 1), 0).a, speed_before = SpeedOf(code);
+    // Only from 1.5 to 130 metres away: what is seen through the glass of the own car's head-up display has the glass's motion.
+    const bool steady = outside || !own || C(23) < 0.0 || nearest > 0.0026 || nearest < 0.00003;
+    float swing = steady ? 0.0 : min(floor(abs(code) / 64.0), 31.0), side = code < 0.0 ? -1.0 : 1.0;
+    const float above = old.x - high.x, below = low.x - old.x, off = max(above, below);
+    if (off < 0.002 + 0.02 * middle.x) {
+        swing -= 1.0;
+    } else if ((above > below) == (side > 0.0)) {
+        swing -= 3.0;
+    } else {
+        side = -side;
+        // An edge swings too, but by less than its own contrast.
+        if (off > 0.3 * (high.x - low.x)) swing = max(swing, min(swing + 9.0, floor(31.0 + log2(off / 0.6) / 0.23)));
+    }
+    swing = steady ? 0.0 : clamp(swing, 0.0, 31.0);
+    // What counts is the mean of the places around: a rim is a patch of flicker, an edge only a line.
+    float mean = swing;
+    if (!steady) {
+        const ivec2 most = ivec2(before_size) - 1, at = ivec2(look);
+        for (int i = 1; i < 5; ++i) mean += min(floor(abs(texelFetch(before, clamp(at + 2 * ivec2(around[i]), ivec2(0), most), 0).a) / 64.0), 31.0);
+        if (mean > 0.0) {
+            for (int i = 1; i < 5; ++i) {
+                const vec2 far = i < 3 ? vec2(around[i].x, 0.0) : vec2(0.0, i == 3 ? 1.0 : -1.0);
+                mean += min(floor(abs(texelFetch(before, clamp(at + 5 * ivec2(far), ivec2(0), most), 0).a) / 64.0), 31.0);
+            }
+        }
+        mean /= 9.0;
+    }
+    const float widest = mean > 6.0 ? min(mean + 9.0, 31.0) : 0.0;
+    const float room = SwingOf(widest), flicker = smoothstep(0.01, 0.05, room);
+    const vec3 held = clamp(old, low - room, high + room);
 
     vec3 fresh = falloff > 0.0 ? sum / weights : middle;
     if (C(3) > 0.0 && 1.0 + 1.0 / (1.0 - beside) < 1.0 / (1.0 - middle.x)) { // a spark
-        fresh.x = mix(fresh.x, beside, clamp(0.05 * plain.a * speed, 0.0, 1.0));
+        fresh.x = mix(fresh.x, beside, clamp(0.05 * speed_before * speed, 0.0, 1.0));
     }
     float share;
     if (own) {
-        share = C(22);
+        share = C(22) * (1.0 - 0.4 * flicker);
     } else {
         share = GameShare(old.x, low.x, high.x, C(10));
         const vec2 still = vec2(C(20), C(21)) + motion;
         if (dot(still, still) <= C(5)) share *= 1.0 + (C(22) - 1.0) * (1.0 - C(7) * dot(still, still));
     }
-    const float faster = clamp(0.01 * C(4) * abs(speed - plain.a), 0.0, 1.0);
+    const float faster = clamp(0.01 * C(4) * abs(SpeedOf(Packed(speed, 0.0, 1.0)) - speed_before), 0.0, 1.0);
     vec3 colour = Light(outside ? fresh : mix(mix(held, fresh, faster), fresh, share));
     const float sun = own ? C(23) * clamp((high.x - 0.998) * 2000.0, 0.0, 1.0) : 0.0;
     if (sun > 0.0) {
         const vec3 last = Pressed(plain.rgb), kept4 = mix(clamp(last, low4, high4), middle, faster);
         colour = mix(colour, Light(outside ? middle : mix(kept4, middle, GameShare(last.x, low4.x, high4.x, 4.0))), sun);
     }
-    kept = vec4(speed, colour.bgr);
+    kept = vec4(Packed(speed, swing, side), colour.bgr);
     shown = vec4(colour, 1.0);
+    if (C(23) > 1.5) { // word "turnpaint"
+        shown.rgb = shown.rgb * 0.3 + 0.03 * flicker * vec3(1.0, 0.0, 1.0);
+    }
 }

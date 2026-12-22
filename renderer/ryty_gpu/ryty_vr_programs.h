@@ -36,6 +36,14 @@ inline std::vector<u64> ProgramList(const char* name) {
     return hashes;
 }
 
+/// DIAG-GT7-451: word "codes": each eye picture leaves out the depth tested draws of about half the pixel programs, those
+/// whose code has the bit of this picture (0 to 11), and none in every 13th. The bits a surface is missing in are its
+/// program's code. Needs the TAA off (SHADGT_VR_GAME_TAA=0 SHADGT_VR_JITTER=0).
+inline std::atomic<s32> g_code_bit{-1}; ///< -1: none left out, not asked for; 12: none left out
+inline u32 ProgramCode(u64 hash) {
+    return u32(hash) * 0x9E3779B1u >> 20;
+}
+
 /// Word "hide=<first>-<last>" in SHADGT_VR_TEST's file: pixel programs with hashes in that range are not drawn.
 inline bool HiddenNow(u64 hash) {
     static const char* const path = std::getenv("SHADGT_VR_TEST");
@@ -62,11 +70,12 @@ inline bool HiddenNow(u64 hash) {
 }
 
 /// Counts the program; whether its draw or dispatch is to be left out.
-inline bool LeaveProgramOut(char kind, u64 hash, u64 frame) {
+inline bool LeaveProgramOut(char kind, u64 hash, u64 frame, bool scene = false) {
     static const std::vector<u64> pixel = ProgramList("SHADGT_VR_DEV_SKIP_PS");
     static const std::vector<u64> compute = ProgramList("SHADGT_VR_DEV_SKIP_CS");
     static const bool tell = std::getenv("SHADGT_VR_DEV_TELL_PROGRAMS") != nullptr;
     if (kind == 'p' && HiddenNow(hash)) return true;
+    if (const s32 bit = g_code_bit.load(std::memory_order_relaxed); scene && bit >= 0 && ProgramCode(hash) >> bit & 1) return true;
     const std::vector<u64>& list = kind == 'c' ? compute : pixel;
     const bool out = !list.empty() && std::ranges::find(list, hash) != list.end();
     if (!tell && !out) return false;

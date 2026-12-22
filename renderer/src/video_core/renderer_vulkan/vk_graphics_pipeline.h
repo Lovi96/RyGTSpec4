@@ -9,6 +9,7 @@
 #include <xxhash.h>
 
 #include "shader_recompiler/frontend/fetch_shader.h"
+#include "ryty_gpu/ryty_vr_focus.h"
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_depth.h"
 #include "video_core/amdgpu/regs_primitive.h"
@@ -245,6 +246,18 @@ private:
     /// PERF-018 / SHD-002: hashes of the stage set layouts' bindings, so a shader library is
     /// shared between pipelines whose sets for its stages are identically defined.
     std::array<u64, Shader::Backend::MaxDescriptorSets> set_layout_hashes{};
+    mutable RytyVr::GlassSet glass; ///< GFX-GT7-452
+    const RytyVr::GlassSet* NotedGlass() const {
+        glass.pipeline_layout = static_cast<VkPipelineLayout>(*pipeline_layout);
+        return glass.layout ? &glass : nullptr;
+    }
+
+public:
+    const RytyVr::GlassSet& Glass() const {
+        return glass;
+    }
+
+private:
     /// SHD-002: the layout of sets between stage sets (no bindings).
     vk::UniqueDescriptorSetLayout empty_set_layout;
     u32 num_sets = 0;
