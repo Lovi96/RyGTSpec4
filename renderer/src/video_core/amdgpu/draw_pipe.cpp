@@ -660,14 +660,7 @@ void DrawPipe::Run(std::stop_token stop) {
             RunFast();
         }
 #ifdef RYTY_GPU
-        // PERF-GT7-714: the draw just recorded may be the left eye's, the right one's on its way here: a moment for it.
-        if (Vulkan::CommandRing::ThreadExpectsMore() && !stop.stop_requested()) {
-            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds{5};
-            while (!has_work.load(std::memory_order_acquire) && !has_urgent.load(std::memory_order_acquire) &&
-                   std::chrono::steady_clock::now() < until) {
-                _mm_pause();
-            }
-        }
+        // A draw kept back at the end of the last batch stays so only while a job is here: the pipe is not idle then.
         const bool hand_over_later = Vulkan::CommandRing::ThreadExpectsMore() && has_work.load(std::memory_order_acquire);
 #else
         const bool hand_over_later = false;
@@ -882,6 +875,19 @@ void DrawPipe::Run(std::stop_token stop) {
                 }
             }
         }
+#endif
+#ifdef RYTY_GPU
+        // PERF-GT7-714: the draw just recorded may be the left eye's, the right one's on its way here: a moment for it.
+        // FIX-GT7-748: before the batch counts as finished. After that a thread that drained the pipe may write to the same
+        // ring, and what this one published then could take the ring's head back.
+        if (Vulkan::CommandRing::ThreadExpectsMore()) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds{5};
+            while (!has_work.load(std::memory_order_acquire) && !has_urgent.load(std::memory_order_acquire) &&
+                   !stop.stop_requested() && std::chrono::steady_clock::now() < until) {
+                _mm_pause();
+            }
+        }
+        if (!(Vulkan::CommandRing::ThreadExpectsMore() && has_work.load(std::memory_order_acquire))) Vulkan::CommandRing::PublishThread();
 #endif
         std::scoped_lock lk{mutex};
         finished += ran;

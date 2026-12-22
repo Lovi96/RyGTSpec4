@@ -776,6 +776,12 @@ The glass of the left eye was then painted in blocks of 4x4 pixels: at the edge 
 two layers only, which spared the right eye's. `RenderState::full_detail` leaves the rates out for draws that show the mirror picture.
 `SHADGT_VR_MIRROR_FULL=0`: as before.
 
+### The recorder's last publication (FIX-GT7-748, 2026-12-22)
+
+Found by a review of everything since build 612, never seen happen: with PERF-GT7-714 the recorder waits up to 5 us for the right eye's draw, and did so after its batch counted as
+finished. A thread that drained the pipe in that time may submit into the same ring, and the recorder's late publication could take the ring's head back: the command thread would run
+on over old commands. The wait and the publication now come before the batch counts.
+
 ### The left eye in blocks at some tracks (FIX-GT7-745, 2026-12-22)
 
 At Deep Forest, Daytona, Grand Valley, Tokyo Expressway and Route X, weaker at Eiger and Trial Mountain, everything in the left eye's wide view outside the middle had steps two pixels
