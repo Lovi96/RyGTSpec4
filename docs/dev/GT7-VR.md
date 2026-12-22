@@ -215,7 +215,8 @@ eye, against 16.8 at 4096 and 41.7 at what the headset asks for. From the table 
 an eye) about 17 ms of GPU time, up to 24 if all geometry and compute work doubles.
 
 - In stereo the game doubles a draw's count (`0x3612f52`) and its shader picks the eye's layer, so one
-  command draws both eyes. Four layers and twice the instances would add no commands for the recorder.
+  command draws both eyes. (Wrong for most draws, seen 2026-12-22: 1,050 to 1,800 draws a picture came once
+  per eye. PERF-GT7-714 joins those.) Four layers and twice the instances would add no commands for the recorder.
 - The focus view has the wide one's eye position, so its clip position is the wide one's times a scale plus
   an offset times w. The vertex shader translation can add that; the game's matrices stay.
 - The hard part is everything that works on the finished picture: compute and full-screen passes read depth
@@ -942,6 +943,33 @@ After 20 s all are at 88 to 90. The three builds do not differ. Tokyo, where the
 without). The settings added on the 21st (`SHADGT_VR_SHARPEN=0.3`, `SHADGT_TEXTURE_LOD_BIAS=-0.5`, `SHADGT_VR_SHARP_DENSITY=1.5`) cost nothing measurable either, one to two runs each. In the
 pack at Lago Maggiore the card is the limit (92 to 93 % busy), so each program that draws all the time takes pictures from the game. Before measuring, look at what else uses the card and the
 processor, and compare builds in turn, never against numbers of another hour.
+
+### Both eyes in one command, pipelines remembered (PERF-GT7-714 to 719, 2026-12-22)
+
+On busy tracks the threads set the pace, not the card. The game hands in the next main list only when the last one is recorded, so the recorder's time is the picture's length.
+
+- **714:** most of the game's draws come once for each eye. The shaders of the eyes now read their flat words by the eye they draw (EyesPatch), and the recorder puts the right eye's draw into the left one's as
+  more instances: 1,050 to 1,800 commands a picture less. The number of words belongs to the pipeline, not to the shared shader; kept in the shader it gave black pixels in the right eye (build 706).
+  `SHADGT_VR_PAIRS=0`: off.
+- **715 to 717:** the card's progress has its own cache line; descriptor writes are made in place; pages covered by a picture aren't read and sorted again.
+- **719:** the choice of a pipeline was remembered for about 45 % of the draws, now for 92 to 96 %. The rest differed in things no pipeline depends on: register 0xC248, the programs of stages a plain draw
+  has not (0x2C80 to 0x2D7F) and exact buffer sizes. `SHADGT_VR_CHOICES=0`: off. `SHADGT_DRAW_REPEAT=c` compares with the full choice: 17.6 million choices, 18.2 million repeated draws and 8.2 million
+  selections, none differ. `RYGT_VR_CHOICE_LOG=1` counts what differs between choices that were not remembered.
+
+Blue Moon Bay at dusk, 12 cars, on the Varjo, pictures a second over the last 60 s of the race, mean and least:
+
+| build | runs |
+|---|---|
+| before | 75.4/58, 78.0/61, 70.2/29, 78.4/50 |
+| 708 (714 to 717) | 78.5/60 |
+| 710 (with 719) | 85.9/53, 85.9/74 |
+
+The command thread now waits a quarter of its time. The recorder is still 65 to 98 % busy at about 1.6 us a job, and no single function in it stands out.
+
+### Shaders that are still being built (DIAG-GT7-700, 2026-12-22)
+
+A track raced for the first time builds 200 to 500 pipelines during the race, and pictures drop meanwhile. The log counts by the second the pipelines the driver compiled, those taken from the store and the
+draws left out, and one line says when it is over. Speeds are given apart for the time before and after that line; only the time after it says how fast a track is.
 
 ### Open: a start that ends by itself (2026-12-21)
 
