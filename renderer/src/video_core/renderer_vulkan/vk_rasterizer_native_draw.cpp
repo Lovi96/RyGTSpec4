@@ -2,6 +2,7 @@
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_programs.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "video_core/renderer_vulkan/glass_motion.h"
 
 #ifdef RYGT_VR_DEV
 void RytyVrNoteFarMap(u64 image, u32 side); // DIAG-GT7-454: ryty_vr.cpp, word `farmap`
@@ -855,6 +856,10 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
         if (RytyVr::LeaveProgramOut('p', fs->pgm_hash, frame, r.liverpool->DrawRegs().depth_control.depth_enable && r.liverpool->DrawRegs().num_indices > 6)) return true;
     }
 #endif
+    if (GlassMotion::Concerns(pipeline->GetGraphicsKey())) { // GFX-GT7-456: other triangles may be other glass
+        REPEAT_END(OtherPipeline);
+        return false;
+    }
     // The new words go into the stages; the selection takes the old ones (and gives them back below).
     if (!r.InstallDrawStages(pipeline, selected->stages, true)) return false;
     const auto& regs = r.liverpool->DrawRegs();
@@ -5332,6 +5337,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             words += " |";
             if (stage) for (const u32 word : stage->user_data) words += fmt::format(" {:x}", word);
         }
+        const auto& mix = regs.blend_control[0];
+        words += fmt::format(" | mix {} {} {} {} depth {}{}", u32(mix.enable), u32(mix.color_src_factor), u32(mix.color_func), u32(mix.color_dst_factor),
+            u32(regs.depth_control.depth_enable), u32(regs.depth_control.depth_write_enable));
         RytyVr::DrawLog::Add(fmt::format("{} {} {:x} {:x} {} {} {} {:x} {} {}x{} {} {} {:.1f} {:.1f} {}{}", frame,
             std::chrono::steady_clock::now().time_since_epoch().count(), vs ? vs->pgm_hash : 0, fs ? fs->pgm_hash : 0,
             fmt::ptr(pipeline), regs.num_indices, regs.num_instances.NumInstances(),

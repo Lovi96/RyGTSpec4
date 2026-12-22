@@ -884,7 +884,7 @@ the launcher gives SDL2 the name.
 
 Tools: `renderer/tools/wheel/` (`wheel_replay.cpp`: a recording through both ways; `wheel_test.cpp`: the output without game or wheel); `wheeldrive.sh`, `wheelplayed.py`, `wtune.py`.
 
-### Lamp covers, spinning rims, square shadows, streaks at a glance (GFX-GT7-452 to 455, 2026-12-21)
+### Lamp covers, spinning rims, square shadows, ghosting signs (GFX-GT7-452 to 456, 2026-12-21)
 
 Reported from a drive at Lago Maggiore: opponents' wheels flicker, the Prius's rear lights are wrong, a sign ghosted badly in a turn, distant hills have square shadows.
 
@@ -905,11 +905,22 @@ was filled and the woods went dark. Word `farmap` saves the maps the scene reads
 
 **Signs that ghost when glanced at (GFX-GT7-455).** After a jump of the gaze, the part of the sharp view that the picture before did not have was drawn out into streaks for some
 pictures: `vr_taa.frag` asked whether the old place was still inside the picture before it added the view's own move, and past the edge the look-up repeats the border. Now it asks by the
-place it reads. The word `gazejump` (15 degrees, eight times a second) shows it in the first picture after a jump; with the gaze still or gliding nothing is to be seen. That this is what
-the driver saw is likely, not proven. Something else remains: at 76 to 80 pictures a second every eighth refresh or so shows a picture twice while the car turns on, and the runtime
+place it reads. The word `gazejump` (15 degrees, eight times a second) shows it in the first picture after a jump; with the gaze still or gliding nothing is to be seen. What the
+driver saw is more likely the next one. Something else remains: at 76 to 80 pictures a second every eighth refresh or so shows a picture twice while the car turns on, and the runtime
 has no extension to fill that in (`xrext.py`).
 
-Speed, release builds on the stand-in headset at 90, the car driving itself, one run each: Lago Maggiore 88 to 91 pictures a second after the start (without these changes 82 to 91), Tokyo
+**Signs behind other cars' windows (GFX-GT7-456).** Glass writes its car's motion over that of what is seen through it, so the smoothing looked a sign behind a window up where the car had been:
+the arrow signs after the first corners of Lago Maggiore were smeared into stripes through the rear window of the car ahead, in every picture while the cars turn. That fits the report best (a sign,
+in a turn, on this track); it isn't proven to be the one the driver saw. Glass is drawn twice: a tint that only darkens (Zero / SrcColor, no depth write), then with the same triangles its
+reflection (One / OneMinusSrcAlpha, depth write). `glass_motion.h` takes the motion target's write mask away from draws mixed into the picture that write no depth, and from the reflection of
+triangles tinted before. `SHADGT_VR_GLASS_MOTION=1`: as the game does. What the glass reflects now smears a little instead.
+Ways that did not do: only the draws without depth write (windows write it); all mixed draws (a fence's mesh near by falls to pieces, its wires are looked up where the hill was); by each pixel's
+opacity in the shader (the mesh's wires are thinner than a pixel, so they lost their motion as well, at any limit that let the windows through).
+
+**Open: signs behind a wire fence.** The mesh covers every pixel with its own motion, so a sign seen through it still smears (the GRAN TURISMO sign on the wall before the bridge in Tokyo, 25 s into
+the race). Both motions would have to be kept, the mesh's and that of what is behind it, for the smoothing to choose from.
+
+Speed of 452 to 455, release builds on the stand-in headset at 90, the car driving itself, one run each: Lago Maggiore 88 to 91 pictures a second after the start (without these changes 82 to 91), Tokyo
 83 to 91 and 74 for two seconds near the end (85 to 91); 75 to 195 MB more video memory in use.
 
 ### Open: the card is lost now and then (2026-12-21)

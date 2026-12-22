@@ -1,5 +1,8 @@
 // REFACTOR-SGT-308: Rasterizer's dynamic state, markers and GPU thread queries, moved from vk_rasterizer.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
+#ifdef RYTY_GPU
+#include "video_core/renderer_vulkan/glass_motion.h"
+#endif
 
 namespace Vulkan {
 
@@ -380,7 +383,11 @@ void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) cons
 #else
     dynamic_state.SetBlendConstants(regs.blend_constants);
 #endif
-    dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
+    auto masks = pipeline->GetGraphicsKey().write_masks;
+#ifdef RYTY_GPU
+    if (GlassMotion::Leaves(pipeline->GetGraphicsKey(), regs)) masks[1] = {}; // GFX-GT7-456
+#endif
+    dynamic_state.SetColorWriteMasks(masks);
     dynamic_state.SetAttachmentFeedbackLoopEnabled(ctx->attachment_feedback_loop);
 }
 
