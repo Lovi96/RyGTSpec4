@@ -133,6 +133,7 @@ static u64 SwitchesHash() {
         "MSAA_ARRAY_SAMPLE", "NAN_TRACE", "NATIVE", "NATIVE_CUBE", "NEO_PIXEL_RATE", "NEO_SAMPLE0",
         "NEO_SDWA_CMP", "NULL_UNKNOWN_BUFFER_FORMAT", "ORDER_COMPACT", "QUAD_CONTROL",
         "RELAXED_FLOAT", "TESSELLATION", "TESS_ATTR_PAD", "TESS_LDS_EMULATION", "TESS_LDS_SPREAD",
+        "TESS_OPTIMIZE", // PERF-GT7-750
         "UNNORMALIZED_MIP",
         "VERTEX_IN_PLACE", "VERTEX_ORDER",
         "VR_FOCUS", "VR_PLACES", // GFX-GT7-371 patches the pixel shaders
@@ -181,7 +182,7 @@ std::string PipelineCache::PrecompiledFingerprint() {
     }
     const auto props = instance.GetPhysicalDevice().getProperties();
     // GFX-GT7-371: count this up when RytyVr::FocusPatch, GlassPatch, EyesPatch, InterfacePatch or TaaPatch (vr_taa.frag) changes what it writes.
-    if (RytyVr::FocusWanted()) version += "|vr-places-22";
+    if (RytyVr::FocusWanted()) version += "|vr-places-23";
     const std::string mode = PipelineBinaryStore::StoresEverything(instance)
                                  ? (PipelineCacheFiles::On(instance)
                                         ? fmt::format("files{}", PipelineCacheFiles::KeyVersion)

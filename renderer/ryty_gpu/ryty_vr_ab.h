@@ -18,8 +18,13 @@ namespace Vulkan::RytyVr::Ab {
 inline const bool g_on = std::getenv("RYGT_VR_AB") != nullptr;
 alignas(64) inline std::atomic<bool> g_side{true};
 alignas(64) inline std::atomic<std::uint64_t> g_pictures{0};
-inline bool Side() noexcept {
-    return g_side.load(std::memory_order_relaxed);
+/// DIAG-GT7-751: RYGT_VR_AB=1 switches everything that asks, a letter only what has that letter.
+inline const char g_what = [] {
+    const char* const env = std::getenv("RYGT_VR_AB");
+    return env ? env[0] : '1';
+}();
+inline bool Side(char what = '1') noexcept {
+    return (g_what != '1' && what != g_what) || g_side.load(std::memory_order_relaxed);
 }
 
 /// The recorder's thread, after each batch: the jobs it ran and the time they took.
@@ -62,7 +67,7 @@ inline void Step(std::uint64_t now_ns, std::uint64_t jobs, std::uint64_t ns, boo
     from = now_ns, all_jobs = all_ns = 0, pictures = made;
 }
 #else
-constexpr bool Side() noexcept {
+constexpr bool Side(char = '1') noexcept {
     return true;
 }
 #endif

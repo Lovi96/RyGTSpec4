@@ -503,6 +503,17 @@ void NativeRenderer::GpuTimeCollect() {
                             t.frame, double(stamps[0]) * period_ms, double(stamps[t.used - 1]) * period_ms,
                             t.cpu_s * 1000.0, t.cpu_end_s * 1000.0, gap_ms, cpu_gap_ms, draws, dispatches, width);
             }
+            if (t.frame >= gpu_time_first_frame + 3 && t.frame < gpu_time_first_frame + 5) { // DIAG-GT7-749
+                static const bool on = std::getenv("SHADGT_DIAG_GPU_FRAME") != nullptr;
+                for (u32 i = 0; on && i + 1 < t.used && i < t.segments.size(); ++i) {
+                    const GpuSegment& g = t.segments[i];
+                    std::fprintf(stderr, "[gf] f%llu %.3f %.3f | %u>%u | %u draws %ux%ux%u ps %llx | %u cs %llx | %u up %llu KB |%s\n",
+                                 (unsigned long long)t.frame, double(stamps[i] % 1000000000000ull) * period_ms,
+                                 double(stamps[i + 1] - stamps[i]) * period_ms, g.opened, g.closed, g.draws, g.width, g.height, g.layers,
+                                 (unsigned long long)g.max_prims_ps, g.dispatches, (unsigned long long)g.max_groups_cs, g.uploads,
+                                 (unsigned long long)(g.upload_bytes >> 10), g.note.c_str());
+                }
+            }
             auto& st = gpu_time_stats;
             ++st.lists;
             st.busy_ms += list_ms;
@@ -1322,9 +1333,9 @@ void NativeRenderer::PassBarrier(std::source_location where) {
     // The pictures stay marked as drawn, so whatever reads them still waits. Vulkan itself asks for the barrier.
     static const bool order_only = [this] {
         const char* env = std::getenv("SHADGT_TARGET_ORDER");
-        return env && env[0] == '1' && r.instance.GetVendorID() == 0x10DE;
+        return !(env && env[0] == '0') && r.instance.GetVendorID() == 0x10DE;
     }();
-    if (order_only && RytyVr::InStereo() && RytyVr::Ab::Side()) {
+    if (order_only && RytyVr::InStereo() && RytyVr::Ab::Side('o')) {
         NATIVE_DIAGNOSTIC(++stats.passes_unblocked);
         return;
     }

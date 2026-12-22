@@ -1108,8 +1108,18 @@ compute, `I` compute with its size from memory. Test word `trail` prints the rep
   (`SHADGT_NO_LIBRARIES=1`) take the same 3.1 us a draw: nothing to gain.
 - `SHADGT_VR_SHOOT_AT=3,10,20` (development builds): headset pictures at these seconds of the race's clock, so two runs show the same place.
 
+### High Speed Ring in the rain, 12 cars (DIAG-GT7-749, PERF-GT7-750, 752, 753, 2026-12-22)
+
+Compared inside one race (`RYGT_VR_AB=<letter>`, development builds: old and new take turns every half second):
+- 752: GT7's light pictures of 256 to 512 KB (bloom levels, blurs, the reflection cube) went back to game memory after every draw, since FIX-SGT-309 raised the limit for a thumbnail of another format.
+  They stay on the card now: 0.4 ms of the card a picture, pictures/s +9.5 % (+-1.6). `SHADGT_GT7_WRITEBACK_HDR=1`: as before.
+- `SHADGT_TARGET_ORDER`: no barrier between passes that draw into the same pictures. +5.6 % (+-1.4) and +5.4 % (+-1.1), so on by default; outside Vulkan's rules, only on NVIDIA's cards, which keep the order.
+- 750: the driver's optimizer for the falling rain's hull shader: 0.48 -> 0.33 ms for the same number of draws (one run each, the rain is not the same in both).
+- `SHADGT_VR_SHADOW_TILE`: +0.5 % (+-0.8), nothing; stays off.
+- `SHADGT_DIAG_GPU_FRAME=1` with `SHADGT_DIAG_GPU_TIME=1`: a picture's steps in order, with the pictures written back.
+
 ### Switches to try, all off (GFX-GT7-731 to 735, PERF-GT7-734)
 
 Better: `SHADGT_VR_TREES`, `SHADGT_VR_GRASS` (does nothing on the six courses looked at: they ask for full grass already), `SHADGT_VR_MIRROR_GLARE`, `SHADGT_VR_FAR_HEADLIGHTS`, `SHADGT_VR_VIRTUAL_PROBES`,
 `SHADGT_VR_SMOOTH_WET`, `SHADGT_VR_DARK_GAIN=<stops>`, `SHADGT_VR_MIRROR_SCALE=1.5|2`, `SHADGT_VR_BLOOM_FINE=1`, `SHADGT_VR_FOG=1`, `SHADGT_GT7_SHADOW_MAP_SIZE=2048`. Faster: `SHADGT_VR_SKY_HALF=1`,
-`SHADGT_VR_SHADOW_TILE=1|2`, `SHADGT_TARGET_ORDER=1` (outside Vulkan's rules), `SHADGT_VR_WET_ROAD=1` (visible), `SHADGT_VR_PLAIN_TWINS=1`.
+`SHADGT_VR_SHADOW_TILE=1|2`, `SHADGT_VR_WET_ROAD=1` (visible), `SHADGT_VR_PLAIN_TWINS=1`.

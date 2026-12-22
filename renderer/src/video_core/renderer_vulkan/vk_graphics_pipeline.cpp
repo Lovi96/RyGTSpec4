@@ -1247,7 +1247,26 @@ GraphicsPipeline::GraphicsPipeline(
 
     // Protect both library and whole-pipeline tessellation builds from the optimizer.
     const bool amd_policy = AmdPipelinePolicyEnabled(instance.GetVendorID()); // AMD-320
-    const bool plain_tessellated = tessellated && !amd_policy;
+    // PERF-GT7-750 (SHADGT_TESS_OPTIMIZE=<hull shader>,..|1 = all|0 = none): these are built with the optimizer all the same.
+    // By default GT7's falling rain, whose hull shader works out the light of every drop from the lamps around it.
+    // The rule is from GT Sport's menus, where hundreds of cars' pipelines were built at once (FIX-057).
+    static const std::string tess_optimized = [] {
+        const char* const env = std::getenv("SHADGT_TESS_OPTIMIZE");
+        return std::string{env ? env : Common::IsGt7() ? "11dde19e" : ""};
+    }();
+    bool optimize_tess = tessellated && tess_optimized == "1";
+    for (size_t at = 0; tessellated && !optimize_tess && at < tess_optimized.size();) {
+        const size_t end = std::min(tess_optimized.find(',', at), tess_optimized.size());
+        const auto one = tess_optimized.substr(at, end - at);
+        optimize_tess = one.size() == 8 && debug_str.find("hs_0x00000000" + one) != std::string::npos;
+        at = end + 1;
+    }
+    if (optimize_tess) {
+        static std::atomic<u32> told{};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 40)
+            std::fprintf(stderr, "[tess] with the optimizer: %s\n", debug_str.c_str());
+    }
+    const bool plain_tessellated = tessellated && !amd_policy && !optimize_tess;
 
     // NEO-GT7-016: a colour target with fewer samples than the rasterization (the PS4 Pro mode's
     // checkerboard on NVIDIA's mixed samples) takes its colour from sample 0, as on the console

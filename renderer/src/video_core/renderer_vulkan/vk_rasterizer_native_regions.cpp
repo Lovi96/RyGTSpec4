@@ -1207,6 +1207,9 @@ void NativeRenderer::RecordRegionWriteback(const std::shared_ptr<WritebackPlan>&
     Stream& s = Begin();
     RetainRegionPlan(owner);
     GlobalBarrier();
+    GpuNote(s, [&](std::string& note) { // DIAG-GT7-749
+        note += fmt::format(" back {:x} x{}", plan.parts.front().page, plan.parts.size());
+    });
     for (auto& mark : plan.marks) {
         auto found = regions.find(mark.region_begin);
         if (found == regions.end()) UNREACHABLE_MSG("native writeback region changed after preflight");
@@ -1868,6 +1871,11 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     }
     if (held_mode >= HeldMode::On && !in_async && !writebacks.empty()) ++held_stats.late; // PERF-GT7-720
     GlobalBarrier();
+    GpuNote(s, [&](std::string& note) { // DIAG-GT7-749
+        size_t only = 0;
+        for (const auto& one : refresh) only += one.download_only;
+        note += fmt::format(" pages {:x}: {:x} x{} ({} only the card's)", region.begin, pages.front(), pages.size(), only);
+    });
     // One protection operation per contiguous run, instead of one per dirty page. All pages
     // are watched before comparing guest bytes, so writes racing with the comparison still
     // fault and remain pending for the next use.

@@ -385,6 +385,9 @@ bool NativeRenderer::FillImage(Native::ImageEntry& entry, u32 lo, u32 hi, u32 ro
     Stream& s = Begin();
     GlobalBarrier(); // the work before is done with the picture
     const vk::Buffer buffer{Handle<VkBuffer_T>(pattern->NativeHandle())};
+    GpuNote(s, [&](std::string& note) { // DIAG-GT7-749
+        note += fmt::format(" fill {:x} {}x{}x{} {:x},{:x}", info.guest_address, info.size.width, info.size.height, layers, lo, hi);
+    });
     s.cmd.copyBufferToImage(buffer, vk::Image{Handle<VkImage_T>(entry.image->NativeHandle())},
                             vk::ImageLayout::eGeneral,
                             vk::ArrayProxy<const vk::BufferImageCopy>(
@@ -633,6 +636,10 @@ bool NativeRenderer::ApplyRewrite(Native::ImageEntry& entry, bool copied_next) {
     }
     Stream& s = Begin();
     GlobalBarrier(); // the work before is done with the picture
+    GpuNote(s, [&](std::string& note) { // DIAG-GT7-749
+        note += fmt::format(" clear {:x} {}x{} m{} l{} {}", info.guest_address, info.size.width, info.size.height, info.resources.levels,
+                            info.resources.layers, vk::to_string(info.pixel_format));
+    });
     const vk::Image image{Handle<VkImage_T>(entry.image->NativeHandle())};
     const auto range = [](vk::ImageAspectFlags aspect) {
         return vk::ImageSubresourceRange{
@@ -1314,6 +1321,13 @@ void NativeRenderer::DispatchDirect() {
         if (pipeline->GetStage(Shader::SwStage::Compute).pgm_hash == GridLastProgram) {
             GridScratch(nullptr, 0, 0); // PERF-SGT-284: the pass is done
         }
+        GpuNote(s, [&](std::string& note) { // DIAG-GT7-749
+            note += fmt::format(" cs {:x} {}x{}x{}", program, u32(cs_program.dim_x), u32(cs_program.dim_y), u32(cs_program.dim_z));
+            for (const auto* stored : b.stored) {
+                if (stored) note += fmt::format(">{:x} {}x{}l{}", stored->info.guest_address, stored->info.size.width, stored->info.size.height,
+                                                stored->info.resources.layers);
+            }
+        });
         if (GpuSegment* seg = GpuSeg()) { // DIAG-GT7-001
             ++seg->dispatches;
             const u64 groups = u64(cs_program.dim_x) * cs_program.dim_y * cs_program.dim_z;

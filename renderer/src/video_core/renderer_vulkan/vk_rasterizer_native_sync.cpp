@@ -1,6 +1,7 @@
 // REFACTOR-SGT-308: NativeRenderer's barriers between runs, write versions and source refreshes, moved from vk_rasterizer_native.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_ab.h"
 
 namespace Vulkan {
 
@@ -620,6 +621,11 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
         };
         CmdBuf{s.cmd}.copyImage(vk::Image{Handle<VkImage_T>(pick.source->image->NativeHandle())},
                                 vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral, region);
+        GpuNote(s, [&](std::string& note) { // DIAG-GT7-749
+            note += fmt::format(" copy {:x} {}x{}m{}l{}->{:x} {}x{}m{}l{}x{} {}", pick.source->info.guest_address, width, height, place.src_mip,
+                                place.src_layer, texture.info.guest_address, texture.info.size.width, texture.info.size.height, place.mip,
+                                place.layer, layers, vk::to_string(texture.info.pixel_format));
+        });
         // FIX-207: a whole made of targets gives its other mips too (brought up to date above).
         bool whole = false;
         if (WholeSourcesOn()) {
@@ -727,7 +733,7 @@ int NativeRenderer::ShadowTileMode() {
         const char* env = std::getenv("SHADGT_VR_SHADOW_TILE");
         return env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
     }();
-    return mode == 1 && g_shadow_tiles_off.load(std::memory_order_relaxed) ? 2 : mode;
+    return mode == 1 && (g_shadow_tiles_off.load(std::memory_order_relaxed) || !RytyVr::Ab::Side('s')) ? 2 : mode;
 }
 
 NativeRenderer::ShadowTiles* NativeRenderer::PendingTiles(const Native::ImageEntry& color) {

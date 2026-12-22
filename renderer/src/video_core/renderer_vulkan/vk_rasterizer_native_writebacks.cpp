@@ -1,6 +1,7 @@
 // REFACTOR-SGT-308: NativeRenderer's image writebacks, upload chunks and descriptor pools, moved from vk_rasterizer_native.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "video_core/renderer_vulkan/card_writes.h"
+#include "ryty_gpu/ryty_vr_ab.h"
 
 namespace Vulkan {
 
@@ -51,7 +52,15 @@ void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
         const char* env = std::getenv("SHADGT_GT7_WRITEBACK_ALL");
         return Common::IsGt7() && !(env && env[0] == '1');
     }();
-    if (gt7_cpu_formats_only && entry->info.guest_size <= 256_KB &&
+    // PERF-GT7-752: FIX-SGT-309 let tiled pictures of up to 512 KB go back, for an RGBA8 thumbnail of 360x203. GT7's
+    // small light pictures (bloom, blurs, the reflection cube's levels) of 256 to 512 KB came with it, after every draw.
+    static const bool light_goes_back = [] {
+        const char* env = std::getenv("SHADGT_GT7_WRITEBACK_HDR");
+        return env && env[0] == '1';
+    }();
+    const u64 kept_to = !light_goes_back && entry->info.pixel_format == vk::Format::eB10G11R11UfloatPack32 && RytyVr::Ab::Side('w')
+                            ? 512_KB : 256_KB;
+    if (gt7_cpu_formats_only && entry->info.guest_size <= kept_to &&
         entry->info.guest_address < 0xe000000000ULL &&
         entry->info.pixel_format != vk::Format::eR16G16B16A16Sfloat &&
         entry->info.pixel_format != vk::Format::eR32Sfloat) {
@@ -222,6 +231,12 @@ void NativeRenderer::FlushWritebacks() {
     } timed{.total = stats.writeback_ns}; // DIAG-188
 #endif
     Stream& s = Ctx().stream;
+    GpuNote(s, [&](std::string& note) { // DIAG-GT7-749
+        for (const auto* e : writebacks) {
+            note += fmt::format(" wb {:x} {}x{}x{} {} {}KB", e->info.guest_address, e->info.size.width, e->info.size.height,
+                                e->info.resources.layers, vk::to_string(e->info.pixel_format), e->info.guest_size >> 10);
+        }
+    });
     auto* direct = r.buffer_cache.GetDirectMemory();
     const u64 alignment = r.instance.StorageMinAlignment();
     struct DownloadCopy { vk::Buffer destination; u64 source_offset, destination_offset, size; };

@@ -369,6 +369,7 @@ private:
         u64 max_prims = 0, max_prims_ps = 0;   ///< the largest draw (indices x instances), its PS
         u32 width = 0, height = 0, layers = 0; ///< FEAT-GT7-300: the last pass's target
         u32 opened = 0, closed = 0; ///< PERF-GT7-319: the lines of the barriers before and after it
+        std::string note; ///< DIAG-GT7-749: what it held, in order (SHADGT_DIAG_GPU_FRAME=1)
     };
     /// DIAG-GT7-001: a list's timestamps (at its start, after each global barrier, at its end).
     struct GpuTiming {
@@ -1434,6 +1435,14 @@ private:
     static bool GpuTimeOn();
     void GpuTimeBegin(Stream& s);
     void GpuTimeMark(Stream& s, u32 line = 0);
+    /// DIAG-GT7-749: a word about what is recorded now, for the frame's list of steps; make(std::string&) writes it.
+    template <typename F>
+    static void GpuNote(Stream& s, F&& make) {
+        static const bool on = std::getenv("SHADGT_DIAG_GPU_FRAME") != nullptr;
+        if (!on || !s.gpu_timing || s.gpu_timing->segments.empty()) return;
+        std::string& note = s.gpu_timing->segments.back().note;
+        if (note.size() < 600) make(note);
+    }
     void GpuTimeEnd(Stream& s, u64 tick);
     void GpuTimeCollect();
     GpuSegment* GpuSeg() {
