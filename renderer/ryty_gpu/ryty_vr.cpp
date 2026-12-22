@@ -46,6 +46,7 @@
 #include "ryty_gpu/ryty_vr_times.h"
 #include "core/memory.h"
 #include "video_core/renderer_vulkan/card_writes.h"
+#include "video_core/renderer_vulkan/shader_work.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -1212,6 +1213,42 @@ private:
     u32 each_count = 0;
     u64 each_from = 0;
 
+    /// DIAG-GT7-700: the shaders made while the game runs: compiled/from the store/draws left out, by the second.
+    struct ShaderCounts {
+        u32 built{}, loaded{}, skipped{};
+        bool operator==(const ShaderCounts&) const = default;
+    };
+    ShaderCounts shaders_seen{}, shaders_from{};
+    std::string shader_line;
+    std::chrono::steady_clock::time_point shaders_began{}, shaders_last{};
+
+    void NoteShaders(std::chrono::steady_clock::time_point now) {
+        namespace Work = ::Vulkan::ShaderWork;
+        const auto of = [](const std::atomic<u32>& count) { return count.load(std::memory_order_relaxed); };
+        const ShaderCounts at{of(Work::built), of(Work::loaded), of(Work::skipped)};
+        const auto since = [&](auto from) { return std::chrono::duration<double>(now - from).count(); };
+        const u32 building = of(Work::building);
+        if (at != shaders_seen || building != 0) {
+            if (shaders_began.time_since_epoch().count() == 0) {
+                shaders_began = now;
+                shaders_from = shaders_seen;
+            }
+            shaders_last = now;
+            shader_line += ' ' + std::to_string(at.built - shaders_seen.built) + '/' +
+                           std::to_string(at.loaded - shaders_seen.loaded) + '/' +
+                           std::to_string(at.skipped - shaders_seen.skipped);
+            shaders_seen = at;
+        } else {
+            shader_line += " -";
+            if (shaders_began.time_since_epoch().count() != 0 && since(shaders_last) >= 2.5) {
+                Log("the shaders are ready since %.1f s: %u compiled, %u from the store, %u draws left out, in %.1f s",
+                    since(shaders_last), at.built - shaders_from.built, at.loaded - shaders_from.loaded,
+                    at.skipped - shaders_from.skipped, std::chrono::duration<double>(shaders_last - shaders_began).count());
+                shaders_began = {};
+            }
+        }
+    }
+
     /// A line every ten seconds: the frame rates, to judge a run by its log.
     void Report() {
         ++frames;
@@ -1221,6 +1258,7 @@ private:
         if (each_count < each.size() && seconds >= double(each_count + 1)) {
             each[each_count++] = taken - each_from;
             each_from = taken;
+            NoteShaders(now);
         }
         if (seconds < 10.0) {
             return;
@@ -1231,6 +1269,9 @@ private:
                 line += ' ' + std::to_string(each[i]);
             }
             Log("pictures in each second:%s", line.c_str());
+            if (shader_line.find('/') != std::string::npos) {
+                Log("shaders in each second, compiled/from the store/draws left out:%s", shader_line.c_str());
+            }
             char stars[96]{};
             if (const StarCounts counts = TakeStarCounts(); counts.asked != 0 && taken != 0) {
                 std::snprintf(stars, sizeof(stars), ", sharp view without %.1f of %.1f star draws a picture",
@@ -1249,6 +1290,7 @@ private:
             }
         }
         each_count = 0;
+        shader_line.clear();
         each_from = 0;
         reported = now;
         frames = taken = 0;

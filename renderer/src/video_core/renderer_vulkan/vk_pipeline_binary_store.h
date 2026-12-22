@@ -26,6 +26,7 @@
 #include "common/logging/log.h"
 #include "common/path_util.h"
 #include "common/singleton.h"
+#include "video_core/renderer_vulkan/shader_work.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_files.h" // FIX-SGT-192
@@ -314,6 +315,7 @@ vk::Pipeline TryLoad(vk::Device device, const RawInfo& raw, const std::filesyste
             }
             if (result == VK_SUCCESS) {
                 ++GetStats().loaded;
+                ShaderWork::loaded.fetch_add(1, std::memory_order_relaxed);
                 if (library) ++GetStats().libraries_loaded;
                 Report();
                 return vk::Pipeline{pipeline};
@@ -356,6 +358,7 @@ vk::ResultValue<vk::Pipeline> Create(const Instance& instance, vk::Device device
     }
 
     // A new pipeline: build it with its data captured, then store its binaries.
+    const ShaderWork::Compiling compiling;
     const VkPipelineCreateFlags2CreateInfoKHR flags2{
         VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR, raw.pNext,
         static_cast<VkPipelineCreateFlags2KHR>(raw.flags) |

@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include "video_core/renderer_vulkan/shader_work.h"
 #include "video_core/blob_pack.h"
 #include "video_core/pack_dictionary.h"
 #include <array>
@@ -830,8 +831,10 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
 #ifdef SHADGT_DIAGNOSTICS
     t_create = TraceClock::now();
 #endif
+    ShaderWork::building.fetch_add(1, std::memory_order_relaxed);
     const VkResult result =
         Make(device, cache, with_feedback, pipeline);
+    ShaderWork::building.fetch_sub(1, std::memory_order_relaxed);
 #ifdef SHADGT_DIAGNOSTICS
     t_write = TraceClock::now();
     traced_feedback = feedback;
@@ -842,7 +845,9 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
                                    VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
         if (hit) {
             ++GetStats().hits;
+            ShaderWork::loaded.fetch_add(1, std::memory_order_relaxed);
         } else {
+            ShaderWork::built.fetch_add(1, std::memory_order_relaxed);
             // A miss, or a driver that doesn't say: write the file unless it has all of it.
             std::size_t size = 0;
             if (d.vkGetPipelineCacheData(device, cache, &size, nullptr) == VK_SUCCESS &&

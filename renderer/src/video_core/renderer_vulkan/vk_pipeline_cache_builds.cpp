@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: PipelineCache's pipeline builds, skipped builds and catch-up, moved from vk_pipeline_cache.cpp.
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
+#include "video_core/renderer_vulkan/shader_work.h"
 
 namespace Vulkan {
 
@@ -138,6 +139,7 @@ void PipelineCache::NoteAsyncSkip(const std::shared_ptr<PipelineBuild>& build, b
         t_promote_stop = "its pipeline build";
     }
     catch_up_skips.fetch_add(1, std::memory_order_relaxed);
+    ShaderWork::skipped.fetch_add(1, std::memory_order_relaxed);
     build->skips.fetch_add(1, std::memory_order_relaxed);
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
     build->last_skip_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(now).count(), std::memory_order_relaxed);
