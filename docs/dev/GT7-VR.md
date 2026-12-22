@@ -1051,3 +1051,36 @@ An earlier short run seemed to show 69 to 81 from three programs alone; most of 
 
 **How to look at this again:** `queues.py` (programs and answer times by guest queue) and `rainl.py` (each step of the rain's answers) on a timeline (word `times`); `SHADGT_VR_TASK_TIMES=1` for the jobs. A job that waits hundreds of
 microseconds in one weather only is the first thing to look for.
+
+### Less work for the recorder (PERF-GT7-720 to 722, 2026-12-22)
+
+- 721: the pages the GPU wrote are kept in a flat table instead of a tree of ranges; the recorder's hot maps are robin maps; descriptor lists are prefetched. `SHADGT_GPU_WRITE_TABLE=0`,
+  `SHADGT_LIST_PREFETCH=0`, `SHADGT_OWNER_TABLE=0`: as before.
+- 722: the recorder takes its own lock without a locked instruction (only that thread takes it often); finished draw jobs go back to the command thread, so their memory does not move between the cores'
+  caches. `SHADGT_RECORDER_LOCK=0`, `SHADGT_RETURN_JOBS=0`, `SHADGT_LAYER_LOOK=0`: as before.
+- 720: pictures written back to guest memory are not copied into the regions a second time. Off (`SHADGT_HELD_DOWNLOADS=1`; `c` compares); not tested yet.
+
+On the Varjo, Blue Moon Bay at dusk, 12 cars: 85.9 -> about 88 pictures a second; a job costs the recorder 1340 ns instead of 1570.
+
+### A course whose far view was coarse everywhere (FIX-GT7-736, 2026-12-22)
+
+Road Atlanta looked as if all of it were drawn at the wide view's resolution. Its haze is pixel shader `86833379`, for courses whose sky does not move (the sky comes from one 512x256 picture), not
+`fe46fd51` as elsewhere. The sharp view replays only full-screen steps it knows (`kSteps` in `ryty_vr_focus.cpp`); an unknown one that writes the whole picture makes it take the wide view's, enlarged. The new
+step has its words for the pixel's place at 4 to 7, not 32 to 35. **To find such a course without looking at each picture:** `coarse.py` in the test folder compares the fine detail of the sharp view with
+that of an enlarged wide view (sharp courses 6 to 11, Road Atlanta 15 to 20 before the fix).
+
+### What the card was at when it got lost (DIAG-GT7-737, 2026-12-22)
+
+The card was lost once more, at Goodwood in the dry, 40 s into a race at 87 to 91 pictures a second, build 715, with the limit of FIX-GT7-460 on. The report was different: one running wave, not some 400. That
+points to one shader that does not come to its end rather than to a draw of too many instances. The same race ran through on the next try.
+
+`SHADGT_VR_TRAIL=1` (`ryty_gpu/native/card_trail.h`): the card itself notes the start and end of each pass and compute job, the start of each draw and the end of every eighth (`VK_AMD_buffer_marker`). When a frame
+takes 5 s, and when the device is lost, the log names all that had begun and not ended, with the shaders (`[trail] begun, not ended`). Unlike `SHADGT_GPU_MARKERS` it leaves the draws' ways of being recorded alone.
+Cost at Goodwood: 82.3 against 85.0 pictures a second while shaders load, 90 both after. The kinds: `P` a pass (width, height, layers<<16 | colours), `S` the same in the sharp view, `M` 32 commands of it, `D` a draw, `C`
+compute, `I` compute with its size from memory. Test word `trail` prints the report on demand.
+
+### Switches to try, all off (GFX-GT7-731 to 735, PERF-GT7-734)
+
+Better: `SHADGT_VR_TREES`, `SHADGT_VR_GRASS` (does nothing on the six courses looked at: they ask for full grass already), `SHADGT_VR_MIRROR_GLARE`, `SHADGT_VR_FAR_HEADLIGHTS`, `SHADGT_VR_VIRTUAL_PROBES`,
+`SHADGT_VR_SMOOTH_WET`, `SHADGT_VR_DARK_GAIN=<stops>`, `SHADGT_VR_MIRROR_SCALE=1.5|2`, `SHADGT_VR_BLOOM_FINE=1`, `SHADGT_VR_FOG=1`, `SHADGT_GT7_SHADOW_MAP_SIZE=2048`. Faster: `SHADGT_VR_SKY_HALF=1`,
+`SHADGT_VR_SHADOW_TILE=1|2`, `SHADGT_TARGET_ORDER=1` (outside Vulkan's rules), `SHADGT_VR_WET_ROAD=1` (visible), `SHADGT_VR_PLAIN_TWINS=1`.
