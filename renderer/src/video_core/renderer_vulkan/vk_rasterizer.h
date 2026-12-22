@@ -113,6 +113,7 @@ public:
         bool repeats{};
         bool other_textures{}; ///< PERF-GT7-389: the same but for pictures and samplers
         bool other_vertices{}; ///< PERF-GT7-404: and for the vertex buffers
+        bool other_pictures{}; ///< PERF-GT7-768: with other_textures: a picture or sampler did change
         bool other_eye{}; ///< PERF-GT7-714: repeats, the same buffers too, and a vertex word went from 0 to 1
         u16 vertex_sgpr_offset{};
         u32 instance_sgpr_offset{};
@@ -137,6 +138,7 @@ public:
         u64 identity = 0;
         std::vector<u32> same;                       ///< bits of the flat words that must not change
         std::vector<u32> tables;                     ///< of those, the ones not of a picture or sampler
+        std::vector<u32> pictures;                   ///< PERF-GT7-768: and the ones of a picture or sampler
         std::vector<u32> bases;                      ///< bits of the buffers' addresses
         std::vector<std::pair<u16, u16>> addresses;  ///< buffers' addresses: may, but not to or from 0
     };
@@ -302,7 +304,7 @@ public:
     static bool ChecksRepeats();
     /// FIX-GT7-763 (recorder's thread): called once the command thread has done all that is recorded so far
     /// and the card the compute lists among it (FIX-GT7-764).
-    void AfterReplay(void (*call)());
+    void AfterReplay(void (*call)(u64), u64 number);
     void SetDrawRepeats(bool same_registers, u64 job) {
         Rec().same_registers = same_registers;
         Rec().job = job;

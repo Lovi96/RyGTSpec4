@@ -430,6 +430,8 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                             info = {found->first, aligned, std::min(sharp_size, shadow->Left(base)) + adjust};
                             Ctx().last_bound = Bound::InPlace;
                             memo_bound = true;
+                        } else {
+                            NoteNotCopied(base, needed); // PERF-GT7-769
                         }
                     }
                 }
@@ -903,8 +905,15 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
 }
 
 size_t NativeRenderer::TextureMemoSlot(const std::array<u64, 4>& raw_sharp, u32 flags) const {
-    const u64 hash = NextMemoEnabled() ? MemoHash(raw_sharp.data(), raw_sharp.size(), flags)
-        : XXH3_64bits_withSeed(raw_sharp.data(), sizeof(raw_sharp), flags);
+    // PERF-GT7-767: two multiplications in place of a call to XXH3 (1 % of the recorder).
+    const auto folded = [](u64 a, u64 b) {
+        u64 high;
+        const u64 low = _umul128(a, b, &high);
+        return low ^ high;
+    };
+    const u64 hash = folded(folded(raw_sharp[0] ^ 0x9E3779B97F4A7C15ULL ^ flags, raw_sharp[1] ^ 0xFF51AFD7ED558CCDULL) ^
+                                folded(raw_sharp[2] ^ 0xC4CEB9FE1A85EC53ULL, raw_sharp[3] ^ 0xA0761D6478BD642FULL),
+                            0xE7037ED1A0B428DBULL);
     return hash & (Ctx().texture_memos.size() - 1);
 }
 

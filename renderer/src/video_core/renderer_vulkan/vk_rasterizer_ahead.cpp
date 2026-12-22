@@ -145,6 +145,7 @@ static Rasterizer::RepeatRules MakeRepeatRules(const Shader::Info& info, const G
     Rasterizer::RepeatRules rules{.identity = info.identity};
     rules.same.assign(info.flattened_ud_buf.size(), 0);
     rules.tables.assign(info.flattened_ud_buf.size(), 0);
+    rules.pictures.assign(info.flattened_ud_buf.size(), 0);
     rules.bases.assign(info.flattened_ud_buf.size(), 0);
     bool table = false;
     const auto mark = [&](const auto& fetch, u32 free_low = 0, u32 free_high = 0) {
@@ -161,7 +162,7 @@ static Rasterizer::RepeatRules MakeRepeatRules(const Shader::Info& info, const G
             const u32 bits = ~(i == 0 ? free_low : i == 1 ? free_high : 0u);
             if (at < rules.same.size()) {
                 rules.same[at] |= bits;
-                if (table) rules.tables[at] |= bits;
+                (table ? rules.tables : rules.pictures)[at] |= bits;
                 rules.bases[at] |= ~bits;
             }
         }
@@ -169,7 +170,12 @@ static Rasterizer::RepeatRules MakeRepeatRules(const Shader::Info& info, const G
                                    fetch.summary == Fetch::Summary::SingleLoad ? fetch.offsets[0] + 1 : fetch.offsets[1]};
     };
     for (const auto& desc : info.images) mark(desc.sharp_fetch);
-    for (const auto& desc : info.samplers) mark(desc.sharp_fetch);
+    for (const auto& desc : info.samplers) {
+        mark(desc.sharp_fetch);
+        if (desc.post_op == Shader::SharpFetchPostOp::DisableAnisoIfSingleLod) { // it reads the picture's levels
+            if (const u32 at = desc.post_op_tsharp_dw3_off; at < rules.same.size()) rules.same[at] = rules.pictures[at] = ~0u;
+        }
+    }
     table = true;
     for (const auto& desc : info.fmasks) mark(desc.sharp_fetch);
     for (const auto& desc : info.buffers) {
@@ -220,12 +226,13 @@ bool Rasterizer::RepeatSelection(SelectedPipeline& selected, bool& other_texture
         auto& flat = info->flattened_ud_buf;
         auto& before = last.flat[stage];
         if (flat.size() != before.size() || flat.size() != rules->same.size()) return false;
-        u32 differs = 0, tables = 0, bases = 0, up = 0, down = 0;
+        u32 differs = 0, tables = 0, shown = 0, bases = 0, up = 0, down = 0;
         const bool vertex = stage == u32(Shader::SwStage::Vertex);
         for (size_t i = 0; i < flat.size(); ++i) {
             const u32 change = flat[i] ^ before[i];
             differs |= change & rules->same[i];
             tables |= change & rules->tables[i];
+            shown |= change & rules->pictures[i];
             bases |= change & rules->bases[i];
             up |= u32(change == 1) & u32(flat[i] == 1);
             down |= u32(change == 1) & u32(flat[i] == 0);
@@ -235,6 +242,7 @@ bool Rasterizer::RepeatSelection(SelectedPipeline& selected, bool& other_texture
         to_zero |= vertex && down != 0;
         vertices |= tables != 0; // PERF-GT7-404
         pictures |= differs != 0;
+        selected.other_pictures |= shown != 0; // PERF-GT7-768
         for (const auto& [low, high] : rules->addresses) {
             if (((flat[low] | (flat[high] & 0xff)) == 0) != ((before[low] | (before[high] & 0xff)) == 0)) return false;
         }
@@ -635,7 +643,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     selected.vertex_sgpr_offset = indirect ? indirect->vertex_sgpr_offset : 0;
     selected.instance_sgpr_offset = indirect ? indirect->instance_sgpr_offset : 0;
     selected.quad_tess_pipeline = nullptr;
-    selected.repeats = selected.other_textures = selected.other_vertices = selected.other_eye = false;
+    selected.repeats = selected.other_textures = selected.other_vertices = selected.other_pictures = selected.other_eye = false;
     bool other_textures = false;
     // PERF-GT7-761: an indirect draw repeats only one of its own kind.
     const u64 key = indirect ? 1ull << 63 | u64{indirect->vertex_sgpr_offset} << 32 | indirect->instance_sgpr_offset : 0;
@@ -707,6 +715,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
         CopySelectedStages(selected.stages);
     }
     selected.other_textures = other_textures && selected.pipeline && selected.pipeline == pipeline_before; // PERF-GT7-389
+    selected.other_pictures = true; // PERF-GT7-768: the tables were read again since they were compared
     last_selection.pipeline = nullptr;
     if (RepeatsDraws() && selected.pipeline && !quad_list && !regs.stage_enable.hs_en &&
         !regs.stage_enable.gs_en) { // PERF-GT7-384

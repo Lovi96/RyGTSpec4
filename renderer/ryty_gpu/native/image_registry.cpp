@@ -1359,12 +1359,12 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
     // it visits hold that many idle pictures.
     static const u32 scan_shards = [] {
         const char* env = std::getenv("SHADGT_EVICT_SCAN_SHARDS");
-        // PERF-GTS-407: 8 shards a frame unless set.
-        const u32 value = env && *env ? u32(std::strtoul(env, nullptr, 10)) : 8;
+        // PERF-GTS-407: 8 shards a frame unless set; PERF-GT7-767: 4.
+        const u32 value = env && *env ? u32(std::strtoul(env, nullptr, 10)) : 4;
         return std::clamp<u32>(value, 1, NumShards);
     }();
     const u32 visits = bounded ? scan_shards : NumShards;
-    if (bounded) eviction_shard_cursor = (first + visits) % NumShards;
+    if (bounded) eviction_shard_cursor = (first + visits + (first + visits >= NumShards ? 1 : 0)) % NumShards; // others together each round
     for (u32 i = 0; i < visits; ++i) {
         Shard& shard = shards[(first + i) % NumShards];
         std::shared_lock lock{shard.mutex};

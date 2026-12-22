@@ -245,8 +245,9 @@ struct LateCompletion {
 };
 LateCompletion g_late;
 
-/// PERF-GT7-397. Off since FIX-GT7-443: the game then writes a frame while the card is still at the one whose memory it
-/// takes over, and it gains nothing any more. SHADGT_VR_BUILD_EARLY=1, word "buildearly": on.
+/// PERF-GT7-397. It was off from FIX-GT7-443 on, for surfaces out of place for one picture: the game wrote a frame while
+/// the card was still at the one whose memory it takes over. AwaitBuild waits for that one's copies and compute lists
+/// now (PERF-GT7-763, 764), and none was seen in 250 s of races (PERF-GT7-769). SHADGT_VR_BUILD_EARLY=0: off.
 bool BuildsEarly() {
 #ifdef RYGT_VR_DEV
     if (Dev("buildearly")) return true;
@@ -254,7 +255,8 @@ bool BuildsEarly() {
 #endif
     static const bool on = [] {
         const char* const env = std::getenv("SHADGT_VR_BUILD_EARLY");
-        return env && env[0] == '1';
+        const char* const copied = std::getenv("SHADGT_GT7_FRAME_COPY"); // without the copy the card reads the game's memory
+        return !(env && env[0] == '0') && !(copied && *copied && std::atoi(copied) < 2);
     }();
     return on;
 }
@@ -5513,24 +5515,44 @@ void FrameEndRecorded(Rasterizer& rasterizer) {
     InPlaceWatch::Recorded();
     // FIX-GT7-763: not before the command thread is here too: it copies the frame's constants, instances and
     // vertices (PERF-GT7-304), and the next build writes over the oldest of them.
-    rasterizer.AfterReplay(&FrameEndReplayed);
+    static u64 number = 0;
+    ++number;
+    const u32 reads = Early::g_reads.exchange(0, std::memory_order_relaxed); // PERF-GT7-769
+    const bool held = (reads & Early::Held) != 0;
+#ifdef RYGT_VR_DEV
+    static std::array<u64, Early::Kinds + 1> frames{};
+    for (u32 kind = 0; kind < Early::Kinds; ++kind) frames[kind] += (reads >> kind) & 1;
+    frames[Early::Kinds] += held;
+    if (number % 600 == 0) {
+        std::fprintf(stderr, "[early] of 600 frames %llu held; new mirrors %llu, gathered %llu, not copied %llu, in place by a dispatch %llu, by a draw %llu, listed %llu; pages due %llu, waited %llu\n",
+                     (unsigned long long)frames[Early::Kinds], (unsigned long long)frames[0], (unsigned long long)frames[1], (unsigned long long)frames[2],
+                     (unsigned long long)frames[3], (unsigned long long)frames[4], (unsigned long long)frames[5], (unsigned long long)Early::g_pages_due, (unsigned long long)Early::g_page_waits);
+        frames = {};
+        Early::g_pages_due = Early::g_page_waits = 0;
+    }
+#endif
+    if (!held) rasterizer.AfterReplay(&FrameEndReplayed, number); // else when the card is done with it
 }
 
-void FrameEndReplayed() {
+/// Frame `number` may be built over; the count goes on only as far as all before it may too.
+void FrameEndReplayed(u64 number) {
     {
         std::scoped_lock lock{g_ends_mutex};
-        ++g_ends_recorded;
+        static std::array<u64, 64> ready{};
+        ready[number % ready.size()] = number;
+        while (ready[(g_ends_recorded + 1) % ready.size()] == g_ends_recorded + 1) ++g_ends_recorded;
     }
     g_ends_cv.notify_all();
 }
 
 void FrameEndOnGpu() {
     InPlaceWatch::Done(BuildsEarly());
+    u64 number;
     {
         std::scoped_lock lock{g_ends_mutex};
-        ++g_ends_done;
+        number = ++g_ends_done;
     }
-    g_ends_cv.notify_all();
+    FrameEndReplayed(number); // PERF-GT7-769: at the latest now
 }
 
 void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display, u32 width,

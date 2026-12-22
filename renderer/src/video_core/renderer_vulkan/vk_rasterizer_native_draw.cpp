@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: NativeRenderer's RecordDraw and indirect draws, moved from vk_rasterizer_native.cpp.
 #include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_ab.h" // DIAG-GT7-419
 #include "ryty_gpu/ryty_vr_focus.h"
 #include "ryty_gpu/ryty_vr_programs.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
@@ -790,6 +791,7 @@ struct RepeatCheck {
     bool waiting = false;
     std::vector<vk::DescriptorBufferInfo> buffers;
     std::vector<vk::DescriptorImageInfo> images;
+    std::vector<const Native::ImageEntry*> sampled; ///< PERF-GT7-768
     Shader::PushData push{};
     size_t writes = 0;
     vk::Buffer args{}, count{}; ///< PERF-GT7-761
@@ -996,6 +998,12 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
     const bool other_indices = last.index_base != index_base || last.num_indices != regs.num_indices ||
                                last.index_offset != index_offset; // PERF-GT7-404
     const bool other_vertices = other_textures && selected->other_vertices;
+    // PERF-GT7-768: with only other vertex buffers or tables, the pictures of the draw before are this one's.
+    static const bool keeps_pictures = [] {
+        const char* env = std::getenv("SHADGT_REPEAT_PICTURES");
+        return !(env && env[0] == '0');
+    }();
+    const bool other_pictures = other_textures && (selected->other_pictures || !keeps_pictures || !RytyVr::Ab::Side('r'));
     static thread_local VertexIndexState indices; // its index half only, but for other vertex buffers
     DropDuePerFrameRegions();
     const auto taken_in = regions_taken_in;
@@ -1015,7 +1023,7 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     repeating = nullptr;
     const size_t buffers = b.writes.size();
-    if (other_textures && !b.failed) {
+    if (other_pictures && !b.failed) {
         for (u32 i = 0; i < Shader::MaxStageTypes; ++i) {
             const Shader::Info* const stage = stages[i];
             if (!stage) continue;
@@ -1041,7 +1049,7 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
                 last.recording_serial == s.resource_recording_serial && last.generation == ReuseGeneration();
     // PERF-GT7-761: numbers a dispatch of this list wrote want a barrier first; asked last, a lookup above may have written.
     if (indirect && (!arguments || s.buffers_written)) good = false;
-    if (good && other_textures) {
+    if (good && other_pictures) {
         // The full way for a picture this list wrote, one to be uploaded, a target.
         good = b.stored.empty() && b.writes.size() == before.writes.size() && !device->PendingImageInit() &&
                !registry->HasPendingUploads() && !NeedsBarrierFor(b);
@@ -1066,12 +1074,27 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
             b.write_sets.push_back(before.write_sets[i]);
         }
         b.sampled.assign(before.sampled.begin(), before.sampled.end());
+        // PERF-GT7-768: as BindTextures would find them: a picture with work due goes the full way.
+        const auto twin_newer = [&](const Native::ImageEntry& entry) {
+            if (!entry.possible_depth_twin.load(std::memory_order_acquire)) return false;
+            if (entry.twin_generation != registry->Generation()) return true; // not known
+            return entry.twin_seen && entry.twin_seen->write_version.load(std::memory_order_relaxed) >
+                                          entry.write_version.load(std::memory_order_relaxed);
+        };
+        for (const auto* const entry : b.sampled) {
+            if (!good || !other_textures) break;
+            good = entry && entry->rewrite == Native::ImageEntry::Rewrite::None && !entry->stencil_clear_pending &&
+                   !entry->sources_dirty.load(std::memory_order_relaxed) &&
+                   (entry->from_cpu ? !entry->needs_upload.load(std::memory_order_acquire)
+                                    : !twin_newer(*entry));
+        }
     }
     if (!good || (DrawRepeatMode() == 2)) {
         if (good) {
             g_repeat_check.waiting = true;
             g_repeat_check.buffers.assign(b.buffers.begin(), b.buffers.end());
             g_repeat_check.images.assign(b.images.begin(), b.images.end());
+            g_repeat_check.sampled.assign(b.sampled.begin(), b.sampled.end());
             g_repeat_check.push = b.push;
             g_repeat_check.writes = b.writes.size();
             if (arguments) {
@@ -1179,6 +1202,10 @@ void NativeRenderer::CheckRepeat(const DrawBindings& b, const IndirectBuffers* a
     for (size_t i = 0; same && i < b.images.size(); ++i) {
         same = check.images[i] == b.images[i];
         if (!same) at = int(1000 + i);
+    }
+    if (same && !std::ranges::equal(check.sampled, b.sampled)) { // PERF-GT7-768
+        same = false;
+        at = 3000;
     }
     static u64 with_arguments = 0;
     if (same && arguments) { // PERF-GT7-761

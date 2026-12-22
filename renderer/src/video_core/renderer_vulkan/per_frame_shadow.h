@@ -18,6 +18,7 @@
 #include "core/memory.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/region_definitions.h"
+#include "ryty_gpu/ryty_vr_early.h"
 #include "video_core/renderer_vulkan/card_writes.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -96,8 +97,8 @@ public:
     /// Makes [address, address + size) readable in the copy; size may be cut to what the copy holds.
     std::optional<std::pair<vk::Buffer, u64>> Read(VAddr address, u64 size, u64 frame) {
         const u64 offset = address - begin;
-        if (!Usable(address, size)) return std::nullopt;
-        if (!Refresh(offset, size, frame)) return std::nullopt;
+        if (!Usable(address, size) || !Refresh(offset, size, frame)) return std::nullopt;
+        if (!RytyVr::Early::g_dispatch) NoteDrawn(offset >> PageBits, (offset + size - 1) >> PageBits, frame);
         if (Page& page = pages[offset >> PageBits]; page.owned && page.kept != frame) KeepForNext(page, offset >> PageBits, frame);
         ++reads;
         return std::pair{buffer.Handle(), offset};
@@ -118,6 +119,8 @@ public:
         if (address < begin || size == 0 || offset >= Capacity) return std::nullopt;
         const u64 last = (std::min(offset + size, Capacity) - 1) >> PageBits;
         if (Mode() >= 2 && Usable(address, size) && Refresh(offset, size, frame)) {
+            // PERF-GT7-769: over what the last frame's draws may still read.
+            if (DrawnBefore(offset >> PageBits, last, frame) && !Finished(frame - 1)) AwaitDrawn(frame);
             owned.push_back({offset, offset + size, frame, frame, Hash(address, size)});
             for (u64 page = offset >> PageBits; page <= last; ++page) pages[page].owned = true;
             ++writes;
@@ -185,6 +188,55 @@ private:
         Await(of, frame);
     }
 
+    /// PERF-GT7-769: a frame is built while the card still draws the one whose memory it takes over, and GT7's compute
+    /// work for it is recorded before the frame between them: a page the last frame's draws read can be due again while
+    /// they are still to come. One only its compute work read is not: the draws it belongs to are this frame's.
+    void NoteDrawn(u64 first, u64 last, u64 frame) {
+        if (drawn_frame != frame) {
+            drawn[frame & 1].fill(0);
+            if (drawn_frame + 1 != frame) drawn[~frame & 1].fill(0);
+            drawn_frame = frame;
+        }
+        auto& words = drawn[frame & 1];
+        for (u64 word = first / 64; word <= last / 64; ++word) {
+            u64 bits = ~u64{0};
+            if (word == first / 64) bits &= ~u64{0} << (first % 64);
+            if (word == last / 64) bits &= ~u64{0} >> (63 - last % 64);
+            if ((words[word] & bits) != bits) words[word] |= bits;
+        }
+    }
+
+    bool DrawnBefore(u64 first, u64 last, u64 frame) const {
+        const auto* const words = drawn_frame + 1 == frame ? &drawn[drawn_frame & 1]
+                                  : drawn_frame == frame   ? &drawn[~frame & 1]
+                                                           : nullptr;
+        if (!words) return false;
+        for (u64 page = first; page <= last; ++page) {
+            if (((*words)[page / 64] >> (page % 64)) & 1) return true;
+        }
+        return false;
+    }
+
+    /// Some 30 pages in 600 frames get here: read back over PCIe, some 10 us each. Bytes the card wrote are not compared:
+    /// CopyUnowned looks after those.
+    bool Changed(u64 page, const Page& at) {
+        ++RytyVr::Early::g_pages_due;
+        const u64 from = page << PageBits;
+        std::array<u8, PageBytes> now;
+        if (at.owned || !Core::RytyMemory::GuardedCopy(now.data(), reinterpret_cast<const void*>(begin + from), PageBytes)) return true;
+        return std::memcmp(now.data(), buffer.mapped_data.data() + from, PageBytes) != 0;
+    }
+
+    void AwaitDrawn(u64 frame) {
+        static const bool wait = [] {
+            const char* env = std::getenv("SHADGT_VR_BUILD_EARLY_WAIT");
+            return !(env && env[0] == '0');
+        }();
+        if (!wait) return;
+        ++RytyVr::Early::g_page_waits;
+        Await(frame - 1, frame);
+    }
+
     void Await(u64 of, u64 frame) {
         CardWrites::g_last_early = frame;
         static const bool wait = [] {
@@ -214,6 +266,7 @@ private:
 #endif
             const u64 from = page << PageBits, to = from + PageBytes;
             AwaitReaders(at.frame, frame); // FIX-GT7-459
+            if (at.frame != ~u64{0} && DrawnBefore(page, page, frame) && !Finished(frame - 1) && Changed(page, at)) AwaitDrawn(frame);
             if (at.frame == ~u64{0}) { // its first copy is made here: is the memory there?
                 if (!CopyPart(run_from, run_to) || !CopyNow(from, to)) return false;
                 run_from = run_to = 0;
@@ -354,6 +407,8 @@ private:
     std::vector<Page> pages;
     std::vector<u64> fresh; ///< A bit for each page copied in fresh_epoch and not refused.
     std::vector<u32> fresh_words;
+    std::array<std::array<u64, (Capacity >> PageBits) / 64>, 2> drawn{}; ///< PERF-GT7-769: a bit for each page a draw read, by frame
+    u64 drawn_frame = 0;
     u32 fresh_epoch = 0;
     std::vector<Owned> owned;
     std::vector<std::pair<u64, u64>> kept;

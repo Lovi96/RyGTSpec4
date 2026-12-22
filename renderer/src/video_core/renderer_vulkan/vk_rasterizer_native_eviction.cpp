@@ -631,7 +631,7 @@ void NativeRenderer::EvictImages() {
     // that goes idle in between is kept when eviction meets it, while the budget allows.
     // Entries are keys only, never read through: one may be gone by the end of a walk.
     auto& kept_textures = kept_texture_cache;
-    constexpr u32 KeptShardsPerFrame = 3;
+    constexpr u32 KeptShardsPerFrame = 1; // PERF-GT7-767: of 64; 3 was 0.4 % of the recorder
     // VRAM-PRESSURE-001: a device allocation failed (a heavy track's 257 MB buffer on an 8 GB
     // card, 17 failures and then an abort, while up to 805 MB of idle textures were kept).
     // This pass keeps none of them, so the next attempt finds the room.
@@ -728,6 +728,7 @@ void NativeRenderer::EvictImages() {
     };
     trace.Next(3);
     const auto on_evict = [&](Native::ImageEntry& entry) {
+        std::erase_if(kept_texture_scan, [&](const auto& candidate) { return candidate.entry == &entry; });
         if (kept_textures.erase(&entry) != 0) {
             kept_texture_bytes -= std::min<u64>(kept_texture_bytes,
                                                 std::max<u64>(entry.info.guest_size, 1));

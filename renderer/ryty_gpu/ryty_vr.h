@@ -86,7 +86,7 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
 bool TakeEarlyFrameEnd();
 void FrameEndOnGpu();
 void FrameEndRecorded(Rasterizer& rasterizer); ///< the recorder got to it (PERF-GT7-397)
-void FrameEndReplayed(); ///< and the command thread (FIX-GT7-763)
+void FrameEndReplayed(u64 number); ///< and the command thread (FIX-GT7-763)
 /// PERF-GT7-395: whether a stereo frame's end is signaled once it is decoded, not only when recorded.
 bool EndsAtDecode();
 bool DepthReadRuns(); ///< PERF-GT7-426: false with the test word "noruns"

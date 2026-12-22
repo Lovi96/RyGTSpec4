@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -210,6 +211,99 @@ void ClearModuleCode(vk::Device device) {
     module_code.erase(static_cast<VkDevice>(device));
 }
 
+namespace {
+// FIX-GT7-774: loops of GT7's that a count of 0 in memory sends round 2^32 times, which loses the device: the card is at
+// one wave when it is given up, without a wrong address (six times from 12-20 to 12-22).
+// - compute, `i < count - 1`: the detail levels in the culling (cs 5972569e), the particles' curves (328363fd, a9b05c52,
+//   6acda3e7, 323618e9). Ends after 2^20 turns now; the counts are 4 at most in the one, 16 bits in the others.
+// - hull shaders, `do ... while (count-- != 1)` over a patch's control points, some 1,500 programs: `> 1` now, the same for
+//   every count but 0.
+// That one of them was it is not proven. SHADGT_LOOP_LIMITS=0: as the game has them.
+bool LoopLimits(std::span<const u32> code, std::vector<u32>& out) {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_LOOP_LIMITS");
+        return !(env && env[0] == '0');
+    }();
+    if (!on || !Common::IsGt7() || code.size() < 5) return false;
+    enum : u32 { ExtInstImport = 11, ExtInst = 12, EntryPoint = 15, Constant = 43, IAdd = 128, INotEqual = 171, UGreaterThan = 172, ULessThan = 176, Phi = 245, UMin = 38 };
+    constexpr u32 MostTurns = 1u << 20;
+    u32 model = ~0u, glsl = 0;
+    std::vector<u32> ones, minus_ones; // the constants with these bits, one for each type
+    const auto among = [](const std::vector<u32>& list, u32 id) { return std::ranges::find(list, id) != list.end(); };
+    std::unordered_map<u32, u32> less_one; // the result of x + 0xffffffff -> x
+    std::unordered_map<u32, u32> types;    // and its type
+    std::unordered_map<u32, size_t> after; // where a constant of a type can go
+    std::unordered_map<u32, size_t> phis;
+    std::vector<size_t> compares;
+    for (size_t at = 5; at < code.size();) {
+        const u32 words = code[at] >> 16, op = code[at] & 0xffff;
+        if (words == 0 || at + words > code.size()) return false;
+        if (op == EntryPoint) {
+            model = code[at + 1];
+            if (model != 5 && model != 1) return false; // compute, tessellation control
+        } else if (op == ExtInstImport && words >= 5 && std::strcmp(reinterpret_cast<const char*>(&code[at + 2]), "GLSL.std.450") == 0) {
+            glsl = code[at + 1];
+        } else if (op == Constant && words == 4 && code[at + 3] == 0xffffffffu) {
+            minus_ones.push_back(code[at + 2]);
+            after[code[at + 1]] = at + words;
+        } else if (op == Constant && words == 4 && code[at + 3] == 1u) {
+            ones.push_back(code[at + 2]);
+        } else if (op == IAdd && (among(minus_ones, code[at + 3]) || among(minus_ones, code[at + 4]))) {
+            less_one.emplace(code[at + 2], among(minus_ones, code[at + 3]) ? code[at + 4] : code[at + 3]);
+            types.emplace(code[at + 2], code[at + 1]);
+        } else if (op == Phi) {
+            phis.emplace(code[at + 2], at);
+        } else if (op == (model == 5 ? ULessThan : INotEqual)) {
+            compares.push_back(at);
+        }
+        at += words;
+    }
+    if (minus_ones.empty() || compares.empty()) return false;
+    if (model == 1) {
+        for (const size_t at : compares) {
+            const bool first = among(ones, code[at + 3]);
+            const u32 value = first ? code[at + 4] : code[at + 3];
+            const auto phi = phis.find(value);
+            if ((!first && !among(ones, code[at + 4])) || phi == phis.end()) continue;
+            const u32 words = code[phi->second] >> 16;
+            bool counts_down = false;
+            for (u32 i = 3; i + 1 < words; i += 2) {
+                const auto step = less_one.find(code[phi->second + i]);
+                counts_down |= step != less_one.end() && step->second == value;
+            }
+            if (!counts_down) continue;
+            if (out.empty()) out.assign(code.begin(), code.end());
+            const u32 one = first ? code[at + 3] : code[at + 4];
+            out[at] = (5u << 16) | UGreaterThan;
+            out[at + 3] = value, out[at + 4] = one;
+        }
+        return !out.empty();
+    }
+    std::erase_if(compares, [&](size_t at) { return !phis.contains(code[at + 3]) || !less_one.contains(code[at + 4]); });
+    if (compares.empty() || glsl == 0) return false;
+    const u32 uint_type = types[code[compares.front() + 4]];
+    std::erase_if(compares, [&](size_t at) { return types[code[at + 4]] != uint_type; });
+    if (!after.contains(uint_type)) return false;
+    const size_t after_minus_one = after[uint_type];
+    u32 bound = code[3];
+    const u32 most = bound++;
+    out.reserve(code.size() + 4 + compares.size() * 7);
+    out.assign(code.begin(), code.begin() + after_minus_one);
+    out.insert(out.end(), {(4u << 16) | Constant, uint_type, most, MostTurns});
+    size_t from = after_minus_one;
+    for (const size_t at : compares) {
+        out.insert(out.end(), code.begin() + from, code.begin() + at);
+        const u32 limited = bound++;
+        out.insert(out.end(), {(7u << 16) | ExtInst, uint_type, limited, glsl, UMin, code[at + 4], most});
+        out.insert(out.end(), {code[at], code[at + 1], code[at + 2], code[at + 3], limited});
+        from = at + 5;
+    }
+    out.insert(out.end(), code.begin() + from, code.end());
+    out[3] = bound;
+    return true;
+}
+} // namespace
+
 vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool keep_code) {
     // FIX-GT7-143: GT7's HDR interface shaders with the wanted white.
     std::vector<u32> patched;
@@ -225,6 +319,12 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool k
             }
             code = patched;
         }
+    }
+    std::vector<u32> limited; // FIX-GT7-774
+    if (LoopLimits(code, limited)) {
+        code = limited;
+        static std::atomic<u32> told{};
+        if (const u32 n = ++told; n <= 8 || n % 500 == 0) LOG_WARNING(Render_Vulkan, "FIX-GT7-774: {} shaders with a limit for a loop", n);
     }
 #ifdef RYTY_GPU
     std::vector<u32> placed; // GFX-GT7-371

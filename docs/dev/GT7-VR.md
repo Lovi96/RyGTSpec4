@@ -842,6 +842,7 @@ Three caught, each for one picture, wide and sharp view alike: a car's cabin aro
 Test builds look for them: word `flash` (DIAG-GT7-443, `flash2.sh`, `flashkind.py`) compares 64 rows of each picture with the ones before and after.
 All three came with PERF-GT7-397 on (`SHADGT_VR_BUILD_EARLY`), none in about as much driving without: too few to prove it. That setting lets the game write a frame while
 the card still draws the one whose memory it reuses. On the headset in Tokyo's traffic it gains nothing now (on 88.3 to 89.5 pictures a second, off 89.1 and 89.8), so it is off.
+(On again since PERF-GT7-769: the build waits for the copies and compute lists of the memory it takes over.)
 
 The same detector shows the sun's glare going on or off for a single picture, at times in the left eye only: 45 times in 72 s with it, 9 without: that was chance, how long the sun was in view. Solved below.
 
@@ -1124,6 +1125,34 @@ Compared inside one race (`RYGT_VR_AB=<letter>`, development builds: old and new
   over an object of the game (most likely that late work; the writer was not caught): a crash in its thread "PCL Event" (libc +0x21c44) after 60 to 190 s, three runs of three. The culling's labels now wait for the rain's graphics work too: two races of 240 s without it, and one of 200 s
   with the sides alternating: pictures/s +10.7 % (+-1.3), between +6 % and +11 % on the way.
 - 758: the six faces of the sky cube (`a39432c1`) are made side by side; each waited for the one before (`SHADGT_VR_SKY_FACES=0`: as before).
+
+### The frame's build let go early, safely (PERF-GT7-397, FIX-GT7-763, 764, PERF-GT7-769, 2026-12-22)
+
+`SHADGT_VR_BUILD_EARLY` is on again: the game builds frame F+1 as soon as F-1 is recorded, though the card is still at it and its memory is taken over. High Speed Ring in the rain, sides alternating in one race:
++2.8, +5.8, +4.3 %, and with the guards below +4.9 % (+-0.9). Separate launches showed more (74.7 against 83.0), but launches of one build differ that much by themselves.
+What has to be over first: the command thread's copies of the frame's constants (763), its compute lists (764: the particle programs read their emitters where the game wrote them), an open one included. And:
+- a frame that made a mirror, gathered views, or read per-frame memory that `per_frame_shadow.h` did not copy counts as recorded only when the card is done with it (`ryty_vr_early.h`): some 2 % of frames.
+- a page of the per-frame copy that the last frame's *draws* may still read and that is due again: compared with the copy, and only if it changed the recorder waits for the card (0 to 10 of 600 frames).
+  `SHADGT_VR_BUILD_EARLY_WAIT=0`: it doesn't.
+- memory outside it that the card reads in place: `SHADGT_VR_WATCH_IN_PLACE=1` (development builds; with `SHADGT_BUFFER_BIND_MEMO=0`) hashes it when recorded and when the card is done. After 764 nothing changed in between.
+Development builds write `[early]` lines with the counts. Pictures: word `flash`, 150 s of Tokyo and 100 s of High Speed Ring, before the last guards: no surface out of place.
+
+### The recorder in the pack (PERF-GT7-761, 765 to 768, 2026-12-22)
+
+At High Speed Ring's start in the rain the recorder sets the pace: 12.3 to 13 ms a picture, idle for 0.7 to 1.1. Launches of one build differ (78 to 90 there): the windscreen's drops (`f13d135c`) take 0.24 to 0.93 ms.
+- 761: draws whose numbers the card worked out are recorded from the one before too: a job -7.4 %, pictures +-0. 11 million compared, none differed. `SHADGT_VR_REPEAT_INDIRECT=0`: as before.
+- 765: the depth and colour picture of one address remember each other; the lookup's shared lock was 2.6 % of the recorder. `SHADGT_TWIN_MEMO=0`: as before.
+- 766: a filter by 256 KB blocks before the ranges the compute queue writes. 767: a shorter hash for the texture memo; idle pictures looked for in 4 of 64 parts a frame, not 8.
+- 768: a repeated draw with other vertices or tables but the same pictures keeps them. 12 million compared, none differed. `SHADGT_REPEAT_PICTURES=0`: as before.
+- 765 and 768 together, sides alternating in one race: a job -7.2 % (+-0.7), pictures +-0; the recorder is busy 50 to 75 % of the time in the pack instead of 83.
+- A higher priority for the compute queue is refused by Windows.
+
+### Loops without an end (FIX-GT7-774, 2026-12-22)
+
+Six losses of the card from 12-20 to 12-22 have the same report: one running wave (once two), no wrong address (Goodwood, Tokyo Expressway twice, three not known). Two of them were without the compute queue and late completion.
+In 28,924 stored shaders two kinds of loops go round 2^32 times when a count read from memory is 0, which is also what a read outside a buffer gives: `i < count - 1` in the culling (`5972569e`) and the
+particles (`328363fd`, `a9b05c52`, `6acda3e7`, `323618e9`), and `do ... while (count-- != 1)` over a patch's control points in 1,664 hull shaders. `LoopLimits` in `vk_shader_util.cpp` ends the first after 2^20 turns
+and the second at 0; every other count runs as before. `SHADGT_LOOP_LIMITS=0`: as the game has them. **Not proven** that it was one of them: no report named the shader. `SHADGT_VR_TRAIL=1` would, at the next loss.
 
 ### Switches to try, all off (GFX-GT7-731 to 735, PERF-GT7-734)
 

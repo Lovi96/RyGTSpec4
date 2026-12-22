@@ -146,6 +146,10 @@ public:
     std::atomic<bool> gpu_backing_written{false};
     bool from_cpu = false; ///< texture data the CPU wrote; render targets are GPU-only
     std::atomic<bool> possible_depth_twin{true};
+    /// PERF-GT7-765 (recorder only): what DepthTwinOf found, and the registry's generation before it looked
+    /// (0: ask each time, as with several candidates, among which the last use decides).
+    ImageEntry* twin_seen = nullptr;
+    u64 twin_generation = 0;
     std::atomic<bool> needs_upload{false};
     /// PERF-GTS-384: the frame of its last upload (see ImageRegistry::UploadDue).
     std::atomic<u64> upload_frame{UINT64_MAX};

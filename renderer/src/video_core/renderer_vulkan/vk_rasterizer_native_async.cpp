@@ -213,6 +213,17 @@ bool NativeRenderer::AsyncWriteOk(VAddr address, u64 size, u64& wait) {
     async_ranges.push_back({address, address + size, r.scheduler.CurrentTick()});
     async_lowest = std::min(async_lowest, address);
     async_highest = std::max(async_highest, address + size);
+    async_blocks = {}; // PERF-GT7-766
+    static_assert(Block == u64{1} << AsyncBlockShift);
+    for (const auto& range : async_ranges) {
+        if ((range.end - range.begin) >> AsyncBlockShift >= 4096) {
+            async_blocks.fill(~u64{0});
+            break;
+        }
+        for (u64 block = range.begin >> AsyncBlockShift; block < range.end >> AsyncBlockShift; ++block) {
+            async_blocks[(block >> 6) & 63] |= u64{1} << (block & 63);
+        }
+    }
 #ifdef RYGT_VR_DEV
     if (static u32 shown = 0; shown++ % 600 < 30) {
         std::fprintf(stderr, "[ring] first %llx +%llx frame %llu known %zu\n", (unsigned long long)address, (unsigned long long)size, (unsigned long long)frame, async_ranges.size());

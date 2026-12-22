@@ -837,17 +837,19 @@ void NativeRenderer::CarryShadowTiles(Native::ImageEntry& depth, Native::ImageEn
     CountShadowCarry(true, true, offset, frame);
 }
 
-Native::ImageEntry* NativeRenderer::DepthTwinOf(const Native::ImageEntry& entry) {
+Native::ImageEntry* NativeRenderer::DepthTwinOf(const Native::ImageEntry& entry, u32* candidates) {
     const auto& info = entry.info;
     return registry->FindExisting(info.guest_address, [&](const Native::ImageEntry& other) {
         const auto& o = other.info;
-        return &other != &entry && !other.from_cpu && other.image &&
+        const bool fits = &other != &entry && !other.from_cpu && other.image &&
                o.props.is_depth != info.props.is_depth && !o.props.has_stencil &&
                o.num_samples == 1 && o.num_bits == info.num_bits &&
                o.size.width == info.size.width && o.size.height == info.size.height &&
                o.resources.levels == info.resources.levels &&
                o.resources.layers == info.resources.layers && o.type == info.type &&
                (o.props.is_depth || LiverpoolToVK::IsFormatDepthCompatible(o.pixel_format));
+        if (fits && candidates) ++*candidates;
+        return fits;
     });
 }
 
@@ -871,7 +873,23 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
         !entry.possible_depth_twin.load(std::memory_order_acquire)) {
         return;
     }
-    Native::ImageEntry* twin = DepthTwinOf(entry);
+    // PERF-GT7-765: the lookup took the shard's shared lock and walked its map for each bound target: 2.6 % of the
+    // recorder in the pack at High Speed Ring. What it finds changes only with the registry's generation (a picture
+    // made, dropped or reused).
+    static const bool remembered = [] {
+        const char* env = std::getenv("SHADGT_TWIN_MEMO");
+        return !(env && env[0] == '0');
+    }();
+    Native::ImageEntry* twin;
+    const u64 generation_now = registry->Generation();
+    if (remembered && RytyVr::Ab::Side('r') && generation_now != 0 && entry.twin_generation == generation_now) {
+        twin = entry.twin_seen;
+    } else {
+        u32 candidates = 0;
+        twin = DepthTwinOf(entry, &candidates);
+        entry.twin_seen = twin;
+        entry.twin_generation = candidates <= 1 ? generation_now : 0;
+    }
     if (!twin) {
         return;
     }

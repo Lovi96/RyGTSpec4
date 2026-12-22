@@ -276,6 +276,19 @@ PerFrameShadow* NativeRenderer::FrameShadow(VAddr address) {
     return shadow;
 }
 
+/// PERF-GT7-769: per-frame memory the graphics list reads where it is: the frame is held back.
+void NativeRenderer::NoteNotCopied(VAddr address, u64 size) {
+    if (in_async) return;
+    RytyVr::Early::Note(RytyVr::Early::NoCopy);
+#ifdef RYGT_VR_DEV
+    static std::map<std::array<u64, 3>, u64> told;
+    if (told.size() < 60 && ++told[{g_bind_hash, size, u64(RytyVr::Early::g_dispatch)}] == 1) {
+        std::fprintf(stderr, "[early] not copied: %llx+%llx, %s, bound last %llx, frame %llu\n", (unsigned long long)address, (unsigned long long)size,
+                     RytyVr::Early::g_dispatch ? "a dispatch" : "a draw", (unsigned long long)g_bind_hash, (unsigned long long)frame);
+    }
+#endif
+}
+
 PerFrameShadow* NativeRenderer::RewrittenShadow(VAddr address) {
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_GT7_MESH_COPY");
@@ -322,6 +335,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
                 Ctx().memo_kind = MemoKind::None;
                 return found;
             }
+            NoteNotCopied(address, size);
         }
     }
     // OPT-003: the range's last result, when nothing it depends on changed.
@@ -624,6 +638,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
             }
             if (found) {
                 Ctx().last_bound = Bound::InPlace;
+                if (!write && !in_async) RytyVr::Early::Note(RytyVr::Early::Listed);
                 if (write) {
                     DropMirrors(address, size); // NAT-150: the GPU writes guest memory there
                 } else if (!mirror) {
@@ -714,6 +729,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
     if (auto* direct = r.buffer_cache.GetDirectMemory();
         direct && direct->EnsureImported(address, size)) {
         if (const auto found = direct->FindBuffer(address, size)) {
+            if (!write && !in_async) RytyVr::Early::Note(RytyVr::Early::g_dispatch ? RytyVr::Early::ByDispatch : RytyVr::Early::InPlace);
             if (!mirror) {
                 Ctx().memo_kind = MemoKind::InPlace; // OPT-003 (vertices and indices keep looking:
             }                                  // they become mirrors when bound again)
@@ -1205,6 +1221,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GatherOnGpu(VAddr addr
     }
     ++made;
     made_bytes += gather_size;
+    if (!in_async) RytyVr::Early::Note(RytyVr::Early::Gather); // PERF-GT7-769
     auto gathered = device->CreateBuffer({.size = gather_size,
                                           .usage = Native::Rhi::BufferUsageStorage |
                                                    Native::Rhi::BufferUsageVertex |

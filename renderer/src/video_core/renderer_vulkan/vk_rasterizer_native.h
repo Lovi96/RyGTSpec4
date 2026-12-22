@@ -1338,6 +1338,7 @@ private:
     std::optional<std::pair<vk::Buffer, u64>> SnapshotRange(VAddr address, u64 size);
     /// PERF-GT7-303: the video-memory copy of GT7's per-frame memory, when on and `address` is in it.
     PerFrameShadow* FrameShadow(VAddr address);
+    void NoteNotCopied(VAddr address, u64 size);
     PerFrameShadow* RewrittenShadow(VAddr address); // PERF-GT7-307
     void DropGathers(VAddr address, u64 size); // PERF-GTS-365, FIX-SGT-282
     std::optional<std::pair<vk::Buffer, u64>> GuestBufferLookup(VAddr address, u64 size, bool write,
@@ -1925,7 +1926,7 @@ private:
     std::array<ShadowTiles, 4> shadow_tiles{};
     bool tile_dispatch = false; ///< the dispatch being bound writes one tile and reads nothing of its target
     static int ShadowTileMode();
-    Native::ImageEntry* DepthTwinOf(const Native::ImageEntry& entry);
+    Native::ImageEntry* DepthTwinOf(const Native::ImageEntry& entry, u32* candidates = nullptr);
     ShadowTiles* PendingTiles(const Native::ImageEntry& color);
     bool ShadowTileReady(const Native::ImageEntry& color);
     void NoteShadowTile(const Native::ImageEntry& color, const vk::Rect2D& rect);
@@ -2264,8 +2265,20 @@ private:
     };
     std::vector<AsyncRange> async_ranges;
     VAddr async_lowest = ~VAddr{0}, async_highest = 0;
+    /// PERF-GT7-766: a bit for each 256 KB block of them (the block's number modulo 4096): most buffers a draw
+    /// binds lie between the ranges, and each was compared with all 48.
+    static constexpr u32 AsyncBlockShift = 18;
+    std::array<u64, 64> async_blocks{};
+    bool MayMeetAsync(VAddr address, u64 size) const {
+        const u64 first = address >> AsyncBlockShift, last = (address + std::max<u64>(size, 1) - 1) >> AsyncBlockShift;
+        if (last - first > 16) return true;
+        for (u64 block = first; block <= last; ++block) {
+            if ((async_blocks[(block >> 6) & 63] >> (block & 63)) & 1) return true;
+        }
+        return false;
+    }
     void NoteGraphicsUse(VAddr address, u64 size) {
-        if (address < async_highest && address + size > async_lowest && !in_async) {
+        if (address < async_highest && address + size > async_lowest && !in_async && MayMeetAsync(address, size)) {
             NoteGraphicsUseIn(address, size);
         }
     }

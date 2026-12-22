@@ -881,6 +881,7 @@ void NativeRenderer::MakePendingMirrors() {
             const vk::Buffer dst{Handle<VkBuffer_T>(buffer->NativeHandle())};
             s.cmd.copyBuffer(view.Handle(), dst, vk::BufferCopy{
                 .srcOffset = view_offset, .dstOffset = offset, .size = bytes});
+            RytyVr::Early::Note(RytyVr::Early::NewMirror); // PERF-GT7-769
         });
         if(mirror_diag) {
             u32 why=MirrorAcquirePending;

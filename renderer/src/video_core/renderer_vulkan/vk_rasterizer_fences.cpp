@@ -88,19 +88,20 @@ void NoteHeldLabelAbFlip() {
 #endif
 }
 
-void Rasterizer::AfterReplay(void (*call)()) {
+void Rasterizer::AfterReplay(void (*call)(u64), u64 number) {
     // FIX-GT7-764: the particle programs read their emitters where the game wrote them (cs 67aa3f3c, by turns two lists),
     // so the frame's compute lists have to be done on the card too. They come first in a frame.
     AsyncCompute* const lists = native ? native->Async() : nullptr;
+    if (lists) native->SubmitAsync(); // PERF-GT7-769: one still open is the frame's too
     u64 value = lists ? lists->OpenValue() - 1 : 0;
 #ifdef RYGT_VR_DEV
     if (RytyVr::Ab::g_on && RytyVr::Ab::g_what == 'l' && !RytyVr::Ab::Side('l')) value = 0;
 #endif
-    const auto then = [call, lists, value] {
+    const auto then = [call, number, lists, value] {
         if (value != 0) {
-            lists->Defer(value, call);
+            lists->Defer(value, [call, number] { call(number); });
         } else {
-            call();
+            call(number);
         }
     };
     if (auto* const ring = scheduler.CommandThreadRing()) {
