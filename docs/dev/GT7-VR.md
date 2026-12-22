@@ -928,6 +928,21 @@ Speed of 452 to 455, release builds on the stand-in headset at 90, the car drivi
 Build 584 (with 456) at Lago Maggiore: 71 to 84 in the pack for the first 16 s, then 85 to 91, on the Varjo itself (`fpsv.sh`); 75 to 84, then 84 to 90, on the stand-in. The stand-in is no
 faster than the headset in the same race. Races differ by more than builds do: 570, 86 to 91 in one run, did 67 to 83 in the next.
 
+### Slower because of other programs, not the builds (2026-12-22)
+
+"Perf went down today" was looked into on the Varjo, race start at Lago Maggiore, the car driving itself, first 15 s in the pack:
+
+| what else ran | pictures a second in the pack | runs |
+|---|---|---|
+| a haptics program with an animated window (snow), 4 to 5 % of the card by itself | 77.7 to 80.7, mean 79.4 | 9 (builds 506, 547, 584) |
+| the same without the animation, or closed | 83.4, 86.5, 87.5 | 3 (build 584) |
+| a script on all processor cores | 18 to 55, and 54 to 64 | 2 |
+
+After 20 s all are at 88 to 90. The three builds do not differ. Tokyo, where the card has room left, lost nothing measurable to the animation (87.3 and 87.9 with it, 87.3 and 88.8
+without). The settings added on the 21st (`SHADGT_VR_SHARPEN=0.3`, `SHADGT_TEXTURE_LOD_BIAS=-0.5`, `SHADGT_VR_SHARP_DENSITY=1.5`) cost nothing measurable either, one to two runs each. In the
+pack at Lago Maggiore the card is the limit (92 to 93 % busy), so each program that draws all the time takes pictures from the game. Before measuring, look at what else uses the card and the
+processor, and compare builds in turn, never against numbers of another hour.
+
 ### Open: a start that ends by itself (2026-12-21)
 
 One start of 104 since the wheel code of GT7-450 ended within a second, without an error or a crash event, the last line of its log being the wheel's settings ("[wheel] strength ..."). So between that and
