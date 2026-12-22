@@ -808,3 +808,26 @@ What it was not: depth. The paint is drawn after the road with an offset of its 
 
 Tools (in `D:/RyGT-dev`): `hunt.py` finds by halves which pixel shaders a measured thing hangs on (needs a word that hides the draws of one shader, taken out again),
 `ditherscan.py` lists the shaders with the tile.
+
+### Signs that smeared while driving, and the course's textures (GFX-GT7-440, 442, 2026-12-21)
+
+Lago Maggiore's start straight, old and new in turn at 92 and 101 km/h: lettering on the walls and the Maggiore board doubled and smeared before, clean now.
+Cause: the game's own jitter (GFX-GT7-440), as for the shaking. Parked there was no difference.
+
+GFX-GT7-442 (`SHADGT_VR_COURSE_TEXTURES`, metres, 0 off): the course's textures get the room they lack (Lago Maggiore: 118 MiB of 281, 163 added) and are loaded
+in full size up to 600 m instead of 150. Whole textures 147 -> 343 of 378, wanted and not loaded 69-78 -> 0. On the boards compared nothing to be seen: they are as
+sharp as their pixels allow. Tokyo on the headset stays at 88 to 90 with it.
+
+### Surfaces out of place for one picture (FIX-GT7-436, 443, 2026-12-21)
+
+Three caught, each for one picture, wide and sharp view alike: a car's cabin around the camera 2 s after a start, a dark surface over the sky, a building made flat.
+Test builds look for them: word `flash` (DIAG-GT7-443, `flash2.sh`, `flashkind.py`) compares 64 rows of each picture with the ones before and after.
+All three came with PERF-GT7-397 on (`SHADGT_VR_BUILD_EARLY`), none in about as much driving without: too few to prove it. That setting lets the game write a frame while
+the card still draws the one whose memory it reuses. On the headset in Tokyo's traffic it gains nothing now (on 88.3 to 89.5 pictures a second, off 89.1 and 89.8), so it is off.
+
+The same detector shows the sun's glare going on or off for a single picture, at times in the left eye only: 45 times in 72 s with it, 9 without. Not solved.
+
+### The race's steps (FIX-GT7-435, 439, 2026-12-21)
+
+Headset, Tokyo's traffic, steps the race missed in 10 s: 1 to 5 with FIX-GT7-435, 5 and 6 without; the refresh clock's own thread makes no difference there (0 to 8).
+With PERF-GT7-397 off: 0 and 5.

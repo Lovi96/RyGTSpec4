@@ -225,10 +225,15 @@ struct LateCompletion {
 };
 LateCompletion g_late;
 
-bool BuildsEarly() { // SHADGT_VR_BUILD_EARLY=0: off
+/// PERF-GT7-397. Off since FIX-GT7-443: the game then writes a frame while the card is still at the one whose memory it
+/// takes over, and it gains nothing any more. SHADGT_VR_BUILD_EARLY=1, word "buildearly": on.
+bool BuildsEarly() {
+#ifdef RYGT_VR_DEV
+    if (Dev("buildearly")) return true;
+#endif
     static const bool on = [] {
         const char* const env = std::getenv("SHADGT_VR_BUILD_EARLY");
-        return !(env && env[0] == '0');
+        return env && env[0] == '1';
     }();
     return on;
 }
@@ -1798,6 +1803,79 @@ private:
     }
 
 #ifdef RYGT_VR_DEV
+    /// DIAG-GT7-443, word "flash": looks at 64 rows of each new picture, in 128 fields, and tells of one that differs from both its
+    /// neighbours over a good part of the view while these are alike: a mesh that flew apart for one picture. The three go to
+    /// vrtest/flash.bin (number, share, then 3 x 2 x 64 x 128 bytes of brightness).
+    void LookForFlash(const Picture& picture) {
+        static constexpr u32 kRows = 64, kFields = 128;
+        static VkBuffer buffer{};
+        static VmaAllocation memory{};
+        static VmaAllocationInfo mapped{};
+        static std::array<std::vector<u8>, 3> last;
+        static u32 pictures = 0, found = 0;
+        if (!Dev("flash") || picture.layers != 2 || picture.width < kFields || picture.width > 2048) {
+            for (auto& one : last) one.clear();
+            return;
+        }
+        if (!buffer) {
+            const VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                          .size = u64{2048} * 4 * kRows * 2,
+                                          .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+            const VmaAllocationCreateInfo host{
+                .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                .usage = VMA_MEMORY_USAGE_AUTO};
+            if (vmaCreateBuffer(g_vulkan->GetAllocator(), &info, &host, &buffer, &memory, &mapped) != VK_SUCCESS) return;
+        }
+        const u32 width = picture.width, height = picture.height;
+        std::vector<vk::BufferImageCopy> rows;
+        for (u32 eye = 0; eye < 2; ++eye) {
+            for (u32 row = 0; row < kRows; ++row) {
+                rows.push_back({.bufferOffset = u64{eye * kRows + row} * width * 4,
+                                .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, eye, 1},
+                                .imageOffset = {0, s32((row * 2 + 1) * height / (kRows * 2)), 0},
+                                .imageExtent = {width, 1, 1}});
+            }
+        }
+        (void)commands.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        commands.copyImageToBuffer(vk::Image{picture.image}, vk::ImageLayout::eGeneral, vk::Buffer{buffer}, rows);
+        (void)commands.end();
+        const vk::SubmitInfo submit{.commandBufferCount = 1, .pCommandBuffers = &commands};
+        const vk::Device device = g_vulkan->GetDevice();
+        if (queue.submit(submit, fence) != vk::Result::eSuccess ||
+            device.waitForFences(fence, true, ~0ull) != vk::Result::eSuccess) return;
+        (void)device.resetFences(fence);
+        vmaInvalidateAllocation(g_vulkan->GetAllocator(), memory, 0, VK_WHOLE_SIZE);
+        std::vector<u8> now(size_t{2} * kRows * kFields);
+        const u8* const from = static_cast<const u8*>(mapped.pMappedData);
+        for (size_t at = 0; at < now.size(); ++at) {
+            const u32 row = u32(at / kFields), field = u32(at % kFields);
+            u32 sum = 0, n = 0;
+            for (u32 x = field * width / kFields; x < (field + 1) * width / kFields; ++x, ++n) {
+                const u8* const pixel = from + (u64{row} * width + x) * 4;
+                sum += pixel[0] + 2 * pixel[1] + pixel[2];
+            }
+            now[at] = u8(sum / (4 * n));
+        }
+        std::rotate(last.begin(), last.begin() + 1, last.end());
+        last[2] = std::move(now);
+        ++pictures;
+        if (last[0].empty() || last[1].empty()) return;
+        u32 odd = 0;
+        for (size_t at = 0; at < last[2].size(); ++at) {
+            const int a = last[0][at], b = last[1][at], c = last[2][at];
+            odd += std::abs(b - a) > 24 && std::abs(b - c) > 24 && std::abs(a - c) < 12;
+        }
+        if (odd * 50 > last[2].size()) { // 2 %
+            Log("flash %u in picture %u: %.1f %% of the view for one picture", ++found, pictures, 100.0 * odd / double(last[2].size()));
+            static std::FILE* const out = std::fopen("D:/RyGT-dev/vrtest/flash.bin", "wb");
+            if (out) {
+                const u32 head[2]{pictures, odd};
+                std::fwrite(head, sizeof(head), 1, out);
+                for (const auto& one : last) std::fwrite(one.data(), one.size(), 1, out);
+                std::fflush(out);
+            }
+        }
+    }
     /// Writes a picture as it goes to the headset: width, height, layers, then its bytes.
     bool Shoot(const Picture& picture, bool with_last = false) {
         static u32 number = 0;
@@ -2034,6 +2112,7 @@ private:
             }
         }
 #ifdef RYGT_VR_DEV
+        LookForFlash(*newest);
         if (Shoot(*newest) && newest->shown.side != 0) {
             Picture sharp;
             sharp.image = newest->sharp;
