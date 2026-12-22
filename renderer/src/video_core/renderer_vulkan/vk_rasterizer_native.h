@@ -1797,7 +1797,13 @@ private:
     /// NAT-120: GPU work wrote guest memory (targets there get a pending rewrite).
     void GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* pattern, bool exact);
     /// NAT-120: a target's pending rewrite, before it is used: a clear, or an upload.
-    void ApplyRewrite(Native::ImageEntry& entry);
+    /// PERF-GT7-703: `copied_next`: RefreshSources follows for the same picture. True: a clear was left out since that
+    /// copy overwrites all of it; pass it on to RefreshCleared.
+    bool ApplyRewrite(Native::ImageEntry& entry, bool copied_next = false);
+    bool NextCopyCovers(Native::ImageEntry& entry);
+    void RefreshCleared(Native::ImageEntry& entry, bool skipped);
+    /// PERF-GT7-702: one view for a depth target, whether the draw writes depth or only tests it.
+    static bool OneDepthView();
     /// NAT-132: fills the picture with a 32-bit pattern on the GPU (rows != 0: only those rows
     /// of the first mip and layer); false when it can't (compressed, multisampled).
     /// FIX-SGT-072 (review): `out_of_memory` is set when only the pattern buffer was missing.

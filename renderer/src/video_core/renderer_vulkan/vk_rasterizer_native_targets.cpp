@@ -321,7 +321,7 @@ bool NativeRenderer::TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPip
     if (depth_used &&
         (m.depth_flags != (u32(regs.depth_control.depth_enable) |
                            (u32(regs.depth_control.stencil_enable) << 1) |
-                           (u32(regs.depth_control.depth_write_enable) << 2)) ||
+                           (u32(!OneDepthView() && regs.depth_control.depth_write_enable) << 2)) ||
          std::memcmp(&m.depth_buffer, &regs.depth_buffer, sizeof(AmdGpu::DepthBuffer)) != 0 ||
          std::memcmp(&m.depth_view, &regs.depth_view, sizeof(AmdGpu::DepthView)) != 0 ||
          m.htile != regs.depth_htile_data_base.GetAddress() ||
@@ -578,7 +578,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
                        (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid());
         m.depth_flags = u32(regs.depth_control.depth_enable) |
                         (u32(regs.depth_control.stencil_enable) << 1) |
-                        (u32(regs.depth_control.depth_write_enable) << 2);
+                        (u32(!OneDepthView() && regs.depth_control.depth_write_enable) << 2);
         m.depth_buffer = regs.depth_buffer;
         m.depth_view = regs.depth_view;
         m.htile = regs.depth_htile_data_base.GetAddress();

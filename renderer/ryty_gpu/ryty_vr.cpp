@@ -772,14 +772,36 @@ float Jitter() {
 bool PostPass() {
     return SmoothEdges() || Sharpen() > 0.0f;
 }
+/// GFX-GT7-708 (SHADGT_VR_SHARPEN_REACH, 1): how far the sharpening looks in the sharp view, in its pixels; no further
+/// than a pixel of the headset (its density).
+float SharpenReach() {
+    static const float wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_SHARPEN_REACH");
+        return env && *env ? std::clamp(std::strtof(env, nullptr), 1.0f, 2.0f) : 1.0f;
+    }();
+    return Dev("reach10") ? 1.0f : Dev("reach12") ? 1.25f : Dev("reach15") ? 1.5f : wanted;
+}
+/// GFX-GT7-707 (SHADGT_VR_DITHER=0: off): the game's last picture has 10 bits a colour, the headset's 8. A noise of
+/// one step hides the bands this makes in skies, fog and the dark cabin.
+bool Dither() {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_VR_DITHER");
+        return !(env && env[0] == '0');
+    }();
+    return on && !Dev("nodither");
+}
 struct PostConstants {
     float sharpen;
     u32 smooth_edges;
+    float reach;
+    float dither;
+    u32 frame;
 };
-PostConstants Post() {
+PostConstants Post(float dense = 1.0f) {
+    static u32 frame = 0; // the recorder's thread only
     // Dev words, with the pass on: "sharp0" none, "sharp3" 0.3, "sharp6" 0.6, "sharp10" full.
     const float amount = Dev("sharp0") ? 0.0f : Dev("sharp3") ? 0.3f : Dev("sharp6") ? 0.6f : Dev("sharp10") ? 1.0f : Sharpen();
-    return {amount, SmoothEdges() ? 1u : 0u};
+    return {amount, SmoothEdges() ? 1u : 0u, std::min(SharpenReach(), std::max(dense, 1.0f)), Dither() ? 1.0f / 255.0f : 0.0f, ++frame};
 }
 
 struct Retired {
@@ -2506,6 +2528,10 @@ float TaaShareWanted() {
     return wanted;
 }
 
+float TaaMark() { // vr_taa.frag's c[5]
+    return Dev("nocount") ? 3.0f : 2.0f;
+}
+
 /// GFX-GT7-445: 1: beside the sun vr_taa.frag blends as the game does; SHADGT_VR_SUN_TAA=0, word "suntaa": 0, not so.
 float SunAsGame() {
     static const float wanted = [] {
@@ -2522,13 +2548,22 @@ float SunAsGame() {
 
 // GFX-GT7-430: how vr_taa.frag, which stands in for the game's TAA, blends: the share of a new picture and how
 // fast a sample counts less with its distance from the pixel's middle (0: only the nearest one counts).
-bool TaaShare(float& share, float& falloff) {
+// GFX-GT7-706: `wide`: the wide view's own share, SHADGT_VR_TAA_SHARE_WIDE. Its pixels are large and lie at the edge
+// of the eye, which sees flicker best; a glance uncovers nothing in it, for it does not move with the eyes.
+bool TaaShare(float& share, float& falloff, bool wide) {
     static const float wanted = TaaShareWanted();
-    share = wanted, falloff = 3.0f;
+    static const float wanted_wide = [] {
+        const char* const env = std::getenv("SHADGT_VR_TAA_SHARE_WIDE");
+        return env && *env ? std::clamp(std::strtof(env, nullptr), 0.02f, 1.0f) : 0.07f;
+    }();
+    share = wide && wanted > 0.0f ? wanted_wide : wanted, falloff = 3.0f;
 #ifdef RYGT_VR_DEV
     if (Dev("taagame")) return false;
     if (Dev("taa08")) share = 0.08f;
     if (Dev("taa18")) share = 0.18f;
+    if (wide && Dev("wide05")) share = 0.05f;
+    if (wide && Dev("wide07")) share = 0.07f;
+    if (wide && Dev("wide12")) share = 0.12f;
     if (Dev("taaplain")) falloff = 0.0f;
     if (Dev("taasoft")) falloff = 1.0f;
 #endif
@@ -2613,12 +2648,23 @@ bool MakeRates(u32 width, u32 height) {
     return true;
 }
 
+/// GFX-GT7-712 (SHADGT_VR_RATES): the largest block of pixels that shares one shader run in the wide view: 4 (4x4, as it
+/// was made for one large view), 2 (2x2) or 0 (none). At 1280 pixels its blocks showed: clouds were made of squares.
+u32 LargestRate() {
+    static const u32 wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_RATES");
+        return env && *env ? u32(std::clamp(std::atoi(env), 0, 4)) : 2u;
+    }();
+    return Dev("norates") ? 0u : Dev("rates2") ? 2u : Dev("rates4") ? 4u : wanted;
+}
+
 /// Full detail around the gaze, then one shader run for 2x2 pixels, then for 4x4. An eye resolves about
 /// 60 / (1 + degrees / 2.3) pixels per degree, so with gaze the rings hide; without it they are wider.
 void WriteRates(u8* out, u32 columns, u32 rows, const XrFovf& fov, const XrVector3f& gaze, bool tracked) {
     const float near_cos = std::cos((tracked ? 12.0f : 20.0f) / 57.29578f);
     const float far_cos = std::cos((tracked ? 25.0f : 35.0f) / 57.29578f);
     const float near_2 = near_cos * near_cos, far_2 = far_cos * far_cos;
+    const u8 coarsest = LargestRate() > 2 ? 0xa : 0x5;
     const float left = std::tan(fov.angleLeft), right = std::tan(fov.angleRight);
     const float up = std::tan(fov.angleUp), down = std::tan(fov.angleDown);
     for (u32 row = 0; row < rows; ++row) {
@@ -2627,7 +2673,7 @@ void WriteRates(u8* out, u32 columns, u32 rows, const XrFovf& fov, const XrVecto
             const float x = left + (right - left) * (float(column) + 0.5f) / float(columns);
             const float along = std::max(x * gaze.x + y * gaze.y - gaze.z, 0.0f);
             const float cos_2 = along * along / (x * x + y * y + 1.0f);
-            *out++ = cos_2 >= near_2 ? 0x0 : cos_2 >= far_2 ? 0x5 : 0xa; // log2 width << 2 | log2 height
+            *out++ = cos_2 >= near_2 ? 0x0 : cos_2 >= far_2 ? 0x5 : coarsest; // log2 width << 2 | log2 height
         }
     }
 }
@@ -2659,7 +2705,9 @@ void UpdateRates(Scheduler& scheduler, u32 width, u32 height) {
 #endif
     direction = Turn(views.head.orientation, direction);
     std::array<XrVector3f, 2> gaze;
-    bool same = g_rates.written && g_rates.tracked == views.gaze_valid;
+    static u32 largest = 0;
+    bool same = g_rates.written && g_rates.tracked == views.gaze_valid && largest == LargestRate();
+    largest = LargestRate();
     for (u32 eye = 0; eye < 2; ++eye) {
         const XrQuaternionf& q = views.eye[eye].orientation;
         gaze[eye] = Turn({-q.x, -q.y, -q.z, q.w}, direction);
@@ -2777,7 +2825,8 @@ std::optional<FocusShown> AimSharpView() {
     // As many pixels to a degree as the headset asks for. Its own eye views are narrower (Locate).
     const float sharp = static_cast<float>(FocusSide());
     const float density = g_asked_height / high * dense;
-    return FocusShown{.x = at_x, .y = at_y, .zoom_x = across * density / sharp, .zoom_y = high * density / sharp};
+    return FocusShown{.x = at_x, .y = at_y, .zoom_x = across * density / sharp, .zoom_y = high * density / sharp,
+                      .dense = dense};
 }
 
 /// GFX-GT7-362: the eyes' copy for the headset with their edges smoothed, instead of the plain blit.
@@ -2827,7 +2876,7 @@ bool SmoothingReady(Picture& picture, u32 width, u32 height) {
         const VkImageCreateInfo info{
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .imageType = VK_IMAGE_TYPE_2D,
-            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .format = VK_FORMAT_A2B10G10R10_UNORM_PACK32, // GFX-GT7-707: as the game's
             .extent = {width, height, 1},
             .mipLevels = 1,
             .arrayLayers = 2,
@@ -2843,7 +2892,7 @@ bool SmoothingReady(Picture& picture, u32 width, u32 height) {
         }
         const vk::ImageViewCreateInfo from{.image = vk::Image{picture.smooth_from},
                                            .viewType = vk::ImageViewType::e2DArray,
-                                           .format = vk::Format::eR8G8B8A8Unorm,
+                                           .format = vk::Format::eA2B10G10R10UnormPack32,
                                            .subresourceRange = Range(2)};
         const vk::ImageViewCreateInfo to{.image = vk::Image{picture.image},
                                          .viewType = vk::ImageViewType::e2DArray,
@@ -2994,7 +3043,7 @@ void CopySharpView(vk::CommandBuffer commands, Picture& picture, vk::Image wide)
          {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &to}}};
     commands.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
     commands.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
-    const PostConstants post = Post();
+    const PostConstants post = Post(shown.dense);
     commands.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(post), &post);
     commands.dispatch((shown.side + 7) / 8, (shown.side + 7) / 8, 2);
     picture.shown = shown;
@@ -3022,11 +3071,8 @@ std::optional<vk::RenderingFragmentShadingRateAttachmentInfoKHR> PassRates(u32 w
             Log("pass of %ux%u, %u layers%s", width, height, layers, eyes ? ", an eye's size" : "");
         }
     }
-    if (Dev("norates")) {
-        return std::nullopt;
-    }
 #endif
-    if (!eyes || layers != 2 || !(depth || Dev("allrates"))) {
+    if (LargestRate() < 2 || !eyes || layers != 2 || !(depth || Dev("allrates"))) {
         return std::nullopt;
     }
     return vk::RenderingFragmentShadingRateAttachmentInfoKHR{
@@ -3844,6 +3890,30 @@ void SmoothGlow(Native::NearCode& code, u8* game) {
     VirtualProtect(at, 4, old, &old);
     FlushInstructionCache(GetCurrentProcess(), at, 4);
     Log("the glow keeps %.0f %% of the picture before", 100.0 * (1.0 - GlowShare()));
+}
+
+/// GFX-GT7-710 (SHADGT_VR_CROWD): in stereo the game takes no more than 0.6 of the spectators a stand asks for
+/// (0x33e312f) and thins them out besides (0x33da2a0), which it does not do on a monitor. 0: as the game does,
+/// 1: as many as on a monitor, 2: not thinned out either.
+void FullStands(u8* game) {
+    const char* const env = std::getenv("SHADGT_VR_CROWD");
+    const int wanted = env && *env ? std::atoi(env) : 0;
+    static constexpr std::array<u8, 6> cut{0x0f, 0x85, 0x2a, 0x1e, 0x00, 0x00};
+    static constexpr std::array<u8, 9> thin{0x75, 0x07, 0x41, 0x8b, 0x96, 0xf0, 0x03, 0x00, 0x00};
+    if (wanted < 1 || !Matches(game, 0x33e12ff, cut, "the crowd's share") || !Matches(game, 0x33da2a0, thin, "the crowd's thinning")) {
+        return;
+    }
+    const auto nops = [&](u64 where, size_t size) {
+        u8* const p = game + where;
+        DWORD old = 0;
+        if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) return;
+        std::memset(p, 0x90, size);
+        VirtualProtect(p, size, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), p, size);
+    };
+    nops(0x33e12ff, cut.size());
+    if (wanted > 1) nops(0x33da2a0, 2);
+    Log("the stands are as full as on a monitor%s", wanted > 1 ? ", and not thinned out" : "");
 }
 
 /// GFX-GT7-363 (SHADGT_VR_GAME_TAA, test): the game's own temporal anti-aliasing in VR. Its post-effect
@@ -4718,6 +4788,7 @@ void InstallGamePatches(u8* exe_base) {
         GameTaa(game);
         NoGameJitter(code, game);
         SmoothGlow(code, game);
+        FullStands(game);
     SkipPasses(code, exe_base, game);
     LeanShadowsAndProbes(code, exe_base, game);
     LeanEffects(code, exe_base, game);
@@ -5137,7 +5208,10 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
             if (const float jitter = Jitter(); jitter > 0.0f && !Dev("nojit")) {
                 static u32 step = 0;
                 step = step % 8 + 1;
-                shift = {(Halton(step, 2) - 0.5f) * jitter / 2048.0f, (Halton(step, 3) - 0.5f) * jitter / 2048.0f};
+                // GFX-GT7-705: of the eye picture's own pixels. Over 2048 whatever its size, the 1280 wide view's
+                // jitter covered 0.6 of a pixel, and its edges kept their steps. Word "smalljit": so again.
+                const float across = Dev("smalljit") ? 2048.0f : float(width), high = Dev("smalljit") ? 2048.0f : float(height);
+                shift = {(Halton(step, 2) - 0.5f) * jitter / across, (Halton(step, 3) - 0.5f) * jitter / high};
             }
             commands.Invoke([picture, source, aim = *aim, shift](vk::CommandBuffer list) {
                 CopySharpView(list, *picture, source);
@@ -5160,7 +5234,7 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
                     borders[0] = 3.0f * low, borders[1] = 20.0f * low, borders[2] = 500.0f * low;
                 }
 #endif
-                FocusAim(aim.x, aim.y, aim.zoom_x, aim.zoom_y, shift[0] * own, shift[1] * own);
+                FocusAim(aim.x, aim.y, aim.zoom_x, aim.zoom_y, shift[0] * own, shift[1] * own, aim.dense);
                 if (Dev("latejit")) g_frame_jitter_x = shift[0], g_frame_jitter_y = shift[1];
             });
             // GFX-GT7-434: the draws take it on this thread, which is ahead of the one that runs the commands. Set

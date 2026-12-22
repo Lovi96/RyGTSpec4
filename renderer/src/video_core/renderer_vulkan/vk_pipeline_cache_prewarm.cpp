@@ -180,7 +180,7 @@ std::string PipelineCache::PrecompiledFingerprint() {
     }
     const auto props = instance.GetPhysicalDevice().getProperties();
     // GFX-GT7-371: count this up when RytyVr::FocusPatch, GlassPatch or TaaPatch (vr_taa.frag) changes what it writes.
-    if (RytyVr::FocusWanted()) version += "|vr-places-16";
+    if (RytyVr::FocusWanted()) version += "|vr-places-17";
     const std::string mode = PipelineBinaryStore::StoresEverything(instance)
                                  ? (PipelineCacheFiles::On(instance)
                                         ? fmt::format("files{}", PipelineCacheFiles::KeyVersion)

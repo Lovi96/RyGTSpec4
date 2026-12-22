@@ -343,19 +343,92 @@ bool NativeRenderer::FillImage(Native::ImageEntry& entry, u32 lo, u32 hi, u32 ro
     return true;
 }
 
-void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
+bool NativeRenderer::NextCopyCovers(Native::ImageEntry& entry) {
+    // PERF-GT7-703: GT7 fills the memory of its small bloom pictures with zeros in every frame, and the texture over
+    // each is then made of the target just drawn there: the clear was overwritten by the very next copy.
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_GT7_DEAD_CLEARS");
+        return Common::IsGt7() && !(env && env[0] == '0');
+    }();
+    const auto& info = entry.info;
+    if (!on || WholeSourcesOn() || !entry.image || !entry.sources_dirty.load(std::memory_order_relaxed) ||
+        info.props.is_depth || info.props.is_block || info.num_samples != 1 ||
+        (entry.possible_depth_twin.load(std::memory_order_acquire) &&
+         LiverpoolToVK::IsFormatDepthCompatible(info.pixel_format))) {
+        return false;
+    }
+    const auto& desc = entry.image->Desc();
+    if (desc.dim != Native::Rhi::ImageDim::D2 || desc.mips > 1 || desc.layers > 1 ||
+        desc.width != info.size.width || desc.height != info.size.height) {
+        return false;
+    }
+    static thread_local std::vector<Native::SourceLink> links;
+    {
+        std::scoped_lock lock{entry.sources_mutex};
+        links.assign(entry.sources.begin(), entry.sources.end());
+    }
+    // The one RefreshSources will copy: the newest, the first of equals.
+    const Native::SourceLink* newest = nullptr;
+    u64 newest_version = 0;
+    for (const auto& link : links) {
+        auto& source = *link.source;
+        if (&source == &entry || !source.image || source.reused.load(std::memory_order_relaxed) ||
+            source.write_version.load(std::memory_order_relaxed) == 0) {
+            continue;
+        }
+        const u64 version = SubVersion(source, u32(link.place.src_mip), u32(link.place.src_layer));
+        if (version > newest_version) {
+            newest = &link;
+            newest_version = version;
+        }
+    }
+    if (!newest) {
+        return false;
+    }
+    const u64 foreign = entry.from_cpu ? entry.foreign_clock.load(std::memory_order_relaxed) : u64{0};
+    const u64 holds = std::max({entry.write_version.load(std::memory_order_relaxed), entry.rewrite_clock, foreign,
+                                held_versions[&entry][0]});
+    const auto& place = newest->place;
+    const auto& size = newest->source->info.size;
+    return newest_version > holds && place.mip == 0 && place.layer == 0 && !place.blocks &&
+           place.width >= info.size.width && place.height >= info.size.height &&
+           (size.width >> place.src_mip) >= info.size.width && (size.height >> place.src_mip) >= info.size.height;
+}
+
+void NativeRenderer::RefreshCleared(Native::ImageEntry& entry, bool skipped) {
+    RefreshSources(entry);
+    if (!skipped || held_versions[&entry][0] > entry.rewrite_clock) {
+        return;
+    }
+    // Another thread took the source away in between, so nothing was copied: the clear after all.
+    Stream& s = Begin();
+    GlobalBarrier();
+    s.cmd.clearColorImage(vk::Image{Handle<VkImage_T>(entry.image->NativeHandle())}, vk::ImageLayout::eGeneral,
+                          vk::ClearColorValue{},
+                          vk::ImageSubresourceRange{.aspectMask = vk::ImageAspectFlagBits::eColor,
+                                                    .levelCount = VK_REMAINING_MIP_LEVELS,
+                                                    .layerCount = VK_REMAINING_ARRAY_LAYERS});
+    s.buffers_written = true;
+    ++s.commands;
+    static std::atomic<u32> count{0};
+    if (const u32 n = ++count; std::has_single_bit(n)) {
+        LOG_WARNING(Render_Vulkan, "PERF-GT7-703: a left-out clear was made after all, {} so far", n);
+    }
+}
+
+bool NativeRenderer::ApplyRewrite(Native::ImageEntry& entry, bool copied_next) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::ApplyRewrite}; // DIAG-SGT-023
     registry->QueueUploadForUse(entry);
     using Rewrite = Native::ImageEntry::Rewrite;
     if (entry.rewrite == Rewrite::None && !entry.stencil_clear_pending) {
-        return;
+        return false;
     }
     // FIX-SGT-072 (review): after an attempt that failed for lack of memory in this frame, a
     // partial 3D fill waits for a later one (a failed allocation can take milliseconds).
     if (entry.volume_fill_failed_frame == frame && entry.rewrite == Rewrite::Clear &&
         !entry.stencil_clear_pending && entry.rewrite_bytes < entry.info.guest_size &&
         entry.image && entry.image->Desc().dim == Native::Rhi::ImageDim::D3) {
-        return;
+        return false;
     }
     auto claim = registry->ClaimRememberedFill(entry);
     bool fill_pending = false; // FIX-SGT-072 (review): the fill is tried again at the next use
@@ -499,7 +572,12 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
     }
     if (!depth_value && !color_zero && !stencil) {
         retire_claim();
-        return;
+        return false;
+    }
+    if (copied_next && color_zero && !stencil && NextCopyCovers(entry)) { // PERF-GT7-703
+        Written(&entry, entry.rewrite_clock);
+        retire_claim();
+        return true;
     }
     Stream& s = Begin();
     GlobalBarrier(); // the work before is done with the picture
@@ -533,6 +611,7 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
     ++s.commands;
     NATIVE_DIAGNOSTIC(++stats.rewrite_clears);
     retire_claim();
+    return false;
 }
 
 void NativeRenderer::ReadFillShader(const Shader::Info& cs, DrawBindings& b) {

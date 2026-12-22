@@ -115,7 +115,10 @@ namespace Vulkan {
 // such bias), so only there are version 18 entries, which lack it, translated again.
 static bool ExplicitLodNeeded() {
 #ifdef RYTY_GPU
-    static const bool needed = Common::IsGt7() && RytyUpscale::TemporalWanted();
+    static const bool needed = [] {
+        const char* const env = std::getenv("SHADGT_TEXTURE_LOD_BIAS"); // GFX-GT7-709: reads the flag too
+        return Common::IsGt7() && (RytyUpscale::TemporalWanted() || (env && std::strtof(env, nullptr) != 0.0f));
+    }();
     return needed;
 #else
     return false;

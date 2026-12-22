@@ -796,11 +796,11 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                                     std::memcpy(at + 96, back.data(), sizeof(back));
                                 }
                                 // GFX-GT7-430: told to vr_taa.frag in constants of the game's own way.
-                                if (float share, falloff; RytyVr::TaaShare(share, falloff)) {
+                                if (float share, falloff; RytyVr::TaaShare(share, falloff, true)) {
                                     const auto set = [at](u32 index, float value) {
                                         std::memcpy(at + index * 4, &value, sizeof(value));
                                     };
-                                    set(5, 2.0f), set(10, falloff), set(22, share), set(23, RytyVr::SunAsGame());
+                                    set(5, RytyVr::TaaMark()), set(10, falloff), set(22, share), set(23, RytyVr::SunAsGame());
                                 }
                                 break;
                             }
@@ -1220,7 +1220,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                 SeqBind(*entry, tsharp, storage, stage.pgm_hash); // DIAG-208 (diagnosis)
                 if (!quiet) {
                     if (!storage && entry->from_cpu) registry->LayersRewritten(*entry, frame);
-                    ApplyRewrite(*entry); // NAT-120
+                    const bool skipped = ApplyRewrite(*entry, !storage); // NAT-120
                     SyncDepthTwin(*entry); // FIX-212
                     if (!storage) {
                         if (entry->from_cpu && registry->RewrittenSmall(*entry)) {
@@ -1229,7 +1229,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                         if (entry->from_cpu) {
                             registry->LayersRewritten(*entry, frame); // FIX-221
                         }
-                        RefreshSources(*entry); // NAT-104 (FIX-197: targets too)
+                        RefreshCleared(*entry, skipped); // NAT-104 (FIX-197: targets too)
                     } else if (PartSyncOn()) {
                         RefreshSources(*entry); // FIX-210: a store counts as writing all of it
                     }
@@ -1438,7 +1438,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
 #endif
         SeqBind(*entry, tsharp, storage, stage.pgm_hash); // DIAG-208 (diagnosis)
         if (!storage && entry->from_cpu) registry->LayersRewritten(*entry, frame);
-        ApplyRewrite(*entry); // NAT-120 (NAT-133: textures too)
+        const bool skipped = ApplyRewrite(*entry, !storage); // NAT-120 (NAT-133: textures too)
         SyncDepthTwin(*entry); // FIX-212
         if (!storage && r.FrameDumpCollecting()) {
             // FIX-152 (diagnosis): SHADGT_FRAME_DUMP_ALL_TEXTURES=1 dumps uploaded ones too.
@@ -1463,7 +1463,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             }
             // (part of the textures' time; reported apart; OPT-001: on timed draws only)
             PhaseClock sources_clock{stats.phase_ns[4]};
-            RefreshSources(*entry); // NAT-104 (FIX-197: targets too)
+            RefreshCleared(*entry, skipped); // NAT-104 (FIX-197: targets too)
         } else if (PartSyncOn()) {
             RefreshSources(*entry); // FIX-210: a store counts as writing all of it
         }

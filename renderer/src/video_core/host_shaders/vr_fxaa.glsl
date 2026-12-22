@@ -76,14 +76,30 @@ vec3 Smoothed(ivec2 at, ivec2 size) {
 // GFX-GT7-365: contrast-adaptive sharpening (AMD CAS's way): each pixel is pushed away from its four
 // neighbours, less where the 3x3 is already near black or white, so edges gain without halos.
 // amount 0..1 (0: as -1/8 of the neighbours, 1: as -1/5).
-vec3 Sharpened(ivec2 at, ivec2 size, float amount) {
+// GFX-GT7-708: reach 1 to 2: the neighbours this many pixels away, where the picture has more pixels than the headset
+// shows; between two pixels, their mix.
+vec3 Beside(ivec2 at, ivec2 last, ivec2 way, float reach) {
+    const vec3 one = Fetch(clamp(at + way, ivec2(0), last));
+    return reach > 1.0 ? mix(one, Fetch(clamp(at + 2 * way, ivec2(0), last)), reach - 1.0) : one;
+}
+vec3 Sharpened(ivec2 at, ivec2 size, float amount, float reach) {
     const ivec2 last = size - 1;
-#define AT(dx, dy) Fetch(clamp(at + ivec2(dx, dy), ivec2(0), last))
-    const vec3 m = AT(0, 0), n = AT(0, -1), s = AT(0, 1), w = AT(-1, 0), e = AT(1, 0);
+#define AT(dx, dy) Beside(at, last, ivec2(dx, dy), reach)
+    const vec3 m = Fetch(at), n = AT(0, -1), s = AT(0, 1), w = AT(-1, 0), e = AT(1, 0);
     const vec3 low = min(m, min(min(n, s), min(w, e))) + min(min(AT(-1, -1), AT(1, -1)), min(AT(-1, 1), AT(1, 1)));
     const vec3 high = max(m, max(max(n, s), max(w, e))) + max(max(AT(-1, -1), AT(1, -1)), max(AT(-1, 1), AT(1, 1)));
     const vec3 room = clamp(min(low, 2.0 - high) / max(high, 1e-4), 0.0, 1.0);
     const vec3 weight = sqrt(room) * -mix(0.125, 0.2, amount);
     return clamp((m + weight * (n + s + w + e)) / (1.0 + 4.0 * weight), 0.0, 1.0);
 #undef AT
+}
+
+// GFX-GT7-707: noise of one step of the 8 bits the headset gets, another in every picture; none on pure black.
+vec3 Dithered(vec3 colour, uvec3 at, uint frame, float amount) {
+    uvec3 v = uvec3(at.xy, at.z * 4096u + (frame & 1023u)) * 1664525u + 1013904223u; // pcg3d
+    v.x += v.y * v.z, v.y += v.z * v.x, v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z, v.y += v.z * v.x, v.z += v.x * v.y;
+    const vec3 noise = vec3(v & 0xffffu) / 65535.0 + vec3(v >> 16u) / 65535.0 - 1.0;
+    return clamp(colour + noise * min(vec3(amount), colour * 0.5), 0.0, 1.0);
 }

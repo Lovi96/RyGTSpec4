@@ -244,7 +244,10 @@ ImGuiID NewFrame(bool is_reusing_frame) {
     if (!DebugState.IsShowingDebugMenuBar()) {
         flags |= ImGuiDockNodeFlags_NoTabBar;
     }
+    // PERF-GT7-704: nothing is filled behind the game's picture: the pass has cleared the window to black.
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4{0.0f, 0.0f, 0.0f, 0.0f});
     ImGuiID dockId = DockSpaceOverViewport(0, GetMainViewport(), flags);
+    ImGui::PopStyleColor();
 
     for (auto* layer : layers) {
         layer->Draw();
@@ -275,6 +278,7 @@ void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
             .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
             .loadOp = vk::AttachmentLoadOp::eClear,
             .storeOp = vk::AttachmentStoreOp::eStore,
+            .clearValue = vk::ClearValue{vk::ClearColorValue{std::array{0.0f, 0.0f, 0.0f, 1.0f}}},
         },
     };
     vk::RenderingInfo render_info{};

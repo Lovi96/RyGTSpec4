@@ -22,6 +22,7 @@ struct FocusShown {
     VkImageView view{};
     u32 side = 0;
     float x = 0.5f, y = 0.5f, zoom_x = 1.0f, zoom_y = 1.0f;
+    float dense = 1.0f; ///< its pixels to one of the headset's
 };
 
 #ifdef RYGT_OPENXR
@@ -35,7 +36,7 @@ struct StarCounts {
 };
 StarCounts TakeStarCounts();
 /// Both in the order of the commands (CmdBuf::Invoke). Ends a frame; for the next one: the middle of the sharp view in the wide one, and how much it enlarges.
-void FocusAim(float x, float y, float zoom_x, float zoom_y, float jitter_x, float jitter_y);
+void FocusAim(float x, float y, float zoom_x, float zoom_y, float jitter_x, float jitter_y, float dense);
 /// Before that: the sharp picture of the frame's eye picture; false if it was not drawn.
 bool FocusPicture(VkCommandBuffer cmd, VkImage wide, FocusShown& shown);
 /// Whether it was asked for: SHADGT_VR_FOCUS=1.
@@ -75,7 +76,7 @@ inline bool FocusReady() {
 inline u32 FocusSide() {
     return 0;
 }
-inline void FocusAim(float, float, float, float, float, float) {}
+inline void FocusAim(float, float, float, float, float, float, float) {}
 inline bool FocusPicture(VkCommandBuffer, VkImage, FocusShown&) {
     return false;
 }

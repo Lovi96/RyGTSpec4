@@ -283,8 +283,22 @@ static void DiagNameView(Stats& stats, const Native::ImageEntry& entry, vk::Imag
         entry.info.resources.layers, at >> 24);
 }
 
+bool NativeRenderer::OneDepthView() {
+    // PERF-GT7-702: a depth target's view was looked up with the draw's depth write switch, so draws that only
+    // test depth got a view of their own of the same picture, and with it a render pass of their own.
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_ONE_DEPTH_VIEW");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
 vk::ImageView NativeRenderer::View(const Native::ImageEntry& entry,
-                                   const VideoCore::ImageViewInfo& requested, ViewUse use) {
+                                   const VideoCore::ImageViewInfo& asked, ViewUse use) {
+    VideoCore::ImageViewInfo requested = asked;
+    if (use == ViewUse::Attachment && OneDepthView()) {
+        requested.is_storage = false; // the flag changes nothing in an attachment's view
+    }
     std::scoped_lock lock{views_mutex};
     auto trace_view=[&](vk::ImageView handle,bool cached){
         if(!SceneTrace::Id())return;
@@ -427,21 +441,34 @@ vk::ImageView NativeRenderer::View(const Native::ImageEntry& entry,
 // sampler's mipLodBias to explicit levels too ("LOD Operation"), and a level the shader computed
 // (GT7's roughness-to-mip reflection lookups) is not the screen-space footprint the bias
 // corrects: biased, dry roads looked wet. SHADGT_DLSS_BIAS_EXPLICIT_LOD=1 biases those too.
+static float GT7TextureLodBias() {
+    const char* env = std::getenv("SHADGT_TEXTURE_LOD_BIAS");
+    const float bias = env && *env ? std::strtof(env, nullptr) : 0.0f;
+    return std::isfinite(bias) ? std::clamp(bias, -8.0f, 8.0f) : 0.0f;
+}
 static float TemporalSamplerBias(const AmdGpu::Sampler& sampler, bool is_depth,
                                  bool explicit_lod) {
     if (!Common::IsGt7()) {
         return 0.0f; // Merge (shadGT): GT7's temporal path only
     }
+    // GFX-GT7-709: so for the launcher's texture sharpness: not on a level the shader computed. It went on every
+    // sampler, and dry roads, paint and plastic mirrored half a level too sharply.
+    static const float texture_bias = GT7TextureLodBias();
+    static const bool texture_explicit = [] {
+        const char* env = std::getenv("SHADGT_TEXTURE_LOD_BIAS_EXPLICIT");
+        return env && env[0] == '1';
+    }();
+    const float sharper = is_depth || (explicit_lod && !texture_explicit) ? 0.0f : texture_bias;
     const float bias = RytyUpscale::TemporalMipBias().load(std::memory_order_relaxed);
     if (bias == 0.0f || is_depth) {
-        return 0.0f;
+        return sharper;
     }
     static const bool bias_explicit = [] {
         const char* env = std::getenv("SHADGT_DLSS_BIAS_EXPLICIT_LOD");
         return env && env[0] == '1';
     }();
     if (explicit_lod && !bias_explicit) {
-        return 0.0f;
+        return sharper;
     }
     const auto linear = [](AmdGpu::Filter f) {
         return f == AmdGpu::Filter::Bilinear || f == AmdGpu::Filter::AnisoLinear;
@@ -450,7 +477,7 @@ static float TemporalSamplerBias(const AmdGpu::Sampler& sampler, bool is_depth,
                           sampler.MaxLod() > sampler.MinLod() && linear(sampler.xy_min_filter) &&
                           linear(sampler.xy_mag_filter) &&
                           sampler.filter_mode == AmdGpu::FilterMode::Blend;
-    return material ? bias : 0.0f;
+    return sharper + (material ? bias : 0.0f);
 }
 
 // FIX-GTS-503: SHADGT_SAMPLER_JUNK_FILTER=0: an S# with reserved bits set gets a sampler of its
@@ -769,8 +796,8 @@ vk::Sampler NativeRenderer::MakeSampler(const AmdGpu::Sampler& sharp,
     static const float texture_lod_bias = [this] {
         const char* env = std::getenv("SHADGT_TEXTURE_LOD_BIAS");
         const float bias = env && *env ? std::strtof(env, nullptr) : 0.0f;
-        if (!std::isfinite(bias) || bias == 0.0f) {
-            return 0.0f;
+        if (!std::isfinite(bias) || bias == 0.0f || Common::IsGt7()) {
+            return 0.0f; // GT7's goes with the caller's resolution_bias (GFX-GT7-709)
         }
         LOG_INFO(Render_Vulkan, "GFX-GT7-001: LOD bias {} on every sampler, device limit +-{}",
                  bias, r.instance.MaxSamplerLodBias());

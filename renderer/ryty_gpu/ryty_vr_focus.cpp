@@ -124,6 +124,7 @@ bool g_apart = false; // SHADGT_VR_SHARP_PIXELS: the two may differ
 struct Aim {
     float x = 0.5f, y = 0.5f, zoom_x = 1.0f, zoom_y = 1.0f;
     float jitter_x = 0.0f, jitter_y = 0.0f; ///< of the wide view, by its side (GFX-GT7-366)
+    float dense = 1.0f;                     ///< FocusShown's
 };
 Aim g_aim;
 bool g_fixed_zoom = false;
@@ -636,11 +637,15 @@ float Moved(float at, float middle, float zoom) {
 /// GFX-GT7-370: a jittered viewport's place without the enlargement of its jitter. Enlarged with the view it
 /// was up to 2.5 of the sharp view's pixels, further than the game's TAA looks: thin distant things were
 /// taken for new every frame and never smoothed. `from`: 0, or the side for a flipped viewport.
+/// GFX-GT7-705: nor with the sharp view's finer pixels: the jitter is a pixel of either view.
+float JitterGrown() {
+    return g_word && g_word("smalljit") ? 1.0f : static_cast<float>(g_sharp) / static_cast<float>(g_side);
+}
 float OwnJitter(float at, float jitter, float zoom) {
     if (jitter == 0.0f || zoom <= 0.0f) return at;
     const float side = static_cast<float>(g_side), pixels = jitter * side;
     const float from = std::round(at / side) * side;
-    return std::abs(at - from - pixels) < 0.002f ? from + pixels / zoom : at;
+    return std::abs(at - from - pixels) < 0.002f ? from + pixels / (zoom * JitterGrown()) : at;
 }
 VkViewport Moved(const VkViewport& wide) {
     const float grown = static_cast<float>(g_sharp) / static_cast<float>(g_side);
@@ -846,15 +851,30 @@ std::vector<std::pair<u32, float>> Changes(Step step, const std::vector<float>& 
                 {17, c[17] * grown},
                 {24, c[24] + (a.x - before.x) * a.zoom_x * side},
                 {25, c[25] + (a.y - before.y) * a.zoom_y * side}};
+        // GFX-GT7-706: the wide view's constants have its own share.
+        if (float share, falloff; c.size() > 22 && c[5] > 1.0f && TaaShare(share, falloff)) out.push_back({22, share});
+        const float finer = JitterGrown(), way = grown / finer;
+        const bool resized = a.zoom_x != before.zoom_x || a.zoom_y != before.zoom_y;
         if (a.jitter_x != 0.0f || a.jitter_y != 0.0f) { // as OwnJitter
-            out.push_back({20, -2.0f * a.jitter_x / a.zoom_x});
-            out.push_back({21, 2.0f * a.jitter_y / a.zoom_y});
+            out.push_back({20, -2.0f * a.jitter_x / (a.zoom_x * finer)});
+            out.push_back({21, 2.0f * a.jitter_y / (a.zoom_y * finer)});
             // The picture before is looked up without the jitter (GFX-GT7-370); 24 and 25 as seen are an
             // earlier frame's.
             const bool back = !(g_word && g_word("oldhist"));
             for (auto& [index, value] : out) {
-                if (index == 24) value += -c[24] + (back ? c[14] * grown * -2.0f * a.jitter_x : 0.0f);
-                if (index == 25) value += -c[25] + (back ? c[15] * grown * 2.0f * a.jitter_y : 0.0f);
+                if (index == 24) value += -c[24] + (back ? c[14] * way * -2.0f * a.jitter_x : 0.0f);
+                if (index == 25) value += -c[25] + (back ? c[15] * way * 2.0f * a.jitter_y : 0.0f);
+            }
+        }
+        // GFX-GT7-705: the picture before had another size of view: the gaze was lost or found (AimSharpView).
+        if (resized && a.zoom_x > 0.0f && a.zoom_y > 0.0f) {
+            const float rx = before.zoom_x / a.zoom_x, ry = before.zoom_y / a.zoom_y;
+            out.push_back({18, c[18] * rx});
+            out.push_back({19, c[19] * ry});
+            for (auto& [index, value] : out) {
+                const float at_x = (a.x - before.x) * side, at_y = (a.y - before.y) * side;
+                if (index == 24) value = side * 0.5f * (1.0f - rx) + at_x * before.zoom_x + rx * (value - at_x * a.zoom_x);
+                if (index == 25) value = side * 0.5f * (1.0f - ry) + at_y * before.zoom_y + ry * (value - at_y * a.zoom_y);
             }
         }
         return out;
@@ -2469,8 +2489,9 @@ StarCounts TakeStarCounts() {
     return {.asked = g_star_draws.exchange(0), .left_out = g_stars_left_out.exchange(0)};
 }
 
-void FocusAim(float x, float y, float zoom_x, float zoom_y, float jitter_x, float jitter_y) {
+void FocusAim(float x, float y, float zoom_x, float zoom_y, float jitter_x, float jitter_y, float dense) {
     ++g_flips;
+    g_aim.dense = dense;
     g_aim.jitter_x = jitter_x, g_aim.jitter_y = jitter_y;
     if (!g_fixed_zoom) g_aim.zoom_x = std::max(zoom_x, 1.0f), g_aim.zoom_y = std::max(zoom_y, 1.0f);
     // No further than the wide view's edges.
@@ -2503,7 +2524,8 @@ bool FocusPicture(VkCommandBuffer cmd, VkImage wide, FocusShown& shown) {
         if (Real.vkCreateImageView(g_device, &info, nullptr, &twin.whole) != VK_SUCCESS) return false;
     }
     Barrier(cmd, nullptr);
-    shown = {twin.image, twin.whole, g_sharp, twin.aim.x, twin.aim.y, twin.aim.zoom_x, twin.aim.zoom_y};
+    shown = {twin.image, twin.whole, g_sharp, twin.aim.x, twin.aim.y, twin.aim.zoom_x, twin.aim.zoom_y,
+             twin.aim.dense};
     return true;
 }
 
