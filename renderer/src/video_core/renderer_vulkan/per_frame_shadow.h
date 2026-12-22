@@ -95,7 +95,7 @@ public:
         const u64 offset = address - begin;
         if (!Usable(address, size)) return std::nullopt;
         if (!Refresh(offset, size, frame)) return std::nullopt;
-        if (pages[offset >> PageBits].owned) KeepForNext(offset, offset + size, frame);
+        if (Page& page = pages[offset >> PageBits]; page.owned && page.kept != frame) KeepForNext(page, offset >> PageBits, frame);
         ++reads;
         return std::pair{buffer.Handle(), offset};
     }
@@ -127,6 +127,7 @@ private:
     struct Page {
         u64 frame = ~u64{0};
         u64 refused_until = 0;
+        u64 kept = 0; ///< the frame KeepForNext last looked at it in
         u32 epoch = 0;
         bool owned = false;
     };
@@ -158,9 +159,12 @@ private:
     }
 
     /// FIX-GT7-459: what the GPU wrote for one frame can be read in the next (its compute queues run ahead).
-    void KeepForNext(u64 from, u64 to, u64 frame) {
+    /// Once a frame for each page read: all ranges in it.
+    void KeepForNext(Page& page, u64 index, u64 frame) {
+        page.kept = frame;
+        const u64 from = index << PageBits, to = from + PageBytes;
         for (Owned& o : owned) {
-            if (o.frame + 1 == frame && o.begin <= from && o.end >= to && o.last != frame) {
+            if (o.frame + 1 == frame && o.begin < to && o.end > from && o.last != frame) {
                 o.last = frame;
                 ++CardWrites::g_next_reads;
             }
