@@ -839,7 +839,7 @@ Not the cause: the tested lamp glares (words `glareall`, `glarenone`), our jitte
   With a turning head no trail is to be seen.
 
 Two drives through Tokyo on the stand-in headset, words in turn, jumps of the glare in as many pictures (4,363 new, 4,380 old): 2 with both, 57 without. In one of the drives
-each alone (1,460 and 1,490 pictures): 445 alone 0, 444 alone 7. The glare now fades in and out; at its peak it can be brighter than the old one's.
+each alone (1,459 and 1,488 pictures): 444 alone 0, 445 alone 7. The glare now fades in and out; at its peak it can be brighter than the old one's.
 Tools: `glare.sh` (words in turn, every picture's rows kept), `flashtrace.py`, `glareplot.py`.
 
 Found on the way:
