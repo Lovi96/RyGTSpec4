@@ -3691,6 +3691,16 @@ void LeanSideViews(Native::NearCode& code, u8* game) {
         put({0x41, 0x83, 0xfb, 0x00, 0x75, 0x08});                     // cmp r11d, 0; jne +8
         put({0xc5, 0xf2, 0x59, 0x0d}), rel(cave + 24);                 // vmulss xmm1, xmm1, [cave + 24]
     }
+    // GFX-GT7-739 (SHADGT_VR_EVEN_DETAIL, 0: off): the course's own divisor of the detail (lodVRHq.discreteBase, 0.52 to 3.9; in xmm2
+    // here) counts for the eyes as this at most.
+    if (const char* const v = std::getenv("SHADGT_VR_EVEN_DETAIL"); v && std::strtof(v, nullptr) > 0.0f) {
+        const float inverse = 1.0f / std::clamp(std::strtof(v, nullptr), 0.5f, 10.0f);
+        std::memcpy(cave + 28, &inverse, 4);
+        put({0x45, 0x85, 0xdb, 0x75, 0x14});                   // test r11d, r11d; jne +20
+        put({0xc5, 0xea, 0x59, 0x15}), rel(cave + 28);         // vmulss xmm2, xmm2, [1 / limit]
+        put({0xc5, 0xea, 0x5f, 0x15}), rel(game + 0x3d599c4);  // vmaxss xmm2, xmm2, [1.0]
+        put({0xc5, 0xf2, 0x59, 0xca});                         // vmulss xmm1, xmm1, xmm2
+    }
     for (u8 b : lod) *at++ = b;
     // GFX-GT7-431: the eyes' views have the number's lowest bit set, others not.
     put({0x41, 0x83, 0xfb, 0x00, 0x75, 0x0e});                         // cmp r11d, 0; jne to the and

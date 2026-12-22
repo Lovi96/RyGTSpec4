@@ -1193,6 +1193,7 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
 // the Prius's lamps a heap of blocks, other ones in every picture. Here it gets its own picture before: the twin, moved to where the
 // eyes look now, with a margin of the wide view's around it. Its height, which no other picture has, tells the shader (GlassPatch).
 constexpr u32 kGlassMargin = 128, kGlassMore = 6;
+constexpr u32 kGlassLayers = 2; ///< FIX-GT7-738: one an eye; with one the right eye's lamps showed the left eye's picture. FocusNoteImage keeps no picture of fewer
 struct GlassState {
     VkImage image{};
     VmaAllocation memory{};
@@ -1215,7 +1216,8 @@ VkImageView GlassView(const VkImageViewCreateInfo& wide, const VkImageCreateInfo
         info.pNext = nullptr;
         info.imageType = VK_IMAGE_TYPE_2D;
         info.extent = {g_sharp + 2 * kGlassMargin, g_sharp + 2 * kGlassMargin + kGlassMore, 1};
-        info.arrayLayers = info.mipLevels = 1;
+        info.arrayLayers = kGlassLayers;
+        info.mipLevels = 1;
         info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         const VmaAllocationCreateInfo device{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
@@ -1224,14 +1226,16 @@ VkImageView GlassView(const VkImageViewCreateInfo& wide, const VkImageCreateInfo
             return {};
         }
     }
+    const u32 layer = std::min(wide.subresourceRange.baseArrayLayer, kGlassLayers - 1); // the eye
     for (const auto& [info, view] : g.views) {
-        if (info.format == wide.format && std::memcmp(&info.components, &wide.components, sizeof(info.components)) == 0) return view;
+        if (info.format == wide.format && info.subresourceRange.baseArrayLayer == layer &&
+            std::memcmp(&info.components, &wide.components, sizeof(info.components)) == 0) return view;
     }
     VkImageViewCreateInfo info = wide;
     info.pNext = nullptr;
     info.image = g.image;
     info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, layer, 1};
     VkImageView view{};
     if (Real.vkCreateImageView(g_device, &info, nullptr, &view) != VK_SUCCESS) return {};
     g.views.emplace_back(info, view);
@@ -1321,7 +1325,7 @@ Command GlassCommand(List& list, VkImageView seen, VkImageLayout layout, Command
     const std::pair picture{view.image, layout};
     if (std::ranges::find(list.pass.glass, picture) == list.pass.glass.end()) list.pass.glass.push_back(picture);
 #ifdef RYGT_VR_DEV
-    if (static std::atomic<u32> told{}; told++ < 3) std::fprintf(stderr, "[vr] glass of the sharp view: binding %u of set %u\n", glass.binding, glass.set);
+    if (static std::atomic<u32> told{}; told++ < 12) std::fprintf(stderr, "[vr] glass of the sharp view: binding %u of set %u, eye %u\n", glass.binding, glass.set, view.subresourceRange.baseArrayLayer);
 #endif
     const auto& bound = list.bound[glass.set];
     const u32 count = static_cast<u32>(bound.offsets.size());
@@ -1353,7 +1357,7 @@ void PrepareGlass(VkCommandBuffer cmd, VkImage seen, VkImageLayout layout) {
     const auto now = WidePlaces();
     const std::array<s32, 2> size{static_cast<s32>(g_sharp + 2 * kGlassMargin), static_cast<s32>(g_sharp + 2 * kGlassMargin + kGlassMore)};
     const auto copy = [&](VkImage from, u32 side, const std::array<float, 4>& places) { // places: of its pixels in the wide view, as WidePlaces
-        VkImageBlit region{.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}};
+        VkImageBlit region{.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, kGlassLayers}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, kGlassLayers}};
         std::array<std::array<s32, 2>, 2> source, target;
         for (u32 axis = 0; axis < 2; ++axis) {
             const float margin = static_cast<float>(kGlassMargin);

@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: NativeRenderer's RecordDraw and indirect draws, moved from vk_rasterizer_native.cpp.
 #include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_focus.h"
 #include "ryty_gpu/ryty_vr_programs.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "video_core/renderer_vulkan/glass_motion.h"
@@ -1699,6 +1700,20 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
 #endif
             }
         }
+#ifdef RYTY_GPU
+        // FIX-GT7-740: without the temporal pass, the haze and the last step there is no sharp view: at the first start on a
+        // track they waited behind hundreds of others, and the headset stood still for 2 s.
+        static const bool steps_first = [] {
+            const char* env = std::getenv("SHADGT_VR_STEPS_FIRST");
+            return !(env && env[0] == '0');
+        }();
+        if (steps_first && !promote && RytyVr::InStereo() && regs.color_buffers[0] &&
+            regs.stage_enable.IsStageEnabled(u32(Shader::HwStage::Fragment))) {
+            if (const auto* pgm = regs.ProgramForStage(u32(Shader::HwStage::Fragment)); pgm && pgm->Address<u32*>()) {
+                promote = RytyVr::FocusPushes(AmdGpu::GetParams(*pgm).hash);
+            }
+        }
+#endif
         if (promote) {
             // FIX-SGT-048: the lookup moves what the draw waits for to the front of its queue
             // (the listing of its stored shaders, their translation, or its pipeline build) and

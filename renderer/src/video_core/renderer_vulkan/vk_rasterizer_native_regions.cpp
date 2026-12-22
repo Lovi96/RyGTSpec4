@@ -1422,8 +1422,8 @@ void NativeRenderer::CompleteCpuWriteback(CpuWritebackBatch& batch) {
 NativeRenderer::HeldMode NativeRenderer::HeldDownloads() {
     static const HeldMode mode = [] {
         const char* env = std::getenv("SHADGT_HELD_DOWNLOADS");
-        if (!env || !*env) return HeldMode::Off;
-        return env[0] == 'c' ? HeldMode::Compare : env[0] == '1' ? HeldMode::On : HeldMode::Count;
+        if (!env || !*env) return HeldMode::On; // Kyoto Driving Park: 96 % of the copied pages, 0.4 ms of the card a picture; 1.8 million compared, none differ
+        return env[0] == 'c' ? HeldMode::Compare : env[0] == '1' ? HeldMode::On : env[0] == 'n' ? HeldMode::Off : HeldMode::Count;
     }();
     return mode;
 }
