@@ -99,6 +99,7 @@ void Log(const char* format, Args... args) {
 /// Development builds: SHADGT_VR_TEST names a file, read four times a second, that holds words:
 /// "keep" never turns stereo off, "off" turns it off, "shots" writes the headset's pictures beside it.
 float Jitter();
+std::atomic<u64> g_run_steps{0}; ///< steps since the race's clock runs
 bool Dev(const char* word) {
     static const char* const path = std::getenv("SHADGT_VR_TEST");
     if (!path) {
@@ -2034,7 +2035,25 @@ private:
         static u32 number = 0;
         static std::chrono::steady_clock::time_point last{};
         const auto now = std::chrono::steady_clock::now();
-        if (!with_last && (!Dev("shots") || now - last < std::chrono::milliseconds(Dev("burst") ? 0 : 1500))) {
+#ifdef RYGT_VR_DEV
+        // SHADGT_VR_SHOOT_AT=3,12.5: also at these seconds of the race's clock, so that two runs show the same place.
+        static std::vector<double> at = [] {
+            std::vector<double> all;
+            if (const char* v = std::getenv("SHADGT_VR_SHOOT_AT")) {
+                for (char* end{}; *v; v = *end ? end + 1 : end) all.push_back(std::strtod(v, &end));
+            }
+            return all;
+        }();
+        const double race_second = static_cast<double>(g_run_steps.load()) / std::max(RaceRefreshRate(), 60u);
+        const bool due = !with_last && !at.empty() && race_second >= at.front();
+        if (due) {
+            Log("a picture at %.2f s of the race", race_second);
+            at.erase(at.begin());
+        }
+#else
+        constexpr bool due = false;
+#endif
+        if (!with_last && !due && (!Dev("shots") || now - last < std::chrono::milliseconds(Dev("burst") ? 0 : 1500))) {
             return false;
         }
         last = now;
@@ -3315,6 +3334,7 @@ void PS4_SYSV_ABI RaceStepsHook(u8* race, int steps) {
     g_race_steps(race, steps);
 #ifdef RYGT_VR_DEV
     AutoDrive(race);
+    if (g_race_runs) g_run_steps += u64(std::max(steps, 0));
 #endif
     g_steps_taken.fetch_add(u64(std::max(steps, 0)), std::memory_order_relaxed);
     const u32 wanted = RaceRefreshRate();
