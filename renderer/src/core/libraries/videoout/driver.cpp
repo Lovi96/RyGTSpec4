@@ -665,10 +665,17 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
     // FIX-GT7-271: FSR can block Present for two refreshes. GT7 still expects a guest
     // vblank every refresh. Keep the 30 fps race lock on the existing pacing path.
-    const bool independent = Common::IsGt7() && EmulatorSettings.IsFrameGenEnabled() &&
-                             !EmulatorSettings.IsDlssgEnabled() &&
-                             EmulatorSettings.GetVblankFrequency() == 60 &&
-                             (FpsLock() == 0 || FpsLock() >= 60);
+    // FIX-GT7-439: in a headset too: a flip waits here for the card (WaitFrameDrawn), and the refreshes that passed meanwhile
+    // came late and two at once. The game counts such two as one, and its race then takes one step for both.
+    // SHADGT_VR_OWN_VBLANK=0: as before.
+    static const bool vr_clock = [] {
+        const char* env = std::getenv("SHADGT_VR_OWN_VBLANK");
+        return Common::IsGt7() && Vulkan::RytyVr::Requested() && !(env && env[0] == '0');
+    }();
+    const bool independent = vr_clock || (Common::IsGt7() && EmulatorSettings.IsFrameGenEnabled() &&
+                                          !EmulatorSettings.IsDlssgEnabled() &&
+                                          EmulatorSettings.GetVblankFrequency() == 60 &&
+                                          (FpsLock() == 0 || FpsLock() >= 60));
     // Local ownership stops and joins the clock before this thread returns, outside all locks.
     std::jthread guest_clock;
     if (independent) {
@@ -936,6 +943,10 @@ void VideoOutDriver::VblankThread(std::stop_token token, std::chrono::nanosecond
         if (token.stop_requested()) {
             break;
         }
+#ifdef RYTY_GPU
+        const u32 race = Vulkan::RytyVr::RaceRefreshRate(); // 90 in a race in a headset, else the settings' rate
+        period = std::chrono::nanoseconds(1000000000 / (race ? race : EmulatorSettings.GetVblankFrequency()));
+#endif
         // Advance the deadline even when paused. Never replay paused time on resume.
         LimitVblankCatchUp(next, period);
         next += period;

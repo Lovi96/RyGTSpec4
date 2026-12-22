@@ -787,3 +787,24 @@ reading only, so none writes what the next one reads: they stay in one pass now,
 
 Stand-in, no limit, word on and off every 3 s: +3.4 % pictures (five pairs, -1 to +9). Real headset: 87 to 91 with and without it, no difference to be seen
 in that run.
+
+### The shaking picture (GFX-GT7-440, 2026-12-21)
+
+The game moves its camera a little in every picture for its anti-aliasing: 49 places, width +0x1694 in the effects' settings, read by the view set-up at
+0x35835d3. It does so for the eyes as well. Our own jitter (GFX-GT7-430) is written over the one its TAA would take back, so the game's stayed in the picture,
+and the sharp view enlarged it. Parked, the sharp view jumped 2 to 4 pixels from picture to picture, up to 7; dumps showed the scene itself off by what the
+motion data said (-1.96 against -1.90, +1.89 against +1.85 pixels). For the eyes the width is 0 now: 0.1 to 0.3 pixels, 1.2 at most. Word `gamejit`: as before.
+
+What it was not: the order of the threads (GFX-GT7-434, a real fault, but not this one), the fog's constants 56 to 59, the jitter job at 0x1bfb317.
+
+### White lines in pieces at Lago Maggiore (GFX-GT7-441, 2026-12-21)
+
+The paint on that road (ps 0xa382832b) is thinned out where it is worn: each pixel is dropped when its strength is below a tile of 64 x 64 noise, looked up by the
+pixel's whole place & 63. In the sharp view the places are the wide view's (GFX-GT7-371), so some 9 x 7 pixels shared one number and went together: gaps as thick as the
+line, elsewhere in every picture. `FocusPatch` gives this lookup the pixel's own place now, as GFX-GT7-429 did for the other noise. 21 of the 4087
+shaders with a place do it. Parked, white columns of 508 across the line: 360 before, 507 after, with and without jitter. Tokyo's lines are other shaders.
+
+What it was not: depth. The paint is drawn after the road with an offset of its own; 0 to 64 times the slope and 999 times the units change nothing.
+
+Tools (in `D:/RyGT-dev`): `hunt.py` finds by halves which pixel shaders a measured thing hangs on (needs a word that hides the draws of one shader, taken out again),
+`ditherscan.py` lists the shaders with the tile.

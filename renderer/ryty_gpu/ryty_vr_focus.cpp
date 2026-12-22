@@ -792,8 +792,14 @@ std::vector<std::pair<u32, float>> Changes(Step step, const std::vector<float>& 
                 {34, c[34] * a.zoom_x * grown},
                 {35, c[35] * a.zoom_y * grown}};
     case Step::Smooth: { // pixels the motion and the shake of the view are multiplied with, then the history's offset
-        std::vector<std::pair<u32, float>> out{{12, c[12] / grown}, // the game's 1920x1080 over the side
-                {13, c[13] / grown},
+        // GFX-GT7-438: 12 and 13 turn a way in this picture's pixels into one in the game's 1920x1080. 14 and 15 make the way longer by
+        // the enlargement, so these have to take it out again: the shader drops 0.08 of the history for each such pixel the
+        // speed changes by, and dims what is brighter than its neighbours by 0.05 times the speed squared (its rule against
+        // sparks). Five times too fast, uneven motion left the lines with one raw sample and that rule ate their edges.
+        // Word "fastspeed": as it was.
+        const bool fast = g_word && g_word("fastspeed");
+        std::vector<std::pair<u32, float>> out{{12, c[12] / (grown * (fast ? 1.0f : a.zoom_x))},
+                {13, c[13] / (grown * (fast ? 1.0f : a.zoom_y))},
                 {14, c[14] * a.zoom_x * grown},
                 {15, c[15] * a.zoom_y * grown},
                 {16, c[16] * grown},
@@ -954,6 +960,15 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
         }();
         if (places && step == Step::Fog) {
             std::fprintf(places, "c %.5f %.5f %.5f\n", values[64], values[65], values[66]);
+        }
+#endif
+#ifdef RYGT_VR_DEV
+        if (g_word && g_word("constlog")) { // what the game gives the full-screen steps, picture by picture
+            static std::FILE* const out = std::fopen("D:/RyGT-dev/vrtest/constlog.bin", "wb");
+            std::array<float, 256> f{};
+            std::copy_n(values.begin(), std::min<size_t>(values.size(), f.size()), f.begin());
+            const u32 head[2]{static_cast<u32>(step), static_cast<u32>(g_flips)};
+            if (out) std::fwrite(head, sizeof(head), 1, out), std::fwrite(f.data(), sizeof(f), 1, out), std::fflush(out);
         }
 #endif
         seen = std::move(values);
@@ -1809,6 +1824,9 @@ bool TaaPatch(std::span<const u32> code, std::vector<u32>& out) {
 // fract(dot(place, (0.0671, 0.00584)))): it evens out over neighbouring pixels only by their own numbers. From
 // the wide view's it was a weave over road, walls and lines that the TAA kept, and that crawled along the
 // white lines. There the pixel's own place goes in. SHADGT_VR_NOISE=0: as before.
+// GFX-GT7-441: nor in the tile of 64 x 64 noise that fading things are thinned out with, by whole places & 63 (the paint
+// on the road, ps a382832b, and 20 more). By the wide view's places some 9 x 7 pixels of the sharp one shared a number and
+// went together: the white lines of Lago Maggiore were in pieces, others in every picture.
 bool FocusPatch(std::span<const u32> code, std::vector<u32>& out) {
     static const bool wanted = [] {
         const char* const env = std::getenv("SHADGT_VR_PLACES");
@@ -1831,8 +1849,11 @@ bool FocusPatch(std::span<const u32> code, std::vector<u32>& out) {
         size_t at;
         u32 operand, load;
         bool direct; ///< the place itself, else a sum with it
+        size_t whole = 0; ///< where the place was made a whole number, for the tile
     };
     std::vector<Noise> noises;
+    std::unordered_map<u32, size_t> wholes; // value: where it was made a whole number of a place
+    u32 tile = 0;
     std::unordered_map<u32, std::pair<u32, bool>> placed; // value: its load, whether the place itself
     std::array<u32, 2> noise_numbers{};
     for (size_t at = kHeader; at < code.size();) {
@@ -1858,6 +1879,7 @@ bool FocusPatch(std::span<const u32> code, std::vector<u32>& out) {
             if (words == 4 && w[1] == f32_type && w[3] == kNoiseY) noise_numbers[1] = w[2];
             if (words == 4 && w[1] == u32_type) {
                 numbers[w[2]] = w[3];
+                if (w[3] == 63) tile = w[2];
                 if (w[3] < 4) index[w[3]] = w[2];
             }
             break;
@@ -1884,6 +1906,19 @@ bool FocusPatch(std::span<const u32> code, std::vector<u32>& out) {
         case 129: // OpFAdd
             for (const u32 i : {3u, 4u}) {
                 if (const auto one = placed.find(w[i]); one != placed.end() && one->second.second) placed[w[2]] = {one->second.first, false};
+            }
+            break;
+        case 109: // OpConvertFToU
+        case 110: // OpConvertFToS
+            if (placed.contains(w[3])) wholes[w[2]] = at;
+            break;
+        case 199: // OpBitwiseAnd
+            for (const u32 i : {3u, 4u}) {
+                const auto one = wholes.find(w[i]);
+                if (!own_noise || one == wholes.end() || tile == 0 || w[7 - i] != tile) continue;
+                const auto& [load, direct] = placed.at(code[one->second + 3]);
+                noises.push_back({at, i, load, direct, one->second});
+                break;
             }
             break;
         case 133: // OpFMul
@@ -1921,7 +1956,7 @@ bool FocusPatch(std::span<const u32> code, std::vector<u32>& out) {
     const auto own_places = [&](size_t before) {
         for (; noise < noises.size() && noises[noise].at < before; ++noise) {
             const Noise& one = noises[noise];
-            const u32 words = code[one.at] >> 16, value = code[one.at + one.operand], placed_as = code[loads[one.load].first + 2];
+            const u32 words = code[one.at] >> 16, value = one.whole ? code[one.whole + 3] : code[one.at + one.operand], placed_as = code[loads[one.load].first + 2];
             out.insert(out.end(), code.begin() + from, code.begin() + one.at);
             u32 own = raws[one.load];
             if (!one.direct) {
@@ -1929,6 +1964,11 @@ bool FocusPatch(std::span<const u32> code, std::vector<u32>& out) {
                 put(131, {f32_type, off, own, placed_as}); // OpFSub
                 put(129, {f32_type, sum, value, off});
                 own = sum;
+            }
+            if (one.whole) {
+                const u32 number = next++;
+                put(code[one.whole] & 0xffff, {code[one.whole + 1], number, own});
+                own = number;
             }
             out.insert(out.end(), code.begin() + one.at, code.begin() + one.at + words);
             out[out.size() - words + one.operand] = own;
@@ -2006,7 +2046,12 @@ void FocusAim(float x, float y, float zoom_x, float zoom_y, float jitter_x, floa
 
 bool FocusPicture(VkCommandBuffer cmd, VkImage wide, FocusShown& shown) {
     if (!g_on || !g_steps_on) return false;
-    if (g_flips - g_since < 60) return false; // the steps' constants are not all seen
+    // Until the steps' constants are seen, and not those of the race before: 24 slots are up to 12 pictures (GFX-GT7-437).
+    const bool known = [] {
+        std::scoped_lock lock{g_constants_mutex};
+        return !g_constants.seen[size_t(Step::Smooth)].empty() && !g_constants.seen[size_t(Step::Final)].empty();
+    }();
+    if (!known || g_flips - g_since < 24) return false;
     std::scoped_lock lock{g_images_mutex};
     const auto source = g_images.find(wide);
     if (source == g_images.end() || source->second.twin.flip != g_flips ||

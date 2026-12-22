@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: NativeRenderer's regions, mirrors and region writebacks, moved from vk_rasterizer_native.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "ryty_gpu/ryty_vr.h"
 
 namespace Vulkan {
 
@@ -565,7 +566,6 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
     std::vector<VAddr> pages;
     pages.swap(mirror.dirty_pages);
     GlobalBarrier();
-    const bool copied = CopiedMirrors(); // PERF-SGT-265
     const vk::Buffer dst{Handle<VkBuffer_T>(mirror.buffer->NativeHandle())};
     std::ranges::sort(pages);
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
@@ -583,6 +583,15 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
             ++j;
         }
         const VAddr run_end = std::min<VAddr>(pages[j - 1] + 4096, mirror.end);
+        // FIX-GT7-436 (SHADGT_MIRROR_BY_VALUE=0: off): the bytes as they are now, not as the card finds them when it
+        // gets to the copy. In VR the game writes the frame after the next while the card is still at this one
+        // (PERF-GT7-397): a mesh it writes anew by turns came out half old, half new for a picture.
+        static const bool by_value = [] {
+            const char* const env = std::getenv("SHADGT_MIRROR_BY_VALUE");
+            return env && *env ? env[0] != '0' : RytyVr::Requested();
+        }();
+        const bool copied = CopiedMirrors() || // PERF-SGT-265
+                            (by_value && !GpuWroteLately(frame, run_begin, run_end - run_begin));
         if (!copied) {
             direct->ForEachPart(run_begin, run_end - run_begin,
                                 [&](const VideoCore::Buffer& view, u64 view_offset, u64 offset,

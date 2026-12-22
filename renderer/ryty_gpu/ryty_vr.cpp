@@ -95,7 +95,7 @@ bool Dev(const char* word) {
         read = now;
         words.clear();
         if (std::FILE* file = std::fopen(path, "rb")) {
-            char text[256]{};
+            char text[1024]{};
             words.assign(text, std::fread(text, 1, sizeof(text) - 1, file));
             std::fclose(file);
         }
@@ -406,19 +406,36 @@ u64 PS4_SYSV_ABI SubmitTickHook(int ticks, u64 from) {
 #endif
     return at_once ? 0 : CallGame(0x3454b70, ticks, from);
 }
+/// Until the card and the recorder have what the next frame's build takes over.
+void AwaitBuild() {
+    std::unique_lock lock{g_ends_mutex};
+    g_ends_cv.wait_for(lock, std::chrono::seconds(6),
+                       [] {
+                           // PERF-GT7-397: the card's last work on a frame no longer holds the one after the next
+                           // up: its arenas stay until it is done, and what the recorder copied it has copied.
+                           return g_late.completed >= g_late.builder_needs ||
+                                  (BuildsEarly() && g_late.completed + 1 >= g_late.builder_needs &&
+                                   g_ends_recorded >= g_late.builder_recorded);
+                       });
+}
+/// Render thread: takes the update's newest state, to build a frame of it. FIX-GT7-435: the wait comes first. The
+/// update may go on only when the build has begun (semaphore +0x330, signalled at 0x304f6e9). Waiting with the state
+/// in hand held it up to a refresh, and once builds were shorter than its own turn it missed one refresh, thus one
+/// step of the race, for each picture that took two. A state left in the queue it replaces by a newer one instead.
+/// SHADGT_VR_WAIT_FIRST=0, or the word "waitafter": as before.
+u64 PS4_SYSV_ABI LateStateHook(u8* queue, void* out) {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_VR_WAIT_FIRST");
+        return !(env && env[0] == '0');
+    }();
+    if (on && !Dev("waitafter")) {
+        AwaitBuild();
+    }
+    return CallGame(0x304f400, queue, out);
+}
 /// Render thread: begins to build a frame.
 u64 PS4_SYSV_ABI LateBuildHook(void* loop, void* entry) {
-    {
-        std::unique_lock lock{g_ends_mutex};
-        g_ends_cv.wait_for(lock, std::chrono::seconds(6),
-                           [] {
-                               // PERF-GT7-397: the card's last work on a frame no longer holds the one after the next
-                               // up: its arenas stay until it is done, and what the recorder copied it has copied.
-                               return g_late.completed >= g_late.builder_needs ||
-                                      (BuildsEarly() && g_late.completed + 1 >= g_late.builder_needs &&
-                                       g_ends_recorded >= g_late.builder_recorded);
-                           });
-    }
+    AwaitBuild(); // has waited already, unless LateStateHook is off
     RYVR_TIME('B');
     static const unsigned slow_us = Common::SlowSetting("SHADGT_SLOW_SUBMIT"); // DIAG-GT7-322
     if (slow_us) [[unlikely]] {
@@ -1979,6 +1996,10 @@ private:
             } else {
                 waiting += in_order && count > 1;
             }
+            // GFX-GT7-437: a race's first eye pictures have no sharp view yet. Shown, the headset went from the menu's
+            // panel to a soft picture and then jumped to the sharp one.
+            if (show_eyes) without_sharp = 0;
+            else if (newest->layers == 2 && FocusSide() != 0 && newest->shown.side == 0 && !Dev("softstart") && ++without_sharp < 180) return;
             newest->reading = true; // the recorder leaves it alone
         }
         const bool eyes = newest->layers == 2;
@@ -2021,7 +2042,7 @@ private:
             sharp.swapped = newest->swapped;
             Shoot(sharp, true);
             const FocusShown& s = newest->shown;
-            Log("sharp picture: around %.3f %.3f, enlarged %.2f %.2f", s.x, s.y, s.zoom_x, s.zoom_y);
+            Log("sharp picture: around %.6f %.6f, enlarged %.4f %.4f", s.x, s.y, s.zoom_x, s.zoom_y);
         }
 #endif
         shown = newest->sequence;
@@ -2228,6 +2249,7 @@ private:
     u64 waiting = 0; ///< refreshes that left a finished picture for the next one (PERF-GT7-357)
     u64 made = 0, made_to = 0; ///< the pictures the GPU finished, shown or not, and the last one counted
     u32 held = 0;                 ///< headset frames the newest picture has been up
+    u32 without_sharp = 0;        ///< refreshes a race's first eye pictures waited for the sharp view (GFX-GT7-437)
     std::array<u32, 4> holds{};   ///< pictures by that, since the last report
     u64 refresh = 0;              ///< refreshes so far (GFX-GT7-368)
     u64 shown_at = 0;             ///< the refresh the newest picture was first shown at
@@ -2253,6 +2275,11 @@ private:
 
 } // namespace
 
+#ifdef RYGT_VR_DEV
+bool DevWord(const char* word) {
+    return Dev(word);
+}
+#endif
 bool FrameJitter(float& x, float& y) {
     if (Jitter() <= 0.0f) return false;
     x = g_frame_jitter_x.load(std::memory_order_relaxed);
@@ -3272,6 +3299,62 @@ void LeanSideViews(Native::NearCode& code, u8* game) {
     patch(0x1c36fc5, 7, 0xe8, do_env_world);
 }
 
+/// GFX-GT7-442 (SHADGT_VR_COURSE_TEXTURES, metres, 0 off): signs, walls and road show a quarter of their textures' size
+/// (level 2) unless the game has loaded the rest, which it wants within 150 m and only as far as the course's left-over
+/// memory goes: 118 MiB for textures of 282, always full, 35 to 89 textures asked for in vain. On a flat screen that
+/// hardly shows; the sharp view has 68 pixels a degree. The pool (0x63ec920; built at 0x271c610, taken down with the course)
+/// gets the pages it lacks from the direct memory the game leaves unused, and the distance grows once all of them fit.
+/// Manager: +0 texture set, +8 vector of free 64 KiB pages (their direct memory offsets). Set +0x1a0: +8 count,
+/// +0x48 records of 0x40, +8 (u16) all pages of a texture.
+using BuildPool = void(PS4_SYSV_ABI*)(u8* manager, void* memory);
+BuildPool g_build_pool{};
+u8* g_pool_game{};
+std::atomic<float*> g_texture_reach{};
+float CourseTextures() {
+    static const float metres = [] {
+        const char* const env = std::getenv("SHADGT_VR_COURSE_TEXTURES");
+        return env && *env ? std::clamp(std::strtof(env, nullptr), 0.0f, 5000.0f) : 600.0f;
+    }();
+    return metres;
+}
+void PS4_SYSV_ABI BuildPoolHook(u8* manager, void* memory) {
+    float* const reach = g_texture_reach.load();
+    if (reach) *reach = 0.0f;
+    g_build_pool(manager, memory);
+    const auto read = []<typename T>(const u8* at, T) { T v; std::memcpy(&v, at, sizeof(v)); return v; };
+    const auto pointer = [&](const u8* at) { return reinterpret_cast<u8*>(read(at, u64{})); };
+    const u8* const head = pointer(pointer(manager) + 0x1a0);
+    const u32 count = read(head + 8, u32{});
+    const u8* const records = pointer(head + 0x48);
+    u64 need = 0;
+    for (u32 i = 0; i < count; ++i) need += read(records + u64{i} * 0x40 + 8, u16{});
+    const u64 have = (read(manager + 0x18, u64{}) - read(manager + 0x10, u64{})) / 8;
+    // The game never frees these pages: kept for the next course.
+    static constexpr u64 kPage = 0x10000, kBlock = 0x200000, kMost = 1024 * 1024 * 1024 / kPage;
+    static std::vector<s64> spare;
+    using Allocate = s32(PS4_SYSV_ABI*)(u64 size, u64 alignment, s32 type, s64* at);
+    static const auto allocate = reinterpret_cast<Allocate>( // sceKernelAllocateMainDirectMemory
+        GetProcAddress(GetModuleHandleA("libkernel.prx"), "B+vc2AO2Zrc"));
+    const u64 missing = std::min(need > have ? need - have : 0, kMost);
+    while (allocate && spare.size() < missing) {
+        s64 at = 0;
+        if (allocate(kBlock, kBlock, 3, &at) != 0) break; // 3: written by the processor, read by the card
+        for (u64 page = 0; page < kBlock; page += kPage) spare.push_back(at + static_cast<s64>(page));
+    }
+    const u64 more = std::min<u64>(missing, spare.size());
+    if (more != 0) {
+        reinterpret_cast<void(PS4_SYSV_ABI*)(u8*, u64)>(g_pool_game + 0xd62ab0)(manager + 8, have + more); // reserve
+        u8* const end = pointer(manager + 0x18);
+        std::memcpy(end, spare.data(), more * 8);
+        const u64 now = reinterpret_cast<u64>(end) + more * 8;
+        std::memcpy(manager + 0x18, &now, sizeof(now));
+    }
+    const bool all = have + more >= need;
+    if (reach && all) *reach = CourseTextures();
+    Log("course textures: %u, %llu MiB; the game's room %llu MiB, added %llu MiB%s", count, need / 16, have / 16, more / 16,
+        all ? "" : ", still too little: the distance stays");
+}
+
 /// GFX-GT7-360 (SHADGT_GT7_PS5_TEXTURES: 1 both, d distance, l limit): the course's own PS5 values instead of
 /// its PS4 ones. Distance: up to where textures are asked for in full (misc +0x16c -> +0x168, read at
 /// 0x235ed37). Limit: the finest level kept (course +0x1abc -> +0x1ac0, read at 0x239aca2 and 0x23a3d2f).
@@ -3281,7 +3364,7 @@ void Ps5Textures(Native::NearCode& code, u8* game) {
     const bool both = env && env[0] == '1', far_on = both || (env && env[0] == 'd'),
                limit_on = both || (env && env[0] == 'l');
 #ifndef RYGT_VR_DEV
-    if (!far_on && !limit_on) return;
+    if (!far_on && !limit_on && CourseTextures() <= 0.0f) return;
 #endif
     static constexpr std::array<u8, 8> distance{0xc5, 0xfa, 0x10, 0x80, 0x6c, 0x01, 0x00, 0x00};
     static constexpr std::array<u8, 6> limit{0x8b, 0xb0, 0xbc, 0x1a, 0x00, 0x00};
@@ -3296,10 +3379,11 @@ void Ps5Textures(Native::NearCode& code, u8* game) {
     const auto put = [&](std::span<const u8> bytes) { for (u8 b : bytes) *at++ = b; };
     const auto rel = [&](const u8* to) { const s32 d = s32(to - (at + 4)); std::memcpy(at, &d, 4); at += 4; };
     static constexpr std::array<u8, 3> keep{0x48, 0x89, 0x05}; // mov [rip + rel], rax
-    at += 16;
+    at += 32; // two pointers and the float of g_texture_reach
     u8* const read_distance = at;
     put(keep), rel(cave), put(distance);
     if (far_on) at[-4] = 0x68;
+    put(std::to_array<u8>({0xc5, 0xfa, 0x5f, 0x05})), rel(cave + 16); // vmaxss xmm0, xmm0, [g_texture_reach]
     *at++ = 0xc3;
     u8* const read_limit = at;
     put(keep), rel(cave + 8), put(limit);
@@ -3307,6 +3391,7 @@ void Ps5Textures(Native::NearCode& code, u8* game) {
     *at++ = 0xc3;
     FlushInstructionCache(GetCurrentProcess(), cave, 128);
     g_course_misc = cave, g_course_limits = cave + 8;
+    g_texture_reach = reinterpret_cast<float*>(cave + 16);
     const auto patch = [&](u64 where, size_t size, const u8* to) {
         u8* const p = game + where;
         DWORD old = 0;
@@ -3320,6 +3405,45 @@ void Ps5Textures(Native::NearCode& code, u8* game) {
     };
     patch(0x235ed37, 8, read_distance), patch(0x239aca2, 6, read_limit), patch(0x23a3d2f, 6, read_limit);
     Log("textures: distance %s, limit %s", far_on ? "PS5" : "PS4", limit_on ? "PS5" : "PS4");
+}
+
+/// GFX-GT7-440: the game moves its camera a little in every picture for its anti-aliasing (49 places, up to 0.4 of a
+/// wide view's pixel), in the eye pictures too. FrameJitter's place is written over the one its TAA would take back, so
+/// the move stayed in the picture, and the sharp view enlarged it to 2 to 4 of its pixels: the headset's picture shook.
+/// The view set-up reads the width of the move at 0x35835d3 (effects +0x1694) with 0 in
+/// xmm0 already; for the eyes (0x62df608 = VR, 0x62df609 = a flat picture) that 0 stays. Flat pictures keep it.
+u8* g_no_game_jitter{}; ///< 1: as above; 0 (word "gamejit"): the eyes are moved too
+void NoGameJitter(Native::NearCode& code, u8* game) {
+    static constexpr std::array<u8, 8> width{0xc5, 0xfa, 0x10, 0x80, 0x94, 0x16, 0x00, 0x00};
+    if (!Matches(game, 0x35835d3, width, "the camera's jitter")) return;
+    u8* at = code.Alloc(64);
+    if (!at) return;
+    u8* const cave = at;
+    const auto put = [&](std::span<const u8> bytes) { for (u8 b : bytes) *at++ = b; };
+    const auto rel = [&](const u8* to) { const s32 d = s32(to - (at + 4)); std::memcpy(at, &d, 4); at += 4; };
+    const auto is = [&](const u8* flag, u8 value) { // cmp byte [flag], value
+        put(std::array<u8, 2>{0x80, 0x3d}), rel(flag - 1), *at++ = value;
+    };
+    *at++ = 1; // the switch
+    at = cave + 8;
+    u8* const go = at;
+    is(cave, 0), put(std::array<u8, 2>{0x74, 0x12});            // je read
+    is(game + 0x62df608, 1), put(std::array<u8, 2>{0x75, 0x09}); // jne read
+    is(game + 0x62df609, 0), put(std::array<u8, 2>{0x74, 0x08}); // je done
+    put(width);                                                  // read: vmovss xmm0, [rax + 0x1694]
+    *at++ = 0xe9, rel(game + 0x35835db);                         // done: jmp back
+    FlushInstructionCache(GetCurrentProcess(), cave, 64);
+    u8* const p = game + 0x35835d3;
+    DWORD old = 0;
+    if (!VirtualProtect(p, 8, PAGE_EXECUTE_READWRITE, &old)) return;
+    const s32 d = s32(go - (p + 5));
+    p[0] = 0xe9;
+    std::memcpy(p + 1, &d, 4);
+    std::memset(p + 5, 0x90, 3);
+    VirtualProtect(p, 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, 8);
+    g_no_game_jitter = cave;
+    Log("the eyes are drawn without the game's own jitter");
 }
 
 /// GFX-GT7-363 (SHADGT_VR_GAME_TAA, test): the game's own temporal anti-aliasing in VR. Its post-effect
@@ -3595,6 +3719,7 @@ void CompleteFramesLate(Native::NearCode& code, u8* exe_base, u8* game) {
     static constexpr std::array<u8, 9> next{0xe8, 0x69, 0x1b, 0xfd, 0xff, 0x48, 0x8b, 0x3b, 0x48};
     static constexpr std::array<u8, 13> build{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
     static constexpr std::array<u8, 10> tick{0xe8, 0x72, 0x07, 0x40, 0x00, 0xe9, 0xe6, 0xfe, 0xff, 0xff};
+    static constexpr std::array<u8, 7> state{0xe8, 0x5d, 0x02, 0x00, 0x00, 0x84, 0xc0};
     if (!Matches(game, 0x1796c20, end, "the frame end") || !Matches(game, 0x1796c6d, release, "the frame's release") ||
         !Matches(game, 0x1796dfd, after, "the frame's release") || !Matches(game, 0x30542bc, pop, "the submit loop") ||
         !Matches(game, 0x3054331, waits, "the submit loop") || !Matches(game, 0x305436a, context, "the submit loop") ||
@@ -3641,6 +3766,8 @@ void CompleteFramesLate(Native::NearCode& code, u8* exe_base, u8* game) {
     host(&LateNumbersHook), put({0xff, 0xe0});
     u8* const do_tick = at;
     host(&SubmitTickHook), put({0xff, 0xe0});
+    u8* const do_state = at;
+    host(&LateStateHook), put({0xff, 0xe0});
     FlushInstructionCache(GetCurrentProcess(), cave, 256);
     bool patched = true;
     const auto patch = [&](u64 where, size_t size, u8 op, const u8* to) { // op: 0xe8 call, 0xe9 jmp
@@ -3662,6 +3789,9 @@ void CompleteFramesLate(Native::NearCode& code, u8* exe_base, u8* game) {
     patch(0x3054336, 5, 0xe8, do_numbers);  patch(0x305436a, 5, 0xe9, do_context);
     if (Matches(game, 0x30543f9, tick, "the submit loop's tick")) {
         patch(0x30543f9, 5, 0xe8, do_tick); // PERF-GT7-425
+    }
+    if (Matches(game, 0x304f19e, state, "the build loop")) {
+        patch(0x304f19e, 5, 0xe8, do_state); // FIX-GT7-435
     }
     g_late.ready = patched; // without it no end is early, and each hook does what the game did
     Log(patched ? "frames end early, their completion waits for the GPU" : "late completion: the code cannot be changed");
@@ -4179,7 +4309,14 @@ void InstallGamePatches(u8* exe_base) {
         OpenTracks(game);
 #endif
         Ps5Textures(code, game);
+        if (CourseTextures() > 0.0f) {
+            g_pool_game = game; // (its first instructions are the pose getter's)
+            g_build_pool = reinterpret_cast<BuildPool>(
+                Native::HookEntry(code, exe_base, 0x271c610, std::span{getter}.first(13),
+                                  reinterpret_cast<void*>(&BuildPoolHook), "GT7 course textures' memory"));
+        }
         GameTaa(game);
+        NoGameJitter(code, game);
     SkipPasses(code, exe_base, game);
     LeanShadowsAndProbes(code, exe_base, game);
     LeanEffects(code, exe_base, game);
@@ -4597,6 +4734,7 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
                 CopySharpView(list, *picture, source);
                 const float own = Dev("widejit") ? 0.0f : 1.0f;
 #ifdef RYGT_VR_DEV
+                if (g_no_game_jitter) *g_no_game_jitter = Dev("gamejit") ? 0 : 1;
                 if (g_eye_lod) *g_eye_lod = Dev("eyefine") ? 3.4f : Dev("eyemid") ? 2.27f : 1.0f;
                 if (g_car_lod) {
                     // "carlow": only the rougher models' borders; "carmix": those, and the full model somewhat.
@@ -4613,8 +4751,12 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
                 }
 #endif
                 FocusAim(aim.x, aim.y, aim.zoom_x, aim.zoom_y, shift[0] * own, shift[1] * own);
-                g_frame_jitter_x = shift[0], g_frame_jitter_y = shift[1];
+                if (Dev("latejit")) g_frame_jitter_x = shift[0], g_frame_jitter_y = shift[1];
             });
+            // GFX-GT7-434: the draws take it on this thread, which is ahead of the one that runs the commands. Set
+            // there, the next frame's first draws could still have the last frame's, and the TAA then took back one they had
+            // not. (The headset's picture shook for another reason: NoGameJitter, GFX-GT7-440.) Word "latejit": as before.
+            if (!Dev("latejit")) g_frame_jitter_x = shift[0], g_frame_jitter_y = shift[1];
         }
     }
     const vk::MemoryBarrier2 copied{
