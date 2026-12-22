@@ -604,8 +604,8 @@ limits from eight neighbours, samples weighted by distance (exp(-3 d2)), the sam
 
 ## Cars' detail, small flat pictures, honest measuring (2026-12-21)
 
-- `SHADGT_VR_CAR_LOD` (GFX-GT7-380): cars switch models 3.4 times nearer in VR than on a screen (lodVR.discreteBase). 3.4 gives the
-  screen's distances. It costs about 5 pictures a second in a pack (Sunday Cup start: 74.6 -> 69.1); off by default.
+- `SHADGT_VR_CAR_LOD` (GFX-GT7-380): cars switch models 3.4 times nearer in VR than on a screen (lodVR.discreteBase). Corrected
+  2026-12-22: the divisor is each course's own, 0.52 (Trial Mountain) to 3.9 (Le Mans), so 3.4 is not "as on a screen" everywhere; see GFX-GT7-739. It costs about 5 pictures a second in a pack (Sunday Cup start: 74.6 -> 69.1); off by default.
 - 2026-12-21, after the speed work (GFX-GT7-431): it is the full model's border that shows (a car 15 m ahead is the rough model
   without it); the rougher borders (constants 3, 20, 500 at 0x63c5680; word `carlow`) change nothing visible. Only the eyes' views
   get the factor now (LeanSideViews marks them by the lowest bit of view+0x34), which saved nothing measurable: the cost is the
@@ -1058,7 +1058,8 @@ microseconds in one weather only is the first thing to look for.
   `SHADGT_LIST_PREFETCH=0`, `SHADGT_OWNER_TABLE=0`: as before.
 - 722: the recorder takes its own lock without a locked instruction (only that thread takes it often); finished draw jobs go back to the command thread, so their memory does not move between the cores'
   caches. `SHADGT_RECORDER_LOCK=0`, `SHADGT_RETURN_JOBS=0`, `SHADGT_LAYER_LOOK=0`: as before.
-- 720: pictures written back to guest memory are not copied into the regions a second time. Off (`SHADGT_HELD_DOWNLOADS=1`; `c` compares); not tested yet.
+- 720: pictures written back to guest memory are not copied into the regions a second time. 96 % of some 380 pages a picture at Kyoto Driving Park; 0.4 ms of the card. 1.8 million pages
+  compared (`SHADGT_HELD_DOWNLOADS=c`), none differed. On; `n`: as before.
 
 On the Varjo, Blue Moon Bay at dusk, 12 cars: 85.9 -> about 88 pictures a second; a job costs the recorder 1340 ns instead of 1570.
 
@@ -1078,6 +1079,17 @@ points to one shader that does not come to its end rather than to a draw of too 
 takes 5 s, and when the device is lost, the log names all that had begun and not ended, with the shaders (`[trail] begun, not ended`). Unlike `SHADGT_GPU_MARKERS` it leaves the draws' ways of being recorded alone.
 Cost at Goodwood: 82.3 against 85.0 pictures a second while shaders load, 90 both after. The kinds: `P` a pass (width, height, layers<<16 | colours), `S` the same in the sharp view, `M` 32 commands of it, `D` a draw, `C`
 compute, `I` compute with its size from memory. Test word `trail` prints the report on demand.
+
+### The course's own detail divisor, the right eye's lamps (GFX-GT7-739, FIX-GT7-738, FIX-GT7-740, 2026-12-22)
+
+- 739: in VR the game divides the distances of all models by a number of the course's own (lodVRHq.discreteBase): Le Mans, Mount Panorama 3.9; Spa, Goodwood, Kyoto 2.6; Autopolis 1.8; Alsace 1.56; Lago Maggiore,
+  Grand Valley 1.5; Yas Marina 1.2; Sainte-Croix 0.78; Nuerburgring, Red Bull Ring 0.75; Montreal, Road Atlanta, Sardegna, Trial Mountain 0.52. `SHADGT_VR_EVEN_DETAIL=1.5` (default) is the most it may be in the
+  eyes' views. Mount Panorama: the pit wall's fence keeps posts and mesh to its end instead of 20 m; card 66 -> 65 %. Kyoto: 87 -> 86 %, posts there too. 0.75 shows no more. `0`: as the game.
+- 738: a lamp's cover looks at a copy of the picture behind it; in the sharp view both eyes got the left one's. The copy has two layers now.
+- 740: the sharp view's own full-screen programs go to the front of the build queue (`SHADGT_VR_STEPS_FIRST=0`: not).
+- Kyoto at dusk, 12 cars, one run, the card's ms a picture: eyes 4.1 (1290 draws), barriers and copies 1.8, compute 0.8, shadows 0.2, mirrors 0.15; 8.8 in all of 11.1. Fully optimised pipelines
+  (`SHADGT_NO_LIBRARIES=1`) take the same 3.1 us a draw: nothing to gain.
+- `SHADGT_VR_SHOOT_AT=3,10,20` (development builds): headset pictures at these seconds of the race's clock, so two runs show the same place.
 
 ### Switches to try, all off (GFX-GT7-731 to 735, PERF-GT7-734)
 
