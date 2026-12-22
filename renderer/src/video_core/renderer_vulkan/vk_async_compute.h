@@ -30,10 +30,10 @@ public:
     /// PERF-GT7-398: the guest queues (bits, vqid + 1) whose work goes to this queue in a race.
     static inline std::atomic<u32> guest_queues{0};
     /// PERF-GT7-723: the rain's simulation counts as a guest queue of its own (the game uses eight): the rain around
-    /// the car, the drops on the windows, and their sorting.
+    /// the car, the drops on the windows (new ones, their way, their sorting).
     static constexpr u32 RainLane = 31;
-    static constexpr std::array<u64, 3> RainPrograms{0x27914ee1, 0xa0a712ee, 0x092c91ee};
-    static inline std::array<std::atomic<u64>, 3> rain_programs{}; ///< where they lie in guest memory
+    static constexpr std::array<u64, 4> RainPrograms{0x27914ee1, 0x323618e9, 0xa0a712ee, 0x092c91ee};
+    static inline std::array<std::atomic<u64>, 4> rain_programs{}; ///< where they lie in guest memory
 
     AsyncCompute(const Instance& instance, Semaphore& graphics);
     /// PERF-GT7-342: the lists go to the graphics queue, between its own.
