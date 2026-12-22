@@ -58,6 +58,12 @@ void FocusNotePipeline(VkPipeline pipeline, const std::string& name, bool window
 u32 GlassPatch(std::span<const u32> code, std::vector<u32>& out);
 void GlassNoteModule(VkShaderModule module, u32 binding); ///< each module made
 u32 GlassBindingOf(VkShaderModule module);
+/// PERF-GT7-714: a vertex or pixel shader made to read its flat words for the eye it draws, the right one's so many words
+/// behind the left one's: returned, 0 if it can't. A draw with a first instance of kBothEyes or more draws both.
+u32 EyesPatch(std::span<const u32> code, std::vector<u32>& out);
+void EyesNoteModule(VkShaderModule module, u32 words); ///< each module made
+u32 EyesWordsOf(VkShaderModule module);
+inline constexpr u32 kBothEyes = 1u << 30;
 void GlassNext(VkImageView seen, VkImageLayout layout); ///< in the order of the commands: what the next draw's glass looks at
 /// A pixel shader that can be told the wide view's places (GFX-GT7-371); false if it needs no change.
 bool FocusPatch(std::span<const u32> code, std::vector<u32>& out);
@@ -97,6 +103,14 @@ inline void GlassNoteModule(VkShaderModule, u32) {}
 inline u32 GlassBindingOf(VkShaderModule) {
     return ~0u;
 }
+inline u32 EyesPatch(std::span<const u32>, std::vector<u32>&) {
+    return 0;
+}
+inline void EyesNoteModule(VkShaderModule, u32) {}
+inline u32 EyesWordsOf(VkShaderModule) {
+    return 0;
+}
+inline constexpr u32 kBothEyes = 1u << 30;
 inline void GlassNext(VkImageView, VkImageLayout) {}
 inline bool FocusPatch(std::span<const u32>, std::vector<u32>&) {
     return false;

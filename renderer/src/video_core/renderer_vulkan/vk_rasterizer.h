@@ -113,6 +113,7 @@ public:
         bool repeats{};
         bool other_textures{}; ///< PERF-GT7-389: the same but for pictures and samplers
         bool other_vertices{}; ///< PERF-GT7-404: and for the vertex buffers
+        bool other_eye{}; ///< PERF-GT7-714: repeats, the same buffers too, and a vertex word went from 0 to 1
         u16 vertex_sgpr_offset{};
         u32 instance_sgpr_offset{};
     };
@@ -136,6 +137,7 @@ public:
         u64 identity = 0;
         std::vector<u32> same;                       ///< bits of the flat words that must not change
         std::vector<u32> tables;                     ///< of those, the ones not of a picture or sampler
+        std::vector<u32> bases;                      ///< bits of the buffers' addresses
         std::vector<std::pair<u16, u16>> addresses;  ///< buffers' addresses: may, but not to or from 0
     };
     struct {

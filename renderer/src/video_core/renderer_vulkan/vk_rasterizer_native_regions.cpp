@@ -1420,7 +1420,15 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         return;
     }
     if (!region.dirty_sorted) {
-        std::ranges::sort(dirty);
+        // PERF-GT7-717: the pages nobody asked for yet are sorted already; only what came since is.
+        const auto fresh = std::ranges::is_sorted_until(dirty);
+        if (fresh != dirty.end()) {
+            std::sort(fresh, dirty.end());
+            static thread_local std::vector<VAddr> merged;
+            merged.resize(dirty.size());
+            std::merge(dirty.begin(), fresh, fresh, dirty.end(), merged.begin());
+            std::ranges::copy(merged, dirty.begin());
+        }
         dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
         region.dirty_sorted = true;
     }
@@ -1511,7 +1519,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         plan.download_only = reuse_full_download && !plan.remapped && plan.downloads.size() == 1 &&
                              plan.downloads.front().first == page &&
                              plan.downloads.front().second == page + page_bytes;
-        if (!plan.download_only) {
+        if (plan.remapped) { // PERF-GT7-717: the others come from the upload memory
             auto whole = direct->PlanLeasedParts(page, page_bytes, 4, 4);
             if (!whole) {
                 UNREACHABLE_MSG("native region refresh page preflight failed");
@@ -1560,19 +1568,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     // recorder's CPU time in a race at Tokyo was in those calls, from dispatches alone. The
     // bytes compared and uploaded are the same as before.
     const auto cpu_copy = std::make_unique_for_overwrite<u8[]>(pages.size() * 4096);
-    for (size_t i = 0; i < pages.size(); ++i) {
-        if (refresh[i].remapped && !refresh[i].cpu_whole) continue;
-        const u64 bytes = std::min<u64>(4096, region.end - pages[i]);
-        if (!Core::RytyMemory::GuardedCopy(cpu_copy.get() + i * 4096,
-                reinterpret_cast<const void*>(pages[i]), bytes)) {
-            if (refresh[i].remapped) { // FIX-SGT-254: a remapped page nothing can read: zeros
-                std::memset(cpu_copy.get() + i * 4096, 0, bytes);
-                continue;
-            }
-            UNREACHABLE_MSG("native region refresh cannot safely read guest page");
-            return;
-        }
-    }
+    // PERF-GT7-717: they are read once, after they are watched (below); a read before that was thrown away.
     const vk::Buffer dst{Handle<VkBuffer_T>(region.buffer->NativeHandle())};
     // The selected dirty pages are already sorted and unique. Detach their old snapshots
     // before rearming protection: a write fault after that must save a new snapshot for the
@@ -1622,9 +1618,15 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     for (size_t i = 0; i < pages.size(); ++i) {
         if (refresh[i].remapped && !refresh[i].cpu_whole) continue;
         const u64 bytes = std::min<u64>(4096, region.end - pages[i]);
+        if (refresh[i].download_only && !snapshots[i]) { // PERF-GT7-717: a picture covers it, nothing of the CPU's is used
+#ifdef RYGT_VR_DEV
+            std::memset(cpu_copy.get() + i * 4096, 0xCD, bytes);
+#endif
+            continue;
+        }
         if (!Core::RytyMemory::GuardedCopy(cpu_copy.get() + i * 4096,
                 reinterpret_cast<const void*>(pages[i]), bytes)) {
-            if (refresh[i].remapped) { // FIX-SGT-254: as above
+            if (refresh[i].remapped) { // FIX-SGT-254: a remapped page nothing can read: zeros
                 std::memset(cpu_copy.get() + i * 4096, 0, bytes);
             } else {
                 UNREACHABLE_MSG("native region refresh cannot safely read guest page");

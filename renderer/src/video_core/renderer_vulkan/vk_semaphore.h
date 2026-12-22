@@ -49,8 +49,9 @@ public:
 protected:
     const Instance& instance;
     vk::UniqueSemaphore semaphore;    ///< Timeline semaphore.
-    std::atomic<u64> gpu_tick{0};     ///< Current known GPU tick.
-    std::atomic<u64> current_tick{1}; ///< Current logical tick.
+    // PERF-GT7-715: the recorder reads current_tick for every draw, other threads write gpu_tick: a cache line each.
+    alignas(64) std::atomic<u64> gpu_tick{0};     ///< Current known GPU tick.
+    alignas(64) std::atomic<u64> current_tick{1}; ///< Current logical tick.
 };
 
 } // namespace Vulkan

@@ -141,6 +141,7 @@ static Rasterizer::RepeatRules MakeRepeatRules(const Shader::Info& info, const G
     Rasterizer::RepeatRules rules{.identity = info.identity};
     rules.same.assign(info.flattened_ud_buf.size(), 0);
     rules.tables.assign(info.flattened_ud_buf.size(), 0);
+    rules.bases.assign(info.flattened_ud_buf.size(), 0);
     bool table = false;
     const auto mark = [&](const auto& fetch, u32 free_low = 0, u32 free_high = 0) {
         using Fetch = std::decay_t<decltype(fetch)>;
@@ -157,6 +158,7 @@ static Rasterizer::RepeatRules MakeRepeatRules(const Shader::Info& info, const G
             if (at < rules.same.size()) {
                 rules.same[at] |= bits;
                 if (table) rules.tables[at] |= bits;
+                rules.bases[at] |= ~bits;
             }
         }
         return std::pair<u16, u16>{fetch.offsets[0],
@@ -193,6 +195,7 @@ bool Rasterizer::RepeatSelection(SelectedPipeline& selected, bool& other_texture
     other_textures = false;
     bool pictures = false;
     bool vertices = false;
+    bool moved = false, to_one = false, to_zero = false; // PERF-GT7-714
     const auto& regs = liverpool->DrawRegs();
     auto& last = last_selection;
     const auto& stages = last.pipeline->CanonicalStages();
@@ -213,11 +216,19 @@ bool Rasterizer::RepeatSelection(SelectedPipeline& selected, bool& other_texture
         auto& flat = info->flattened_ud_buf;
         auto& before = last.flat[stage];
         if (flat.size() != before.size() || flat.size() != rules->same.size()) return false;
-        u32 differs = 0, tables = 0;
+        u32 differs = 0, tables = 0, bases = 0, up = 0, down = 0;
+        const bool vertex = stage == u32(Shader::SwStage::Vertex);
         for (size_t i = 0; i < flat.size(); ++i) {
-            differs |= (flat[i] ^ before[i]) & rules->same[i];
-            tables |= (flat[i] ^ before[i]) & rules->tables[i];
+            const u32 change = flat[i] ^ before[i];
+            differs |= change & rules->same[i];
+            tables |= change & rules->tables[i];
+            bases |= change & rules->bases[i];
+            up |= u32(change == 1) & u32(flat[i] == 1);
+            down |= u32(change == 1) & u32(flat[i] == 0);
         }
+        moved |= bases != 0;
+        to_one |= vertex && up != 0;
+        to_zero |= vertex && down != 0;
         vertices |= tables != 0; // PERF-GT7-404
         pictures |= differs != 0;
         for (const auto& [low, high] : rules->addresses) {
@@ -234,6 +245,7 @@ bool Rasterizer::RepeatSelection(SelectedPipeline& selected, bool& other_texture
         other_textures = true;
         return false;
     }
+    selected.other_eye = !moved && to_one && !to_zero;
     selected.pipeline = last.pipeline;
     selected.keepalive[0] = last.keepalive;
     return true;
@@ -511,7 +523,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     selected.vertex_sgpr_offset = indirect ? indirect->vertex_sgpr_offset : 0;
     selected.instance_sgpr_offset = indirect ? indirect->instance_sgpr_offset : 0;
     selected.quad_tess_pipeline = nullptr;
-    selected.repeats = selected.other_textures = selected.other_vertices = false;
+    selected.repeats = selected.other_textures = selected.other_vertices = selected.other_eye = false;
     bool other_textures = false;
     const GraphicsPipeline* const pipeline_before = last_selection.pipeline;
     std::unique_lock lk{pipeline_cache.LookupMutex()};

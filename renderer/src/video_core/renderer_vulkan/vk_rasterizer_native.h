@@ -355,6 +355,7 @@ private:
         };
         std::array<FlatCopy, Shader::MaxStageTypes> flats{};
         u32 num_flats = 0;
+        std::array<u8*, Shader::MaxStageTypes> right_eye{}; ///< PERF-GT7-714: where the right eye's flat words go
         void Clear();
     };
 
@@ -1442,9 +1443,14 @@ private:
         const u32* stage_flat = nullptr;
         u32 stage_buffers = 0;
         std::array<const Native::ImageEntry*, 9> targets{}; ///< PERF-GT7-389: no picture of the next one
+        CmdBuf::DrawNumbers* numbers = nullptr; ///< PERF-GT7-714: of its draw command, which the other eye's can go into
+        u64 numbers_at = 0;
     } repeated;
     /// Records the draw from the one before; false: nothing was done, the full way it is.
     bool RepeatDraw(bool is_indexed, u32 index_offset);
+    /// PERF-GT7-714: puts the draw into the one before, the same for the other eye; false: nothing was done.
+    bool JoinDraw(const GraphicsPipeline& pipeline, bool is_indexed, u32 index_offset);
+    bool OcclusionIdle() const;
     void CheckRepeat(const DrawBindings& b);
     const RepeatedDraw* repeating = nullptr; ///< BindBuffers takes unchanged buffers from it
     /// FIX-GT7-090: BindStages again when a region made while binding took in one an earlier

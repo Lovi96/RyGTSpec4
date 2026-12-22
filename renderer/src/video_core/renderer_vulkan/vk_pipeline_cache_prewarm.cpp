@@ -179,8 +179,8 @@ std::string PipelineCache::PrecompiledFingerprint() {
         version = store.ReadStoreText("store-version.txt"); // PERF-SGT-443: in its pack
     }
     const auto props = instance.GetPhysicalDevice().getProperties();
-    // GFX-GT7-371: count this up when RytyVr::FocusPatch, GlassPatch or TaaPatch (vr_taa.frag) changes what it writes.
-    if (RytyVr::FocusWanted()) version += "|vr-places-17";
+    // GFX-GT7-371: count this up when RytyVr::FocusPatch, GlassPatch, EyesPatch or TaaPatch (vr_taa.frag) changes what it writes.
+    if (RytyVr::FocusWanted()) version += "|vr-places-18";
     const std::string mode = PipelineBinaryStore::StoresEverything(instance)
                                  ? (PipelineCacheFiles::On(instance)
                                         ? fmt::format("files{}", PipelineCacheFiles::KeyVersion)

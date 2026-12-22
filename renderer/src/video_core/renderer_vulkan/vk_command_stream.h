@@ -153,12 +153,19 @@ public:
             // PERF-GT7-414: several draws are handed over together. Each publication is a full fence and
             // takes the line back from the command thread, which looks at it all the time. Nobody waits for
             // a draw by itself: what is waited for is a control command, and those publish (as do the waits).
-            if (++releases_held < DrawsTogether()) {
+            // PERF-GT7-714: a draw that the next one may be put into stays here a little longer.
+            const bool more = std::exchange(expects_more, false);
+            kept_for_more = more;
+            if (++releases_held < DrawsTogether() + (more ? 4u : 0u)) {
                 return; // held_here stays: a wait on this thread publishes them
             }
             held_here = nullptr;
             PublishHeld();
         }
+    }
+    /// PERF-GT7-714: the command just recorded may still be changed: the next Release keeps it.
+    void ExpectMore() noexcept {
+        expects_more = true;
     }
     /// For waits other threads make too (the presenter's): only the thread that holds the ring
     /// knows what it recorded, and only it may publish.
@@ -175,6 +182,10 @@ public:
             return u32(value < 1 ? 1 : value > 64 ? 64 : value);
         }();
         return count;
+    }
+    /// PERF-GT7-714: the last draw of this thread may still take the next one in.
+    static bool ThreadExpectsMore() noexcept {
+        return held_here && held_here->kept_for_more;
     }
     /// The thread has no more to record for now: what it still holds is handed over.
     static void PublishThread() noexcept {
@@ -346,6 +357,8 @@ private:
     u32 hold_depth{}; ///< Recorder side (PERF-SGT-463).
     static inline thread_local CommandRing* held_here = nullptr;
     u32 releases_held{}; ///< Recorder side (PERF-GT7-414).
+    bool expects_more = false; ///< Recorder side (PERF-GT7-714).
+    bool kept_for_more = false; ///< Recorder side (PERF-GT7-714).
     alignas(64) std::atomic<u64> head{};
     alignas(64) std::atomic<u64> tail{};
     alignas(64) std::atomic<u32> wake{};
@@ -456,6 +469,30 @@ public:
             cmd.drawIndexed(index_count, instance_count, first_index, vertex_offset,
                             first_instance);
         });
+    }
+
+    /// PERF-GT7-714: a draw whose numbers can be changed until the command thread is given it.
+    struct DrawNumbers {
+        u32 count, instances, first_instance;
+        s32 vertex_offset;
+        bool indexed;
+    };
+    DrawNumbers* drawKept(const DrawNumbers& numbers, u64& at) const {
+        if (!ring) {
+            if (numbers.indexed) direct.drawIndexed(numbers.count, numbers.instances, 0, numbers.vertex_offset, numbers.first_instance);
+            else direct.draw(numbers.count, numbers.instances, u32(numbers.vertex_offset), numbers.first_instance);
+            return nullptr;
+        }
+        at = ring->Recorded();
+        DrawNumbers* kept = nullptr;
+        Record(CommandRing::Bytes<DrawNumbers>(1), [&](CommandRing::Extra& extra) {
+            kept = extra.Copy(&numbers, 1);
+            return [kept](vk::CommandBuffer cmd) {
+                if (kept->indexed) cmd.drawIndexed(kept->count, kept->instances, 0, kept->vertex_offset, kept->first_instance);
+                else cmd.draw(kept->count, kept->instances, u32(kept->vertex_offset), kept->first_instance);
+            };
+        });
+        return kept;
     }
 
     void drawIndirect(vk::Buffer buffer, vk::DeviceSize offset, u32 draw_count,

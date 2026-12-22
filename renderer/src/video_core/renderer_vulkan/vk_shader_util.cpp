@@ -231,6 +231,9 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool k
     std::vector<u32> glass; // GFX-GT7-452
     const u32 glass_binding = RytyVr::GlassPatch(code, glass);
     if (glass_binding != ~0u) code = glass;
+    std::vector<u32> eyes; // PERF-GT7-714
+    const u32 eye_words = RytyVr::EyesPatch(code, eyes);
+    if (eye_words != 0) code = eyes;
 #endif
     const vk::ShaderModuleCreateInfo shader_info = {
         .codeSize = code.size() * sizeof(u32),
@@ -243,6 +246,7 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool k
     RememberModuleHash(module, code); // FIX-SGT-192
 #ifdef RYTY_GPU
     RytyVr::GlassNoteModule(module, glass_binding);
+    RytyVr::EyesNoteModule(module, eye_words);
 #endif
     if (keep_code) {
         try {

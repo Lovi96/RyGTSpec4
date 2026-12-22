@@ -617,9 +617,23 @@ void DrawPipe::Run(std::stop_token stop) {
             RunUrgent();
             RunFast();
         }
-        Vulkan::CommandRing::PublishThread(); // PERF-GT7-414: before anything below can wait
+#ifdef RYTY_GPU
+        // PERF-GT7-714: the draw just recorded may be the left eye's, the right one's on its way here: a moment for it.
+        if (Vulkan::CommandRing::ThreadExpectsMore() && !stop.stop_requested()) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds{5};
+            while (!has_work.load(std::memory_order_acquire) && !has_urgent.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < until) {
+                _mm_pause();
+            }
+        }
+        const bool hand_over_later = Vulkan::CommandRing::ThreadExpectsMore() && has_work.load(std::memory_order_acquire);
+#else
+        const bool hand_over_later = false;
+#endif
+        if (!hand_over_later) Vulkan::CommandRing::PublishThread(); // PERF-GT7-414: before anything below can wait
         {
             std::unique_lock lk{mutex};
+            if (hand_over_later && queue.empty()) Vulkan::CommandRing::PublishThread(); // nothing came after all
             if (idle_hook && queue.empty()) {
                 // The hook can submit to the same scheduler as a caller that drained the pipe.
                 // If the caller got the caches first, it may release them without pushing a job.

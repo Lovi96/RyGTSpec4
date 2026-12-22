@@ -793,6 +793,7 @@ struct RepeatCheck {
     size_t writes = 0;
 } g_repeat_check;
 #ifdef RYGT_VR_DEV
+std::array<u64, 6> g_joins{}; ///< DIAG-GT7-714: joined; not: no other eye, pipeline, nothing kept, other mesh, handed over
 enum RepeatEnd : u32 { Done, NothingBefore, OtherPipeline, OtherVertices, OtherTextures, BindFailed, RepeatEnds };
 std::array<u64, RepeatEnds> g_repeat_ends{};
 void CountRepeat(RepeatEnd end, u64 frame) {
@@ -804,6 +805,10 @@ void CountRepeat(RepeatEnd end, u64 frame) {
                      g_repeat_ends[2] / double(frame - since), g_repeat_ends[3] / double(frame - since),
                      g_repeat_ends[4] / double(frame - since), g_repeat_ends[5] / double(frame - since));
         g_repeat_ends = {};
+        std::fprintf(stderr, "[vr] draws put into the other eye's, a frame: %.1f; not: other words %.1f, pipeline %.1f, nothing kept %.1f, mesh %.1f, handed over %.1f\n",
+                     g_joins[0] / double(frame - since), g_joins[1] / double(frame - since), g_joins[2] / double(frame - since),
+                     g_joins[3] / double(frame - since), g_joins[4] / double(frame - since), g_joins[5] / double(frame - since));
+        g_joins = {};
         since = frame;
     }
     ++g_repeat_ends[end];
@@ -813,6 +818,67 @@ void CountRepeat(RepeatEnd end, u64 frame) {
 #define REPEAT_END(why) ((void)0)
 #endif
 } // namespace
+
+bool NativeRenderer::OcclusionIdle() const {
+    const auto* const o = occlusion.get();
+    return !o || (!o->book.IsOpen() && o->predicate == OcclusionQueryBook::NoSlot);
+}
+
+#ifdef RYGT_VR_DEV
+#define JOIN_END(why) ++g_joins[why]
+#else
+#define JOIN_END(why) ((void)0)
+#endif
+// PERF-GT7-714 (SHADGT_VR_PAIRS=0: off): the second draw of an eye pair becomes more instances of the first, whose
+// command still lies in the ring; only the right eye's flat words are written (RytyVr::EyesPatch reads them).
+bool NativeRenderer::JoinDraw(const GraphicsPipeline& pipeline, bool is_indexed, u32 index_offset) {
+    static const bool wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_PAIRS");
+        return !(env && (env[0] == '0' || env[0] == 'o')) && DrawRepeatMode() == 1;
+    }();
+    if (!wanted) return false;
+    RepeatedDraw& last = repeated;
+    const auto* const selected = r.Rec().selected_pipeline;
+    if (!selected->repeats || !selected->other_eye) return JOIN_END(1), false;
+    if (!pipeline.JoinsEyes()) return JOIN_END(2), false;
+    Stream& s = Ctx().stream;
+    CommandRing* const ring = s.cmd.Ring();
+    if (!last.numbers || !OcclusionIdle()) return JOIN_END(3), false;
+    const auto& regs = r.liverpool->DrawRegs();
+    const auto& next = selected->stages[u32(Shader::SwStage::Vertex)];
+    const auto& fetch = pipeline.GetFetchShader();
+    u32 vertex_offset = regs.index_offset, first = 0;
+    if (!fetch.Empty()) {
+        if (vertex_offset == 0 && fetch.vertex_offset_sgpr != -1) vertex_offset = next.user_data[fetch.vertex_offset_sgpr];
+        if (fetch.instance_offset_sgpr != -1) first = next.user_data[fetch.instance_offset_sgpr];
+    }
+    auto& numbers = *last.numbers;
+    if (last.is_indexed != is_indexed || last.index_base != regs.index_base_address.Address<VAddr>() ||
+        last.num_indices != regs.num_indices || last.index_offset != index_offset || numbers.count != regs.num_indices ||
+        numbers.instances != regs.num_instances.NumInstances() || numbers.vertex_offset != s32(vertex_offset) ||
+        numbers.first_instance != first || first >= 1u << 20 || numbers.instances >= 1u << 20) {
+        return JOIN_END(4), false;
+    }
+    if (ring->Published() > last.numbers_at) return JOIN_END(5), false;
+    const auto& stages = pipeline.GetStages();
+    for (u32 i = 0; i < Shader::MaxStageTypes; ++i) {
+        const Shader::Info* const stage = stages[i];
+        if (!stage || stage->eye_words == 0) continue;
+        u8* const to = last.bindings->right_eye[u32(stage->sw_stage)];
+        if (!to) return JOIN_END(2), false;
+        const auto& flat = selected->stages[i].flattened;
+        std::memcpy(to, flat.data(), std::min<size_t>(flat.size(), stage->eye_words) * sizeof(u32));
+    }
+    numbers.instances *= 2;
+    numbers.first_instance = RytyVr::kBothEyes | first * 2;
+    last.numbers = nullptr;
+    last.job = r.Rec().job;
+    ++s.commands;
+    JOIN_END(0);
+    ring->Hold(); // hands over what is due
+    ring->Release();
+    return true;
+}
 
 bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
     RepeatedDraw& last = repeated;
@@ -865,8 +931,52 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
         REPEAT_END(OtherPipeline);
         return false;
     }
+#ifdef RYGT_VR_DEV
+    if (RytyVr::DrawLog::On(frame)) { // DIAG-GT7-713: a repeat, and which words are others: v/f user data, V/F flat data, t textures, b vertex buffers
+        const auto& now = r.liverpool->DrawRegs();
+        std::string other;
+        u32 words = 0;
+        for (u32 i = 0; i < Shader::MaxStageTypes; ++i) {
+            const Shader::Info* const stage = stages[i];
+            if (!stage) continue;
+            const auto& next = selected->stages[i];
+            const bool vs = i == u32(Shader::SwStage::Vertex);
+            for (u32 k = 0; k < next.num_user_data; ++k) {
+                if (stage->user_data[k] != next.user_data[k]) other += fmt::format("{}{}", vs ? 'v' : 'f', k);
+            }
+            static u32 told = 0;
+            const bool tell = last.index_base == now.index_base_address.Address<u64>() && !other_textures && told < 60;
+            if (tell) other += fmt::format("[{} of {}:", vs ? "V" : "F", next.flattened.size());
+            for (size_t k = 0; k < next.flattened.size(); ++k) {
+                if (stage->flattened_ud_buf[k] == next.flattened[k]) continue;
+                ++words;
+                if (tell) other += fmt::format(" {}={:x}/{:x}", k, stage->flattened_ud_buf[k], next.flattened[k]);
+            }
+            if (tell) {
+                ++told;
+                other += "]";
+                for (u32 k = 0; k < next.num_user_data; ++k) other += fmt::format(" {:x}", next.user_data[k]);
+                for (const auto& buffer : stage->buffers) { const auto sharp = buffer.GetSharp(*stage); other += fmt::format(" <{:x}+{:x} t{}>", u64(sharp.base_address), sharp.GetSize(), u32(buffer.buffer_type)); }
+            }
+        }
+        const auto* const ds = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+        const auto* const fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        RytyVr::DrawLog::Add(fmt::format("{} rep {:x} {:x} {} {} {:x} {} {}{}{} flat {} mesh {} {:.0f}", frame, ds ? ds->pgm_hash : 0, fs ? fs->pgm_hash : 0,
+            now.num_indices, now.num_instances.NumInstances(), now.index_base_address.Address<u64>(), index_offset, other.empty() ? "-" : other,
+            other_textures ? "t" : "", selected->other_vertices ? "b" : "", words,
+            last.index_base == now.index_base_address.Address<u64>() + 0 && last.num_indices == now.num_indices && last.index_offset == index_offset ? "same" :
+            last.index_base + last.num_indices * 2ull == now.index_base_address.Address<u64>() ? "next" : "other", now.viewports[0].xoffset));
+    }
+#endif
+    if (JoinDraw(*pipeline, is_indexed, index_offset)) { // PERF-GT7-714
+        REPEAT_END(Done);
+        ChunkFlushCheck();
+        Report();
+        return true;
+    }
     // The new words go into the stages; the selection takes the old ones (and gives them back below).
     if (!r.InstallDrawStages(pipeline, selected->stages, true)) return false;
+    pipeline->NoteEyeWords();
     const auto& regs = r.liverpool->DrawRegs();
     const u64 index_base = regs.index_base_address.Address<VAddr>();
     const bool other_indices = last.index_base != index_base || last.num_indices != regs.num_indices ||
@@ -929,13 +1039,12 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
     } else if (good) {
         b.images.assign(before.images.begin(), before.images.end());
         for (size_t i = buffers; i < before.writes.size(); ++i) {
-            vk::WriteDescriptorSet write = before.writes[i];
-            if (!write.pImageInfo || write.pNext) {
+            const auto& from = before.writes[i];
+            if (!from.pImageInfo || from.pNext) {
                 good = false;
                 break;
             }
-            write.pImageInfo = b.images.data() + (write.pImageInfo - before.images.data());
-            b.writes.push_back(write);
+            b.writes.emplace_back(from).pImageInfo = b.images.data() + (from.pImageInfo - before.images.data()); // PERF-GT7-716
             b.write_sets.push_back(before.write_sets[i]);
         }
         b.sampled.assign(before.sampled.begin(), before.sampled.end());
@@ -989,11 +1098,9 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
             DrawOffsets(regs, pipeline->GetStage(Shader::SwStage::Vertex), pipeline->GetFetchShader());
         const CmdBuf cmdbuf{s.cmd};
         const OcclusionScope occlusion_scope{*this, regs};
-        if (is_indexed) {
-            cmdbuf.drawIndexed(regs.num_indices, regs.num_instances.NumInstances(), 0, s32(vertex_offset), instance_offset);
-        } else {
-            cmdbuf.draw(regs.num_indices, regs.num_instances.NumInstances(), vertex_offset, instance_offset);
-        }
+        last.numbers = cmdbuf.drawKept({regs.num_indices, regs.num_instances.NumInstances(), instance_offset, s32(vertex_offset), is_indexed}, last.numbers_at);
+        if (!OcclusionIdle() || !pipeline->JoinsEyes()) last.numbers = nullptr;
+        if (last.numbers) s.cmd.Ring()->ExpectMore();
     }
     if (last.moved_viewports) {
         s.cmd.setViewportWithCount(
@@ -1064,9 +1171,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     EnsureAheadArena(); // PERF-GTS-377
     struct StreamUnwindGuard {
         NativeRenderer& renderer;
-        int exceptions=std::uncaught_exceptions();
+        const bool armed=ParallelRecordingRequested(); // PERF-GT7-715
+        int exceptions=armed ? std::uncaught_exceptions() : 0;
         ~StreamUnwindGuard() noexcept {
-            if(std::uncaught_exceptions()>exceptions) {
+            if(armed && std::uncaught_exceptions()>exceptions) {
                 if(auto* runtime=FindParallelRuntime(&renderer);runtime && runtime->draw_stream)
                     renderer.EndRendering();
             }
@@ -1257,6 +1365,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     repeated.pipeline = nullptr;
     bool plain_draw = false;
+    CmdBuf::DrawNumbers* kept_numbers = nullptr; // PERF-GT7-714
+    u64 kept_numbers_at = 0;
     // NAT-161: an indirect draw that returns before its draw command is counted as skipped.
     struct IndirectSkip {
         u64* skipped;
@@ -2253,6 +2363,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                          layout.scene.height};
             }
         }
+        pipeline->NoteEyeWords(); // PERF-GT7-714
         BindStagesStable(pipeline->GetStages(), regs, false, b);
         clamp = {};
     }
@@ -2465,6 +2576,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     for (unsigned attempt = 0; b.region_writeback && !RegionPlanValid(*b.region_writeback) && attempt < 4; ++attempt) {
         b.Clear();
         b.push = UserData(regs);
+        pipeline->NoteEyeWords(); // PERF-GT7-714
         BindStagesStable(pipeline->GetStages(), regs, false, b);
         if (b.failed) return;
         vertex_index = {};
@@ -4590,6 +4702,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             s.writeback_plan_leases.push_back(depth_snapshot);
         }
         };
+        CmdBuf::DrawNumbers* numbers = nullptr; // PERF-GT7-714
+        u64 numbers_at = 0;
         const auto issue = [&] {
         const CmdBuf cmdbuf{Ctx().stream.cmd}; // GT7-UW: the HUD list's when it is swapped in
         const OcclusionScope occlusion_scope{*this, regs}; // FIX-SGT-314
@@ -4605,11 +4719,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 cmdbuf.drawIndexed(index_count, instances, 0, s32(vertex_offset),
                                    instance_offset);
             }
-        } else if (is_indexed) {
-            cmdbuf.drawIndexed(regs.num_indices, instances, 0, s32(vertex_offset),
-                               instance_offset);
         } else {
-            cmdbuf.draw(regs.num_indices, instances, vertex_offset, instance_offset);
+            numbers = cmdbuf.drawKept({regs.num_indices, instances, instance_offset, s32(vertex_offset), is_indexed}, numbers_at);
         }
         };
         const auto record_draw = [&] {
@@ -4935,12 +5046,14 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 s.cmd.setViewportWithCount(vk::ArrayProxy<const vk::Viewport>(u32(vps.size()), vps.data()));
                 issue();
                 plain_draw = repeated.moved_viewports = true;
+                kept_numbers = numbers, kept_numbers_at = numbers_at;
                 repeated.viewports.assign(vps.begin(), vps.end());
                 repeated.own_viewports.assign(viewports.begin(), viewports.end());
                 s.cmd.setViewportWithCount(vk::ArrayProxy<const vk::Viewport>(u32(viewports.size()), viewports.data()));
             } else {
                 issue();
                 plain_draw = true;
+                kept_numbers = numbers, kept_numbers_at = numbers_at;
                 repeated.moved_viewports = false;
             }
         };
@@ -5421,6 +5534,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         std::ranges::copy(targets.colors, repeated.targets.begin());
         repeated.targets[8] = targets.depth;
         repeated.pipeline = pipeline;
+        repeated.numbers = pipeline->JoinsEyes() && OcclusionIdle() ? kept_numbers : nullptr;
+        repeated.numbers_at = kept_numbers_at;
+        if (repeated.numbers) s.cmd.Ring()->ExpectMore();
     }
     {RecordPartitionClock chunk_partition{parallel?&parallel->record_partition[partition_mode][2]:nullptr};ChunkFlushCheck();}
     {RecordPartitionClock report_partition{parallel?&parallel->record_partition[partition_mode][3]:nullptr};Report();}

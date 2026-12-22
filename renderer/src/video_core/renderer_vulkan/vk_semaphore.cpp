@@ -41,7 +41,7 @@ void Semaphore::Refresh() {
         ASSERT_MSG(counter_result == vk::Result::eSuccess,
                    "Failed to get master semaphore value: {}", vk::to_string(counter_result));
         counter = cntr;
-        if (counter < this_tick) {
+        if (counter <= this_tick) { // PERF-GT7-715: known already; writing it again took the line from all readers
             return;
         }
     } while (!gpu_tick.compare_exchange_weak(this_tick, counter, std::memory_order_release,

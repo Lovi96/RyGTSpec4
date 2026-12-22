@@ -261,7 +261,16 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 break;
             case Shader::BufferType::Flatbuf: {
                 const u32 size = static_cast<u32>(stage.flattened_ud_buf.size() * sizeof(u32));
-                if (size != 0) {
+                if (size != 0 && stage.eye_words != 0) {
+                    // PERF-GT7-714: twice, the second time for what is drawn into the right eye (EyesPatch).
+                    const u32 one = stage.eye_words * u32(sizeof(u32));
+                    const auto [buffer, offset, data] = Allocate(one * 2, alignment);
+                    u8* const to = reinterpret_cast<u8*>(data);
+                    std::memcpy(to, stage.flattened_ud_buf.data(), std::min(size, one));
+                    std::memcpy(to + one, stage.flattened_ud_buf.data(), std::min(size, one));
+                    b.right_eye[u32(stage.sw_stage)] = to + one;
+                    info = {buffer, offset, one * 2};
+                } else if (size != 0) {
                     const auto [buffer, offset, data] = Allocate(size, alignment);
                     static const bool on_binder = [] {
                         const char* env = std::getenv("SHADGT_FLAT_ON_BINDER");
@@ -1068,15 +1077,11 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
         };
         const auto add_write = [&] {
             b.write_sets.push_back(u8(Shader::Backend::StageSet(u32(stage.sw_stage)))); // SHD-002
-            b.writes.push_back(vk::WriteDescriptorSet{
-                .dstSet = VK_NULL_HANDLE,
-                .dstBinding = binding.unified,
-                .dstArrayElement = 0,
-                .descriptorCount = num_bindings,
-                .descriptorType =
-                    storage ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage,
-                .pImageInfo = &b.images[first],
-            });
+            auto& write = b.writes.emplace_back(); // PERF-GT7-716: in place; made aside, the copy waited for the stores
+            write.dstBinding = binding.unified;
+            write.descriptorCount = num_bindings;
+            write.descriptorType = storage ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage;
+            write.pImageInfo = &b.images[first];
             binding.unified += num_bindings;
         };
         // DIAG-213 (diagnosis, SHADGT_WATCH_SHADERS with SHADGT_DIAG_IMAGE_SLOTS=1): every 30th
@@ -1546,19 +1551,16 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                         u32(ssharp.xy_mag_filter.Value()), ssharp.MinLod(), ssharp.MaxLod(),
                         u32(ssharp.lod_bias.Value()));
         }
-        b.images.push_back({SamplerFor(ssharp, regs.ta_bc_base, sampler.is_depth,
-                                       sampler.explicit_lod),
-                            VK_NULL_HANDLE,
-                            vk::ImageLayout::eGeneral});
+        const vk::Sampler sampler_now = SamplerFor(ssharp, regs.ta_bc_base, sampler.is_depth, sampler.explicit_lod);
+        auto& image_now = b.images.emplace_back(); // PERF-GT7-716
+        image_now.sampler = sampler_now;
+        image_now.imageLayout = vk::ImageLayout::eGeneral;
         b.write_sets.push_back(u8(Shader::Backend::StageSet(u32(stage.sw_stage)))); // SHD-002
-        b.writes.push_back(vk::WriteDescriptorSet{
-            .dstSet = VK_NULL_HANDLE,
-            .dstBinding = binding.unified++,
-            .dstArrayElement = 0,
-            .descriptorCount = 1,
-            .descriptorType = vk::DescriptorType::eSampler,
-            .pImageInfo = &b.images.back(),
-        });
+        auto& write = b.writes.emplace_back();
+        write.dstBinding = binding.unified++;
+        write.descriptorCount = 1;
+        write.descriptorType = vk::DescriptorType::eSampler;
+        write.pImageInfo = &image_now;
     }
 }
 

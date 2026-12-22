@@ -200,6 +200,7 @@ void NativeRenderer::DrawBindings::Clear() {
     failed = false;
     diag_records = 0;
     num_flats = 0;
+    right_eye = {};
 }
 
 GtsSceneImage NativeRenderer::TemporalImage(const Native::ImageEntry& entry) {

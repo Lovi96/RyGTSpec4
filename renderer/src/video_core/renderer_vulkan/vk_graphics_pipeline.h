@@ -247,6 +247,8 @@ private:
     /// shared between pipelines whose sets for its stages are identically defined.
     std::array<u64, Shader::Backend::MaxDescriptorSets> set_layout_hashes{};
     mutable RytyVr::GlassSet glass; ///< GFX-GT7-452
+    bool joins_eyes = false; ///< PERF-GT7-714
+    std::array<u16, MaxShaderStages> eye_words{};
     const RytyVr::GlassSet* NotedGlass() const {
         glass.pipeline_layout = static_cast<VkPipelineLayout>(*pipeline_layout);
         return glass.layout ? &glass : nullptr;
@@ -255,6 +257,20 @@ private:
 public:
     const RytyVr::GlassSet& Glass() const {
         return glass;
+    }
+    /// PERF-GT7-714: one command can draw both eyes.
+    bool JoinsEyes() const {
+        return joins_eyes;
+    }
+    bool HasEyeWords() const {
+        return std::ranges::any_of(eye_words, [](u16 words) { return words != 0; });
+    }
+    /// The variants of a shader share their info and differ in how far apart the eyes' words are: noted at each draw.
+    void NoteEyeWords() const {
+        const auto stages = GetStages();
+        for (u32 i = 0; i < eye_words.size() && i < stages.size(); ++i) {
+            if (stages[i] && stages[i]->eye_words != eye_words[i]) const_cast<Shader::Info*>(stages[i])->eye_words = eye_words[i];
+        }
     }
 
 private:

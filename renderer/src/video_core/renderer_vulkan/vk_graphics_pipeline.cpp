@@ -557,6 +557,22 @@ GraphicsPipeline::GraphicsPipeline(
     // helpers come from the stored serialization data; the runtime infos are the ones stored
     // with each stage's specialization, so the pipeline is the one a draw would build.
     glass.binding = RytyVr::GlassBindingOf(modules[u32(Shader::SwStage::Fragment)]); // GFX-GT7-452
+    { // PERF-GT7-714
+        bool fits = true;
+        for (u32 i = 0; i < MaxShaderStages && i < modules.size(); ++i) {
+            if (!infos[i]) continue;
+            const u32 words = RytyVr::EyesWordsOf(modules[i]);
+            eye_words[i] = static_cast<u16>(words);
+            const bool vertex = i == u32(Shader::SwStage::Vertex), fragment = i == u32(Shader::SwStage::Fragment);
+            const bool reads = std::ranges::any_of(infos[i]->buffers, [](const auto& one) { return one.buffer_type == Shader::BufferType::Flatbuf; });
+            fits &= vertex ? words != 0 : fragment && (words != 0 || !reads);
+        }
+        fits &= infos[u32(Shader::SwStage::Vertex)] != nullptr;
+        for (const auto& attribute : fetch_shader.attributes) {
+            fits &= attribute.GetStepRate() == Shader::Gcn::VertexAttribute::InstanceIdType::None;
+        }
+        joins_eyes = fits;
+    }
     BuildDescSetLayout(preloading);
     const auto debug_str = GetDebugString();
     const bool window_places = std::ranges::any_of(runtime_infos, [](const auto& one) { // GFX-GT7-371
