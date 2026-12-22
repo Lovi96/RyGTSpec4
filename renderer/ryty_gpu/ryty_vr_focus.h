@@ -69,6 +69,8 @@ void GlassNext(VkImageView seen, VkImageLayout layout); ///< in the order of the
 bool FocusPatch(std::span<const u32> code, std::vector<u32>& out);
 /// GFX-GT7-430: vr_taa.frag for the game's TAA (ps cfa125dd); false for any other shader.
 bool TaaPatch(std::span<const u32> code, std::vector<u32>& out);
+/// FEAT-GT7-730: the interface's lettering and icons with 16 looks a pixel; false for any other shader.
+bool InterfacePatch(std::span<const u32> code, std::vector<u32>& out);
 void FocusFlip(bool eyes); ///< at each flip; whether the game draws the eyes' pictures
 /// This fragment shader's descriptors have to be pushed: the second run exchanges some.
 bool FocusPushes(u64 fragment_hash);
@@ -116,6 +118,9 @@ inline bool FocusPatch(std::span<const u32>, std::vector<u32>&) {
     return false;
 }
 inline bool TaaPatch(std::span<const u32>, std::vector<u32>&) {
+    return false;
+}
+inline bool InterfacePatch(std::span<const u32>, std::vector<u32>&) {
     return false;
 }
 inline void FocusFlip(bool) {}

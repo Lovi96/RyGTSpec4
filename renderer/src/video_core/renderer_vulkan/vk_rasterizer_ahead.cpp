@@ -1542,25 +1542,33 @@ Rasterizer::ShadowInfo& Rasterizer::ShadowOf(const Shader::Info* canonical,
         cached = {canonical, &rec.shadow_infos[canonical]};
     }
     auto& shadow = *cached.second;
+    const auto count_lists = [&shadow] { // PERF-GT7-721
+        const auto count = [](const auto& list) { return u8(std::min<size_t>(list.size(), 255)); };
+        shadow.num_buffers = count(shadow.info->buffers);
+        shadow.num_images = count(shadow.info->images);
+        shadow.num_samplers = count(shadow.info->samplers);
+    };
     // A cached info's identity never changes; a different one means the address was reused.
     if (!shadow.info || shadow.identity != canonical->identity) {
         // FIX-077: the command thread's copy, when it made one for this info.
         if (seed && seed->identity == canonical->identity) {
             shadow.info = std::make_unique<Shader::Info>(*seed);
             shadow.identity = seed->identity;
+            count_lists();
             return shadow;
         }
         // The command thread rewrites the cached info's per-draw fields under the lock.
         std::scoped_lock lk{pipeline_cache.LookupMutex()};
         shadow.info = std::make_unique<Shader::Info>(*canonical);
         shadow.identity = canonical->identity;
+        count_lists();
     }
     return shadow;
 }
 
 bool Rasterizer::InstallDrawStages(const Pipeline* pipeline,
                                    std::array<SelectedStage, Shader::MaxStageTypes>& stages,
-                                   bool validate) {
+                                   bool validate, bool fetch_lists) {
     const auto& canonical = pipeline->CanonicalStages();
     std::array<const Shader::Info*, Shader::MaxStageTypes> draw_stages{};
     for (u32 stage = 0; stage < Shader::MaxStageTypes; ++stage) {
@@ -1590,6 +1598,37 @@ bool Rasterizer::InstallDrawStages(const Pipeline* pipeline,
         DEBUG_ASSERT(found->info && found->identity == canonical[stage]->identity);
         auto& shadow = *found;
         auto& info = *shadow.info;
+        // PERF-GT7-721 (SHADGT_LIST_PREFETCH=0: off): BindStages waited for these lists of a stage it had not
+        // bound lately. Asked for now, they arrive while the targets are resolved. The counts, which lie behind
+        // the lists, first. More than these would fill the processor's queue of open reads.
+        static const bool list_prefetch = [] {
+            const char* const env = std::getenv("SHADGT_LIST_PREFETCH");
+            return !(env && env[0] == '0');
+        }();
+#if defined(_M_X64) || defined(__x86_64__)
+        if (fetch_lists && list_prefetch) {
+            const auto ask = [](const void* at, size_t bytes) {
+                const uintptr_t end = uintptr_t(at) + bytes;
+                for (uintptr_t line = uintptr_t(at) & ~uintptr_t{63}; line < end; line += 64) {
+                    _mm_prefetch(reinterpret_cast<const char*>(line), _MM_HINT_T0);
+                }
+            };
+            const auto ask_count = [&ask](const auto& list) {
+                ask(reinterpret_cast<const char*>(&list) + sizeof(list) - sizeof(u64), sizeof(u64));
+            };
+            const auto ask_list = [&ask](const auto& list, size_t count, size_t most) {
+                if (count != 0) ask(list.data(), std::min(count, most) * sizeof(*list.data()));
+            };
+            ask_count(info.buffers);
+            ask_count(info.images);
+            ask_count(info.samplers);
+            ask_list(info.buffers, shadow.num_buffers, 8);
+            ask_list(info.images, shadow.num_images, 6);
+            ask_list(info.samplers, shadow.num_samplers, 4);
+        }
+#else
+        static_cast<void>(fetch_lists && list_prefetch);
+#endif
         std::copy_n(selected.user_data.begin(), selected.num_user_data, shadow.user_data.begin());
         info.user_data = std::span<const u32>{shadow.user_data.data(), selected.num_user_data};
         info.pgm_base = selected.pgm_base;

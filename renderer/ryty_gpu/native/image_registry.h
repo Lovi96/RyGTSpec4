@@ -23,6 +23,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include <tsl/robin_map.h>
+#include "common/fast_hash.h"
 #include "common/lean_mutex.h"
 #include "common/types.h"
 #include "ryty_gpu/native/recent_fills.h"
@@ -531,7 +533,7 @@ private:
     static constexpr u32 GranuleBits = 16;
     static constexpr u64 MaxIndexedSize = u64{1} << 30;
     std::shared_mutex granule_mutex;
-    std::unordered_map<u64, std::vector<ImageEntry*>> granules;
+    tsl::robin_map<u64, std::vector<ImageEntry*>, Common::AddressHash> granules; // PERF-GT7-721
     void IndexEntry(ImageEntry& entry);
     u32 RetireTaken(std::vector<std::unique_ptr<ImageEntry>>& taken,
                     const std::function<void(ImageEntry&)>& on_evict);

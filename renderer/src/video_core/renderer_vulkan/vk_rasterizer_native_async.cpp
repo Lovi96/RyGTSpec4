@@ -118,9 +118,13 @@ bool NativeRenderer::AsyncRangeOk(VAddr address, u64 size, u64& wait) {
             }
         }
     }
+    // PERF-GT7-720: whole pages, as they are copied in: a held picture is not copied over them later.
+    const bool held = HeldDownloadsOn();
+    const VAddr from = held ? Common::AlignDown(address, 4096) : address;
+    const VAddr to = held ? Common::AlignUp(address + size, 4096) : address + size;
     const auto over = [&](const Native::ImageEntry* entry) {
         const VAddr begin = entry->info.guest_address;
-        return address + size > begin && begin + entry->info.guest_size > address;
+        return to > begin && begin + entry->info.guest_size > from;
     };
     if (std::ranges::any_of(writebacks, over) || std::ranges::any_of(frame_writebacks, over)) {
         async_why = "a picture goes back there";

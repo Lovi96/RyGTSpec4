@@ -136,6 +136,7 @@ static u64 SwitchesHash() {
         "UNNORMALIZED_MIP",
         "VERTEX_IN_PLACE", "VERTEX_ORDER",
         "VR_FOCUS", "VR_PLACES", // GFX-GT7-371 patches the pixel shaders
+        "VR_INTERFACE_AA", // FEAT-GT7-730
         "VR_EYE_PIXELS", "VR_GLASS", "VR_NOISE", "VR_SHARP_PIXELS", // GFX-GT7-452: the lamp covers' have the sizes in them
         // The shader store and which stored translations are used.
         "GAME", "KEEP_DIRECT_TRANSLATIONS", "RETRANSLATE", "SHADER_STORE", "SHADER_STORE_TAG",
@@ -179,8 +180,8 @@ std::string PipelineCache::PrecompiledFingerprint() {
         version = store.ReadStoreText("store-version.txt"); // PERF-SGT-443: in its pack
     }
     const auto props = instance.GetPhysicalDevice().getProperties();
-    // GFX-GT7-371: count this up when RytyVr::FocusPatch, GlassPatch, EyesPatch or TaaPatch (vr_taa.frag) changes what it writes.
-    if (RytyVr::FocusWanted()) version += "|vr-places-18";
+    // GFX-GT7-371: count this up when RytyVr::FocusPatch, GlassPatch, EyesPatch, InterfacePatch or TaaPatch (vr_taa.frag) changes what it writes.
+    if (RytyVr::FocusWanted()) version += "|vr-places-19";
     const std::string mode = PipelineBinaryStore::StoresEverything(instance)
                                  ? (PipelineCacheFiles::On(instance)
                                         ? fmt::format("files{}", PipelineCacheFiles::KeyVersion)

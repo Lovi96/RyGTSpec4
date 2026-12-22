@@ -122,6 +122,26 @@ TEST(StableRegionBindings, DownloadRangesMergeWithoutCoveringUnwrittenBytes) {
     EXPECT_EQ(ranges[1], (Native::PageDownloadRange{30, 40}));
 }
 
+TEST(StableRegionBindings, TakenDownloadRangesLeaveTheRestOnBothSides) {
+    using Ranges = std::vector<Native::PageDownloadRange>;
+    const Ranges all{{4, 20}, {30, 40}, {50, 60}};
+    const auto take = [&](std::uint64_t begin, std::uint64_t end, Ranges& left) {
+        Ranges taken;
+        left = all;
+        Native::TakePageDownloadRanges(left, begin, end, [&](auto from, auto to) { taken.push_back({from, to}); });
+        return taken;
+    };
+    Ranges left;
+    EXPECT_EQ(take(8, 12, left), (Ranges{{8, 12}}));
+    EXPECT_EQ(left, (Ranges{{4, 8}, {12, 20}, {30, 40}, {50, 60}}));
+    EXPECT_EQ(take(10, 55, left), (Ranges{{10, 20}, {30, 40}, {50, 55}}));
+    EXPECT_EQ(left, (Ranges{{4, 10}, {55, 60}}));
+    EXPECT_EQ(take(20, 30, left), Ranges{});
+    EXPECT_EQ(left, all);
+    EXPECT_EQ(take(0, 100, left), all);
+    EXPECT_TRUE(left.empty());
+}
+
 TEST(StableRegionBindings, RegionReplacementIsTransactionalOnAdmissionAndAllocationFailure) {
     struct Region { std::uint64_t begin, end; int contents; };
     std::map<std::uint64_t, Region> regions{{0, {0, 8, 7}}, {8, {8, 16, 9}}};

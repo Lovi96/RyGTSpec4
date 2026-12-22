@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -26,7 +27,11 @@ std::size_t EraseKeysIn(Table& table, std::uint64_t first, std::uint64_t end, st
         return 0;
     }
     std::size_t erased = 0;
-    if (keys < table.size()) {
+    std::uint64_t walk = table.size();
+    if constexpr (requires { table.begin().key(); }) {
+        walk = std::max<std::uint64_t>(walk, table.bucket_count() / 8); // PERF-GT7-721: tsl's walk every place
+    }
+    if (keys < walk) {
         for (std::uint64_t n = 0; n < keys; ++n) {
             erased += table.erase(first + n * step);
         }

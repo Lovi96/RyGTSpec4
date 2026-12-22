@@ -22,6 +22,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <tsl/robin_map.h>
 #include <tsl/robin_set.h>
 #include "common/fast_hash.h"
 #include <vector>
@@ -480,7 +481,7 @@ private:
         u64 after = ~u64{0}; ///< PERF-GT7-411: it is written once so many of the recorder's jobs have finished
     };
     std::mutex pending_labels_mutex;
-    std::unordered_map<VAddr, PendingLabel> pending_labels;
+    tsl::robin_map<VAddr, PendingLabel, Common::AddressHash> pending_labels; // PERF-GT7-721
     u64 label_jobs{};
     u64 waits_moved{};
 #ifndef NDEBUG

@@ -1070,7 +1070,7 @@ void ImageRegistry::UnindexEntry(ImageEntry& entry) {
         if (it == granules.end()) {
             continue;
         }
-        auto& list = it->second;
+        auto& list = it.value();
         if (const auto at = std::ranges::find(list, &entry); at != list.end()) {
             *at = list.back();
             list.pop_back();
@@ -1281,7 +1281,7 @@ void ImageRegistry::ForEachOverlapping(VAddr begin, VAddr end,
         }
     };
     std::shared_lock lock{granule_mutex};
-    if (last - first >= granules.size()) {
+    if (last - first >= std::max(granules.size(), granules.bucket_count() / 8)) { // PERF-GT7-721: the walk sees every place
         for (const auto& [g, list] : granules) {
             if (g >= first && g <= last) {
                 visit(g, list);
@@ -1786,7 +1786,13 @@ bool ImageRegistry::LayersRewritten(ImageEntry& entry, u64 frame) {
         size % layers != 0 || entry.gpu_backing_written.load(std::memory_order_acquire) ||
         !memory_clamp) return false;
     // PERF-GTS-452: a change the background check found since the last look.
-    if (shared.changed.exchange(false, std::memory_order_acq_rel)) {
+    // PERF-GT7-722 (SHADGT_LAYER_LOOK=0: off): it is almost never set, and this runs for every such texture bound.
+    static const bool look_first = [] {
+        const char* const env = std::getenv("SHADGT_LAYER_LOOK");
+        return !(env && env[0] == '0');
+    }();
+    if ((!look_first || shared.changed.load(std::memory_order_acquire)) &&
+        shared.changed.exchange(false, std::memory_order_acq_rel)) {
         MarkStale(entry, Stale::CpuWrite);
         return true;
     }

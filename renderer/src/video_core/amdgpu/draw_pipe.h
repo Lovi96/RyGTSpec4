@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "common/diagnostics.h"
+#include "common/lean_mutex.h"
 #include "common/types.h"
 #include "common/unique_function.h"
 
@@ -247,6 +248,12 @@ public:
 
 private:
     void Run(std::stop_token stop);
+    // PERF-GT7-722: finished jobs that run again on the thread that pushes, 16 at a time.
+    static constexpr size_t ReturnedTogether = 16;
+    static constexpr size_t MaxReturned = 4096; ///< with nobody pushing the rest runs again on the recorder
+    static constexpr size_t ReturnedAPush = 4;  ///< more than come back, few enough not to hold up a push
+    void HandBack(std::vector<Work>& done);
+    void RunReturned();
     // PERF-067
     void Forward(Work&& work);
     void RunStage(std::stop_token stop);
@@ -329,6 +336,9 @@ private:
     std::mutex idle_mutex; // DIAG-114
     std::array<Idle, 512> idle_ring{};
     u32 idle_next{};
+    alignas(64) Common::LeanMutex returned_mutex; // PERF-GT7-722
+    std::vector<Work> returned;                   ///< under returned_mutex
+    std::atomic<bool> has_returned{};             ///< written under returned_mutex
 };
 
 } // namespace AmdGpu

@@ -431,7 +431,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
             (!memo_m || MirrorOutsideCpuStacks(memo_m->begin, memo_m->end));
         const bool fresh =
             mirror_allowed && memo.generation == buffer_generation &&
-            (!memo_r || memo_r->dirty_pages.empty()) &&
+            (!memo_r || (memo_r->dirty_pages.empty() && !memo_r->HeldOver(address, size))) && // PERF-GT7-720
             (!memo_m || memo_m->dirty_pages.empty());
         if (fresh) {
             if (memo_r) {
@@ -576,8 +576,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
                                                                             bool mirror,
                                                                             bool copy_small) {
     if (write) {
-        SnapshotLease::MarkUnsafe(address, size, 16);
-        NoteGpuWrite(frame, address, size); // PERF-SGT-247
+        SnapshotLease::MarkUnsafe(address, size, 16); // GuestBuffer has noted the write (PERF-GT7-721)
     }
     if (write) {
         DropGathers(address, size); // PERF-GTS-365

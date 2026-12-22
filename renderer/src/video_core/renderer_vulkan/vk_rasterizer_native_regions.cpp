@@ -210,6 +210,9 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         // FIX-173: CPU writes to it not copied in yet are copied in at the new one's next use.
         region.dirty_pages.insert(region.dirty_pages.end(), old.dirty_pages.begin(),
                                   old.dirty_pages.end());
+        for (const auto& [from, to] : old.held_downloads) { // PERF-GT7-720
+            Native::AddPageDownloadRange(region.held_downloads, from, to);
+        }
         region.cpu_pages->merge(*old.cpu_pages);
         region.gpu_pages->merge(*old.gpu_pages);
         region.dirty_sorted = false;
@@ -266,6 +269,7 @@ void NativeRenderer::SortRegionWrites() {
     }
     for (const auto& [begin, end] : stack_retirements) DropMirrors(begin, end - begin);
     for (const auto& [begin, end] : writes) {
+        if (!held_checks.empty()) NoteHeldWrite(begin, end); // PERF-GT7-720
         // PERF-GT7-003/006: regions do not overlap; start at the possible
         // predecessor and stop at the write's end instead of scanning the map.
         auto first = regions.upper_bound(begin);
@@ -1412,14 +1416,192 @@ void NativeRenderer::CompleteCpuWriteback(CpuWritebackBatch& batch) {
     if (free_readbacks.size() < 64) free_readbacks.push_back(std::move(batch.buffer));
 }
 
+// PERF-GT7-720: FlushWritebacks copies a picture into the regions over its memory, and every page of it was marked
+// to be copied in again from guest memory, the same bytes, at the region's next use. Now the picture is only kept in
+// mind until that use (Region::held_downloads): it is copied again just into pages the CPU wrote as well.
+NativeRenderer::HeldMode NativeRenderer::HeldDownloads() {
+    static const HeldMode mode = [] {
+        const char* env = std::getenv("SHADGT_HELD_DOWNLOADS");
+        if (!env || !*env) return HeldMode::Off;
+        return env[0] == 'c' ? HeldMode::Compare : env[0] == '1' ? HeldMode::On : HeldMode::Count;
+    }();
+    return mode;
+}
+
+/// SHADGT_HELD_DOWNLOADS=c: the held pages that are not copied in again (`copied` are) go to the CPU, from the region
+/// and from guest memory. Compared once the GPU is done with the list.
+void NativeRenderer::CheckHeldDownloads(const Region& region, std::span<const std::pair<VAddr, VAddr>> held,
+                                        std::span<const VAddr> copied) {
+    ReadHeldChecks();
+    std::vector<std::pair<VAddr, VAddr>> parts;
+    {
+        std::scoped_lock lock{region_dirty_mutex};
+        for (const auto& [from, to] : held) {
+            for (VAddr page = Common::AlignDown(from, 4096); page < to; page += 4096) {
+                if (std::ranges::binary_search(copied, page)) continue;
+                if (page_snapshots.contains(page)) { // the CPU opened it just now
+                    ++held_stats.written;
+                    continue;
+                }
+                const VAddr begin = std::max(from, page), end = std::min(to, page + 4096);
+                if (!parts.empty() && parts.back().second == begin && end - parts.back().first <= 1_MB) {
+                    parts.back().second = end;
+                } else {
+                    parts.emplace_back(begin, end);
+                }
+            }
+        }
+    }
+    auto* direct = r.buffer_cache.GetDirectMemory();
+    struct Copy {
+        HeldCheck check;
+        std::vector<VideoCore::DirectMemory::LeasedPart> guest;
+    };
+    std::vector<Copy> copies;
+    u64 waiting = 0; // bytes: no more than 64 MB at a time
+    for (const auto& check : held_checks) waiting += check.size;
+    for (const auto& [from, to] : parts) {
+        const u64 bytes = to - from;
+        const u64 room = std::max<u64>(std::bit_ceil(bytes * 2), 64_KB);
+        std::unique_ptr<Native::Rhi::Buffer> buffer;
+        if (direct && !in_async && held_checks.size() < 512 && waiting + bytes <= 64_MB &&
+            direct->EnsureImported(from, bytes)) {
+            if (auto guest = direct->PlanLeasedParts(from, bytes, 4, 4)) {
+                const auto kept = std::ranges::find_if(held_check_buffers, [&](const auto& b) { return b->Size() == room; });
+                if (kept != held_check_buffers.end()) {
+                    buffer = std::move(*kept);
+                    held_check_buffers.erase(kept);
+                } else {
+                    buffer = device->CreateBuffer({.size = room,
+                        .usage = Native::Rhi::BufferUsageStorage | Native::Rhi::BufferUsageTransferDst,
+                        .memory = Native::Rhi::MemoryKind::Readback, .name = "held download check"});
+                }
+                if (buffer && buffer->Mapped()) {
+                    HeldCheck check;
+                    check.buffer = std::move(buffer);
+                    check.frame = frame;
+                    check.address = from;
+                    check.size = bytes;
+                    waiting += bytes;
+                    copies.push_back({std::move(check), std::move(*guest)});
+                    continue;
+                }
+            }
+        }
+        held_stats.unread += (Common::AlignUp(to, 4096) - Common::AlignDown(from, 4096)) / 4096;
+    }
+    if (copies.empty()) return;
+    Stream& s = Begin();
+    GlobalBarrier();
+    for (auto& [check, guest] : copies) {
+        const vk::Buffer to{Handle<VkBuffer_T>(check.buffer->NativeHandle())};
+        s.cmd.copyBuffer(vk::Buffer{Handle<VkBuffer_T>(region.buffer->NativeHandle())}, to,
+                         vk::BufferCopy{.srcOffset = check.address - region.begin, .dstOffset = 0, .size = check.size});
+        for (auto& part : guest) {
+            s.cmd.copyBuffer(part.buffer, to,
+                             vk::BufferCopy{.srcOffset = part.view_offset,
+                                            .dstOffset = check.size + part.range_offset,
+                                            .size = part.size});
+            s.imported_view_leases.push_back(part.lease);
+        }
+        check.tick = r.scheduler.CurrentTick() + 1;
+        held_checks.push_back(std::move(check));
+    }
+    s.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeHost);
+    GlobalBarrier();
+}
+
+void NativeRenderer::NoteHeldWrite(VAddr begin, VAddr end) {
+    for (auto& check : held_checks) {
+        const VAddr from = std::max(begin, check.address), to = std::min(end, check.address + check.size);
+        for (VAddr page = Common::AlignDown(from, 4096); from < to && page < to; page += 4096) {
+            check.written.push_back(page);
+        }
+    }
+}
+
+void NativeRenderer::ReadHeldChecks() {
+    const u64 done = r.scheduler.GetWorkSemaphore()->KnownGpuTick();
+    for (auto it = held_checks.begin(); it != held_checks.end();) {
+        if (it->tick > done) {
+            ++it;
+            continue;
+        }
+        it->buffer->Invalidate();
+        const u8* const own = it->buffer->Mapped();
+        const u8* const guest = own + it->size;
+        for (VAddr page = Common::AlignDown(it->address, 4096); page < it->address + it->size; page += 4096) {
+            const u64 from = std::max(page, it->address) - it->address;
+            const u64 to = std::min(page + 4096, it->address + it->size) - it->address;
+            const bool same = std::memcmp(own + from, guest + from, to - from) == 0;
+            bool written = std::ranges::find(it->written, page) != it->written.end();
+            if (!same && !written) { // a write not sorted to its region yet has its copy of the page here
+                std::scoped_lock lock{region_dirty_mutex};
+                written = page_snapshots.contains(page);
+            }
+            if (written) {
+                ++held_stats.written;
+                continue;
+            }
+            if (same) {
+                ++held_stats.same;
+                continue;
+            }
+            if (++held_stats.differ > 100) continue;
+            u64 at = from;
+            while (own[at] == guest[at]) ++at;
+            at &= ~u64{3};
+            u32 region_word = 0, guest_word = 0;
+            std::memcpy(&region_word, own + at, 4);
+            std::memcpy(&guest_word, guest + at, 4);
+            HeldPicture picture;
+            for (u64 back = 0; back < std::min<u64>(held_picture_count, held_pictures.size()); ++back) {
+                const auto& known = held_pictures[(held_picture_count - 1 - back) % held_pictures.size()];
+                if (known.frame <= it->frame && it->address + at >= known.address &&
+                    it->address + at < known.address + known.size) {
+                    picture = known;
+                    break;
+                }
+            }
+            LOG_WARNING(Render_Vulkan,
+                        "PERF-GT7-720: frame {}: page {:#x} DIFFERS from {:#x} on: region {:08x}, memory {:08x}; "
+                        "picture {:#x}+{:#x} {}x{} of frame {}",
+                        it->frame, page, it->address + at, region_word, guest_word, picture.address,
+                        picture.size, picture.width, picture.height, picture.frame);
+        }
+        if (held_check_buffers.size() < 32) held_check_buffers.push_back(std::move(it->buffer));
+        it = held_checks.erase(it);
+    }
+}
+
+void NativeRenderer::ReportHeldDownloads() {
+    const HeldStats& h = held_stats;
+    if (h.report_at != 0) {
+        LOG_WARNING(Render_Vulkan,
+                    "PERF-GT7-720: {} frames: {} pages copied into regions, {} of them only for a picture; held: {} "
+                    "pages left out, {} copied again, {} pictures late; compared: {} same, {} written meanwhile, "
+                    "{} not looked at, {} DIFFERENT since the start",
+                    frame - h.since, h.pages, h.pictures, h.left_out, h.again, h.late, h.same, h.written,
+                    h.unread, h.differ);
+    }
+    const u64 differ = h.differ;
+    held_stats = {};
+    held_stats.since = frame;
+    held_stats.report_at = frame + 900;
+    held_stats.differ = differ;
+}
+
 void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::RefreshRegion}; // DIAG-SGT-023
     SortRegionWrites();
+    const HeldMode held_mode = HeldDownloads(); // PERF-GT7-720
+    if (held_mode != HeldMode::Off && frame >= held_stats.report_at) ReportHeldDownloads();
     auto& dirty = region.dirty_pages;
-    if (dirty.empty() || size == 0) {
+    if ((dirty.empty() && region.held_downloads.empty()) || size == 0) {
         return;
     }
-    if (!region.dirty_sorted) {
+    const auto sort_pages = [&] {
+        if (region.dirty_sorted) return;
         // PERF-GT7-717: the pages nobody asked for yet are sorted already; only what came since is.
         const auto fresh = std::ranges::is_sorted_until(dirty);
         if (fresh != dirty.end()) {
@@ -1431,15 +1613,54 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         }
         dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
         region.dirty_sorted = true;
-    }
+    };
+    sort_pages();
     // Regions survive scene changes and may hold unrelated allocations. Refresh only the
     // pages this operation uses; the rest stay pending, with their original CPU snapshots,
     // until a later operation uses them. GPU-written bytes still come from the region.
     const VAddr begin = Common::AlignDown(std::max(address, region.begin), 4096);
     const VAddr end = std::min(region.end, address + size);
-    const auto first = std::lower_bound(dirty.begin(), dirty.end(), begin);
-    const auto last = std::lower_bound(first, dirty.end(), end);
-    if (first == last) {
+    auto first = std::lower_bound(dirty.begin(), dirty.end(), begin);
+    auto last = std::lower_bound(first, dirty.end(), end);
+    if (first != last && held_mode >= HeldMode::On && !writebacks.empty() && !in_async) {
+        // PERF-GT7-720: the pictures still waiting go back before the CPU's bytes are copied in. The barrier below
+        // would send them, and the CPU's bytes would land over them for good.
+        Begin();
+        GlobalBarrier();
+        SortRegionWrites();
+        sort_pages();
+        first = std::lower_bound(dirty.begin(), dirty.end(), begin);
+        last = std::lower_bound(first, dirty.end(), end);
+    }
+    const bool nothing_dirty = first == last;
+    if (!region.held_downloads.empty()) { // PERF-GT7-720
+        boost::container::small_vector<std::pair<VAddr, VAddr>, 8> held;
+        u64 held_pages = 0, again = 0;
+        Native::TakePageDownloadRanges(region.held_downloads, begin, Common::AlignUp(end, 4096),
+                                       [&](VAddr from, VAddr to) {
+                                           held.emplace_back(from, to);
+                                           held_pages += (Common::AlignUp(to, 4096) - Common::AlignDown(from, 4096)) / 4096;
+                                       });
+        if (!held.empty() && !nothing_dirty) {
+            // The CPU wrote these pages too: its bytes first, the picture over them, as for every page before.
+            std::scoped_lock lock{region_dirty_mutex};
+            for (const auto& [from, to] : held) {
+                for (auto page = std::lower_bound(first, last, Common::AlignDown(from, 4096)); page != last && *page < to;
+                     ++page) {
+                    Native::AddPageDownloadRange(downloaded_ranges[*page], std::max(from, *page),
+                                                 std::min(to, *page + 4096));
+                    ++again;
+                }
+            }
+        }
+        held_stats.again += again;
+        held_stats.left_out += held_pages - again;
+        if (held_mode == HeldMode::Compare && !held.empty()) {
+            CheckHeldDownloads(region, {held.data(), held.size()},
+                               {dirty.data() + (first - dirty.begin()), size_t(last - first)});
+        }
+    }
+    if (nothing_dirty) {
         return;
     }
     std::vector<VAddr> pages(first, last);
@@ -1589,18 +1810,22 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         }
         for (size_t i = 0; i < pages.size(); ++i) {
             if (const auto it = page_snapshots.find(pages[i]); it != page_snapshots.end()) {
-                snapshots[i] = std::move(it->second);
+                snapshots[i] = std::move(it.value());
                 page_snapshots.erase(it);
             }
             opened_ahead[i] = ahead_pages.erase(pages[i]) != 0;
             if (refresh[i].remapped) remapped_pages.erase(pages[i]);
             if (auto it = downloaded_ranges.find(pages[i]); it != downloaded_ranges.end()) {
-                downloads[i] = std::move(it->second);
+                downloads[i] = std::move(it.value());
                 downloaded_ranges.erase(it);
             }
         }
     }
     dirty.erase(first, last);
+    if (held_mode != HeldMode::Off) { // PERF-GT7-720
+        held_stats.pages += pages.size();
+        for (size_t i = 0; i < pages.size(); ++i) held_stats.pictures += refresh[i].download_only && !snapshots[i];
+    }
     if (dedup_download_pages) region.recent_downloads = {};
     // PERF-104 (port of shadgt7's switch): consecutive pages are watched again in one call.
     // SHADGT_NATIVE_REFRESH_BATCH=0: each page on its own (diagnosis).
@@ -1641,6 +1866,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         for (auto& group : page.download_parts)
             for (auto& part : group) s.imported_view_leases.push_back(part.lease);
     }
+    if (held_mode >= HeldMode::On && !in_async && !writebacks.empty()) ++held_stats.late; // PERF-GT7-720
     GlobalBarrier();
     // One protection operation per contiguous run, instead of one per dirty page. All pages
     // are watched before comparing guest bytes, so writes racing with the comparison still

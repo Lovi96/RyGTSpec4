@@ -145,7 +145,7 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipeline(const DrawIndirectPa
         }
         if (PipelineOwnerMatches(pipeline, selected_owner) && InstallDrawStages(pipeline,
                               tess ? selected_pipeline->quad_tess_stages : selected_pipeline->stages,
-                              true)) {
+                              true, true)) {
 #ifndef NDEBUG
             ++stats.ahead;
 #endif

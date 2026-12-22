@@ -3,9 +3,11 @@
 #include <memory>
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 #include <unordered_set>
 #include <utility>
+#include "common/fast_hash.h"
 
 namespace Vulkan {
 template <typename Pipeline>
@@ -20,6 +22,21 @@ public:
     void Hold(const std::shared_ptr<const void>& owner) {
         if (!owner) return;
         if (last == owner.get()) return;
+        // PERF-GT7-721 (SHADGT_OWNER_TABLE=0: off): the set made a node for every pipeline of every list.
+        static const bool table = [] {
+            const char* const env = std::getenv("SHADGT_OWNER_TABLE");
+            return !(env && env[0] == '0');
+        }();
+        if (table) {
+            if ((active.size() + 1) * 2 > held.size()) GrowTable();
+            Held& place = held[PlaceOf(owner.get())];
+            if (place.list != list) {
+                active.push_back(owner);
+                place = {owner.get(), list};
+            }
+            last = owner.get();
+            return;
+        }
         auto [it, inserted] = identities.insert(owner.get());
         if (inserted) {
             try { active.push_back(owner); }
@@ -32,6 +49,7 @@ public:
         for (auto& owner : active) pending.emplace_back(tick, std::move(owner));
         active.clear();
         identities.clear();
+        ++list; // empties the table
         last = nullptr;
     }
     template <typename Release>
@@ -49,8 +67,26 @@ public:
         std::erase_if(pending, [](const auto& entry) { return !entry.second; });
         release(std::move(completed_owners));
     }
-    void ClearAfterGpuIdle() { active.clear(); pending.clear(); identities.clear(); last = nullptr; }
+    void ClearAfterGpuIdle() { active.clear(); pending.clear(); identities.clear(); ++list; last = nullptr; }
 private:
+    // PERF-GT7-721: a place counts only for the list that filled it. At most half of them are filled.
+    struct Held {
+        const void* owner{};
+        std::uint64_t list{};
+    };
+    /// Where the pipeline is, or the free place where it goes.
+    std::size_t PlaceOf(const void* owner) const {
+        std::size_t at = Common::PointerHash{}(owner) & (held.size() - 1);
+        while (held[at].list == list && held[at].owner != owner) at = (at + 1) & (held.size() - 1);
+        return at;
+    }
+    void GrowTable() {
+        std::vector<Held> larger(std::max<std::size_t>(512, held.size() * 2));
+        held.swap(larger);
+        for (const auto& owner : active) held[PlaceOf(owner.get())] = {owner.get(), list};
+    }
+    std::vector<Held> held;
+    std::uint64_t list = 1;
     std::vector<std::shared_ptr<const void>> active;
     std::vector<std::pair<std::uint64_t, std::shared_ptr<const void>>> pending;
     std::unordered_set<const void*> identities;

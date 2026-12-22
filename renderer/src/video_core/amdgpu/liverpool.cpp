@@ -1301,14 +1301,28 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                                               : static_cast<const void*>(selected.get());
     const void* const delta_hint = delta.data();
     const size_t delta_hint_bytes = std::min<size_t>(delta.size() * sizeof(u32), 512);
+    // PERF-GT7-722 (SHADGT_RETURN_JOBS=0: off): the recorder doesn't free the job; it comes back here and runs again.
+    static const bool return_jobs = [] {
+        const char* const env = std::getenv("SHADGT_RETURN_JOBS");
+        return !(env && env[0] == '0');
+    }();
+    const bool comes_back = return_jobs && !staged && !expected && !capture;
     DrawPipe::Work job{[this, delta = std::move(delta), repeats, cs, cb_extent = last_cb_extent,
                      db_extent = last_db_extent, expected = std::move(expected),
                      selected = std::move(selected), draw = std::move(draw),
-                     decode_epoch, capture = std::move(capture), staged, indirect_selected, ahead_sequence
+                     decode_epoch, capture = std::move(capture), staged, indirect_selected, ahead_sequence,
+                     comes_back, came_back = false
 #ifndef NDEBUG
                      , trace_id, pair_token
 #endif
                      ]() mutable {
+        if (came_back) { // PERF-GT7-722: on the command thread
+            delta_recycler.Give(std::move(delta));
+            if (selected) {
+                rasterizer->RecycleSelectedPipeline(std::move(selected));
+            }
+            return;
+        }
         RecorderParts::Scope part{RecorderParts::Part::DrawJobs}; // DIAG-GT7-005
         if (ahead_sequence && read_ahead_states) read_ahead_states->NoteRecorderStarted(ahead_sequence);
 #ifndef NDEBUG
@@ -1348,11 +1362,18 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         rasterizer->SetDrawEpoch(0);
         rasterizer->SetSelectedPipeline(nullptr);
         rasterizer->SetDrawRepeats(false, ~u64{0}); // PERF-GT7-384
+        if (comes_back) {
+            came_back = true;
+            return;
+        }
         delta_recycler.Give(std::move(delta));
         if (sel) {
             rasterizer->RecycleSelectedPipeline(std::move(sel));
         }
     }};
+    if (comes_back) {
+        job.SetRunsAgain();
+    }
     job.SetPrefetchHint(0, selection_hint, selection_hint ? 960 : 0);
     job.SetPrefetchHint(1, delta_hint, delta_hint_bytes);
     if (selection_hint) {
@@ -1589,7 +1610,7 @@ void Liverpool::RecordLabelWrite(VAddr address, std::vector<u8> value,
     if (Vulkan::RytyVr::InStereo()) { // PERF-GT7-411: this job's place in the order
         std::scoped_lock lk{pending_labels_mutex};
         if (const auto it = pending_labels.find(address); it != pending_labels.end() && it->second.job == job) {
-            it->second.after = draw_pipe->PushedJobs();
+            it.value().after = draw_pipe->PushedJobs();
         }
     }
 }

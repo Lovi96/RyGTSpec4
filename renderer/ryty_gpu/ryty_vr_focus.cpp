@@ -2635,6 +2635,189 @@ u32 GlassPatch(std::span<const u32> code, std::vector<u32>& out) {
     return binding;
 }
 
+// FEAT-GT7-730: the interface is drawn onto the finished picture, behind the anti-aliasing, and looks once a pixel at pictures
+// that have one size only. The wide view shows them several times smaller: lettering and icons were crumbs that flickered
+// with every move of the head. Its shaders with a picture (ps e636f112: letters, b4d8eead: icons, f74903c8 and e21aace6:
+// masks; known by what they look at) take 16 looks spread over the pixel instead, the wider the more of the picture's own
+// pixels it covers. Up to 1.4 of them all 16 are the old look, and their mean is its value.
+// How far it is to the next pixel is asked at the start: the look itself is behind tests that a neighbour may fail.
+bool InterfacePatch(std::span<const u32> code, std::vector<u32>& out) {
+    static const bool wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_INTERFACE_AA"); // 0: as before
+        return FocusWanted() && !(env && env[0] == '0');
+    }();
+    constexpr u32 kHeader = 5;
+    if (!wanted || code.size() <= kHeader || code.size() > 16384 || code[0] != 0x07230203) return false;
+    std::vector<u32> made(code[3]); // value of the main function: where, if it can be made earlier too
+    std::unordered_set<u32> fixed, plain, deep; // values from before the functions; types of plain pictures, of layered or multisampled ones
+    std::unordered_map<u32, u32> points_to, area; // pointer type: to; pointer or its type: storage class
+    u32 entry = 0, function = 0, glsl = 0, f32_type = 0, u32_type = 0, pair_type = 0, pair_whole = 0, four_type = 0;
+    u32 pictures = 0, depths = 0, looks = 0, others = 0;
+    size_t functions = 0, early = 0, look = 0;
+    bool asks_sizes = false, by_place = false;
+    const auto is = [&](u32 value, u32 op) { return value < made.size() && made[value] != 0 && (code[made[value]] & 0xffff) == op; };
+    for (size_t at = kHeader; at < code.size();) {
+        const u32 words = code[at] >> 16, op = code[at] & 0xffff;
+        if (words == 0 || words > code.size() - at) return false;
+        const u32* const w = &code[at];
+        switch (op) {
+        case 11: if (words == 6 && std::memcmp(w + 2, "GLSL.std.450", 13) == 0) glsl = w[1]; break;
+        case 15: // OpEntryPoint: Fragment
+            if (w[1] != 4 || entry != 0) return false;
+            entry = w[2];
+            break;
+        case 17: asks_sizes |= w[1] == 50; break; // OpCapability ImageQuery
+        case 71: by_place |= words == 4 && w[2] == 11 && w[3] == 15; break; // OpDecorate BuiltIn FragCoord
+        case 21: if (w[2] == 32 && w[3] == 0) u32_type = w[1]; break;
+        case 22: if (w[2] == 32 && words == 3) f32_type = w[1]; break;
+        case 23:
+            if (w[2] == f32_type && w[3] == 2) pair_type = w[1];
+            if (w[2] == f32_type && w[3] == 4) four_type = w[1];
+            if (w[2] == u32_type && w[3] == 2) pair_whole = w[1];
+            break;
+        case 25:
+            if (w[2] == f32_type && w[3] == 1 && w[4] != 1 && w[7] == 1) (w[5] == 0 && w[6] == 0 ? plain : deep).insert(w[1]);
+            break;
+        case 32:
+            area[w[1]] = w[2];
+            points_to[w[1]] = w[3];
+            break;
+        case 43: fixed.insert(w[2]); break;
+        case 54:
+            if (functions == 0) functions = at;
+            function = w[2];
+            break;
+        case 59: // OpVariable
+            area[w[2]] = w[3];
+            if (functions == 0) {
+                fixed.insert(w[2]);
+                pictures += plain.contains(points_to[w[1]]);
+                depths += deep.contains(points_to[w[1]]);
+            }
+            break;
+        case 246: case 247: case 249: case 250: case 251: // the end of a block
+            if (function == entry && early == 0) early = at;
+            break;
+        case 65:
+        case 66: area[w[2]] = area[w[1]]; [[fallthrough]];
+        case 12: case 61: case 80: case 81: case 86: case 103: case 112: case 124: case 127: case 129: case 131: case 133: case 136:
+            if (function == entry && w[2] < made.size()) made[w[2]] = static_cast<u32>(at);
+            break;
+        case 87: // OpImageSampleImplicitLod
+            if (function == entry && w[1] == four_type && is(w[4], 80) && is(w[3], 86) && is(code[made[w[3]] + 3], 61) &&
+                plain.contains(code[made[code[made[w[3]] + 3]] + 1])) {
+                ++looks;
+                look = at;
+            } else {
+                ++others;
+            }
+            break;
+        case 88: case 89: case 90: case 91: case 92: case 93: case 94: case 95: case 96: case 97: case 98: ++others; break;
+        default: break;
+        }
+        at += words;
+    }
+    // One picture to look at, and the scene's depth (an eye's layer of it, or multisampled) at the pixel's place.
+    if (!by_place || looks != 1 || others != 1 || pictures != 1 || depths != 1 || glsl == 0 || u32_type == 0 || pair_type == 0 || early == 0) return false;
+    early = std::min(early, look);
+    u32 next = code[3];
+    // What the look needs, made a second time at the end of the first block; 0 if that can't be done.
+    std::vector<u32> copied;
+    std::unordered_map<u32, u32> copies;
+    const std::function<u32(u32)> sooner = [&](u32 value) -> u32 {
+        if (fixed.contains(value)) return value;
+        if (const auto copy = copies.find(value); copy != copies.end()) return copy->second;
+        const size_t at = value < made.size() ? made[value] : 0;
+        if (at == 0 || copies.size() >= 256) return 0;
+        if (at < early) return value;
+        const u32 words = code[at] >> 16, op = code[at] & 0xffff;
+        std::vector<u32> one(code.begin() + at, code.begin() + at + words);
+        u32 first = 3, last = words;
+        if (op == 81) last = 4; // OpCompositeExtract
+        if (op == 12) { // OpExtInst: FMin, FMax, FClamp, FMix, Fma
+            if (one[3] != glsl || (one[4] != 37 && one[4] != 40 && one[4] != 43 && one[4] != 46 && one[4] != 50)) return 0;
+            first = 5;
+        }
+        if (op == 61) { // OpLoad: only of what no shader writes
+            const auto from = area.find(one[3]);
+            if (words != 4 || from == area.end() || (from->second > 2 && from->second != 9)) return 0;
+        }
+        for (u32 i = first; i < last; ++i) {
+            if ((one[i] = sooner(one[i])) == 0) return 0;
+        }
+        one[2] = next++;
+        copied.insert(copied.end(), one.begin(), one.end());
+        return copies[value] = one[2];
+    };
+    const u32 words = code[look] >> 16, both = code[look + 3], place = code[look + 4];
+    const u32 picture = sooner(code[made[both] + 3]), both_soon = sooner(both), place_soon = sooner(place);
+    if (picture == 0 || both_soon == 0 || place_soon == 0) return false;
+    out.assign(code.begin(), code.begin() + kHeader);
+    const auto put = [&](u32 op, std::initializer_list<u32> rest) {
+        out.push_back(static_cast<u32>(rest.size() + 1) << 16 | op);
+        out.insert(out.end(), rest);
+    };
+    if (!asks_sizes) put(17, {50});
+    out.insert(out.end(), code.begin() + kHeader, code.begin() + functions);
+    if (pair_whole == 0) put(23, {pair_whole = next++, u32_type, 2});
+    const u32 whole_zero = next++, zero = next++, one = next++, share = next++;
+    put(43, {u32_type, whole_zero, 0});
+    put(43, {f32_type, zero, std::bit_cast<u32>(0.0f)});
+    put(43, {f32_type, one, std::bit_cast<u32>(1.0f)});
+    put(43, {f32_type, share, std::bit_cast<u32>(1.0f / 16.0f)});
+    std::array<u32, 16> offs, sum;
+    for (u32 i = 0; i < 16; ++i) {
+        put(43, {f32_type, offs[i] = next++, std::bit_cast<u32>((static_cast<float>(i) + 0.5f) / 16.0f - 0.5f)});
+    }
+    out.insert(out.end(), code.begin() + functions, code.begin() + early);
+    out.insert(out.end(), copied.begin(), copied.end());
+    // The step along each side of the pixel, in the picture's own pixels of the level it is read at (4^level: a picture with
+    // smaller levels is smoothed by them already). Of its length the looks cover 1 - 2 / length^2.
+    const u32 whole_size = next++, size = next++, levels = next++, level = next++, twice = next++, power = next++, least = next++;
+    put(103, {pair_whole, whole_size, picture, whole_zero}); // OpImageQuerySizeLod
+    put(112, {pair_type, size, whole_size});                 // OpConvertUToF
+    put(105, {pair_type, levels, both_soon, place_soon});    // OpImageQueryLod
+    put(81, {f32_type, level, levels, 0});
+    put(129, {f32_type, twice, level, level});
+    put(12, {f32_type, power, glsl, 29, twice}); // Exp2
+    put(129, {f32_type, least, power, power});
+    std::array<u32, 2> steps;
+    for (u32 axis = 0; axis < 2; ++axis) {
+        const u32 raw = next++, texels = next++, square = next++, length = next++, part = next++, rest = next++, spread = next++;
+        put(207 + axis, {pair_type, raw, place_soon}); // OpDPdx, OpDPdy
+        put(133, {pair_type, texels, raw, size});
+        put(148, {f32_type, square, texels, texels});    // OpDot
+        put(12, {f32_type, length, glsl, 40, square, one}); // FMax
+        put(136, {f32_type, part, least, length});
+        put(131, {f32_type, rest, one, part});
+        put(12, {f32_type, spread, glsl, 43, rest, zero, one}); // FClamp
+        put(142, {pair_type, steps[axis] = next++, raw, spread}); // OpVectorTimesScalar
+    }
+    out.insert(out.end(), code.begin() + early, code.begin() + look);
+    // A turned grid: 16 different places across and 16 down.
+    for (u32 i = 0; i < 16; ++i) {
+        const u32 x = next++, y = next++, down = next++, at = next++;
+        put(142, {pair_type, x, steps[0], offs[i]});
+        put(142, {pair_type, y, steps[1], offs[i % 4 * 4 + i / 4]});
+        put(129, {pair_type, down, place, y});
+        put(129, {pair_type, at, down, x});
+        out.insert(out.end(), code.begin() + look, code.begin() + look + words);
+        out[out.size() - words + 2] = sum[i] = next++;
+        out[out.size() - words + 4] = at;
+    }
+    for (u32 left = 16; left > 1; left /= 2) { // in pairs: 16 of one value add up without rounding
+        for (u32 i = 0; i < left / 2; ++i) {
+            const u32 more = next++;
+            put(129, {four_type, more, sum[2 * i], sum[2 * i + 1]});
+            sum[i] = more;
+        }
+    }
+    put(142, {four_type, code[look + 2], sum[0], share});
+    out.insert(out.end(), code.begin() + look + words, code.end());
+    out[3] = next;
+    return true;
+}
+
 bool FocusWanted() {
     static const bool wanted = [] {
 #ifdef RYGT_VR_DEV

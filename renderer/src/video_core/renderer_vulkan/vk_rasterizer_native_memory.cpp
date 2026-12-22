@@ -385,6 +385,7 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
         Native::EraseKeysIn(fault_chunks, Common::AlignDown(address, 64_KB), end, 64_KB);
         Native::EraseKeysIn(downloaded_ranges, first_page, end, 4096);
     }
+    NoteHeldWrite(address, address + size); // PERF-GT7-720
     return dropped;
 }
 
@@ -437,10 +438,13 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
                 ahead_pages.erase(page);
                 downloaded_ranges.erase(page);
             }
+            // PERF-GT7-720: the pictures were in the memory mapped there before.
+            Native::TakePageDownloadRanges(region.held_downloads, range.first, range.end, [](VAddr, VAddr) {});
             region.dirty_sorted = false;
         }
         remapped_pages.merge(prepared_pages);
     }
+    NoteHeldWrite(address, address + size); // PERF-GT7-720
     DropMirrors(address, size, MirrorUnmapDrop);
     ++buffer_generation;
     ++buffer_hard_generation;

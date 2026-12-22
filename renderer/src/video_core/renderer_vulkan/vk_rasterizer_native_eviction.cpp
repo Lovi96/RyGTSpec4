@@ -787,7 +787,7 @@ void NativeRenderer::EvictImages() {
                     RecycledImage free{std::move(entry.image), std::move(waiting),
                                        entry.backend_usage, entry.backend_features};
                     if (const auto it = views.find(&entry); it != views.end()) {
-                        if (!it->second.empty()) free.records = std::move(it->second);
+                        if (!it->second.empty()) free.records = std::move(it.value());
                         views.erase(it);
                     }
                     recycle_pool[key->second].push_back(std::move(free));
@@ -802,7 +802,7 @@ void NativeRenderer::EvictImages() {
                 }
             }
             if (const auto it = views.find(&entry); !pooled && it != views.end()) {
-                for (auto& record : it->second) {
+                for (auto& record : it.value()) {
                     retired_views.emplace_back(tick, std::move(record.view));
                 }
                 views.erase(it);

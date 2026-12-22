@@ -29,6 +29,7 @@ class UniqueFunction {
         static constexpr std::size_t Hints = 6; ///< PERF-GT7-424 (2 before)
         const void* hint_at[Hints]{};
         std::uint32_t hint_bytes[Hints]{};
+        bool runs_again = false; ///< PERF-GT7-722
         virtual ResultType operator()(Args&&...) = 0;
 
         // PERF-056: callables are often made on one thread and destroyed on another.
@@ -114,6 +115,17 @@ public:
             callable->hint_at[slot] = at;
             callable->hint_bytes[slot] = static_cast<std::uint32_t>(bytes);
         }
+    }
+
+    /// PERF-GT7-722: the callable is to run once more, on the thread that made it, to give back what it holds.
+    /// (It may be destroyed without that, too.)
+    void SetRunsAgain() noexcept {
+        if (callable) {
+            callable->runs_again = true;
+        }
+    }
+    bool RunsAgain() const noexcept {
+        return callable && callable->runs_again;
     }
 
     /// PERF-GT7-126: asks for the hinted blocks. It reads the callable itself, so it is best

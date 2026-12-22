@@ -17,6 +17,7 @@
 #include "common/logging/log.h"
 #include "common/nvtx.h"
 #include "common/perf_monitor.h"
+#include "common/recorder_mutex.h"
 #include "common/scope_exit.h"
 #ifdef _WIN32
 #include <windows.h>
@@ -164,7 +165,45 @@ void DrawPipe::Push(Work&& work) {
     Push(std::move(work), JobKind::Barrier);
 }
 
+void DrawPipe::HandBack(std::vector<Work>& done) {
+    bool taken = false;
+    {
+        std::scoped_lock lk{returned_mutex};
+        if (returned.size() < MaxReturned) {
+            for (Work& work : done) {
+                returned.push_back(std::move(work));
+            }
+            has_returned.store(true, std::memory_order_relaxed);
+            taken = true;
+        }
+    }
+    if (!taken) {
+        for (Work& work : done) {
+            work();
+        }
+    }
+    done.clear();
+}
+
+void DrawPipe::RunReturned() {
+    static thread_local std::vector<Work> works; // its memory goes round with that of `returned`
+    if (works.empty()) {
+        if (!has_returned.load(std::memory_order_relaxed)) {
+            return;
+        }
+        std::scoped_lock lk{returned_mutex};
+        has_returned.store(false, std::memory_order_relaxed);
+        works.swap(returned);
+    }
+    // A few with each push: after a wait of this thread thousands may lie here, and the recorder has run dry.
+    for (size_t n = 0; n < ReturnedAPush && !works.empty(); ++n) {
+        works.back()();
+        works.pop_back();
+    }
+}
+
 void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) {
+    RunReturned(); // PERF-GT7-722: no lock of the pipe is held here
     static const unsigned slow_ns = Common::SlowSetting("SHADGT_SLOW_DECODER"); // DIAG-GT7-322
     if (slow_ns) [[unlikely]] {
         Common::SpinFor(std::chrono::nanoseconds{slow_ns});
@@ -591,6 +630,7 @@ static std::unordered_map<u64, JobCost> job_kinds; // the recorder's thread only
 
 void DrawPipe::Run(std::stop_token stop) {
     SCOPE_EXIT { Common::UpdateCoreOwner(1, false); };
+    const Common::RecorderMutex::Owner lock_owner; // PERF-GT7-722
 #ifdef RYTY_GPU
     Common::NativeThreadPriority native_priority;
 #endif
@@ -605,6 +645,8 @@ void DrawPipe::Run(std::stop_token stop) {
     auto core_since = std::chrono::steady_clock::now();
 
     std::deque<Work> batch;
+    std::vector<Work> done_works; // PERF-GT7-722
+    done_works.reserve(ReturnedTogether);
     [[maybe_unused]] u32 priority_turns = 0;
     while (true) {
 #ifdef RYTY_GPU
@@ -782,6 +824,14 @@ void DrawPipe::Run(std::stop_token stop) {
                 std::scoped_lock lk{stage_wait_mutex};
                 stage_wait_cv.notify_all();
             }
+            // PERF-GT7-722: freeing a job took four locked lists and its pipeline's count, all on lines the
+            // command thread had written last (4 % of this thread). That thread does it now, 16 at a time.
+            if (work.RunsAgain()) {
+                done_works.push_back(std::move(work));
+                if (done_works.size() >= ReturnedTogether) {
+                    HandBack(done_works);
+                }
+            }
             RunUrgent();
         }
 #ifndef NDEBUG
@@ -822,6 +872,10 @@ void DrawPipe::Run(std::stop_token stop) {
                                             100.0 * kind.ticks / all, kind.jobs / 10, double(kind.ticks) / kind.jobs / 4.3);
                     }
                     std::fprintf(stderr, "[jobs]%s\n", text.c_str());
+                    static u64 locks_before = 0; // DIAG-GT7-722: each costs a fence on every processor
+                    const u64 locks = Common::RecorderMutex::OthersLocks();
+                    std::fprintf(stderr, "[lock] other threads took the renderer's lock %llu times a second\n",
+                                 static_cast<unsigned long long>((locks - std::exchange(locks_before, locks)) / 10));
                     job_kinds.clear();
                     seconds = {};
                     second = 0;

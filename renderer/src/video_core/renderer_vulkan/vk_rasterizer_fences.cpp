@@ -341,9 +341,13 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
             ++graphics_fences_made;
             last_graphics_fence[async_queue] = graphics_fences_made;
             if (last_label_fence.size() > 4096) {
-                std::erase_if(last_label_fence, [&](const auto& entry) {
-                    return entry.second <= graphics_fences_ran.load(std::memory_order_acquire);
-                });
+                for (auto it = last_label_fence.begin(); it != last_label_fence.end();) {
+                    if (it->second <= graphics_fences_ran.load(std::memory_order_acquire)) {
+                        it = last_label_fence.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
             }
             last_label_fence[address] = graphics_fences_made;
         }
@@ -397,7 +401,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
                 if (const auto it = graphics_fence_ticks.find(address);
                     it != graphics_fence_ticks.end()) {
                     --async_graphics_fences[async_queue];
-                    if (--it->second.first == 0) {
+                    if (--it.value().first == 0) {
                         graphics_fence_ticks.erase(it);
                     }
                 }

@@ -608,6 +608,7 @@ private:
     struct ShadowInfo {
         std::unique_ptr<Shader::Info> info;
         u64 identity{};
+        u8 num_buffers{}, num_images{}, num_samplers{}; ///< PERF-GT7-721: of info, to fetch its lists by
         std::array<u32, Shader::NUM_USER_DATA_REGS> user_data{};
     };
     /// FEAT-SGT-022 step 2: what one recorder thread installs and reads for the draw it records.
@@ -691,9 +692,10 @@ private:
     /// Points the pipeline's stages at copies holding the given user data; with `validate`,
     /// false if a stage's flattened user data now differs from what selection used.
     /// PERF-065: the selection's flattened user data is moved into the stage (swapped).
+    /// PERF-GT7-721: `fetch_lists` asks for the stages' descriptor lists, for a draw that binds them all.
     bool InstallDrawStages(const Pipeline* pipeline,
                            std::array<SelectedStage, Shader::MaxStageTypes>& stages,
-                           bool validate);
+                           bool validate, bool fetch_lists = false);
     ShadowInfo& ShadowOf(const Shader::Info* canonical, const Shader::Info* seed);
     /// The user data of the infos the pipeline cache just selected (under its lock).
     /// PERF-055: the compute stage of the pipeline just looked up, in its pipeline slot.
@@ -810,19 +812,19 @@ private:
         u64 total_us{};
         u64 max_us{};
     } deferred_fence_stats;
-    std::unordered_map<VAddr, u32> deferred_fence_addresses;
+    tsl::robin_map<VAddr, u32, Common::AddressHash> deferred_fence_addresses; // PERF-GT7-721: and those below
     std::unordered_map<VAddr, std::vector<u8>> pending_fence_bytes;
     // FEAT-GT7-300, guarded by deferred_fences_mutex: labels the graphics work still writes (how
     // many times, its last value), and the last compute fence of a label.
-    std::unordered_map<VAddr, std::pair<u32, u64>> graphics_fence_ticks;
-    std::unordered_map<VAddr, u64> async_fence_numbers;
+    tsl::robin_map<VAddr, std::pair<u32, u64>, Common::AddressHash> graphics_fence_ticks;
+    tsl::robin_map<VAddr, u64, Common::AddressHash> async_fence_numbers;
     std::array<std::atomic<u32>, 32> async_graphics_fences{}; ///< by guest queue
     /// PERF-GT7-400: fences that wait for graphics work, counted as they are deferred and as they ran (in that
     /// order); the last one of each queue and label, for a fence of the compute queue that comes after it.
     u64 graphics_fences_made{};
     std::atomic<u64> graphics_fences_ran{};
     std::array<u64, 32> last_graphics_fence{};
-    std::unordered_map<VAddr, u64> last_label_fence;
+    tsl::robin_map<VAddr, u64, Common::AddressHash> last_label_fence;
     Shader::FlatSourcesProbe flat_sources_probe{&FlatSourcesMayChange, this}; // FIX-SGT-115
     u64 gpu_constant_refresh_count{};
     u64 next_gpu_constant_refresh_report{1000};

@@ -19,6 +19,7 @@
 #include "common/fast_hash.h"
 #include "common/mapping_writeback_gate.h"
 #include <tsl/robin_map.h>
+#include <tsl/robin_set.h>
 
 #include <algorithm>
 #include <array>
@@ -47,6 +48,7 @@
 #include <boost/container/static_vector.hpp>
 
 #include "common/diagnostics.h"
+#include "common/recorder_mutex.h"
 #include "common/types.h"
 #include "video_core/renderer_vulkan/binding_command_memo.h"
 #include "ryty_gpu/native/same_texel.h"
@@ -824,6 +826,9 @@ private:
         VAddr end = 0;
         std::unique_ptr<Native::Rhi::Buffer> buffer;
         std::vector<VAddr> dirty_pages; ///< written by the CPU since the last use
+        /// PERF-GT7-720: pictures written back since the last use, sorted: the region has their bytes already.
+        /// Needed when the CPU wrote such a page too: they are copied in again over its bytes.
+        std::vector<std::pair<VAddr, VAddr>> held_downloads;
         /// FIX-194: pages the CPU wrote, with the frame of the last write, whose bytes in
         /// guest memory are what the region holds except for the CPU's new writes (what
         /// FIX-173's compare needs). Pages not here are copied in whole at the next write.
@@ -836,6 +841,17 @@ private:
             u64 bits{};
         };
         std::array<DownloadPageGroup, 4> recent_downloads{};
+
+        /// PERF-GT7-720: whether a held picture lies in the pages of the range.
+        bool HeldOver(VAddr address, u64 size) const {
+            if (held_downloads.empty()) return false;
+            const VAddr from = address & ~VAddr{4095}, to = (address + size + 4095) & ~VAddr{4095};
+            if (held_downloads.front().first >= to || held_downloads.back().second <= from) return false;
+            // Sorted and apart: the first one ending past the start decides (asked at every memo hit).
+            return std::ranges::partition_point(held_downloads, [&](const auto& held) {
+                       return held.second <= from;
+                   })->first < to;
+        }
 
         void MarkDownloadPage(VAddr page, bool deduplicate) {
             if (deduplicate) {
@@ -872,7 +888,7 @@ private:
     std::atomic<bool> has_pending_region_writes{false};
     /// FIX-173: region pages as guest memory held them before the CPU's first write since they
     /// were last copied in (taken at the write fault; guarded by region_dirty_mutex).
-    std::unordered_map<VAddr, std::unique_ptr<std::array<u8, 4096>>> page_snapshots;
+    tsl::robin_map<VAddr, std::unique_ptr<std::array<u8, 4096>>, Common::AddressHash> page_snapshots; // PERF-GT7-721
     std::unordered_map<VAddr, u64> cpu_recent_pages; ///< under region_dirty_mutex
     std::unordered_set<VAddr> ahead_pages; ///< under region_dirty_mutex
     std::unordered_set<VAddr> remapped_pages; ///< complete newly mapped pages awaiting refresh
@@ -886,7 +902,7 @@ private:
     };
     std::unordered_map<VAddr, DiagRegionRefresh> diag_region_refresh; ///< recorder, by begin
     std::unordered_map<VAddr, u64> fault_chunks; ///< under region_dirty_mutex
-    std::unordered_map<VAddr, std::vector<std::pair<VAddr, VAddr>>> downloaded_ranges;
+    tsl::robin_map<VAddr, std::vector<std::pair<VAddr, VAddr>>, Common::AddressHash> downloaded_ranges; // PERF-GT7-721
     void FaultAhead(VAddr begin, VAddr end);
     struct WrittenBefore {
         VAddr address{}, begin{}, end{};
@@ -962,6 +978,43 @@ private:
     bool NothingToRead(const VideoCore::ImageInfo& info);
     Region* MakeRegion(VAddr address, u64 size, bool write);
     void RefreshRegion(Region& region, VAddr address, u64 size);
+    /// PERF-GT7-720 (SHADGT_HELD_DOWNLOADS: 1 on; c on, and what is left out is compared; 0 off, but counted).
+    enum class HeldMode : u8 { Off, Count, On, Compare };
+    static HeldMode HeldDownloads();
+    static bool HeldDownloadsOn() {
+        return HeldDownloads() >= HeldMode::On;
+    }
+    struct HeldStats {
+        u64 since = 0, report_at = 0; ///< frames
+        u64 pages = 0;                ///< copied in by RefreshRegion
+        u64 pictures = 0;             ///< of them, under a whole picture and not written by the CPU
+        u64 left_out = 0, again = 0;  ///< held pages: not copied; copied again over the CPU's bytes
+        u64 late = 0;                 ///< refreshes with a picture still waiting to go back: there must be none
+        u64 same = 0, written = 0, unread = 0; ///< compared pages: equal, written meanwhile, not looked at
+        u64 differ = 0;                        ///< since the start
+    } held_stats;
+    /// The region's bytes of a part left out, then guest memory's, as the GPU saw them.
+    struct HeldCheck {
+        std::unique_ptr<Native::Rhi::Buffer> buffer;
+        u64 tick = 0, frame = 0;
+        VAddr address = 0;
+        u64 size = 0;
+        std::vector<VAddr> written; ///< pages the CPU wrote since
+    };
+    struct HeldPicture {
+        VAddr address = 0;
+        u64 size = 0, frame = 0;
+        u32 width = 0, height = 0;
+    };
+    std::vector<HeldCheck> held_checks;
+    std::vector<std::unique_ptr<Native::Rhi::Buffer>> held_check_buffers;
+    std::array<HeldPicture, 256> held_pictures{}; ///< the last ones written back, for the report
+    u64 held_picture_count = 0;
+    void CheckHeldDownloads(const Region& region, std::span<const std::pair<VAddr, VAddr>> held,
+                            std::span<const VAddr> copied);
+    void ReadHeldChecks();
+    void NoteHeldWrite(VAddr begin, VAddr end);
+    void ReportHeldDownloads();
     /// FIX-198: whether a draw whose pipeline is still building must wait for it: it draws
     /// into a picture no recent frame drew into.
     bool DrawMustNotSkip(const AmdGpu::Regs& regs);
@@ -2236,7 +2289,7 @@ private:
     std::unique_ptr<Native::Rhi::Image> composition_scratch;
     bool composition_scratch_initialized = false;
 
-    std::recursive_mutex mutex; ///< v0: the recorder thread records; flips may come from others
+    Common::RecorderMutex mutex; ///< v0: the recorder thread records; flips may come from others (PERF-GT7-722)
     /// PERF-GTS-368: game threads waiting for `mutex` to change mappings; the recorder steps
     /// aside for them before its next draw or dispatch (it took the lock back first every time).
     std::atomic<u32> mapping_waiters{};
@@ -2450,7 +2503,8 @@ private:
     bool HoldsDroppedSampler(std::span<const u64> handles);
 
     std::mutex views_mutex;
-    std::unordered_map<const Native::ImageEntry*, std::vector<ViewRecord>> views;
+    /// PERF-GT7-721: an insert moves the lists, so a reference to one ends with the lock.
+    tsl::robin_map<const Native::ImageEntry*, std::vector<ViewRecord>, Common::PointerHash> views;
     /// PERF-SGT-021: the images of small textures in the game's per-frame memory, kept with
     /// their views when their texture goes and given to the next texture of the same shape.
     struct RecycledImage {
@@ -2480,7 +2534,9 @@ private:
     /// NAT-104: the write clock, and which version of its sources each subresource of a
     /// texture holds (by mip << 16 | layer).
     u64 write_clock = 0;
-    std::unordered_map<const Native::ImageEntry*, std::unordered_map<u32, u64>> held_versions;
+    /// PERF-GT7-721: a std map still: a refresh keeps its texture's entry while others are added.
+    std::unordered_map<const Native::ImageEntry*, std::unordered_map<u32, u64, Common::AddressHash>, Common::PointerHash>
+        held_versions;
 
     /// NAT-105: the pages native textures watch (each watched once in the page manager, which
     /// counts at most 255 watchers a page; many textures share pages).
@@ -2490,7 +2546,7 @@ private:
     std::vector<std::pair<VAddr, VAddr>> fill_watched_ranges;
 
     /// CMASK / HTILE addresses the game cleared: the next pass into their target clears it.
-    std::unordered_set<VAddr> cleared_meta;
+    tsl::robin_set<VAddr, Common::AddressHash> cleared_meta; // PERF-GT7-721
     /// FIX-GT7-133: a 1x1 depth image at 1.0 that stands in for an empty T# sampled with a
     /// depth comparison (2D and 2D-array views), so that the sampler's border still applies.
     std::unique_ptr<Native::Rhi::Image> depth_stand_in;
@@ -2504,7 +2560,7 @@ private:
     static bool DepthStandInOn();
     /// Color targets by their CMASK address, depth targets by their HTILE address (so a clear
     /// of the metadata can be told from a clear of a picture).
-    std::unordered_set<VAddr> known_meta;
+    tsl::robin_set<VAddr, Common::AddressHash> known_meta; // PERF-GT7-721
 
 #ifndef NDEBUG
     u64 stats_reset_generation{};

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdlib>
 #include <cstring>
@@ -228,6 +229,14 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool k
 #ifdef RYTY_GPU
     std::vector<u32> placed; // GFX-GT7-371
     if (RytyVr::TaaPatch(code, placed) || RytyVr::FocusPatch(code, placed)) code = placed;
+    std::vector<u32> letters; // FEAT-GT7-730
+    if (RytyVr::InterfacePatch(code, letters)) {
+        code = letters;
+        static std::atomic<u32> told{};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_INFO(Render_Vulkan, "FEAT-GT7-730: an interface shader takes 16 looks a pixel ({} words)", code.size());
+        }
+    }
     std::vector<u32> glass; // GFX-GT7-452
     const u32 glass_binding = RytyVr::GlassPatch(code, glass);
     if (glass_binding != ~0u) code = glass;

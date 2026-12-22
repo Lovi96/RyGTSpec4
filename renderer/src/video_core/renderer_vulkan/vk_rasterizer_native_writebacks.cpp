@@ -510,6 +510,13 @@ void NativeRenderer::FlushWritebacks() {
                                                 .dstOffset = copy.destination_offset, .size = copy.size});
             }
         }
+        // PERF-GT7-720: no refresh copies them in again, so the compute queue has to wait for these copies.
+        // Whole pages: its own refresh of a page the CPU wrote copies the picture's part there from guest memory.
+        for (size_t i = 0; HeldDownloadsOn() && i < deferred.size(); ++i) {
+            if (deferred[i].copies.empty()) continue;
+            NoteRegionCopy(Common::AlignDown(deferred_ranges[i].first, 4096),
+                           Common::AlignUp(deferred_ranges[i].second, 4096));
+        }
         deferred.clear();
         deferred_ranges.clear();
     };
@@ -668,12 +675,26 @@ void NativeRenderer::FlushWritebacks() {
             }
             // NAT-146: regions over the picture's memory copy it in before their next use.
             if (RegionOver(address, size)) {
+                // PERF-GT7-720: the copies above bring the regions up to date; the picture is only kept in mind
+                // for a CPU write in its pages. Not where shaders write guest memory in place under a region.
+                const bool hold = HeldDownloadsOn() && !ListedInPlace(address, size) &&
+                                  std::ranges::none_of(NativeInplaceRanges(), [&](const auto& range) {
+                                      return address < range.second && address + size > range.first;
+                                  });
+                if (hold && HeldDownloads() == HeldMode::Compare) {
+                    held_pictures[held_picture_count++ % held_pictures.size()] = {
+                        address, size, frame, entry->info.size.width, entry->info.size.height};
+                }
                 std::scoped_lock lock{region_dirty_mutex};
                 for (auto it = FirstRegion(address); // PERF-SGT-031
                      it != regions.end() && it->second.begin < address + size; ++it) {
                     Region& region = it->second;
                     const VAddr from = std::max(address, region.begin);
                     const VAddr to = std::min(address + size, region.end);
+                    if (hold) {
+                        Native::AddPageDownloadRange(region.held_downloads, from, to);
+                        continue;
+                    }
                     for (VAddr page = Common::AlignDown(from, 4096); from < to && page < to; page += 4096) {
                         region.MarkDownloadPage(page, dedup_download_pages);
                         diag_region_marks[4].fetch_add(1, std::memory_order_relaxed); // DIAG-GTS-411
