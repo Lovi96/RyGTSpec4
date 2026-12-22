@@ -646,8 +646,10 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
         }
         return nullptr;
     }
-    Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
-    Native::StampUse(*entry, frame); // FEAT-SGT-079 (stamps1)
+    // FEAT-SGT-079: stored here, never sent to the sequencer (stamps1). Nothing else knows this picture yet,
+    // and it is freed at once below when another recorder made it meanwhile: a record sent for it was then
+    // stored into freed memory (a GT7 crash).
+    entry->last_use.store(frame, std::memory_order_relaxed);
     // FEAT-SGT-087: records of the picture that had this number before are all older than this.
     entry->id.value = PictureIds::Take();
     PictureIds::touched[entry->id.value].store(generation.load(std::memory_order_acquire) + 1,

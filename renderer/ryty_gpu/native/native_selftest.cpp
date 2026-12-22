@@ -556,6 +556,39 @@ bool RunResolveFormatCase(ImageRegistry& registry, std::string& log) {
     return ok;
 }
 
+// FEAT-SGT-079 (stamps1): two recorders make one picture at once, and the second one's own is thrown away: no
+// stamp record may name it (the sequencer stores a record after the picture is freed).
+std::vector<ImageEntry*> stamp_named;
+bool RunUnusedPictureStampCase(Rhi::Device& device, std::string& log) {
+    struct NoImage final : Rhi::Image {
+        Rhi::ImageDesc desc{};
+        const Rhi::ImageDesc& Desc() const override { return desc; }
+        u64 NativeHandle() const override { return 1; }
+    };
+    ImageRegistry registry{device};
+    const auto info = MakeInfo(AmdGpu::TileMode::DisplayLinearAligned, 64, 64, 1, 0x7700'0000'0000ULL);
+    ImageEntry* other = nullptr;
+    u32 made = 0, unused = 0;
+    registry.SetImageUnused([&](std::unique_ptr<Rhi::Image>&, u32, u64) { ++unused; });
+    registry.SetImageFactory([&](const VideoCore::ImageInfo& wanted, bool target) {
+        if (made++ == 0) other = registry.Find(wanted, target, 7); // the other recorder, meanwhile
+        MadeImage image{};
+        image.image = std::make_unique<NoImage>();
+        return image;
+    });
+    stamp_named.clear();
+    const auto before = g_stamp_record.exchange([](ImageEntry& entry, u64, u8) {
+        stamp_named.push_back(&entry);
+        return true;
+    });
+    ImageEntry* const got = registry.Find(info, false, 7);
+    g_stamp_record.store(before);
+    const bool raced = got && got == other && made == 2 && unused == 1;
+    const bool ok = raced && std::ranges::all_of(stamp_named, [&](const ImageEntry* e) { return e == got; });
+    log += fmt::format("a picture made twice at once leaves no stamp of the unused one: {}\n", ok ? "passed" : "FAILED");
+    return ok;
+}
+
 bool RunRegistryReuseAndFillCase(ImageRegistry& registry, std::string& log) {
     // Make the smaller target first; after the larger one takes its draws, an
     // exact-size lookup must not resurrect the old picture.
@@ -1639,6 +1672,7 @@ bool RunImageSelfTest(std::string& log) {
     ok = RunPackedFloatCase(*device, *fence, tick, AmdGpu::TileMode::Thin2DThin, log, 64, 64, false, 4) && ok;
     ok = RunLayerHashUploadCase(*device,*fence,tick,log) && ok;
     ok = RunUniqueImageTraversalCase(*device,log) && ok;
+    ok = RunUnusedPictureStampCase(*device, log) && ok;
     {
         ImageRegistry registry{*device};
         ok = RunResolveFormatCase(registry, log) && ok;
