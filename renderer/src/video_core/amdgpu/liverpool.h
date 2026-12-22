@@ -625,6 +625,13 @@ private:
     /// Waits for the recorder thread to finish, before the command thread uses the rasterizer.
     bool WaitsYieldToRecorder() const; ///< PERF-GT7-046
     bool InFastLane() const;
+    /// PERF-GT7-723: the queue the work being decoded counts for: vqid + 1, or RainLane.
+    u32 GuestLane(u32 vqid) const {
+        const u32 lane = asc_lanes[(vqid + 1) & 63];
+        return lane ? lane : vqid + 1;
+    }
+    std::array<u8, 64> asc_lanes{};          ///< by queue: the lane its open command buffer goes to, 0: none
+    std::array<VAddr, 64> asc_last_labels{}; ///< by queue: the last label of its other command buffers
     u64 fast_after{}; ///< PERF-GT7-398: jobs that come before the fast lane's next
     void SyncRecorder(std::string_view reason);
     /// Whether [address, address + size) overlaps a command buffer being decoded.

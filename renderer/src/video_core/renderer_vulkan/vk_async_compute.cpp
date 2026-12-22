@@ -9,6 +9,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
+#include "ryty_gpu/ryty_vr_times.h"
 #include "video_core/renderer_vulkan/gpu_markers.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
@@ -41,12 +42,14 @@ bool AsyncCompute::SameQueue() const {
 u64 AsyncCompute::Submit(CommandRing& ring, const vk::CommandBuffer* slot,
                          vk::Semaphore graphics_handle, u64 wait) {
     const u64 value = timeline.NextTick();
+    RYVR_TIME('b', value);
     if (GpuMarkers::On()) {
         const u32 at = told_count.load(std::memory_order_relaxed);
         told[at % told.size()] = {value, wait, graphics.CurrentTick(), GpuMarkers::Newest(), GpuMarkers::NowMs()};
         told_count.store(at + 1, std::memory_order_release);
     }
     ring.RecordControl([this, slot, graphics_handle, wait, value](Scheduler& scheduler) {
+        RYVR_TIME('y', value);
         const vk::SemaphoreSubmitInfo before{
             .semaphore = graphics_handle,
             .value = wait,
@@ -79,6 +82,7 @@ u64 AsyncCompute::Submit(CommandRing& ring, const vk::CommandBuffer* slot,
                    vk::to_string(result));
         if (wait != 0) list_waits.store(wait, std::memory_order_relaxed);
         submitted.store(value, std::memory_order_relaxed);
+        RYVR_TIME('Y', value);
     });
     return value;
 }
@@ -192,6 +196,7 @@ void AsyncCompute::Run(std::stop_token stop) {
                      std::chrono::steady_clock::now() < until);
         }
         WaitFor(op.value);
+        RYVR_TIME('z', op.value);
         op.fn();
         ran.fetch_add(1, std::memory_order_release);
     }

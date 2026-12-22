@@ -70,6 +70,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_WAIT_ON_FENCE|flag|VR|on|0 = off|GT7 in the headset: a wait for a result already recorded doesn't hold up reading the game's next commands (PERF-GT7-401).",
     "RYGTSW1|SHADGT_PERFRAME_MAPPED_END|flag|VR|on|0 = off|GT7's per-frame memory ends where its mapping does; otherwise pages past the known end are protected again and again in some sessions (FIX-GT7-407).",
     "RYGTSW1|SHADGT_VR_FAST_LANE|flag|VR|on|0 = off|GT7 in the headset: the particles' and the second compute ring's work goes past the graphics work waiting to be recorded; the game waits for its answers several times a frame (PERF-GT7-398).",
+    "RYGTSW1|SHADGT_VR_RAIN_LANE|flag|VR|on|0 = off|GT7 in the headset: the simulation of the rain runs on the card's compute queue, past the graphics work; the game waits for its answer before it draws a frame (PERF-GT7-723).",
     "RYGTSW1|SHADGT_VR_SECOND_RING|flag|VR|on|0 = off|GT7 in the headset: a second of the game's compute rings runs on the card's compute queue (PERF-GT7-399).",
     "RYGTSW1|SHADGT_VR_CHOICES|flag|VR|on|0 = off|GT7 in the headset: the pipeline chosen for a register state is remembered and found again (PERF-GT7-396).",
     "RYGTSW1|SHADGT_VR_PLACES|flag|VR|on with SHADGT_VR_FOCUS=1|0 = off|GT7's sharp view: pixel shaders get the place they would have in the wide view, for motion (the game's anti-aliasing) and lights (GFX-GT7-371).",

@@ -277,6 +277,7 @@ if (RYGT_OPENXR_SDK)
             src/video_core/renderer_vulkan/vk_rasterizer_native_draw.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_ahead.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_native_memory.cpp
+            src/video_core/renderer_vulkan/vk_async_compute.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_native_async.cpp APPEND PROPERTY COMPILE_DEFINITIONS RYGT_VR_DEV)
     endif()
 endif()

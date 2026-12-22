@@ -41,6 +41,9 @@ bool SecondRing() {
 
 u32 CurrentAsyncQueue() {
     const u32 queue = AmdGpu::t_guest_queue;
+    if (queue == AsyncCompute::RainLane) {
+        return queue;
+    }
     if (AsyncQueues() == 0) {
         return queue == g_ring.load(std::memory_order_relaxed) ||
                        queue == g_second_ring.load(std::memory_order_relaxed)
@@ -329,6 +332,14 @@ NativeRenderer::AsyncScope::AsyncScope(NativeRenderer& native_, const Shader::In
         AsyncCompute::guest_queues.store(1u << now | 1u << g_ring.load(), std::memory_order_relaxed);
     }
     if (cs) RYVR_TIME('p', u64(AmdGpu::t_guest_queue) << 48 | (cs->pgm_hash & 0xffffffff));
+    for (size_t i = 0; cs && i < AsyncCompute::RainPrograms.size(); ++i) { // PERF-GT7-723
+        if (auto& at = AsyncCompute::rain_programs[i];
+            cs->pgm_hash == AsyncCompute::RainPrograms[i] && at.load(std::memory_order_relaxed) != cs->pgm_base) {
+            LOG_WARNING(Render_Vulkan, "PERF-GT7-723: the rain's program {:#x} is at {:#x}, guest queue {}", cs->pgm_hash,
+                        cs->pgm_base, AmdGpu::t_guest_queue);
+            at.store(cs->pgm_base, std::memory_order_relaxed);
+        }
+    }
     queue = CurrentAsyncQueue();
     if (queue == 0 || !AsyncOn()) {
         return;
