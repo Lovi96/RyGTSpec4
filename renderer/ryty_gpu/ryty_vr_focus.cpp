@@ -134,10 +134,13 @@ std::atomic<bool> g_on{}, g_compute{}, g_log{}, g_steps_on{};
 
 /// Full-screen steps the finished picture goes through, each with its own way to read the twins.
 /// The interface's shaders only look the depth up, by pixel.
-enum class Step : u8 { None, Fog, Smooth, Final, Depth };
+/// Sky: the haze of courses with a sky that stands still (FIX-GT7-736); Fog's work, its constants elsewhere.
+enum class Step : u8 { None, Fog, Smooth, Final, Sky, Depth };
 // GFX-GT7-367: cfa125dd is the game's full TAA (SHADGT_VR_GAME_TAA=3), with 5ab75ff4's constants; unknown
 // here, the sharp view read the wide view's TAA result, enlarged: no sharper than the rest.
-constexpr std::array<std::pair<u32, Step>, 12> kSteps{{{0xfe46fd51, Step::Fog},
+// FIX-GT7-736: without 86833379 all of Road Atlanta was the wide view, enlarged, up to the letters.
+constexpr std::array<std::pair<u32, Step>, 13> kSteps{{{0xfe46fd51, Step::Fog},
+                                                       {0x86833379, Step::Sky},
                                                        {0x5ab75ff4, Step::Smooth},
                                                        {0xcfa125dd, Step::Smooth},
                                                        {0xdf75f23b, Step::Final},
@@ -834,8 +837,8 @@ struct Constants {
     u8* data{};
     u32 used = 0;
     std::array<std::pair<Step, u32>, kSlots> held{}; ///< whose, and where they begin
-    std::array<std::vector<float>, 4> seen;          ///< by step
-    std::array<std::vector<float>, 4> vertices;      ///< by step: both bindings' first bytes
+    std::array<std::vector<float>, 5> seen;          ///< by step
+    std::array<std::vector<float>, 5> vertices;      ///< by step: both bindings' first bytes
 };
 std::mutex g_constants_mutex;
 Constants g_constants;
@@ -850,6 +853,11 @@ std::vector<std::pair<u32, float>> Changes(Step step, const std::vector<float>& 
                 {33, c[33] * a.zoom_y * grown + side * (0.5f - a.y * a.zoom_y)},
                 {34, c[34] * a.zoom_x * grown},
                 {35, c[35] * a.zoom_y * grown}};
+    case Step::Sky: // the same, * [6, 7] + [4, 5]
+        return {{4, c[4] * a.zoom_x * grown + side * (0.5f - a.x * a.zoom_x)},
+                {5, c[5] * a.zoom_y * grown + side * (0.5f - a.y * a.zoom_y)},
+                {6, c[6] * a.zoom_x * grown},
+                {7, c[7] * a.zoom_y * grown}};
     case Step::Smooth: { // pixels the motion and the shake of the view are multiplied with, then the history's offset
         // GFX-GT7-438: 12 and 13 turn a way in this picture's pixels into one in the game's 1920x1080. 14 and 15 make the way longer by
         // the enlargement, so these have to take it out again: the shader drops 0.08 of the history for each such pixel the
@@ -1085,7 +1093,7 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
     Real.vkCmdCopyBuffer(cmd, from->buffer, k.buffer, 2, copies.data());
     for (u32 i = 0; i < 2; ++i) {
         const VertexBinding& binding = draw.vertices.bindings[i];
-        if (!binding.buffer || draw.step == Step::Fog) continue;
+        if (!binding.buffer || draw.step == Step::Fog || draw.step == Step::Sky) continue;
         const VkBufferCopy copy{binding.offset + u64{draw.vertices.base} * binding.stride,
                                 to_draw + 2 * kConstantBytes + i * kConstantBytes / 2, 8 * u64{binding.stride}};
         if (copy.size <= kConstantBytes / 2) Real.vkCmdCopyBuffer(cmd, binding.buffer, k.buffer, 1, &copy);
@@ -1118,7 +1126,7 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
             *const_cast<VkDescriptorBufferInfo*>(write.pBufferInfo) = {k.buffer, to_draw, size};
         }
     }
-    if (draw.step != Step::Fog &&
+    if (draw.step != Step::Fog && draw.step != Step::Sky &&
         Triangle(draw.vertices, k.vertices[static_cast<size_t>(draw.step)],
                  reinterpret_cast<float*>(k.data + to_draw + 3 * kConstantBytes),
                  draw.step == Step::Smooth ? static_cast<float>(g_sharp) / static_cast<float>(g_side) : 1.0f)) {
