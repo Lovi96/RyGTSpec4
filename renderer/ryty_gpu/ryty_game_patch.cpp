@@ -3859,9 +3859,9 @@ void InstallRetailBuild(u8* base) {
 // which 1.71 showed with the patch's former "Debug Settings" group (eboot 0x157b9b0 -> xor eax,
 // eax; ret). The Adhoc bindings IsDebugSettingEnable (eboot 0x252ca0) and IsDebugSettingAvailable
 // (0x267d40) answer true; with the retail build (GTS-012) the in-race debug menus stay hidden.
-// SHADGT_DEBUG_SETTINGS=1: on.
+// This test build: on by default, SHADGT_DEBUG_SETTINGS=0: off (upstream: opt-in).
 void InstallDebugSettingsTab(u8* base) {
-    if (const char* env = std::getenv("SHADGT_DEBUG_SETTINGS"); !(env && env[0] == '1')) {
+    if (const char* env = std::getenv("SHADGT_DEBUG_SETTINGS"); env && env[0] == '0') {
         return;
     }
     // Checked up to the call: push rbp; mov rbp, rsp; push rbx; push rax; mov rbx, rdi;

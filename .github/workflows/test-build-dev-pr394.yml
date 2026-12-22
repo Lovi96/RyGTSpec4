@@ -1,0 +1,47 @@
+# Test build: RyGT development + PR #394 (several recorders, cheaper draws), laid out as the
+# files to copy over an existing RyGT folder.
+name: Dev + PR 394 test build
+on:
+  push:
+    branches: [rygt-dev-pr394-test]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [Launcher, Renderer, Runtime]
+    steps:
+      - name: Support long paths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./ci/setup-hosted-windows.ps1
+          & ./ci/build-windows.ps1 -Target ${{ matrix.target }}
+      - name: Drop the placeholder libraries
+        if: matrix.target == 'Runtime'
+        shell: pwsh
+        run: |
+          # An install has full versions of these four, which GT7 needs: never replace them.
+          foreach ($name in 'libSceAjm','libSceAudio3d','libSceNgs2','libSceNpAuth') {
+            Remove-Item -Force -ErrorAction SilentlyContinue "artifacts/runtime/$name.prx"
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rygt-dev-pr394-${{ matrix.target }}
+          path: artifacts/**
+          if-no-files-found: error
+          retention-days: 30
