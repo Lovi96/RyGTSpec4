@@ -1028,3 +1028,26 @@ loaded another track; the scripts now compare the number of the course's texture
 | 23:20:33 | one error, 2 s after a run was closed; probably the closing |
 
 The user's guess is that the Apple TV app, playing a protected film while xrdesk captured the screen, upset the driver. The times fit for 20:14 and 21:33. It does not explain the loss at 04:59.
+
+### Rain (PERF-GT7-723, 2026-12-22)
+
+Red Bull Ring (1 8, layout 0) with 12 cars, 90 s, the same start: dry 89.5 pictures/s, wet 67 to 80. The card was not the reason (10.0 to 10.4 ms a frame wet, 8.1 to 8.3 dry; the frames overlap), the game's own waits were.
+
+**What waits.** In the rain two chains of GT7's jobs spin until the card has written a count: the drops around the car (`27914ee1`, asked for by the job at 0x20088b0) and the drops on the windows (`323618e9` adds
+new ones, `a0a712ee` moves them, `092c91ee` sorts them; jobs 0x24dc0e0 and 0x24dc290, one after the other). Nothing is drawn before both have ended. All of it goes through the game's compute queue 3, which also carries
+the culling (`5972569e`, `9c199f98`, `7dd8d7b6`, `542d1c1c`) and so stays with the graphics: the simulation was recorded 2 ms after its submit, behind the draws, and answered another 3.5 ms later, up to 9 ms into the frame.
+
+**The rain's own lane.** A command buffer that has these four programs and no other counts as a guest queue of its own (31; the game uses eight): it passes the draws waiting to be recorded, runs on the card's compute queue, and
+its own label is told from there. The queue's shared label ("this submit is done") keeps its place among the graphics' labels. Where the programs lie in guest memory is learnt when the first one is recorded.
+`SHADGT_VR_RAIN_LANE=0` turns it off.
+
+| Red Bull Ring, wet, one run each | while shaders load | settled |
+|---|---|---|
+| lane off | 67.5 | 79.6 |
+| three programs (`323618e9` missing, so heavier rain still waited) | 71.9 | 84.7 |
+| all four | 81.6 | **87.9** |
+
+An earlier short run seemed to show 69 to 81 from three programs alone; most of that was the place on the track.
+
+**How to look at this again:** `queues.py` (programs and answer times by guest queue) and `rainl.py` (each step of the rain's answers) on a timeline (word `times`); `SHADGT_VR_TASK_TIMES=1` for the jobs. A job that waits hundreds of
+microseconds in one weather only is the first thing to look for.
