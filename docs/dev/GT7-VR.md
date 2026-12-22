@@ -1108,7 +1108,7 @@ compute, `I` compute with its size from memory. Test word `trail` prints the rep
   (`SHADGT_NO_LIBRARIES=1`) take the same 3.1 us a draw: nothing to gain.
 - `SHADGT_VR_SHOOT_AT=3,10,20` (development builds): headset pictures at these seconds of the race's clock, so two runs show the same place.
 
-### High Speed Ring in the rain, 12 cars (DIAG-GT7-749, PERF-GT7-750, 752, 753, 2026-12-22)
+### High Speed Ring in the rain, 12 cars (DIAG-GT7-749, PERF-GT7-750 to 758, 2026-12-22)
 
 Compared inside one race (`RYGT_VR_AB=<letter>`, development builds: old and new take turns every half second):
 - 752: GT7's light pictures of 256 to 512 KB (bloom levels, blurs, the reflection cube) went back to game memory after every draw, since FIX-SGT-309 raised the limit for a thumbnail of another format.
@@ -1117,6 +1117,13 @@ Compared inside one race (`RYGT_VR_AB=<letter>`, development builds: old and new
 - 750: the driver's optimizer for the falling rain's hull shader: 0.48 -> 0.33 ms for the same number of draws (one run each, the rain is not the same in both).
 - `SHADGT_VR_SHADOW_TILE`: +0.5 % (+-0.8), nothing; stays off.
 - `SHADGT_DIAG_GPU_FRAME=1` with `SHADGT_DIAG_GPU_TIME=1`: a picture's steps in order, with the pictures written back.
+- 755: the moving shadow map (5120x5120) is used in two forms by turns, and each was thrown away and filled again (52 MB) when the game went on to the other. Both stay now (`SHADGT_KEPT_MAP_TWINS=0`: as before):
+  78 -> 8 uploads in a race, long steps from it 63 -> 2.
+- 756: the culling's guest queue (found by its program `5972569e`) runs on the card's compute queue, beside the drawing (`SHADGT_VR_CULL_QUEUE=0`: with the graphics). The rain comes in the same submits as a lane of
+  its own (723), but the submit's shared label belongs to the culling's queue. When some rain work had to go with the graphics, that label was told before it, the game used the memory again, and something wrote (5, 5)
+  over an object of the game (most likely that late work; the writer was not caught): a crash in its thread "PCL Event" (libc +0x21c44) after 60 to 190 s, three runs of three. The culling's labels now wait for the rain's graphics work too: two races of 240 s without it, and one of 200 s
+  with the sides alternating: pictures/s +10.7 % (+-1.3), between +6 % and +11 % on the way.
+- 758: the six faces of the sky cube (`a39432c1`) are made side by side; each waited for the one before (`SHADGT_VR_SKY_FACES=0`: as before).
 
 ### Switches to try, all off (GFX-GT7-731 to 735, PERF-GT7-734)
 

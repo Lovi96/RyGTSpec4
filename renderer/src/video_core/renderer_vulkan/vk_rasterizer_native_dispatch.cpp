@@ -62,6 +62,29 @@ std::optional<vk::Rect2D> ShadowTileOf(const Shader::Info& cs, const Native::Ima
     return vk::Rect2D{{s32(x), s32(y)}, {std::min(groups_x * 8, info.size.width - x), std::min(groups_y * 8, info.size.height - y)}};
 }
 
+/// PERF-GT7-758 (SHADGT_VR_SKY_FACES=0 off): the face of the sky cube a dispatch of a39432c1 stores: its only store goes to
+/// (x, y, group z + word 197 of the constants at s0). None if anything is not as expected.
+template <typename Mapped>
+std::optional<u32> SkyFaceOf(const Shader::Info& cs, u32 groups_z, Mapped&& mapped) {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_VR_SKY_FACES");
+        return !(env && env[0] == '0');
+    }();
+    const auto& words = cs.flattened_ud_buf;
+    if (!on || cs.pgm_hash != 0xa39432c1 || groups_z != 1 || words.size() < 4) return std::nullopt;
+    const VAddr at = (u64(words[1] & 0xfff) << 32 | words[0]) + 197 * 4;
+    const bool known = std::ranges::any_of(cs.buffers, [&](const auto& desc) {
+        if (desc.IsSpecial() || desc.is_written) return false;
+        const auto sharp = desc.GetSharp(cs);
+        return VAddr(sharp.base_address) + 197 * 4 == at && sharp.GetSize() >= 198 * 4;
+    });
+    if (!known || !mapped(at, 4)) return std::nullopt;
+    float face;
+    std::memcpy(&face, reinterpret_cast<const void*>(at), sizeof(face));
+    if (!(face >= 0.0f && face < 6.0f)) return std::nullopt;
+    return u32(face);
+}
+
 constexpr u64 GridLastProgram = 0xebdbf166;
 struct SameTexelProgram {
     u64 program;
@@ -927,7 +950,29 @@ void NativeRenderer::DispatchDirect() {
     const std::optional<u64> texel = b.stored.size() == 1
         ? SameTexelKey(pipeline->GetStage(Shader::SwStage::Compute), b.image_entries)
         : std::nullopt;
-    const bool run_barrier = RunNeedsBarrier(s, b, pipeline->GetStage(Shader::SwStage::Compute), recorded, texel);
+    bool run_barrier = RunNeedsBarrier(s, b, pipeline->GetStage(Shader::SwStage::Compute), recorded, texel);
+    // PERF-GT7-758: a face of the sky cube need not wait for the others. What the faces read was waited for by the barrier
+    // before the first one, and nothing but faces came since.
+    const auto sky_face = b.stored.size() == 1 && b.stored[0] && !b.writes_buffers
+                              ? SkyFaceOf(pipeline->GetStage(Shader::SwStage::Compute), cs_program.dim_z,
+                                          [this](VAddr at, u64 size) { return r.IsMapped(at, size); })
+                              : std::nullopt;
+    if (run_barrier && sky_face && s.sky_faces != 0 && s.sky_cube == b.stored[0] && !(s.sky_faces >> *sky_face & 1) &&
+        s.run_program == program && s.run_commands == s.commands && s.run_serial == s.resource_recording_serial &&
+        !recorded && writebacks.empty() && !s.buffers_written.foreign && s.attach_dirty.entries.empty() &&
+        std::ranges::none_of(b.sampled, [&](const Native::ImageEntry* e) {
+            const auto& cube = b.stored[0]->info;
+            return e && e->info.guest_address < cube.guest_address + cube.guest_size &&
+                   cube.guest_address < e->info.guest_address + e->info.guest_size;
+        })) {
+        run_barrier = false;
+    }
+    if (!sky_face || (!run_barrier && s.sky_faces == 0)) {
+        s.sky_faces = 0;
+    } else {
+        s.sky_faces = (run_barrier ? 0 : s.sky_faces) | 1u << *sky_face;
+    }
+    s.sky_cube = s.sky_faces ? b.stored[0] : nullptr;
     if (run_barrier) {
         if (!ComputeBarrier(s, recorded)) GlobalBarrier(); // PERF-GT7-319
     } else {

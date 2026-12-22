@@ -18,6 +18,7 @@ bool RytyWideScene(); // WIDE-001 (ryty_game_patch.cpp)
 #include <cstring>
 
 #include "common/diagnostics.h"
+#include "common/game_title.h"
 #include "common/logging/log.h"
 #include "core/guest_hash.h"
 #include "core/memory.h"
@@ -632,6 +633,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
             for (auto it = first; it != last; ++it) {
                 const ImageEntry& old = *it->second;
                 if (!old.image || SameLayout(old.info, info) ||
+                    (render_target && !old.from_cpu && old.info.props.is_depth != info.props.is_depth && MapTwin(old.info) && MapTwin(info)) ||
                     (!old.from_cpu && !render_target &&
                      !old.reused.load(std::memory_order_relaxed))) {
                     continue;
@@ -1400,6 +1402,15 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
         }
     }
     return RetireTaken(taken, on_evict);
+}
+
+bool ImageRegistry::MapTwin(const VideoCore::ImageInfo& info) {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_KEPT_MAP_TWINS");
+        return Common::IsGt7() && !(env && env[0] == '0');
+    }();
+    return on && info.num_bits == 16 && info.num_samples == 1 && info.size.width >= 4096 && info.size.width == info.size.height &&
+           info.resources.levels == 1 && info.resources.layers == 1;
 }
 
 u32 ImageRegistry::EvictSuperseded(u64 frame, const std::function<void(ImageEntry&)>& on_evict) {
@@ -2370,6 +2381,16 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
                                   std::memory_order_relaxed);
         const VideoCore::ImageInfo& info = entry->info;
         const u64 size = info.guest_size;
+        if (size >= (4ull << 20)) { // DIAG-GT7-754
+            static const bool told = std::getenv("SHADGT_DIAG_GPU_FRAME") != nullptr;
+            if (told) {
+                std::fprintf(stderr, "[up] frame %llu: %llx %ux%ux%u %u bits %llu KB, %s%s, uploaded %u times before\n",
+                             (unsigned long long)upload_frame_now.load(std::memory_order_relaxed), (unsigned long long)info.guest_address,
+                             info.size.width, info.size.height, u32(info.resources.layers), u32(info.num_bits), (unsigned long long)(size >> 10),
+                             entry->from_cpu ? "texture" : "target", entry->force_upload.load() ? ", forced" : "",
+                             u32(entry->total_uploads.load(std::memory_order_relaxed)));
+            }
+        }
 #ifndef NDEBUG
         GpuCheckpoints::Record(reinterpret_cast<VkCommandBuffer>(list.NativeHandle()),
                                3, entry->last_use.load(std::memory_order_relaxed),

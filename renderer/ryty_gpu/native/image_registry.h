@@ -387,6 +387,9 @@ public:
     /// FIX-SGT-072 (review): puts back a claim whose fill was not recorded and is tried again,
     /// so its receipt stays live until an attempt records the fill or drops it.
     void ReturnRememberedFill(ImageEntry& entry, FillClaim& claim);
+    /// PERF-GT7-755 (SHADGT_KEPT_MAP_TWINS=0: off): GT7's moving shadow map: two of 5120x5120 with 16 bits, each a depth
+    /// picture and a storage picture of the same memory (FIX-212). It goes on to the other one every hundred frames or so.
+    static bool MapTwin(const VideoCore::ImageInfo& info);
     /// NAT-120: uploads the image from guest memory before its next use.
     // Admission happens on actual image use, not on each intermediate streaming write.
     // Duplicate requests are harmless: RecordUploads atomically consumes needs_upload.

@@ -4,6 +4,7 @@
 // FEAT-GT7-300: the compute lists that run on the card's own compute queue (vk_async_compute.h).
 #include "ryty_gpu/native/cascade_side.h"
 #include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_ab.h"
 #include "ryty_gpu/ryty_vr_times.h"
 #include <map>
 #include <string>
@@ -40,6 +41,23 @@ bool SecondRing() {
     return on;
 }
 
+/// PERF-GT7-756 (SHADGT_VR_CULL_QUEUE=0: off): the queue GT7 culls its instances on, found by its first program. Its
+/// rounds only store buffers: 0.5 to 1 ms a picture the graphics stood still for. Not one of guest_queues: its labels
+/// keep their order with the graphics' (PERF-GT7-723).
+constexpr u64 kCullProgram = 0x5972569e;
+bool CullQueue() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_VR_CULL_QUEUE");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+/// Compared within a run (RYGT_VR_AB=c): on the other side its work goes with the graphics, and is noted there.
+bool QueueRests(u32 queue) {
+    return !RytyVr::Ab::Side('c') && queue == AsyncCompute::cull_queue.load(std::memory_order_relaxed);
+}
+
 u32 CurrentAsyncQueue() {
     const u32 queue = AmdGpu::t_guest_queue;
     if (queue == AsyncCompute::RainLane) {
@@ -47,7 +65,8 @@ u32 CurrentAsyncQueue() {
     }
     if (AsyncQueues() == 0) {
         return queue == g_ring.load(std::memory_order_relaxed) ||
-                       queue == g_second_ring.load(std::memory_order_relaxed)
+                       queue == g_second_ring.load(std::memory_order_relaxed) ||
+                       queue == AsyncCompute::cull_queue.load(std::memory_order_relaxed)
                    ? queue
                    : 0;
     }
@@ -332,6 +351,12 @@ NativeRenderer::AsyncScope::AsyncScope(NativeRenderer& native_, const Shader::In
         native.async_after[now] = native.r.scheduler.CurrentTick();
         AsyncCompute::guest_queues.store(1u << now | 1u << g_ring.load(), std::memory_order_relaxed);
     }
+    if (const u32 now = AmdGpu::t_guest_queue; cs && cs->pgm_hash == kCullProgram && AsyncQueues() == 0 && CullQueue() &&
+                                               now != 0 && now < 32 && now != AsyncCompute::cull_queue.load(std::memory_order_relaxed)) {
+        LOG_WARNING(Render_Vulkan, "PERF-GT7-756: the culling is guest queue {}", now);
+        AsyncCompute::cull_queue.store(now, std::memory_order_relaxed);
+        native.async_after[now] = native.r.scheduler.CurrentTick();
+    }
     if (cs) RYVR_TIME('p', u64(AmdGpu::t_guest_queue) << 48 | (cs->pgm_hash & 0xffffffff));
     for (size_t i = 0; cs && i < AsyncCompute::RainPrograms.size(); ++i) { // PERF-GT7-723
         if (auto& at = AsyncCompute::rain_programs[i];
@@ -342,7 +367,7 @@ NativeRenderer::AsyncScope::AsyncScope(NativeRenderer& native_, const Shader::In
         }
     }
     queue = CurrentAsyncQueue();
-    if (queue == 0 || !AsyncOn()) {
+    if (queue == 0 || !AsyncOn() || QueueRests(queue)) {
         return;
     }
     // What this queue did or waits for among the graphics work: submitted, the list waits for it on
@@ -563,10 +588,11 @@ u32 NativeRenderer::AsyncQueueNow() const {
 
 u64 NativeRenderer::AsyncFenceValue() {
     const u32 queue = AsyncQueueNow();
-    if (queue == 0 || !AsyncOn()) {
+    if (queue == 0 || !AsyncOn() || QueueRests(queue)) {
         return 0;
     }
-    const u64 after = async_after[queue];
+    u64 after = async_after[queue];
+    if (queue == AsyncCompute::cull_queue.load(std::memory_order_relaxed)) after = std::max(after, async_after[AsyncCompute::RainLane]);
     if (after > async_waited && after > async_wait && !r.scheduler.IsFree(after)) {
         ++async_stats.graphics_fences;
         return 0;

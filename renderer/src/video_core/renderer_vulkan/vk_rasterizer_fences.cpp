@@ -188,6 +188,9 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
         // PERF-GT7-400: one behind graphics work went first, of this queue or over this label: this one is told
         // after it. It went the same way before, and so did the next: under load none ever came back.
         u64 behind = last_graphics_fence[async_queue];
+        if (async_queue == AsyncCompute::cull_queue.load(std::memory_order_relaxed)) { // PERF-GT7-756
+            behind = std::max(behind, last_graphics_fence[AsyncCompute::RainLane]);
+        }
         if (const auto it = last_label_fence.find(address); it != last_label_fence.end()) {
             behind = std::max(behind, it->second);
         }

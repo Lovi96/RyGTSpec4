@@ -509,6 +509,9 @@ private:
         /// (picture, mip << 32 | layer), what they sampled elsewhere (FIX-GT7-087), or that one
         /// stored without a key (FIX-GT7-081).
         Native::SameTexelRun run_texels;
+        /// PERF-GT7-758: the sky cube's faces stored since the barrier before the first of them (0: no such run).
+        u32 sky_faces = 0;
+        const Native::ImageEntry* sky_cube = nullptr;
         u64 resource_recording_serial = 0;
         /// PERF-SGT-447: where the command ring stood right after this list's last full barrier
         /// (~0: none yet in this list). Nothing recorded since: the next one has nothing to order.

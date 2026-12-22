@@ -33,6 +33,10 @@ public:
     /// the car, the drops on the windows (new ones, their way, their sorting).
     static constexpr u32 RainLane = 31;
     static constexpr std::array<u64, 4> RainPrograms{0x27914ee1, 0x323618e9, 0xa0a712ee, 0x092c91ee};
+    /// PERF-GT7-756: the guest queue of the culling; the rain comes in the same submits. Its label "this submit is done"
+    /// must wait for rain work that went with the graphics too: told before it, the game used the memory again while the
+    /// card still wrote there (a crash in the game's "PCL Event" thread, 2026-12-22).
+    static inline std::atomic<u32> cull_queue{0};
     static inline std::array<std::atomic<u64>, 4> rain_programs{}; ///< where they lie in guest memory
 
     AsyncCompute(const Instance& instance, Semaphore& graphics);

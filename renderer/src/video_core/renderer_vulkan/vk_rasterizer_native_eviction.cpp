@@ -851,6 +851,11 @@ void NativeRenderer::EvictImages() {
                 entry.last_use.load(std::memory_order_relaxed) >= frame - KeepFrames) {
                 return true;
             }
+            // PERF-GT7-755: 50 MB were made and filled from game memory each time the map went on: 4 ms in that picture.
+            if (!pressure && !entry.from_cpu && entry.image && !entry.reused.load(std::memory_order_relaxed) &&
+                Native::ImageRegistry::MapTwin(entry.info) && entry.last_use.load(std::memory_order_relaxed) + 1800 >= frame) {
+                return true;
+            }
             return kept_textures.contains(&entry) || keep(entry) || keep_new_texture(entry);
         },
         pressure ? ~u32{0} : 16);

@@ -514,6 +514,16 @@ void NativeRenderer::GpuTimeCollect() {
                                  (unsigned long long)(g.upload_bytes >> 10), g.note.c_str());
                 }
             }
+            if (static const bool on = std::getenv("SHADGT_DIAG_GPU_FRAME") != nullptr; on) { // DIAG-GT7-754: long steps of every picture
+                for (u32 i = 0; i + 1 < t.used && i < t.segments.size(); ++i) {
+                    const GpuSegment& g = t.segments[i];
+                    const double ms = double(stamps[i + 1] - stamps[i]) * period_ms;
+                    if (ms < (g.draws ? 2.0 : 0.6)) continue;
+                    std::fprintf(stderr, "[gl] f%llu %.3f %.3f | %u>%u | %u draws %ux%ux%u ps %llx | %u cs %llx |%s\n", (unsigned long long)t.frame,
+                                 double(stamps[i] % 1000000000000ull) * period_ms, ms, g.opened, g.closed, g.draws, g.width, g.height, g.layers,
+                                 (unsigned long long)g.max_prims_ps, g.dispatches, (unsigned long long)g.max_groups_cs, g.note.c_str());
+                }
+            }
             auto& st = gpu_time_stats;
             ++st.lists;
             st.busy_ms += list_ms;
