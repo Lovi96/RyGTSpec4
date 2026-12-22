@@ -136,6 +136,7 @@ static u64 SwitchesHash() {
         "UNNORMALIZED_MIP",
         "VERTEX_IN_PLACE", "VERTEX_ORDER",
         "VR_FOCUS", "VR_PLACES", // GFX-GT7-371 patches the pixel shaders
+        "VR_EYE_PIXELS", "VR_GLASS", "VR_NOISE", "VR_SHARP_PIXELS", // GFX-GT7-452: the lamp covers' have the sizes in them
         // The shader store and which stored translations are used.
         "GAME", "KEEP_DIRECT_TRANSLATIONS", "RETRANSLATE", "SHADER_STORE", "SHADER_STORE_TAG",
         // Pipeline creation: layouts, libraries or whole pipelines, shader objects, features.

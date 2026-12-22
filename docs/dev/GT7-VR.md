@@ -908,3 +908,14 @@ pictures: `vr_taa.frag` asked whether the old place was still inside the picture
 place it reads. The word `gazejump` (15 degrees, eight times a second) shows it in the first picture after a jump; with the gaze still or gliding nothing is to be seen. That this is what
 the driver saw is likely, not proven. Something else remains: at 76 to 80 pictures a second every eighth refresh or so shows a picture twice while the car turns on, and the runtime
 has no extension to fill that in (`xrext.py`).
+
+Speed, release builds on the stand-in headset at 90, the car driving itself, one run each: Lago Maggiore 88 to 91 pictures a second after the start (without these changes 82 to 91), Tokyo
+83 to 91 and 74 for two seconds near the end (85 to 91); 75 to 195 MB more video memory in use.
+
+### Open: the card is lost now and then (2026-12-21)
+
+A run of build 547 at Lago Maggiore, some seconds into the race, stopped with "the GPU did not finish a frame in 5 s" and a lost device; another did at 04:59 the same day in a test in Tokyo. Both
+reports (DIAG-206) look alike: some 400 running waves in two programs of 0x49d0 bytes each, spread evenly over the whole of them, no bad address. So a loop of about 1,180 of the card's
+instructions that does not end. Not the hang of PERF-GT7-351, where the card stood idle. The loss of 2026-12-18 was another one, a read of an invalid address. Which shader it is is not known: the
+checkpoints that would tell (`SHADGT_GPU_CHECKPOINTS`) are in debug builds only. Among the captured shaders (`loops.py`) two have a loop of that size: cs b8d2d8f4 (goes through a list to the end its
+buffer's description gives) and cs 905f97a8 (the sky). That is a hint, not a proof; the card's code can be longer than the game's.

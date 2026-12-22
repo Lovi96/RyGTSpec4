@@ -195,7 +195,7 @@ Native::MadeImage NativeRenderer::MakeImage(const VideoCore::ImageInfo& info, bo
                          info.size.width * far_shadow, info.size.height * far_shadow);
         }
     }
-    const vk::ImageCreateInfo image_ci{
+    vk::ImageCreateInfo image_ci{
         .flags = flags,
         .imageType = type,
         .format = format,
@@ -251,6 +251,11 @@ Native::MadeImage NativeRenderer::MakeImage(const VideoCore::ImageInfo& info, bo
     desc.usage = RhiUsage(usage);
     made.image = Native::Rhi::CreateVulkanImage(
         *device, static_cast<const VkImageCreateInfo&>(image_ci), desc);
+    if (!made.image && far_shadow > 1) { // no room for the larger one
+        desc.width = image_ci.extent.width = info.size.width;
+        desc.height = image_ci.extent.height = info.size.height;
+        made.image = Native::Rhi::CreateVulkanImage(*device, static_cast<const VkImageCreateInfo&>(image_ci), desc);
+    }
     made.usage = static_cast<u32>(static_cast<VkImageUsageFlags>(usage));
     made.features = static_cast<u64>(static_cast<VkFormatFeatureFlags2>(features));
     if (recycle_key != 0 && made.image) {

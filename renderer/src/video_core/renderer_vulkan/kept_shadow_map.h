@@ -50,7 +50,8 @@ struct FarShadow {
             const char* const vr = std::getenv("SHADGT_VR");
             return own && *own ? std::uint32_t(std::strtoul(own, nullptr, 10)) : vr && !std::strcmp(vr, "1") ? 16384u : 0u;
         }();
-        if (!side || off.load(std::memory_order_relaxed) || !Lately(frame) ||
+        // Never above 2048, the surroundings' on every track: after a change of track the circuit's own may be the smaller one.
+        if (!side || side > 2048 || off.load(std::memory_order_relaxed) || !Lately(frame) ||
             circuit_side.load(std::memory_order_relaxed) <= side) {
             return 1;
         }

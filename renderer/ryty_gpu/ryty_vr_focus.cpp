@@ -128,6 +128,7 @@ struct Aim {
 Aim g_aim;
 bool g_fixed_zoom = false;
 std::atomic<u64> g_flips{1}, g_since{1}; // frames, as the commands are replayed; when it was turned on
+std::atomic<u64> g_presents{1};          // all frames, also those without a new eye picture
 std::atomic<bool> g_on{}, g_compute{}, g_log{}, g_steps_on{};
 
 /// Full-screen steps the finished picture goes through, each with its own way to read the twins.
@@ -1177,7 +1178,7 @@ VkImageView GlassView(const VkImageViewCreateInfo& wide, const VkImageCreateInfo
 /// A copy of the bound set with the sharp view's picture in it; null if it cannot be.
 VkDescriptorSet GlassSetFor(const GlassSet& glass, VkDescriptorSet wide, VkImageView view) { // g_glass_mutex held
     GlassState& g = g_glass;
-    const u64 flip = g_flips;
+    const u64 flip = g_presents; // not g_flips: it can stand still while the game's sets go round
     VkDescriptorPool& pool = g.pools[flip % g.pools.size()];
     if (g.sets_flip != flip) {
         g.sets_flip = flip;
@@ -1306,6 +1307,12 @@ void PrepareGlass(VkCommandBuffer cmd, VkImage seen, VkImageLayout layout) {
             if (source[axis][0] >= source[axis][1] || target[axis][0] >= target[axis][1]) return;
         }
         region.srcOffsets[0] = {source[0][0], source[1][0], 0}, region.srcOffsets[1] = {source[0][1], source[1][1], 1};
+        // At the wide view's edge a strip stays free: something near it first, or an earlier frame's would be there.
+        if (side == g_side && from == seen && (target[0][0] > 0 || target[1][0] > 0 || target[0][1] < size[0] || target[1][1] < size[1])) {
+            region.dstOffsets[0] = {0, 0, 0}, region.dstOffsets[1] = {size[0], size[1], 1};
+            Real.vkCmdBlitImage(cmd, from, VK_IMAGE_LAYOUT_GENERAL, g.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region, VK_FILTER_LINEAR);
+            Barrier(cmd, nullptr);
+        }
         region.dstOffsets[0] = {target[0][0], target[1][0], 0}, region.dstOffsets[1] = {target[0][1], target[1][1], 1};
         Real.vkCmdBlitImage(cmd, from, VK_IMAGE_LAYOUT_GENERAL, g.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region, VK_FILTER_LINEAR);
     };
@@ -2502,6 +2509,7 @@ bool FocusPicture(VkCommandBuffer cmd, VkImage wide, FocusShown& shown) {
 
 void FocusFlip(bool eyes) {
     if (g_side == 0) return;
+    ++g_presents;
     bool on = eyes, steps = true;
 #ifdef RYGT_VR_DEV
     static const bool told = std::getenv("SHADGT_VR_FOCUS_TEST") != nullptr;
