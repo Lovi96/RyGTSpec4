@@ -3258,10 +3258,11 @@ void SetRaceRate(u32 rate) {
 #ifdef RYGT_VR_DEV
 /// Word "autodrive": the game's own driver takes the player's car (0x1eab2b0, what its /race/auto_drive calls),
 /// so that a test races among the other cars. Kind 0 is the player, 1 the computer.
+std::atomic<bool> g_race_runs{false}; // its clock; before it, in the menu, a change of driver stops the start
 void AutoDrive(u8* race) {
     static int taken = -1, tries = 0;
     const bool want = Dev("autodrive");
-    if (want == (taken >= 0) || (want && ++tries % 90 != 1) || tries > 2000) return;
+    if (want == (taken >= 0) || (want && (!g_race_runs || ++tries % 45 != 1))) return;
     static constexpr std::array<u8, 17> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x48};
     static const bool known = Matches(g_game, 0x1eab2b0, entry, "the change of driver");
     u8* const entries = known ? *reinterpret_cast<u8**>(race + 0x33608) : nullptr;
@@ -3301,7 +3302,9 @@ void AutoDrive(u8* race) {
         }
     }
     if (const char* const env = std::getenv("RYGT_VR_AUTODRIVE_SLOT")) player = std::atoi(env);
-    Log("drivers %s: the player's is %d", kinds.c_str(), player);
+    // The menus' cars have none: no end to the tries (it once came before the race did).
+    static int told = 0;
+    if (player >= 0 || (kinds.find(" now 0") != std::string::npos && ++told < 20)) Log("drivers %s: the player's is %d", kinds.c_str(), player);
     if (player >= 0) change(race, taken = player, 1, false);
 }
 #endif
@@ -3324,6 +3327,9 @@ void PS4_SYSV_ABI RaceStepsHook(u8* race, int steps) {
 
 /// The clock ticks the step that ends now gives (the game: +0x7e4, always 1). +0x7e1: the race runs.
 int PS4_SYSV_ABI RaceTicks(u8* session) {
+#ifdef RYGT_VR_DEV
+    g_race_runs = session[0x7e1] != 0;
+#endif
     if (g_race_rate == 60) {
         return *reinterpret_cast<int*>(session + 0x7e4);
     }
