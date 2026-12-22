@@ -48,6 +48,7 @@
 #include "core/memory.h"
 #include "ryty_gpu/native/entry_hook.h"
 #include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_wheel.h"
 #include "ryty_gpu/native/menu_snapshot_session.h"
 #include "ryty_gpu/native/menu_capture_compile_guard.h"
 #include "ryty_gpu/native/menu_compile_policy.h"
@@ -5662,6 +5663,7 @@ void RytyApplyGamePatches() {
     Gt7RaceContextGuard::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FIX-GT7-162
     Gt7JobXmmCopy::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));       // FIX-GT7-201
     Vulkan::RytyVr::InstallGamePatches(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-GT7-300
+    RytyWheel::Start(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));                    // FEAT-GT7-450
 #ifndef NDEBUG
     InstallTextEntryDiag(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
 #endif

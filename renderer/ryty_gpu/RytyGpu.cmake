@@ -183,6 +183,7 @@ ryty_add_library(ryty_gpu libSceVideoOut
         # GT7 in a headset through OpenXR (ryty_vr.h).
         ryty_gpu/ryty_vr.cpp
         ryty_gpu/ryty_vr_focus.cpp
+        ryty_gpu/ryty_wheel.cpp
         ryty_gpu/ryty_vr_watch.cpp
         # AMD FSR 3.1 frame generation (ryty_framegen.h).
         ryty_gpu/ryty_framegen.cpp

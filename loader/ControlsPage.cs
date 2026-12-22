@@ -1197,6 +1197,11 @@ namespace RyGT
             wheelExtras.Controls.Add(new SettingRow("Strength", WheelSlider(0, 200, 5, "%", () => wheel.Gain, v => wheel.Gain = v)));
             wheelExtras.Controls.Add(new SettingRow("Damping", WheelSlider(0, 100, 5, "%", () => wheel.Damping, v => wheel.Damping = v)));
             wheelExtras.Controls.Add(new SettingRow("Road detail", WheelSlider(0, 200, 5, "%", () => wheel.Detail, v => wheel.Detail = v)));
+            if (game.TitleId == GameInfo.GT7.TitleId) // FEAT-GT7-450: the renderer plays GT7's force
+            {
+                wheelExtras.Controls.Add(new SettingRow("Smoothing", WheelSlider(0, 100, 5, "%", () => wheel.Smoothing, v => wheel.Smoothing = v)));
+                wheelExtras.Controls.Add(Note("Joins the steps in the game's force. Higher is smoother but a little later: 50% adds about a hundredth of a second."));
+            }
             var reverse = new ToggleRow { Text = "Reverse the force direction", Checked = wheel.InvertForces };
             reverse.CheckedChanged += delegate { wheel.InvertForces = reverse.Checked; SaveWheel(); };
             wheelExtras.Controls.Add(reverse);

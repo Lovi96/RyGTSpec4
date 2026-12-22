@@ -1333,6 +1333,7 @@ namespace RyGT
                     var start = new ProcessStartInfo(exe)
                     { WorkingDirectory = root, UseShellExecute = false };
                     start.EnvironmentVariables["RYGT_LOG_DIRECTORY"] = logDirectory;
+                    Wheel.NameSimucube(start); // FIX-RT-169
                     // GAME-004: the renderer and the runtime take the game from the launcher.
                     start.EnvironmentVariables["SHADGT_GAME"] = "gt7";
                     // FIX-RT-012: patches\scripts holds GT Sport's replacement scripts (GTS-005: GALLERY.ADC,

@@ -260,6 +260,7 @@ namespace RyGT
                 {
                     UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true
                 };
+                Wheel.NameSimucube(info);
                 probe = new Process { StartInfo = info };
                 probe.OutputDataReceived += (sender, e) => { if (e.Data != null) OnProbeLine(e.Data); };
                 probe.Start();

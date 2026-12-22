@@ -1425,6 +1425,23 @@ namespace RyGT
         // FEAT-RT-056: the wheel UI writes H-shifter gears as joystick lines with an optional
         // device suffix; the runtime reads those exact lines.
         // FIX-RT-067: a config-only Handbrake line and an external edit survive both save paths.
+        static void SimucubeChecks(string root) // FIX-RT-169, FEAT-GT7-450
+        {
+            var start = new System.Diagnostics.ProcessStartInfo("x.exe") { UseShellExecute = false };
+            start.EnvironmentVariables.Remove(Wheel.WheelVariable);
+            Wheel.NameSimucube(start);
+            Wheel.NameSimucube(start);
+            Check(start.EnvironmentVariables[Wheel.WheelVariable] == "0x16d0/0x0d66", "The Simucube Link Hub is named to SDL, once");
+            start.EnvironmentVariables[Wheel.WheelVariable] = "0x1234/0x5678";
+            Wheel.NameSimucube(start);
+            Check(start.EnvironmentVariables[Wheel.WheelVariable] == "0x1234/0x5678,0x16d0/0x0d66", "A player's own list of wheels is kept");
+            var folder = Path.Combine(root, "wheel-smoothing");
+            Directory.CreateDirectory(folder);
+            Check(new Wheel(folder, GameInfo.GT7).Smoothing == 50, "Smoothing starts at half");
+            new Wheel(folder, GameInfo.GT7) { Smoothing = 40 }.Save();
+            Check(new Wheel(folder, GameInfo.GT7).Smoothing == 40, "Smoothing is saved and read back");
+        }
+
         static void WheelBindingChecks(string root)
         {
             var folder = Path.Combine(root, "wheel-bindings");
@@ -1545,6 +1562,7 @@ namespace RyGT
                 SettingsChecks(root);
                 WheelSettingsChecks(root);
                 WheelBindingChecks(root);
+                SimucubeChecks(root);
                 AccentChecks();
                 FontChecks();
                 FormChecks(root);

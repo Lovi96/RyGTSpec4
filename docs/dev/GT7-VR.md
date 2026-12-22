@@ -858,3 +858,28 @@ With PERF-GT7-397 off: 0 and 5.
 
 Release builds on the headset, before (511) and with everything of this day (534), last 30 s of one drive each: the same within a picture a second,
 Tokyo's traffic and Lago Maggiore's start.
+
+### A direct drive wheel's force (FEAT-GT7-450, FIX-RT-169, 2026-12-21)
+
+The player's Simucube 3 felt grainy and clicked every 1 to 3 degrees. A recording of the reports (`RYGT_WHEEL_TRACE`) shows the game is not to blame: 16-bit forces, about 65 to
+80 new ones a second, 8, 16 or 24 ms apart, each a little different from the one before. In the light car of the test they stay within 1 to 10 % of full force. libScePad then:
+
+- leaves out changes up to 96 / 32767 (0.07 Nm on 25 Nm): most of what is there. Played back, that alone is a jump every 2.2 degrees at gentle steering. **The clicks.**
+- holds each force until the next: a staircase when the wheel turns quickly.
+- adds damping from the difference of two readings 4 ms apart (at 10 % and 90 degrees a second 0.8 Nm, often more than the game's own force), and turns it on and off with a
+  running average that sits right at its limit. **The grain.**
+
+Now `ryty_wheel.cpp` reads the reports on their way (the game's pointer to scePadOutputReport), `ForceShaper` (`ryty_wheel_force.h`) runs to each force in a line over about one
+step, gives back part of the quick changes the line takes away, damps from the slope of 25 ms of readings, always with the sign that brakes, and a thread sets the result 500 times
+a second on SDL2's own constant force effect (magnitude only). SDL2's updates of that effect are left out meanwhile. If the wheel refuses a force SDL2 has it for a second and
+gets the wheel back. The force fades in 0.15 s when the game no longer reads the wheel; before, the last one stayed on.
+
+The same drive in Tokyo with today's and the new handling, both without force on the wheel (`RYGT_WHEEL_DRY`), at 25 Nm: jumps over 0.03 Nm one every 2.8 and every 29 degrees; a
+typical change 0.085 and 0.005 Nm. Replays with damping: largest jump 0.100 and 0.008 Nm at 15 degrees a second, 0.216 and 0.038 Nm at 140. Kerbs: shakes of 13 a second pass
+whole, 22 a second three quarters (0.92 before).
+
+Not felt by anyone yet. Time the base takes for one force: unknown; the output slows down by itself if it is long (a line in the log every minute).
+libScePad has the better place for this, and the hub's name in its own list now, but was not built here (its compiler and SDL2's source are not on this machine): until then
+the launcher gives SDL2 the name.
+
+Tools: `renderer/tools/wheel/` (`wheel_replay.cpp`: a recording through both ways; `wheel_test.cpp`: the output without game or wheel); `wheeldrive.sh`, `wheelplayed.py`, `wtune.py`.

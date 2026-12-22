@@ -1221,6 +1221,7 @@ namespace RyGT
                     { WorkingDirectory = root, UseShellExecute = false };
                     RenderResolution.ConfigureStart(start, root, sceneSize);
                     start.EnvironmentVariables["RYGT_LOG_DIRECTORY"] = logDirectory;
+                    Wheel.NameSimucube(start); // FIX-RT-169
                     // GAME-004: the renderer and the runtime take the game from the launcher.
                     start.EnvironmentVariables["SHADGT_GAME"] = "gts";
                     start.EnvironmentVariables["RYGT_HDD_STREAMING"] = hddStreaming ? "1" : "0";

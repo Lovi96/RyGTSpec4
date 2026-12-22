@@ -105,8 +105,22 @@ namespace RyGT
             return File.Exists(path) ? path : Path.Combine(Path.GetDirectoryName(path), "ryty-wheel.ini");
         }
 
+        // FIX-RT-169: SDL's list of wheels has the Simucube 1 and 2 but not the Link Hub, through which a Simucube 3 base
+        // reports. Without it the base steers but gets no force. SDL reads more names from this variable; the game and the
+        // probe both get it, and names the player has set stay.
+        internal const string WheelVariable = "SDL_JOYSTICK_WHEEL_DEVICES";
+        const string SimucubeHub = "0x16d0/0x0d66";
+
+        internal static void NameSimucube(ProcessStartInfo start)
+        {
+            string value = start.EnvironmentVariables[WheelVariable];
+            if (string.IsNullOrEmpty(value)) start.EnvironmentVariables[WheelVariable] = SimucubeHub;
+            else if (value[0] != '@' && value.IndexOf(SimucubeHub, StringComparison.OrdinalIgnoreCase) < 0)
+                start.EnvironmentVariables[WheelVariable] = value + "," + SimucubeHub;
+        }
+
         // ryty-wheel.ini's settings.
-        public int Rotation = 900, Gain = 100, Damping = 10, Detail = 0, Present;
+        public int Rotation = 900, Gain = 100, Damping = 10, Detail = 0, Smoothing = 50, Present;
         public bool InvertForces, PadIsWheel;
 
         readonly string inputPath, wheelPath, probePath;
@@ -178,6 +192,7 @@ namespace RyGT
                 {
                     UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true
                 };
+                NameSimucube(info);
                 probe = new Process { StartInfo = info };
                 probe.OutputDataReceived += (sender, e) => { if (e.Data != null) OnProbeLine(e.Data); };
                 probe.Start();
@@ -566,6 +581,7 @@ namespace RyGT
             if (settings.TryGetValue("ffbinvert", out text)) InvertForces = text == "1";
             if (settings.TryGetValue("ffbdamping", out text) && int.TryParse(text, out value)) Damping = Math.Max(0, Math.Min(100, value));
             if (settings.TryGetValue("ffbdetail", out text) && int.TryParse(text, out value)) Detail = Math.Max(0, Math.Min(200, value));
+            if (settings.TryGetValue("ffbsmoothing", out text) && int.TryParse(text, out value)) Smoothing = Math.Max(0, Math.Min(100, value));
             if (settings.TryGetValue("padiswheel", out text)) PadIsWheel = text == "1";
             if (settings.TryGetValue("present", out text))
             {
@@ -764,6 +780,7 @@ namespace RyGT
                 { "FfbInvert", InvertForces ? "1" : "0" },
                 { "FfbDamping", Damping.ToString(CultureInfo.InvariantCulture) },
                 { "FfbDetail", Detail.ToString(CultureInfo.InvariantCulture) },
+                { "FfbSmoothing", Smoothing.ToString(CultureInfo.InvariantCulture) },
                 { "PadIsWheel", PadIsWheel ? "1" : "0" },
                 { "Present", PresentIds[Math.Max(0, Math.Min(PresentIds.Length - 1, Present))] },
             };
