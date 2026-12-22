@@ -20,15 +20,29 @@ const GraphicsPipeline* Rasterizer::AcquireBuiltPipelineShared(
         const char* env = std::getenv("SHADGT_RECORDER_SHARED_LOOKUP");
         return env && *env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 8u;
     }();
-    if (every <= 1 || shared_lookup_turn.fetch_add(1, std::memory_order_relaxed) % every == 0 ||
-        pipeline_cache.PrewarmPending()) {
+    // FEAT-SGT-079 (free7): a draw without `mutex` (FREE_DEPTH 1) does not take the full lookup's
+    // turn: its upkeep (read-ahead builds, catch-up, prewarm installs) can change the shared cache
+    // and take `mutex` under the lookup lock, against the order. The draws holding `mutex` and the
+    // command thread's selection keep it going; a miss and a pending prewarm still go the full way.
+    const bool skip_turn = Native::LockTime::FreeLock::Unlocked() && Native::LockTime::FreeDepth() >= 1;
+    if (every <= 1) {
+        return nullptr;
+    }
+    // FEAT-SGT-079 (free49, SHADGT_LOOKUP_SLOTS=1): a draw that skips the turn does not move the shared count
+    // (its answer is not used).
+    const bool slots = LookupLock::SlotsOn();
+    const bool full_turn =
+        !(slots && skip_turn) && shared_lookup_turn.fetch_add(1, std::memory_order_relaxed) % every == 0;
+    if ((full_turn && !skip_turn) || pipeline_cache.PrewarmPending()) {
         return nullptr;
     }
     std::array<SelectedStage, Shader::MaxStageTypes> stages{};
     const GraphicsPipeline* pipeline;
     std::shared_ptr<const void> keepalive;
     {
+        Native::LockTime::WhereScope where_lookup{Native::LockTime::AtLookupWait, 5}; // FEAT-SGT-079 (free19): shared
         std::shared_lock lk{pipeline_cache.LookupMutex()};
+        Native::LockTime::SetWhere(Native::LockTime::AtLookupHeld, 5); // the scope above restores the word
         pipeline = pipeline_cache.LookupBuiltPipeline(params);
         if (!pipeline) {
             return nullptr;
@@ -54,7 +68,16 @@ const GraphicsPipeline* Rasterizer::AcquireBuiltPipelineShared(
     if (!InstallDrawStages(pipeline, stages, false)) {
         return nullptr;
     }
-    shared_lookup_draws.fetch_add(1, std::memory_order_relaxed);
+    if (slots) { // free49: this thread's count, added every 64th (a report's count, CountSharedLookups)
+        static thread_local u32 t_draws = 0;
+        if (++t_draws == 64) {
+            shared_lookup_draws.fetch_add(t_draws, std::memory_order_relaxed);
+            t_draws = 0;
+        }
+    } else {
+        shared_lookup_draws.fetch_add(1, std::memory_order_relaxed);
+    }
+    Native::LockTime::Count(Native::LockTime::g_pipe_path[1]); // FEAT-SGT-079 (free49)
     if (owner) {
         *owner = std::move(keepalive);
     }
@@ -72,16 +95,20 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipeline(const DrawIndirectPa
                                                             std::shared_ptr<const void>* owner) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::PipelineLookup}; // DIAG-SGT-023
     if (owner) owner->reset();
+    Rec().pixel_run = 0; // FEAT-SGT-094
     if (!SelectsPipelinesAhead()) {
         // A cached pipeline may still point at a per-race shadow. Reinstall a
         // recorder-owned stage from the current lookup after leaving race mode.
         if (const GraphicsPipeline* built = AcquireBuiltPipelineShared(params, owner)) {
             return built; // PERF-415
         }
+        Native::LockTime::NoteFreeRead(Native::LockTime::FreePipelineFull); // FEAT-SGT-079 (free1)
         std::array<SelectedStage, Shader::MaxStageTypes> stages{};
         const GraphicsPipeline* pipeline;
         {
+            Native::LockTime::WhereScope where_lookup{Native::LockTime::AtLookupWait, 3}; // FEAT-SGT-079 (free19)
             std::unique_lock lk{pipeline_cache.LookupMutex()};
+            Native::LockTime::SetWhere(Native::LockTime::AtLookupHeld, 3);
             CountSharedLookups();
             pipeline = pipeline_cache.GetGraphicsPipelineUnlocked(params, lk);
             if (!pipeline) return nullptr;
@@ -153,7 +180,11 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipeline(const DrawIndirectPa
             // registers and memory; a difference is reported and this one used.
             static const bool verify = !Common::LeanRun();
             // PERF-063: not for captured work; the game may have rewritten the memory.
-            if (!verify || read_capture || ++select_verify_count % 64 != 0) {
+            // FEAT-SGT-079 (free7): nor in a draw without `mutex` (the full lookup under the lookup
+            // lock could take `mutex` there, against the order).
+            if (!verify || Rec().read_capture || Native::LockTime::FreeLock::Unlocked() ||
+                ++select_verify_count % 64 != 0) {
+                Native::LockTime::Count(Native::LockTime::g_pipe_path[0]); // FEAT-SGT-079 (free49)
                 if (owner) *owner = selected_owner;
                 return pipeline;
             }
@@ -209,10 +240,14 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipeline(const DrawIndirectPa
     if (const GraphicsPipeline* built = AcquireBuiltPipelineShared(params, owner)) {
         return built; // PERF-415
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreePipelineFull); // FEAT-SGT-079 (free1)
+    Native::LockTime::Count(Native::LockTime::g_pipe_path[2]); // FEAT-SGT-079 (free49)
     std::array<SelectedStage, Shader::MaxStageTypes> stages{};
     const GraphicsPipeline* pipeline;
     {
+        Native::LockTime::WhereScope where_lookup{Native::LockTime::AtLookupWait, 4}; // FEAT-SGT-079 (free19)
         std::unique_lock lk{pipeline_cache.LookupMutex()};
+        Native::LockTime::SetWhere(Native::LockTime::AtLookupHeld, 4);
         CountSharedLookups();
         pipeline = pipeline_cache.GetGraphicsPipelineUnlocked(params, lk);
         if (!pipeline) {

@@ -47,9 +47,13 @@ void NativeRenderer::VerifyMirrors() {
         for (; g < granules && hashed < budget; ++g) {
             const VAddr from = mirror.begin + g * MirrorGranule;
             const u64 size = std::min<u64>(MirrorGranule, mirror.end - from);
-            const bool dirty = std::ranges::any_of(mirror.dirty_pages, [&](VAddr page) {
-                return page >= from && page < from + size;
-            });
+            bool dirty;
+            {
+                std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079
+                dirty = std::ranges::any_of(mirror.dirty_pages, [&](VAddr page) {
+                    return page >= from && page < from + size;
+                });
+            }
             if (dirty) {
                 mirror.hashes[g] = 0; // copied in at the next use, hashed again after
                 continue;
@@ -84,8 +88,17 @@ void NativeRenderer::VerifyMirrors() {
                                 mirror.begin, mirror.end - mirror.begin, from, size, frame,
                                 mirror.used_frame);
                 }
-                for (VAddr page = from; page < from + size; page += 4096) {
-                    mirror.dirty_pages.push_back(page); // copied in again at the next use
+                {
+                    std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079
+                    for (VAddr page = from; page < from + size; page += 4096) {
+                        mirror.dirty_pages.push_back(page); // copied in again at the next use
+                    }
+                    mirror.dirty_any.Set(true);
+                }
+                if (map_count) { // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+                    std::vector<VAddr> map_pages;
+                    for (VAddr page = from; page < from + size; page += 4096) map_pages.push_back(page);
+                    MapPagesSet(MapMirrorDirty, std::move(map_pages));
                 }
                 mirror.hashes[g] = 0;
                 continue;
@@ -100,8 +113,10 @@ void NativeRenderer::VerifyMirrors() {
         }
     }
     if (changed != 0) {
+        ++buffer_hard_generation; // PERF-GT7-047 // FEAT-SGT-079 (free45): the hard generation first
+        std::atomic_thread_fence(std::memory_order_release);
         ++buffer_generation; // OPT-003: memos see the dirty pages
-        ++buffer_hard_generation; // PERF-GT7-047
+        Native::MemoCountNow(Native::MemoMoveHard); // FEAT-SGT-084
     }
 #endif
 }
@@ -334,7 +349,7 @@ void NativeRenderer::SnapProgramMips(std::span<const Shader::Info* const> stages
 
 void NativeRenderer::DumpFrame(const std::filesystem::path& dir) {
 #if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteOther}; // FEAT-SGT-079 (LOCKTIME)
     struct Readback {
         const Native::ImageEntry* entry;
         std::unique_ptr<Native::Rhi::Buffer> buffer;
@@ -460,10 +475,13 @@ void NativeRenderer::DumpFrame(const std::filesystem::path& dir) {
                                            offset, bytes);
             region_manifest += " dirty_pages=";
             bool has_dirty = false;
-            for (const VAddr page : region.dirty_pages) {
-                if (page < limit && page + 4096 > begin) {
-                    region_manifest += fmt::format("{:#x},", page);
-                    has_dirty = true;
+            {
+                std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079
+                for (const VAddr page : region.dirty_pages) {
+                    if (page < limit && page + 4096 > begin) {
+                        region_manifest += fmt::format("{:#x},", page);
+                        has_dirty = true;
+                    }
                 }
             }
             if (!has_dirty) region_manifest += "none";
@@ -802,8 +820,15 @@ static void ReportOrderedFraction(u64 frame) {
 void NativeRenderer::Report() {
     ReportOrderedFraction(frame); // DIAG-SGT-023
     // PERF-SGT-337: everything below is due every 10 s; one draw in a stride looks at the clock.
-    if (!report_poll.Due()) {
+    // FEAT-SGT-079 (free21): with FREE_DEPTH=2 each recorder counts its own stride, and a draw without `mutex`
+    // takes it once its report is due (what follows is `mutex`'s).
+    static thread_local Native::PollStride t_report_poll{Native::ClockPollDraws()};
+    if (!(Native::LockTime::FreeDepth() >= 2 ? t_report_poll : report_poll).Due()) {
         return;
+    }
+    Native::LockTime::FreeTakeAt(Native::LockTime::PointReport);
+    if (versions_mode != 0) {
+        ReportVersions(); // FEAT-SGT-079
     }
     if (u32* counters = DiagLdsReadCounters()) {
         // DIAG-GTS-459: every 10 s, each hull shader slot's emulated LDS reads and how many of
@@ -854,6 +879,7 @@ void NativeRenderer::Report() {
         // under sampler_mutex: StoreLongSet takes that one inside long_sets_mutex.
         users_last = std::chrono::steady_clock::now();
         std::scoped_lock long_lock{long_sets_mutex};
+        Native::LockTime::LeafHold leaf_hold_879{Native::LockTime::LeafLongSets}; // FEAT-SGT-079 (free26)
         const auto thinned = long_sets.users.TakeStats();
         if (thinned.passes != 0) {
             LOG_INFO(Render_Vulkan,
@@ -946,6 +972,11 @@ void NativeRenderer::Report() {
              crowded,
              busiest.empty() ? std::string{" none"} : busiest);
     report_base = {uploads, upload_bytes, evicted, stale};
+    size_t dynamic_count;
+    {
+        std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079
+        dynamic_count = dynamic_granules.size();
+    }
     LOG_INFO(Render_Vulkan,
              "NAT-100 native (10 s): {} draws, {} dispatches, {} skipped, {} without pipeline, "
              "{} indirect draws ({} not drawn, NAT-161); "
@@ -994,7 +1025,7 @@ void NativeRenderer::Report() {
              mirrors.size(), mirror_bytes / 1048576.0,
              stats.mirror_binds, stats.mirrors_made, stats.mirror_made_bytes / 1048576.0,
              stats.mirrors_dropped, stats.mirrors_evicted, stats.mirror_over_budget,
-             stats.mirror_refresh_pages, dynamic_granules.size(), stats.texture_memo_hits,
+             stats.mirror_refresh_pages, dynamic_count, stats.texture_memo_hits,
              stats.texture_lookups, stats.buffer_memo_hits, stats.vertex_near,
              stats.vertex_skipped, stats.prepared_used, stats.prepared_missing,
              fmt::join(stats.prepared_rejected, "/"), prepare_stats.made.load(),
@@ -1288,12 +1319,12 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
                  "PERF-GTS-377 (10 s): draw constants copied by job threads: {} copies, {} bound "
                  "by the recorder, {} written over before their draw (copied at commit), {} "
                  "copies refused (the GPU still needed the space)",
-                 ahead_arena.copied.exchange(0), ahead_arena.bound, ahead_arena.stale,
-                 ahead_arena.refused.exchange(0));
-        ahead_arena.bound = ahead_arena.stale = 0;
+                 ahead_arena.copied.exchange(0), ahead_arena.bound.exchange(0, std::memory_order_relaxed),
+                 ahead_arena.stale.exchange(0, std::memory_order_relaxed), ahead_arena.refused.exchange(0));
     }
     {
     std::scoped_lock long_lock{long_sets_mutex};
+    Native::LockTime::LeafHold leaf_hold_1323{Native::LockTime::LeafLongSets}; // FEAT-SGT-079 (free26)
     if (long_sets.hits + long_sets.made != 0) {
         LOG_INFO(Render_Vulkan,
                  "PERF-GTS-375 (10 s): sets kept across lists: {} reused, {} made ({} in the set "
@@ -1386,14 +1417,18 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
     }
     {
         std::scoped_lock recycle_lock{recycle_mutex};
+        Native::LockTime::LeafHold leaf_hold_1415{Native::LockTime::LeafRecycle}; // FEAT-SGT-079 (free26)
         if (recycle_taken + recycle_made + recycle_pooled != 0) {
             LOG_INFO(Render_Vulkan,
                      "PERF-SGT-021 (10 s): per-frame texture images: {} taken from the pool, {} "
-                     "made, {} put back ({} after a few idle frames); {} free, {} known",
+                     "made, {} put back ({} after a few idle frames); {} free, {} known; FEAT-SGT-079 "
+                     "(free9): takes refused while a job begun before the image came back still ran {}; free25e: "
+                     "pooled images not of their pool's shape, dropped since the start (must be 0) {}",
                      recycle_taken, recycle_made, recycle_pooled, recycle_early,
-                     recycle_free, recycle_keys.size());
+                     recycle_free, recycle_keys.size(), recycle_held,
+                     recycle_wrong_shape.load(std::memory_order_relaxed));
         }
-        recycle_taken = recycle_made = recycle_pooled = recycle_early = 0;
+        recycle_taken = recycle_made = recycle_pooled = recycle_early = recycle_held = 0;
     }
     if (!stats.miss_diag_evicted.empty()) {
         const auto top = [](std::unordered_map<std::string, uint32_t>& counts) {

@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: PipelineCache's graphics and compute pipeline lookup, moved from vk_pipeline_cache.cpp.
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
+#include "video_core/renderer_vulkan/vk_lost_book.h" // FEAT-SGT-079 (free18)
 
 namespace Vulkan {
 
@@ -293,7 +294,41 @@ Shader::Info& PipelineCache::MatchInfo(const Shader::Info& cached) {
     return *copy.info;
 }
 
+thread_local PipelineCache::SelectMemo PipelineCache::t_memo{}; // FEAT-SGT-079 (free44)
+
 const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectParams params) {
+    const Native::LockTime::SelScope sel_part{Native::LockTime::SelMap}; // FEAT-SGT-079 (free56)
+    // FEAT-SGT-079 (free44, SHADGT_GC_SELECT_MEMO=1): the selection's last key. Only on the selecting
+    // thread, for its own registers, and not while an adopted pipeline waits for its first draw (that
+    // draw stores it again, below).
+    if (!t_select_memo || regs_override || t_lookup_only || !prewarm_unclaimed.empty()) {
+        return PipelineForKeyFull(params);
+    }
+    auto& memo = t_memo;
+    if (memo.pipeline && memo.epoch == graphics_epoch && memo.key == S().graphics_key) {
+        if (memo.stamped != retention_now) { // the retention's clock moved: this use is written down
+            pipeline_last_use[memo.pipeline.get()] = retention_now;
+            memo.stamped = retention_now;
+        }
+        if (Native::LockTime::t_gc_thread) Native::LockTime::GcAdd(Native::LockTime::g_gc.memo_hits, 1);
+        return memo.pipeline.get();
+    }
+    if (Native::LockTime::t_gc_thread) Native::LockTime::GcAdd(Native::LockTime::g_gc.memo_misses, 1);
+    const GraphicsPipeline* pipeline = PipelineForKeyFull(params);
+    memo.pipeline.reset();
+    if (pipeline) {
+        if (const auto it = graphics_pipelines.find(S().graphics_key);
+            it != graphics_pipelines.end() && it->second.get() == pipeline) {
+            memo.key = S().graphics_key;
+            memo.pipeline = it->second;
+            memo.epoch = graphics_epoch;
+            memo.stamped = retention_now;
+        }
+    }
+    return pipeline;
+}
+
+const GraphicsPipeline* PipelineCache::PipelineForKeyFull(const DrawIndirectParams params) {
 #ifndef NDEBUG
     if (!regs_override) if (auto* trace = KeyTrace()) trace->Actual(S().graphics_key);
 #endif
@@ -334,11 +369,13 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
     }
     const auto [it, is_new] = graphics_pipelines.try_emplace(S().graphics_key);
     if (is_new) {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdPipeline); // FEAT-SGT-079 (ordered1)
         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(S().graphics_key);
         // An async draw retries an empty map slot until its existing build completes.
         // Do not repeat new-key diagnostics (or megabytes of logs) for those polls.
         if (!pending_builds.contains(S().graphics_key)) {
             LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
+            LostBook::NoteCompiled(pipeline_hash, false); // FEAT-SGT-079 (free18)
 #ifndef NDEBUG
             // DIAG-050: the parts of new keys of tessellated pipelines (GT Sport's race summary built
             // hundreds of keys for the same few programs).
@@ -468,6 +505,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                 stored->pipeline->SetStageInfos(S().infos);
                 sdata = stored->sdata;
                 it.value() = std::move(stored->pipeline);
+                ++graphics_epoch; // FEAT-SGT-079 (free44)
 #ifndef NDEBUG
                 ++(stored->async ? async_stats.installed : prewarm_stats.hits);
 #endif
@@ -484,6 +522,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                 !MenusWait()) {
                 // PERF-076: still building; this draw is skipped, the next ones look again.
                 graphics_pipelines.erase(it);
+                ++graphics_epoch; // FEAT-SGT-079 (free44)
 #ifndef NDEBUG
                 ++async_stats.skipped_draws;
 #endif
@@ -563,6 +602,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
             build->async = true;
             pending_builds[S().graphics_key] = build;
             graphics_pipelines.erase(it);
+            ++graphics_epoch; // FEAT-SGT-079 (free44)
 #ifndef NDEBUG
             ++async_stats.deferred;
 #endif
@@ -602,9 +642,11 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                 // install the result or rehash the maps. Recompute the key on return.
                 pending_builds[S().graphics_key] = build;
                 graphics_pipelines.erase(it);
+                ++graphics_epoch; // FEAT-SGT-079 (free44)
                 auto* lock = std::exchange(t_required_lookup_lock, nullptr);
                 ++build->required_waiters;
                 SCOPE_EXIT { --build->required_waiters; };
+                Native::LockTime::WhereScope where_build{Native::LockTime::AtBuildWait, u32(pipeline_hash)}; // FEAT-SGT-079 (free19)
                 WaitOutsideLookup(*lock, unlocked_required_waits, [&] {
                     Common::GuestClock::CompilePause pause{Common::GuestClock::HoldSite::RequiredBuild};
                     Common::SetCompileCoresWide(true);
@@ -636,6 +678,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                 Common::SetCompileCoresWide(true);
             }
             SCOPE_EXIT { if (widen_compile) Common::SetCompileCoresWide(false); };
+            Native::LockTime::WhereScope where_build{Native::LockTime::AtBuildWait, u32(pipeline_hash) | 0x800000}; // FEAT-SGT-079 (free19): the lookup lock held
             if (queued_states) {
                 Common::Nvtx::Scope nvtx{"wait for pipeline build"}; // DIAG-056
                 WaitForBuild(*build, params);
@@ -677,6 +720,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
             build->pipeline->SetStageInfos(S().infos);
             sdata = build->sdata;
             it.value() = std::move(build->pipeline);
+            ++graphics_epoch; // FEAT-SGT-079 (free44)
         }
 
         if (!S().key_uses_legacy) { // D10: old translations are not in this store
@@ -763,10 +807,12 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
     }
     const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
     if (is_new) {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdPipeline); // FEAT-SGT-079 (ordered1)
         std::optional<Common::GuestClock::CompilePause> hold; // FIX-044, while it is waited for
         const auto pipeline_hash = std::hash<ComputePipelineKey>{}(compute_key);
         if (pending == pending_computes.end()) {
             LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);
+            LostBook::NoteCompiled(pipeline_hash, true); // FEAT-SGT-079 (free18)
         }
 
         ComputePipeline::SerializationSupport sdata{};

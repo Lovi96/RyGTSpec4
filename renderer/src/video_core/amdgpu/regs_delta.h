@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstring>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "common/types.h"
@@ -44,6 +45,20 @@ public:
 
     bool Any() const {
         return std::ranges::any_of(dirty, [](u64 word) { return word != 0; });
+    }
+
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): adds these marks to `other`'s, keeping them.
+    void OrInto(RegsDelta& other) const {
+        for (size_t i = 0; i < dirty.size(); ++i) {
+            other.dirty[i] |= dirty[i];
+        }
+    }
+
+    /// FEAT-SGT-079: takes `other`'s marks into these and clears them there.
+    void Absorb(RegsDelta& other) {
+        for (size_t i = 0; i < dirty.size(); ++i) {
+            dirty[i] |= std::exchange(other.dirty[i], u64{0});
+        }
     }
 
     /// Appends runs of written blocks of `regs` to `out` and clears the marks.

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/amdgpu/lock_time.h" // FEAT-SGT-079 (free20): the hang report
 #include <limits>
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
@@ -81,6 +82,7 @@ void Semaphore::Wait(u64 tick) {
     }
     if (result != vk::Result::eSuccess) {
         const DeviceWaitWatch watched{"wait for GPU work", WatchedWork::Submitted}; // FIX-SGT-292
+        const Native::LockTime::WhereScope where{Native::LockTime::AtGpuWait, u32(tick & 0xffffff)}; // FEAT-SGT-079 (free20)
         while (instance.GetDevice().waitSemaphores(&wait_info, WAIT_TIMEOUT) !=
                vk::Result::eSuccess) {
         }

@@ -23,6 +23,7 @@ void NativeRenderer::ProbeDraw(const Targets& targets, const AmdGpu::Regs& regs)
         !targets.colors[0]->image || draw_probes.size() >= 4096) {
         return;
     }
+    Native::LockTime::FreeTakeAt(Native::LockTime::PointProbe); // FEAT-SGT-079 (free21): `mutex`'s
     const Native::ImageEntry& target = *targets.colors[0];
     const auto& desc = target.image->Desc();
     const u32 bits = target.info.num_bits;
@@ -101,8 +102,8 @@ void NativeRenderer::ProbeDraw(const Targets& targets, const AmdGpu::Regs& regs)
     std::array<u32, 2> lengths{};
     const u32 texture_bytes = sampled->info.props.is_block ? 256 : 16 * 16 * sampled->info.num_bits / 8;
     if (auto* direct = r.buffer_cache.GetDirectMemory()) {
-        for (u32 i = 0; i < probe_buffers.size(); ++i) {
-            const auto [address, size] = probe_buffers[i];
+        for (u32 i = 0; i < Ctx().probe_buffers.size(); ++i) {
+            const auto [address, size] = Ctx().probe_buffers[i];
             if (direct->EnsureImported(address, size)) {
                 if (const auto found = direct->FindBuffer(address, size)) {
                     Ctx().stream.cmd.copyBuffer(found->first->Handle(),
@@ -133,8 +134,8 @@ void NativeRenderer::ProbeDraw(const Targets& targets, const AmdGpu::Regs& regs)
     }
     std::array<u32, 2> vertex_lengths{};
     std::string vertex_recorded;
-    for (u32 i = 0; i < probe_vertices.size(); ++i) {
-        const auto& pv = probe_vertices[i];
+    for (u32 i = 0; i < Ctx().probe_vertices.size(); ++i) {
+        const auto& pv = Ctx().probe_vertices[i];
         Ctx().stream.cmd.copyBuffer(pv.buffer, vk::Buffer{Handle<VkBuffer_T>(buffer->NativeHandle())},
                               vk::BufferCopy{.srcOffset = pv.offset,
                                              .dstOffset = block * 2 + 1024 + 4096 + 512 * i,
@@ -144,7 +145,7 @@ void NativeRenderer::ProbeDraw(const Targets& targets, const AmdGpu::Regs& regs)
                                        pv.base, pv.size, pv.how, pv.hash, pv.head[0], pv.head[1],
                                        pv.head[2], pv.head[3]);
     }
-    probe_bound_hashes += vertex_recorded;
+    Ctx().probe_bound_hashes += vertex_recorded;
     // Its depth buffer there (a 32-bit float depth aspect).
     bool depth = false;
     if (const auto* z = targets.depth; z && z->image && z->info.props.is_depth &&
@@ -167,12 +168,13 @@ void NativeRenderer::ProbeDraw(const Targets& targets, const AmdGpu::Regs& regs)
                            sampled->info.guest_address, sampled->info.size.width,
                            sampled->info.size.height, target.info.guest_address,
                            target.info.size.width, target.info.size.height, bits, rows,
-                           std::move(probe_bound), probe_bound_hashes, extra, lengths,
+                           std::move(probe_bound), Ctx().probe_bound_hashes, extra, lengths,
                            texture_bytes, vertex_lengths, depth});
 }
 
 void NativeRenderer::StripDraw(const Targets& targets) {
     if (strip_frame == frame && targets.colors[0]) {
+        Native::LockTime::FreeTakeAt(Native::LockTime::PointProbe); // FEAT-SGT-079 (free21)
         StripImage(*targets.colors[0], false);
     }
 }
@@ -1306,7 +1308,7 @@ void NativeRenderer::CheckSmallTextures() {
     registry->ForEachOverlapping(0, ~VAddr{0}, [&](Native::ImageEntry& entry) {
         if (!entry.from_cpu || entry.info.guest_size > 64_KB || entry.content_hash == 0 ||
             entry.needs_upload.load(std::memory_order_relaxed) ||
-            entry.last_use.load(std::memory_order_relaxed) + 2 < frame) {
+            Native::UseBefore(entry, Native::StampIdle(frame, 2), Native::StampSmall)) { // FEAT-SGT-079 (stamps1)
             return;
         }
         ++checked;

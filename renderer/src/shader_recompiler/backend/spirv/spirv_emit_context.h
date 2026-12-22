@@ -12,6 +12,7 @@
 #include <sirit/sirit.h>
 
 #include "shader_recompiler/backend/bindings.h"
+#include "shader_recompiler/bindless_rows.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/value.h"
 #include "shader_recompiler/profile.h"
@@ -192,13 +193,21 @@ public:
     }
 
     Id EmitFlatbufferLoad(Id flatbuf_offset) {
-        const auto& flatbuf_buffer{buffers[flatbuf_index]};
-        ASSERT(flatbuf_buffer.binding >= 0 && flatbuf_buffer.buffer_type == BufferType::Flatbuf);
-        const auto [flatbuf_buffer_id, flatbuf_pointer_type] =
-            flatbuf_buffer.aliases[u32(PointerType::U32)];
-        const auto ptr{
-            OpAccessChain(flatbuf_pointer_type, flatbuf_buffer_id, u32_zero_value, flatbuf_offset)};
-        return OpLoad(U32[1], ptr);
+        ASSERT(buffers[flatbuf_index].buffer_type == BufferType::Flatbuf);
+        return BufferLoad(BufferPointer(u32(flatbuf_index), PointerType::U32, flatbuf_offset, false),
+                          U32[1]);
+    }
+
+    /// Dword dword of the flattened user data, an offset known here.
+    Id EmitFlatbufferLoadAt(u32 dword) {
+        if (Sirit::ValidId(flat_constants) && dword < info.srt_info.flattened_bufsize_dw) {
+            // PERF-SGT-478: by address, unchecked: the binder uploads all flattened_bufsize_dw.
+            return OpLoad(U32[1],
+                          OpAccessChain(physical_pointer_type_u32, flat_constants, u32_zero_value,
+                                        ConstU32(dword)),
+                          spv::MemoryAccessMask::Aligned, 4u);
+        }
+        return EmitFlatbufferLoad(ConstU32(dword));
     }
 
     Info& info;
@@ -331,6 +340,7 @@ public:
         bool is_storage = false;
         bool native_cube = false;
         MipStorageFallbackMode mip_fallback_mode{};
+        u32 table_word = 0; ///< FEAT-SGT-082: its first slot word (one a binding)
     };
 
     enum class PointerType : u32 {
@@ -359,6 +369,7 @@ public:
     struct BufferDefinition {
         u32 binding;
         BufferType buffer_type;
+        bool coherent = false; ///< FEAT-SGT-082: bindless accesses are volatile
         std::array<Id, u32(PointerSize::NumClass)> offsets;
         std::array<BufferSpv, u32(PointerType::NumAlias)> aliases;
 
@@ -389,8 +400,63 @@ public:
     Id physical_pointer_type_u8;
     Id physical_pointer_type_u16;
     size_t direct_table_index{}; // D2
+    /// FEAT-SGT-082 (Profile::bindless): an element of a buffer. In bindless mode a physical
+    /// pointer from the stage's table (row TableEntry(handle): base, size, mode), out-of-bounds
+    /// reads pointing at the zero page and writes at the sink; else an access chain into the SSBO.
+    struct BufferElement {
+        Id pointer;
+        u32 align; ///< 0: an SSBO access chain
+        bool is_volatile;
+    };
+    /// The first table word of a buffer's row (bindless: after row 0 and row 1).
+    u32 TableEntry(u32 handle) const {
+        return (profile.bindless ? 8u : 4u) + handle * 4u;
+    }
+    /// Bindless: the table word holding image binding i's heap slot, and sampler j's.
+    /// (One word per binding of each image, so a mip fallback image has one per level.)
+    u32 ImageWord(u32 image) const {
+        return 8u + u32(info.buffers.size()) * 4u + images[image].table_word;
+    }
+    u32 SamplerWord(u32 sampler) const {
+        return 8u + u32(info.buffers.size()) * 4u + image_words + sampler;
+    }
+    u32 image_words = 0;
+    BufferElement BufferPointer(u32 handle, PointerType alias, Id index, bool write);
+    Id BufferLoad(const BufferElement& element, Id type);
+    /// Reads element index of a guest buffer: BufferPointer and BufferLoad, or (PERF-SGT-476) a
+    /// branch where the row may hold a guest address. Starts new blocks then (last_label).
+    Id BufferRead(u32 handle, PointerType alias, Id index, Id type);
+    /// Bindless: whether a read of this buffer may have to walk the direct-memory page table.
+    bool BindlessWalks(u32 handle) const;
+    /// log2 of an alias's size in bytes, and its physical pointer type.
+    std::pair<u32, Id> PhysicalElement(PointerType alias);
+    void BufferStore(const BufferElement& element, Id value);
+    /// A pointer to image binding image (mip fallback: + lod), loaded or for a texel pointer.
+    Id ImagePointer(u32 image, Id lod = {});
+    Id LoadImage(u32 image);
+    Id LoadSampler(u32 sampler);
+    /// The stage's table: {window slot, byte offset in the window} from the push constants.
+    std::pair<Id, Id> BindlessTablePlace();
+    /// Table word word (a u32 value, constant or not), read from the heap's window.
+    Id BindlessTableWord(Id word);
+    Id heap_tables{};
+    Id BindlessHeapVariable(Id image_type, bool storage);
+    /// The heap's storage-buffer array (binding 3) seen as alias's element type; NonWritable
+    /// unless written, Coherent if written and coherent. Second: the element pointer type.
+    std::pair<Id, Id> BindlessBufferVariable(PointerType alias, bool written, bool coherent);
+    std::vector<std::tuple<u32, u32, Id, Id>> heap_buffers; ///< (alias, flags, variable, pointer)
+    /// A buffer whose row holds an address (BindlessAddressRow) goes through the pointer path;
+    /// any other through the heap's buffer descriptors (row {slot, start, size, 3}).
+    bool BindlessBufferIsDescriptor(u32 handle) const {
+        return !(handle < info.buffers.size() && BindlessAddressRow(info, info.buffers[handle]));
+    }
+    std::vector<std::tuple<u32, bool, Id>> heap_variables; ///< (image type, storage, variable)
+    Id heap_samplers{};
+    Id bindless_table_slot{}; ///< main's, once DefineBufferProperties ran
+    Id bindless_table_base{}; ///< the table's first uvec4 in the window
     std::vector<Id> direct_table_words; ///< entry-point IDs; helpers are emitted before these
     Id direct_translate{};
+    Id flat_constants{}; ///< PERF-SGT-478: main's pointer to the flattened user data, once there
     bool IsDirectBuffer(u32 handle) const;
     Id EmitDirectLoad(u32 handle, Id byte_offset, u32 bytes, Id result_type,
                       Id physical_pointer_type, const std::function<Id()>& fallback);
@@ -410,6 +476,7 @@ public:
     bool CanGroupDirectLoads(u32 handle) const;
     Id DirectTableWord(u32 index);
     Id DirectTableAddress(u32 index);
+    void DefineFlatConstants(u32 entry);
     Id DefineDirectTranslate();
 
     Id sampler_type{};

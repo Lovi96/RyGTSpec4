@@ -41,6 +41,7 @@
 #include "video_core/buffer_cache/region_definitions.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_lost_book.h" // FEAT-SGT-079 (free55)
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/image_aliasing.h"
@@ -4196,12 +4197,19 @@ void BufferCache::ReleaseUnmappedArenaMemory(VAddr address, u64 size) {
         .bufferBindCount = static_cast<u32>(infos.size()),
         .pBufferBinds = infos.data(),
     };
+    u64 booked = 0; // FEAT-SGT-079 (free55, SHADGT_STALL_BOOK): the unbind in the stall book's queue order
     {
         std::scoped_lock queue_lock{Vulkan::Scheduler::submit_mutex};
         const auto result = instance.GetGraphicsQueue().bindSparse(sparse_info, fence);
+        booked = Vulkan::LostBook::NoteQueueOp(Vulkan::LostBook::OpArenaUnbind,
+                                       reinterpret_cast<u64>(static_cast<VkQueue>(instance.GetGraphicsQueue())),
+                                       s32(result), infos.size(), reinterpret_cast<u64>(static_cast<VkFence>(fence)),
+                                       {}, {});
         ASSERT_MSG(result == vk::Result::eSuccess, "Sparse unbind failed: {}", vk::to_string(result));
     }
+    Vulkan::LostBook::QueueOpFence(booked, false);
     const auto waited = device.waitForFences(fence, true, ~u64{0});
+    Vulkan::LostBook::QueueOpFence(booked, true, s32(waited));
     ASSERT_MSG(waited == vk::Result::eSuccess, "Sparse unbind wait failed: {}", vk::to_string(waited));
     device.destroyFence(fence);
     resident_ranges = std::move(retained);
@@ -4227,6 +4235,11 @@ void BufferCache::ReleaseUnmappedArenaMemory(VAddr address, u64 size) {
     }
     sparse_freed_bytes += freed_bytes;
     LOG_DEBUG(Render_Vulkan, "Released {} MiB of unmapped sparse buffer backing", freed_bytes >> 20);
+    if (Vulkan::LostBook::StallBookRequested()) { // FEAT-SGT-079 (free55): each release, with the stall book only
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free55: arena release: {} KiB unbound in {} ranges (guest unmap "
+                                   "{:#x}+{:#x}), fence wait {}",
+                    freed_bytes >> 10, released.size(), address, size, vk::to_string(waited));
+    }
 }
 
 void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
@@ -4235,6 +4248,7 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     }
     std::scoped_lock buffer_lock{mutex}; // PERF-067
     if (pending_binds.empty()) {
+        arena_binds_queued.store(false, std::memory_order_release); // FEAT-SGT-079 (S4)
         return;
     }
 
@@ -4269,13 +4283,30 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     // PERF-084: the scheduler no longer holds the queue lock around its submit callback.
     std::scoped_lock queue_lock{Vulkan::Scheduler::submit_mutex};
     auto submit_result = instance.GetGraphicsQueue().bindSparse(sparse_info);
+    // FEAT-SGT-079 (free55, SHADGT_STALL_BOOK): in the stall book's queue order, with its signal.
+    Vulkan::LostBook::NoteQueueOp(Vulkan::LostBook::OpArenaBind,
+                          reinterpret_cast<u64>(static_cast<VkQueue>(instance.GetGraphicsQueue())),
+                          s32(submit_result), buffer_binds.size(), 0, {},
+                          {{reinterpret_cast<u64>(static_cast<VkSemaphore>(signal_sema)), signal_tick}});
     if (submit_result == vk::Result::eErrorDeviceLost) {
         instance.ReportDeviceLost();
         instance.LogDeviceFault();
     }
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
+    if (submit_result != vk::Result::eSuccess) [[unlikely]] {
+        // free55: a refused bind queues nothing and never signals: the submit that waits on it (info) holds the queue.
+        static std::atomic<u32> refused{0};
+        if (refused.fetch_add(1, std::memory_order_relaxed) < 16) {
+            LOG_ERROR(Render_Vulkan, "FEAT-SGT-079 free55: vkQueueBindSparse refused ({}) for {} arena binds: its "
+                                     "signal to {} never comes and the submit waiting on it holds the queue",
+                      vk::to_string(submit_result), buffer_binds.size(), signal_tick);
+        }
+    }
 
     pending_binds.clear();
+    // FEAT-SGT-079 (S4): bound; the value first, so a reader that sees none queued waits for it.
+    arena_bound_value.store(signal_tick, std::memory_order_relaxed);
+    arena_binds_queued.store(false, std::memory_order_release);
 }
 
 } // namespace VideoCore

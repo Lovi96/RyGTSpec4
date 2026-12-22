@@ -22,12 +22,14 @@ namespace Common {
 /// This class can be moved but not copied.
 template <typename ResultType, typename... Args>
 class UniqueFunction {
+    static constexpr std::size_t MaxHints = 4;
     class CallableBase {
     public:
         virtual ~CallableBase() = default;
         /// PERF-GT7-126: memory the callable will read that lies behind its captures' pointers.
-        const void* hint_at[2]{};
-        std::uint32_t hint_bytes[2]{};
+        /// (FEAT-SGT-091: four, for a draw's user data)
+        const void* hint_at[MaxHints]{};
+        std::uint32_t hint_bytes[MaxHints]{};
         virtual ResultType operator()(Args&&...) = 0;
 
         // PERF-056: callables are often made on one thread and destroyed on another.
@@ -106,10 +108,10 @@ public:
 #endif
     }
 
-    /// PERF-GT7-126: names up to two blocks the callable reads through its captures' pointers.
+    /// PERF-GT7-126: names up to four blocks the callable reads through its captures' pointers.
     /// The blocks must stay valid until the callable has run. Called by who made the callable.
     void SetPrefetchHint(std::size_t slot, const void* at, std::size_t bytes) noexcept {
-        if (callable && slot < 2) {
+        if (callable && slot < MaxHints) {
             callable->hint_at[slot] = at;
             callable->hint_bytes[slot] = static_cast<std::uint32_t>(bytes);
         }
@@ -122,7 +124,7 @@ public:
         if (!callable) {
             return;
         }
-        for (std::size_t slot = 0; slot < 2; ++slot) {
+        for (std::size_t slot = 0; slot < MaxHints; ++slot) {
             const char* const at = static_cast<const char*>(callable->hint_at[slot]);
             for (std::size_t offset = 0; at && offset < callable->hint_bytes[slot]; offset += 64) {
                 _mm_prefetch(at + offset, _MM_HINT_T0);

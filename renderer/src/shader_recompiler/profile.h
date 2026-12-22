@@ -16,6 +16,19 @@ namespace Shader {
 /// 600 and newer, where GT7's tyres drew black with it; on everywhere else.
 inline std::atomic<bool> relaxed_float_default{true};
 
+/// PERF-SGT-479 (SHADGT_JOINED_MAD=1; off by default; graphics stages): the PS4's multiply-add
+/// instructions (V_MAC, V_MAD, V_MADMK, V_MADAK) as one fused operation instead of a multiply and an
+/// add, which NVIDIA's compiler never joins under NoContraction. The PS4 rounds after the multiply
+/// too, so last bits may differ: two shaders that work the same position out by different instructions
+/// may no longer agree. Own shader store.
+inline bool JoinedMad() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_JOINED_MAD");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
 /// PERF-SGT-263 (on by default since PERF-SGT-269, except on NVIDIA drivers 600+ since
 /// FIX-SGT-289; SHADGT_RELAXED_FLOAT=0 turns it off, =1 on): float operations are translated without NoContraction
 /// and without the denorm-preserve and signed-zero/inf/NaN-preserve modes, so the driver may fuse
@@ -116,6 +129,9 @@ struct Profile {
     bool needs_unorm_fixup{};
     bool needs_clip_distance_emulation{};
     bool supports_shader_stencil_export{};
+    /// FEAT-SGT-082 (SHADGT_BINDLESS=1): buffers through the per-stage table of device addresses,
+    /// pictures and samplers through the heap (set 0); no per-stage descriptor sets.
+    bool bindless{};
     /// DIAG-GTS-459 (SHADGT_DIAG_LDS_READS=1): GPU address of 64 slots of two u32 counters a hull
     /// shader's emulated LDS reads add to (reads, reads outside the patch); 0: off.
     u64 lds_read_counters{};

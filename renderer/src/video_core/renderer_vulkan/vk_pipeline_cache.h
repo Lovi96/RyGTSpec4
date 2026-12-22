@@ -133,6 +133,13 @@ bool CompilationInProgress();
 /// on this lock about 7,600 times a second (3.6 us on average) and wait about as long again to
 /// run once woken; the workers spent a tenth of their time in yield. A hold is a few
 /// microseconds, so a bounded spin (about 20 us) takes the lock without the sleep and the wake.
+///
+/// FEAT-SGT-079 (free49, SHADGT_LOOKUP_SLOTS=1; off by default): a shared hold no longer writes the one
+/// shared_mutex word every reader writes (the recorders' lookups, a write to one line per lookup from each
+/// of them). A reader counts itself in its thread's slot (16 slots, a line each; threads past 16 share a
+/// slot's counter) and looks at `write_held`; a writer takes `mutex` (writers only, in this mode), raises
+/// `write_held`, then waits for every slot to be 0. Both sides seq_cst: one of them always sees the other.
+/// Readers still step aside while a writer waits, as before.
 class LookupLock {
 public:
     void lock() {
@@ -140,15 +147,43 @@ public:
         if (!SpinFor([this] { return mutex.try_lock(); })) {
             mutex.lock();
         }
+        if (SlotsOn()) {
+            write_held.store(true, std::memory_order_seq_cst);
+            for (u32 turn = 0; !SlotsEmpty(); ++turn) {
+                if (turn < 1536) {
+                    _mm_pause();
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+        }
         writers_waiting.fetch_sub(1, std::memory_order_acq_rel);
     }
     bool try_lock() {
-        return mutex.try_lock();
+        if (!mutex.try_lock()) {
+            return false;
+        }
+        if (SlotsOn()) {
+            write_held.store(true, std::memory_order_seq_cst);
+            if (!SlotsEmpty()) {
+                write_held.store(false, std::memory_order_seq_cst);
+                mutex.unlock();
+                return false;
+            }
+        }
+        return true;
     }
     void unlock() {
+        if (SlotsOn()) {
+            write_held.store(false, std::memory_order_seq_cst);
+        }
         mutex.unlock();
     }
     void lock_shared() {
+        if (SlotsOn()) {
+            LockSharedSlot();
+            return;
+        }
         for (;;) {
             if (writers_waiting.load(std::memory_order_acquire) != 0 &&
                 !SpinFor([this] {
@@ -167,10 +202,60 @@ public:
         }
     }
     void unlock_shared() {
+        if (SlotsOn()) {
+            slots[MySlot()].n.fetch_sub(1, std::memory_order_release);
+            return;
+        }
         mutex.unlock_shared();
+    }
+    static bool SlotsOn() {
+        static const bool on = [] {
+            const char* env = std::getenv("SHADGT_LOOKUP_SLOTS");
+            return env && env[0] == '1';
+        }();
+        return on;
     }
 
 private:
+    static constexpr u32 kSlots = 16;
+    struct alignas(64) Slot {
+        std::atomic<u32> n{0};
+    };
+    static u32 MySlot() {
+        static std::atomic<u32> next{0};
+        static thread_local const u32 slot = next.fetch_add(1, std::memory_order_relaxed) % kSlots;
+        return slot;
+    }
+    bool SlotsEmpty() const {
+        for (const auto& s : slots) {
+            if (s.n.load(std::memory_order_seq_cst) != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+    /// free49: count in this thread's slot, then look at the writer (stepping aside while one waits).
+    void LockSharedSlot() {
+        auto& mine = slots[MySlot()].n;
+        for (;;) {
+            if (writers_waiting.load(std::memory_order_acquire) != 0 &&
+                !SpinFor([this] { return writers_waiting.load(std::memory_order_acquire) == 0; })) {
+                std::this_thread::yield();
+                continue;
+            }
+            mine.fetch_add(1, std::memory_order_seq_cst);
+            if (!write_held.load(std::memory_order_seq_cst)) {
+                return;
+            }
+            mine.fetch_sub(1, std::memory_order_seq_cst);
+            while (write_held.load(std::memory_order_acquire)) {
+                if (!SpinFor([this] { return !write_held.load(std::memory_order_acquire); })) {
+                    std::this_thread::yield();
+                }
+            }
+        }
+    }
+
     static bool Spinning() {
         static const bool on = [] {
             const char* env = std::getenv("SHADGT_LOOKUP_SPIN");
@@ -199,6 +284,8 @@ private:
 
     std::shared_mutex mutex;
     std::atomic<u32> writers_waiting{0};
+    std::atomic<bool> write_held{false};    ///< free49 (SLOTS): a writer holds or is draining the slots
+    std::array<Slot, kSlots> slots{};       ///< free49 (SLOTS): readers by thread slot
 };
 
 class PipelineCache {
@@ -250,6 +337,21 @@ public:
     /// The pipeline of the key RefreshGraphicsKey made (built if needed).
     const GraphicsPipeline* PipelineForCurrentKey(const DrawIndirectParams params);
 
+    /// FEAT-SGT-079 (free44, SHADGT_GC_SELECT_MEMO=1; off by default): the game-command thread's
+    /// selection keeps the last key it found a pipeline for, with that pipeline's owner. A draw
+    /// whose key (built as before, stages and all) is the same takes it without the map's lookups
+    /// (the find, its last-use write, KeepAlive's second find). Good while graphics_epoch has not
+    /// moved: it moves at every erase from the map and every pipeline put in a slot.
+    static bool SelectMemoOn() {
+        static const bool on = [] {
+            const char* env = std::getenv("SHADGT_GC_SELECT_MEMO");
+            return env && env[0] == '1';
+        }();
+        return on;
+    }
+    /// free44: set by the selection ahead on its thread while it looks up (the memo is that thread's).
+    static inline thread_local bool t_select_memo = false;
+
     /// PERF-047: with pipelines selected on the command thread, both GPU threads look pipelines
     /// up; every GetGraphicsPipeline/GetComputePipeline call holds this lock, and so does any
     /// read of the infos below or copy of a cached info.
@@ -295,6 +397,23 @@ public:
     void NoteDrawsWithoutLookup(u32 draws) {
         draws_since_scan += draws;
     }
+    /// FEAT-SGT-080: changes when a selection stored for a seen draw may no longer be what the
+    /// lookup would choose (a program translated again or dropped, modules reloaded).
+    u64 SelectionEpoch() const {
+        return selection_epoch.load(std::memory_order_acquire);
+    }
+    /// FEAT-SGT-080: whether the last lookup's key was made of the old renderer's translations.
+    bool LastKeyUsedLegacy() const {
+        return S().key_uses_legacy;
+    }
+    /// FEAT-SGT-080: what GetGraphicsPipeline does at every draw besides the lookup (the catch-up,
+    /// the read-ahead's queued builds, stored pipelines), for draws the command thread selected
+    /// from their stored selection. Takes the lookup lock.
+    void SeenHousekeeping(u32 hits);
+    /// FEAT-SGT-080: stage infos stored seen-draw selections read; retention keeps them in use.
+    /// Pin adds (lookup lock taken); Repin replaces the whole set with the live records' infos.
+    void SeenPin(std::span<const Shader::Info* const> infos);
+    void SeenRepin(std::vector<const Shader::Info*> infos);
     /// NAT-030: why the last LookupBuiltPipeline found nothing.
     const char* LookupMiss() const {
         return t_last_miss;
@@ -497,6 +616,10 @@ private:
     ShaderFixScanCache shader_fix_scans;
     tsl::robin_set<u64, Common::IdentityHash> else_scope_checked; ///< PERF-SGT-026
     std::vector<std::unique_ptr<Program>> retired_programs;
+    /// FEAT-SGT-079 (free57): moved on at every change that can end a Program object's life or
+    /// take it out of program_cache (retired by FIX-018, released by FIX-GTS-468 / FIX-SGT-396):
+    /// a search remembered by SHADGT_GC_SAME_SKIP holds a Program pointer only while it stands.
+    std::atomic<u64> program_table_gen{0};
     std::filesystem::path else_scope_fixed_path;
     void LoadElseScopeFixed();
     void SaveElseScopeFixed() const;
@@ -567,6 +690,18 @@ private:
     } race_report;
     void ReportRaceMissing(std::chrono::steady_clock::time_point now);
     tsl::robin_map<GraphicsPipelineKey, std::shared_ptr<GraphicsPipeline>> graphics_pipelines;
+    /// FEAT-SGT-079 (free44): moved at every erase from graphics_pipelines and every pipeline put in
+    /// a slot (under the exclusive lookup lock); the selection memo is good while it stands still.
+    u64 graphics_epoch = 0;
+    /// free44: the selection memo (its thread's own; t_select_memo).
+    struct SelectMemo {
+        GraphicsPipelineKey key{};
+        std::shared_ptr<GraphicsPipeline> pipeline;
+        u64 epoch = ~u64{0};
+        std::chrono::steady_clock::time_point stamped{};
+    };
+    static thread_local SelectMemo t_memo; // defined in vk_pipeline_cache_lookup.cpp
+    const GraphicsPipeline* PipelineForKeyFull(const DrawIndirectParams params);
     /// PERF-SGT-026: written for every draw's pipeline.
     tsl::robin_map<const Pipeline*, std::chrono::steady_clock::time_point, Common::PointerHash>
         pipeline_last_use;
@@ -586,6 +721,19 @@ private:
         bool legacy_failed{};   ///< a stage had none
         bool key_uses_legacy{}; ///< the current key has a stage with an old translation
         const char* lookup_miss{}; ///< NAT-030: why a job thread's lookup found nothing
+        /// FEAT-SGT-079 (free57, SHADGT_GC_SAME_SKIP=1): each stage's last search that matched, by
+        /// software stage and read-ahead or not: the program, its permutation count and the one
+        /// found, the program table's generation and the runtime info it was made with.
+        struct LastSearch {
+            bool valid{};
+            u64 hash{};
+            Program* program{};
+            size_t modules{};
+            size_t perm{};
+            u64 table{};
+            Shader::RuntimeInfo runtime_info{};
+        };
+        std::array<std::array<LastSearch, 2>, MaxShaderStages> last_search{};
     };
     KeyScratch scratch_;
     static inline thread_local KeyScratch* t_scratch = nullptr;
@@ -652,6 +800,8 @@ private:
     // PERF-019: pipelines being built ahead of their draws.
     const AmdGpu::Regs* regs_override{};
     u32 draws_since_scan{};
+    std::atomic<u64> selection_epoch{}; ///< FEAT-SGT-080
+    std::unordered_set<const Shader::Info*> seen_pins; ///< FEAT-SGT-080 (lookup lock)
     std::chrono::steady_clock::time_point last_pipeline_miss{};
     /// PERF-021: register states already evaluated by the read-ahead, so reading the same
     /// commands again (every command buffer start re-reads what follows) costs only a hash.

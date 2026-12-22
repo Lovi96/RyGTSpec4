@@ -37,6 +37,7 @@
 #include "common/read_capture.h"
 #include "video_core/amdgpu/regs.h"
 #include "video_core/amdgpu/regs_delta.h"
+#include "video_core/amdgpu/regs_versions.h"
 
 namespace Vulkan {
 class Rasterizer;
@@ -110,11 +111,38 @@ public:
         ComputeProgram cs{};
         std::array<CbDbExtent, NUM_COLOR_BUFFERS> cb_extent{};
         CbDbExtent db_extent{};
+        RegVersions versions{}; ///< FEAT-SGT-088: of regs and the extents (a pipe's recorder only)
+
+        RecorderState() = default;
+        /// FEAT-SGT-079: a further recorder's own copy. Its versions are numbers of its own, so no
+        /// two recorders' versions are ever equal for different registers.
+        RecorderState(const RecorderState& other)
+            : regs{other.regs}, cs{other.cs}, cb_extent{other.cb_extent}, db_extent{other.db_extent} {
+            versions.last = RegVersions::NewSpace();
+        }
+        RecorderState& operator=(const RecorderState&) = delete;
+        /// A job's changes to the registers and the extents, the versions moved for what changed.
+        void BringUpToDate(std::span<const u32> delta,
+                           const std::array<CbDbExtent, NUM_COLOR_BUFFERS>& cb,
+                           const CbDbExtent& db);
     };
     /// NAT-030: the calling thread's own draw registers (a native render job's, read from the
     /// job's commands), or nullptr for the live ones. DrawRegs() and the extents follow it.
     static void SetThreadDrawState(RecorderState* state) {
         recorder_state = state;
+    }
+
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_REGS): the recorder thread reads the second copy of the
+    /// draw registers while it records into the second record context, the first otherwise.
+    /// Both are brought up to date by every job. Nothing on other threads or without the copy.
+    /// FEAT-SGT-079 (free50): by the record context's index (0 the first). Two copies exist today (the tag
+    /// carries one owner bit): every index past 0 reads the second. A third recorder needs a copy per owner.
+    void SelectRecorderCopy(u32 context) {
+        // With a second recorder thread each thread reads its own copy, whatever the context.
+        if (recorder_b && !second_recorder &&
+            (recorder_state == recorder.get() || recorder_state == recorder_b.get())) {
+            recorder_state = context != 0 ? recorder_b.get() : recorder.get();
+        }
     }
 
     /// PERF-031: the registers of the draw or dispatch being recorded. On the recorder thread
@@ -130,6 +158,11 @@ public:
     }
     const CbDbExtent& DrawDbExtent() const {
         return recorder_state ? recorder_state->db_extent : last_db_extent;
+    }
+    /// FEAT-SGT-088: the versions of DrawRegs() and the extents, or null where none are kept.
+    const RegVersions* DrawRegVersions() const {
+        return recorder_state && recorder_state->versions.Known() ? &recorder_state->versions
+                                                                  : nullptr;
     }
 
     /// PERF-031: whether draws are recorded on a second thread (SHADGT_DRAW_PIPE=1).
@@ -182,7 +215,8 @@ public:
     /// the caches already. -DisablePerf 65 drains.
     bool CommandThreadFaultIsUrgent();
 
-    template <bool wait_done = false>
+    /// FEAT-SGT-079 (free18): frame_end: the command is a flip (it ends the frame for the frame book).
+    template <bool wait_done = false, bool frame_end = false>
     void SendCommand(auto&& func) {
         if constexpr (wait_done) {
             std::binary_semaphore sem{0};
@@ -192,6 +226,7 @@ public:
                     func();
                     sem.release();
                 });
+                command_frame_end.push(frame_end);
                 ++num_commands;
                 submit_cv.notify_one();
             }
@@ -199,6 +234,7 @@ public:
         } else {
             std::scoped_lock lk{submit_mutex};
             command_queue.emplace(std::move(func));
+            command_frame_end.push(frame_end);
             ++num_commands;
             submit_cv.notify_one();
         }
@@ -415,6 +451,184 @@ private:
     // in submission order, with the registers brought up to date from regs_dirty.
     static inline thread_local RecorderState* recorder_state = nullptr;
     std::unique_ptr<RecorderState> recorder;
+    std::unique_ptr<RecorderState> recorder_b; ///< FEAT-SGT-079: a second recorder's copy
+    u32 recorder_b_check = 0;                  ///< compare the copies every that many jobs (0: never)
+    u32 recorder_b_jobs = 0;
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_TAG=1 or 2): the command thread decides which chunk a draw
+    /// belongs to when it queues it, by the rule the recorder uses (the targets' registers, the
+    /// draw's place in its pass), and the job carries that. 0: off.
+    u32 chunk_tag_mode = 0;
+    u32 chunk_tag_size = 0;
+    u64 chunk_tag_key = 0;   ///< command thread: the pass of the last job queued
+    u32 chunk_tag_index = 0; ///< command thread: that job's place in its pass
+    /// FEAT-SGT-079 (free41, SHADGT_RECORDER_B_EVEN=1 or 2, with _TAG=2 or 3; 0 or unset: today's alternation):
+    /// each chunk of a pass goes to the owner with the least cost dealt this frame (1: from the pass's second
+    /// chunk, the first stays the first owner's as today; 2: from its first). A pass's first draw and every
+    /// other job stay the first owner's and are charged to it. Cost: fixed class weights (hundredths of a
+    /// draw on the first owner), SHADGT_RECORDER_B_EVEN_WEIGHTS=draw first owner,draw other owner,dispatch,other
+    /// job (default 100,115,130,35). Command thread only.
+    /// free52: the most owners dealt to (the tag carries bit 1 "not the first owner" and, from the third owner
+    /// on, the owner index in bits 3-7); even_owners is how many are dealt to (2 unless SHADGT_RECORDER_COUNT=3).
+    static constexpr u32 EvenOwners = 4;
+    u32 even_owners = 2;
+    u32 even_deal = 0;
+    std::array<u32, 4> even_weights{100, 115, 130, 35};
+    std::array<u64, EvenOwners> even_account{};
+    u64 even_frame = ~u64{0};
+    u64 even_frames = 0; ///< flips queued (the GC thread's own count)
+    u64 even_pushed = 0; ///< jobs queued at the last draw/dispatch (the ones between are other jobs)
+    u32 even_owner = 0;  ///< the current chunk's owner
+    /// FEAT-SGT-079 (free49, SHADGT_RECORDER_B_AFFINITY=1): a chunk's last owner by (pass key, chunk index),
+    /// 4096 entries (a collision overwrites: a chunk then goes by cost alone). Command thread only.
+    struct AffinityEntry {
+        u64 tag = 0;
+        u64 frame = 0;
+        u32 owner = ~0u;
+    };
+    static constexpr size_t AffinityEntries = 4096;
+    bool even_affinity = false;
+    u32 even_run = 0; ///< free49: runs of passes started this frame (free51: of this pass's key)
+    std::unique_ptr<AffinityEntry[]> even_affinity_table;
+    /// FEAT-SGT-079 (free51, AFFINITY): the runs each pass key started this frame. free49 numbered the runs of
+    /// all passes in the frame together, so one dispatch placed otherwise early in a frame renumbered every
+    /// later pass's chunks and their entries were never found again; a pass's own count only moves with its
+    /// own runs. 512 slots, 8 probes; a frame's pass with no slot gets run ~0.
+    struct PassRun {
+        u64 key = 0;
+        u64 frame = 0; ///< the frame + 1 it was counted in (0: never)
+        u32 runs = 0;
+    };
+    static constexpr size_t PassRunSlots = 512;
+    std::unique_ptr<PassRun[]> even_pass_runs;
+    u32 NextPassRun(u64 key, u64 frame) {
+        const size_t home = size_t((key * 0x9E3779B97F4A7C15ull) >> 55);
+        for (size_t probe = 0; probe < 8; ++probe) {
+            PassRun& run = even_pass_runs[(home + probe) & (PassRunSlots - 1)];
+            if (run.frame != frame + 1) {
+                run = PassRun{key, frame + 1, 1};
+                return 1;
+            }
+            if (run.key == key) return ++run.runs;
+        }
+        return ~0u;
+    }
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_NUMBERS=1, count only): the command thread notes each draw
+    /// job's tag under the number it queues the job with; the recorder looks its own count of
+    /// the jobs up there. They agree when the recorder's count is the command thread's number.
+    static constexpr u64 JobTagsSize = 1 << 16;
+    std::unique_ptr<std::atomic<u32>[]> job_tags;
+    u64 job_number_agrees = 0, job_number_differs = 0, job_number_far = 0; ///< recorder thread
+    std::chrono::steady_clock::time_point job_number_reported{};
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_OWN_LISTS=1): each thread leaves its own context (ends and
+    /// publishes its list) when the owner changes, instead of the next job doing it on the
+    /// other owner's thread.
+    bool own_lists = false;
+    u64 own_list_trips = 0; ///< recorder thread: times the second thread was asked to leave
+    static inline thread_local u32 t_chunk_tag = 0;
+    static inline thread_local bool t_second_recorder_thread = false; ///< any recorder past the first (free52)
+    static inline thread_local bool t_first_recorder_thread = false; ///< FEAT-SGT-079
+    static inline thread_local u32 t_recorder_owner = 0; ///< FEAT-SGT-079 (free52): this recorder thread's owner index
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1): early-fence windows end by each owner's own
+    /// count of jobs done, not by the total.
+    bool downstream = false;
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_TAG=3): a second thread that records the second owner's
+    /// draws. The recorder hands it one job at a time and waits, so nothing runs at the same
+    /// time yet: this shows what depends on which thread records.
+    struct SecondRecorder {
+        std::atomic<u32> state{0}; ///< 0 idle, 1 work handed over, 2 done, 3 stop
+        Common::UniqueFunction<void>* work = nullptr;
+        std::atomic<std::thread::id> id{};
+        std::exception_ptr failed; ///< what the job threw, rethrown by Run
+        /// The register changes of every job since the second thread's last draw, in order,
+        /// which it applies to its own copy before it records. Written by the recorder while
+        /// the second thread is parked.
+        std::vector<u32> pending_delta;
+        std::optional<ComputeProgram> pending_cs;
+        u64 pending_jobs = 0, applied_jobs = 0, applied_words = 0, differs = 0;
+        std::jthread thread;
+        void Run(Common::UniqueFunction<void>& job);
+        ~SecondRecorder() {
+            state.store(3, std::memory_order_release);
+            state.notify_all();
+        }
+    };
+    std::unique_ptr<SecondRecorder> second_recorder;
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE=1): the command thread queues the second owner's
+    /// draws to the second thread's own queue; each owner's copy of the registers gets its own
+    /// jobs' changes. Command thread: the blocks the first owner's jobs collected since the
+    /// second's last job, and the second owner's changes (with its extents) the first applies
+    /// before its next job; the compute program for the second's next job.
+    bool second_queue = false;
+    RegsDelta<Regs::NumRegs> regs_pending_b;
+    std::vector<u32> first_catch_up;
+    std::array<CbDbExtent, NUM_COLOR_BUFFERS> catch_up_cb{};
+    CbDbExtent catch_up_db{};
+    std::optional<ComputeProgram> cs_for_b;
+    u64 second_queue_pushed = 0;   ///< command thread: second owner's draws queued
+    u64 second_queue_not_own = 0;  ///< second thread: draws recorded while the turn was not its context's
+    u64 second_recorder_jobs = 0;
+    u64 second_recorder_kept = 0; ///< second-owner draws the recorder kept (the hand-over would be refused)
+    std::chrono::steady_clock::time_point second_recorder_reported{};
+    /// FEAT-SGT-079 (free52, SHADGT_RECORDER_COUNT=3): recorder threads (owners) in all, and what owners 2 on
+    /// have of their own: a register copy, the blocks written since their last job, the compute program for
+    /// their next job, their threads. Owner 1 keeps recorder_b, regs_pending_b and cs_for_b.
+    u32 recorder_count = 2;
+    std::array<std::unique_ptr<RecorderState>, EvenOwners> recorder_more;
+    std::array<RegsDelta<Regs::NumRegs>, EvenOwners> regs_pending_more;
+    std::array<std::optional<ComputeProgram>, EvenOwners> cs_for_more;
+    std::array<std::jthread, EvenOwners> more_threads;
+    RecorderState* OwnerState(u32 owner) {
+        return owner == 0 ? recorder.get() : owner == 1 ? recorder_b.get() : recorder_more[owner].get();
+    }
+    RegsDelta<Regs::NumRegs>& PendingOf(u32 owner) {
+        return owner == 1 ? regs_pending_b : regs_pending_more[owner];
+    }
+    std::optional<ComputeProgram>& CsFor(u32 owner) {
+        return owner == 1 ? cs_for_b : cs_for_more[owner];
+    }
+
+public:
+    /// FEAT-SGT-079 (free52): the owner a chunk tag names: 0 without bit 1; else bits 3-7 when they name an
+    /// owner from 2 on, else 1 (two owners: always 1, the tag as before).
+    static u32 OwnerOfTag(u32 tag) {
+        if ((tag & 2) == 0) return 0;
+        const u32 index = (tag >> 3) & 31;
+        return index >= 2 ? index : 1;
+    }
+    /// FEAT-SGT-079 (free52): the calling recorder thread's owner index (0 on the first and on other threads).
+    static u32 RecorderOwner() {
+        return t_recorder_owner;
+    }
+    /// FEAT-SGT-079 (free52): recorder threads (owners) in all.
+    u32 RecorderCount() const {
+        return recorder_count;
+    }
+    /// FEAT-SGT-079: the tag of the job the calling thread is running: 0 none; else bit 0 set,
+    /// bit 1 the second recorder's, bit 2 a dispatch, bits 8 up the place in the pass.
+    static u32 ChunkTag() {
+        return t_chunk_tag;
+    }
+    /// FEAT-SGT-079: whether the calling thread is the second recorder.
+    static bool OnSecondRecorder() {
+        return t_second_recorder_thread;
+    }
+    /// FEAT-SGT-079: whether the calling thread is the first recorder (the draw pipe's own).
+    static bool OnFirstRecorder() {
+        return t_first_recorder_thread;
+    }
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE=1): the second thread takes the second owner's
+    /// draws from its own queue (set before either recorder thread takes a job).
+    bool SecondQueueOn() const {
+        return second_queue;
+    }
+    /// FEAT-SGT-079: whether a second recorder thread runs (SHADGT_RECORDER_B_TAG=3).
+    bool HasSecondRecorder() const {
+        return second_recorder != nullptr;
+    }
+    /// FEAT-SGT-079: whether jobs go through the draw pipe (and so carry job numbers).
+    static bool DrawPipeWanted();
+
+private:
     std::unique_ptr<DrawPipe> draw_pipe;
     // PERF-063: early fences. The work queued since the last fence ("window") reads guest
     // memory through a capture taken at decode; when all of it does, the fence that ends the
@@ -434,7 +648,10 @@ private:
     struct EarlyWindow {
         std::shared_ptr<Common::ReadCapture> capture;
         u64 end_job; // the recorder has recorded the window when it finished this many jobs
+        std::array<u64, 4> owner_end{}; // FEAT-SGT-079 (downstream): each owner's jobs queued by then
     };
+    /// FEAT-SGT-079: whether a window is recorded (by the total, or by every owner's own count).
+    bool WindowDone(const EarlyWindow& window, u64 finished) const;
     std::mutex early_windows_mutex;
     std::deque<EarlyWindow> early_windows;
     struct EarlyStats {
@@ -547,6 +764,11 @@ private:
     // PERF-034: the pipeline read-ahead with the draw pipe, on the command thread.
     std::unique_ptr<ReadAheadStates> read_ahead_states;
     bool pipeline_regs_written{};
+    // FEAT-SGT-080 (SHADGT_SEEN_SELECT=1): the seen-draw selection is on; a register its state hash
+    // reads was written since the last draw; the decoded draw's identity tag.
+    bool seen_select{};
+    bool seen_regs_written{true};
+    u64 decode_draw_tag{};
     bool read_ahead_stopped_early{};
     struct {
         u64 scans;
@@ -619,8 +841,9 @@ private:
     bool WritesLiveCommands(VAddr address, u64 size) const;
     void MarkRegs(u32 first, u32 count) {
         regs_dirty.Mark(first, count);
-        if (read_ahead_states && ReadAheadStates::AffectsPipeline(first, count)) {
+        if ((read_ahead_states || seen_select) && ReadAheadStates::AffectsPipeline(first, count)) {
             pipeline_regs_written = true; // PERF-034
+            seen_regs_written = true;     // FEAT-SGT-080
         }
     }
     template <typename T>
@@ -727,6 +950,7 @@ private:
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;
     std::queue<Common::UniqueFunction<void>> command_queue{};
+    std::queue<bool> command_frame_end{}; ///< FEAT-SGT-079 (free18): one per command, under submit_mutex
     std::thread::id gpu_id;
 #ifdef __linux__
     u32 gpu_tid;

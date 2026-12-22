@@ -14,6 +14,8 @@
 #include "ryty_gpu/ryty_pro_mode.h"
 #include "common/scope_exit.h"
 #include "ryty_gpu/gt7_car_sign.h"
+#include "video_core/amdgpu/draw_identity.h" // FEAT-SGT-079 (free80)
+#include "ryty_gpu/draw_identity_stub.h"     // FEAT-SGT-079 (free80)
 #include <cstdio>
 #include <array>
 #include <algorithm>
@@ -5674,9 +5676,93 @@ void Install(u8* base) {
     std::fprintf(stderr, "[patch] GT7 shadow map size: unsupported executable, not applied\n");
 }
 } // namespace Gt7ShadowMapSize
+namespace Gt7DrawIdentity {
+// FEAT-SGT-079 (free80, SHADGT_DRAW_TAG_SEND=4; off by default): the engine's identity of a draw, for the draw
+// replay's tag (see video_core/amdgpu/draw_identity.h). Two of GT7's draw call sites (eboot addresses; runtime =
+// 0x140010000 + eboot) are sent through a stub of RyGT's that stores what identifies the draw there into the calling
+// thread's slots and then jumps on to the game's own target; nothing of the game's code is moved or copied. Each call
+// is checked (an E8 reaching the expected target) and left alone, logged once, when it differs. What each site
+// stores was measured under the debugger (design note 52qh):
+// - 0x26c445a, the shape-draw op's sub-view loop (76% of a frame's draws, return 0x1426D445F): M = [rbp-0x1d8] (the
+//   model instance), pc = r13 (the op's address in the model's program), r14 (the shape's own long-lived record), r15;
+// - 0x26c3d73, the same op's batch-run draw (return 0x1426D3D78): M and pc (the same frame as the first: rbp, r13).
+// Left out: 0x26c9e27, a PGL draw of the same op (return 0x1426D9E2C, 81 draws): its unique value, rdx, was measured at
+// the Gnm wrapper's entry, not at this call; the PGL function between them may change it.
+// r11 is the stubs' only scratch register (a call site's r11 is dead: caller-saved, no argument); flags are untouched.
+// The slots are reached through gs: the converted game runs on ordinary Windows threads, whose gs is the TEB (as
+// gts_hooks.cpp already relies on, reading gs:[0x58] on the game's threads).
+namespace S = DrawIdentityStub;
+struct Site {
+    u64 call;
+    u64 target;
+    u8 site;
+    std::array<S::Src, 5> src;
+    const char* name;
+};
+// free100 (SHADGT_DRAW_TAG_SEND=8 or 9): the sub-view loop's fifth value is r12 (8: the register at the call; 9: its
+// interpreter frame slot [rbp-0x2c0]), which tells apart the loop's re-issues of one r14 (bit test at 0x1426D2831;
+// design note 52qw-re). Other forms store 0 there (the hash leaves it out).
+constexpr std::array<Site, 2> kSites{{
+    {0x26c445a, 0xa90ef0, 1, {S::RbpModel, S::R13, S::R14, S::R15, S::None}, "shape draw, sub-view loop"},
+    {0x26c3d73, 0xa90ef0, 2, {S::RbpModel, S::R13, S::None, S::None, S::None}, "shape draw, batch runs"},
+}};
+
+void Install(u8* base) {
+    const char* send = std::getenv("SHADGT_DRAW_TAG_SEND");
+    // free81: 5-7 the variants; free100: 8 and 9 (r12)
+    if (!Common::IsGt7() || !send || std::atoi(send) < 4 || std::atoi(send) > 9) return;
+    const int form = std::atoi(send);
+    std::array<u32, 6> slot{};
+    for (auto& s : slot) {
+        const DWORD index = TlsAlloc();
+        if (index == TLS_OUT_OF_INDEXES || index >= 64) { // only the TEB's own 64 slots are at a fixed gs offset
+            std::fprintf(stderr, "[patch] FEAT-SGT-079 free80: no TLS slot below 64 (%lu): draw identity off\n",
+                         static_cast<unsigned long>(index));
+            return;
+        }
+        s = 0x1480 + 8 * index; // TEB TlsSlots
+    }
+    u8* const stubs = AllocNear(base);
+    if (!stubs) {
+        std::fprintf(stderr, "[patch] FEAT-SGT-079 free80: no memory near the game's code: draw identity off\n");
+        return;
+    }
+    DrawIdentity::g_slot = slot;
+    u32 used = 0;
+    for (const Site& site : kSites) {
+        u8* const call = base + site.call + kTextRvaShift;
+        u8* const target = base + site.target + kTextRvaShift;
+        s32 rel = 0;
+        if (ReadableRange(call, 5)) std::memcpy(&rel, call + 1, 4);
+        if (!ReadableRange(call, 5) || call[0] != 0xe8 || call + 5 + rel != target) {
+            std::fprintf(stderr, "[patch] FEAT-SGT-079 free80: draw identity site %#llx (%s): the call differs, "
+                                 "not applied\n", static_cast<unsigned long long>(site.call), site.name);
+            continue;
+        }
+        auto src = site.src;
+        if (site.site == 1 && form >= 8) src[4] = form == 8 ? S::R12 : S::RbpR12; // free100
+        const std::vector<u8> code = S::Build(src, slot, site.site, reinterpret_cast<u64>(target)); // RyGT's own code
+        if (used + code.size() > 0x1000) break;
+        u8* const stub = stubs + used;
+        std::memcpy(stub, code.data(), code.size());
+        used += u32((code.size() + 15) & ~size_t(15));
+        FlushInstructionCache(GetCurrentProcess(), stub, code.size());
+        const s32 new_rel = static_cast<s32>(stub - (call + 5));
+        DWORD old_protect = 0;
+        if (!VirtualProtect(call, 5, PAGE_EXECUTE_READWRITE, &old_protect)) continue;
+        std::memcpy(call + 1, &new_rel, 4);
+        DWORD ignored = 0;
+        VirtualProtect(call, 5, old_protect, &ignored);
+        FlushInstructionCache(GetCurrentProcess(), call, 5);
+        std::fprintf(stderr, "[patch] FEAT-SGT-079 free80: draw identity site %u at %#llx (%s) applied\n", site.site,
+                     static_cast<unsigned long long>(site.call), site.name);
+    }
+}
+} // namespace Gt7DrawIdentity
 
 void RytyApplyGamePatches() {
     Gt7CarSign::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
+    Gt7DrawIdentity::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-SGT-079 (free80)
     InstallPhotoExport();
     InstallScopedMenuCompiles(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallPhotoCaptureWatch(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FIX-SGT-049

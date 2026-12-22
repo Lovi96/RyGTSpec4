@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: PipelineCache's construction, destruction and the driver cache, moved from vk_pipeline_cache.cpp.
+#include "common/bindless_switch.h"
 #include "video_core/shader_store_prune.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 
@@ -389,6 +390,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     // D2: read-only guest buffers are read in place through the direct-memory page table.
     profile.direct_buffers =
         VideoCore::DirectMemory::Enabled() && instance.IsExternalMemoryHostSupported();
+    profile.bindless = Common::BindlessOn(); // FEAT-SGT-082
     // PERF-GTS-479: buffers earlier runs never read in place, read before any translation.
     // FIX-SGT-202: only with SHADGT_LEARNED_DIRECT=1.
     if (profile.direct_buffers && !Shader::DirectLearning::Enabled()) {

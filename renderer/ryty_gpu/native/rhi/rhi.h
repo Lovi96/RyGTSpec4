@@ -21,6 +21,7 @@
 #include <source_location>
 #include <span>
 #include <string_view>
+#include <utility>
 
 #include "common/types.h"
 
@@ -463,6 +464,10 @@ public:
                             u64 size) = 0;
     virtual void CopyBufferToImage(const Buffer* src, const Image* dst,
                                    std::span<const BufferImageCopy> regions) = 0;
+    /// FEAT-SGT-079 (S7): the same, into an image named by its native handle (the command
+    /// thread records uploads of pictures it holds no object of).
+    virtual void CopyBufferToNativeImage(const Buffer* src, u64 image,
+                                         std::span<const BufferImageCopy> regions) = 0;
     virtual void CopyImageToBuffer(const Image* src, const Buffer* dst,
                                    std::span<const BufferImageCopy> regions) = 0;
     virtual void FillBuffer(const Buffer* dst, u64 offset, u64 size, u32 value) = 0;
@@ -571,15 +576,52 @@ public:
     /// Recycles command lists and frees objects the GPU has finished with.
     virtual void Collect() = 0;
 
+    /// FEAT-SGT-079 (two recorders): while on, an object given up is not timed for freeing at
+    /// once. It waits until RotateRetires() has been called twice, i.e. until the chunk that
+    /// was open beside the one that gave it up has been published, and is timed then. A chunk
+    /// recorded at the same time may so keep a bind to a buffer the other chunk dropped.
+    virtual void HoldRetires(bool) {}
+    /// FEAT-SGT-079 (free25d): an image whose first layout change a list took after the image was given up
+    /// is destroyed only once that list's submit can be done (not on its retire mark alone).
+    virtual void HoldInitedImages(bool) {}
+    /// free25d: destroys put off so since the last call.
+    virtual u64 TakeInitHeld() { return 0; }
+    /// FEAT-SGT-079: a chunk was published (or the frame ended).
+    virtual void RotateRetires() {}
+    /// FEAT-SGT-079 (S3): while the hold is on and `mark` is set, an object given up takes the
+    /// mark `mark` returns (the lists that may still use it, named by the renderer) instead of
+    /// waiting for rotations; it is timed once the renderer resolves that mark to the submit that
+    /// carried the last of those lists (ResolveRetireMark), and never before its own tick + 2.
+    virtual void SetRetireMarks(std::function<u64()> mark) {}
+    /// All objects with a mark up to `mark` are freed once `tick` (and their own floor) is done.
+    virtual void ResolveRetireMark(u64 mark, u64 tick) {}
+    /// Objects waiting for their mark to be resolved, and those resolved so far (counts).
+    virtual std::pair<u64, u64> RetireMarkCounts() { return {0, 0}; }
+
     /// For lists another renderer submits (secondary lists run in its command buffers): GPU
     /// progress is read from `fence`, and `current` gives the value the work recorded now will
     /// signal. Deferred destruction then follows that timeline instead of Queue::Submit's.
     virtual void UseExternalTimeline(Fence* fence, std::function<u64()> current) = 0;
     /// Records the first layout change of the images created since the last call (Queue::Submit
     /// does it on its own); for lists another renderer runs, before any list using the images.
-    virtual void RecordPendingImageInit(CommandList& list) = 0;
+    /// FEAT-SGT-079 (S5): `inited`, when given, gets the native handles of those images.
+    virtual void RecordPendingImageInit(CommandList& list, std::vector<u64>* inited = nullptr) = 0;
     /// Whether images were created since the last RecordPendingImageInit.
     virtual bool PendingImageInit() = 0;
+    /// FEAT-SGT-079 (S6): as RecordPendingImageInit, into a native command buffer (the command
+    /// thread's, when it replays a list); `inited` gets (native handle, init number) pairs.
+    virtual void RecordPendingImageInitNative(u64 native_cmdbuf,
+                                              std::vector<std::pair<u64, u64>>* inited) = 0;
+    /// FEAT-SGT-079 (S6): from now on each queued init gets a number and a shadow entry, taken
+    /// where a recorder would have recorded it (TakeInitShadow); for counting only.
+    virtual void KeepInitShadow() = 0;
+    /// FEAT-SGT-079 (S6): images queued for their init so far (a count, read without a lock).
+    virtual u64 ImagesMade() = 0;
+    virtual bool InitShadowPending() = 0;
+    virtual void TakeInitShadow(std::vector<std::pair<u64, u64>>& out) = 0;
+    /// FEAT-SGT-079: images given up with their init still queued (dropped from the queue), and
+    /// of them those whose shadow was taken already (S6: an init due and never recorded).
+    virtual std::pair<u64, u64> TakeInitDropCounts() = 0;
 };
 
 } // namespace Native::Rhi

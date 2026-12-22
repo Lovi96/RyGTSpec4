@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/bindless_switch.h"
 #include <algorithm>
+#include "video_core/renderer_vulkan/vk_lost_book.h" // FEAT-SGT-079 (free15)
 #include <atomic>
 #include <cctype>
 #include <cstdlib>
@@ -1194,6 +1196,31 @@ bool Instance::CreateDevice() {
 #endif
     // DIAG-206: the driver's report of what faulted when the device is lost.
     device_fault = add_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+    // FEAT-SGT-079 (free15, SHADGT_LOST_CHECKPOINTS=1, opt-in): a checkpoint before and after each
+    // list the sequencer replays, read back after a lost device (vk_lost_book.h). Release builds
+    // too (GPU-CHECKPOINT is debug-only and turns the ring paths off). Not with SHADGT_GPU_CHECKPOINTS
+    // in a debug build (the extension would be asked for twice).
+    if (LostBook::CheckpointsRequested()) {
+        const bool enabled = add_extension(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+        if (enabled) LostBook::notes = std::make_unique<LostBook::NoteSlot[]>(LostBook::NoteSlots); // free25b
+    if (enabled) LostBook::passes = std::make_unique<LostBook::PassNote[]>(LostBook::PassSlots); // free25d
+        LostBook::checkpoints.store(enabled, std::memory_order_release);
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free15: sequencer checkpoints {}",
+                    enabled ? "on (VK_NV_device_diagnostic_checkpoints)" : "asked for, but the driver has none");
+    }
+    // FEAT-SGT-079 (free35, SHADGT_STALL_BOOK=1, opt-in): the command records, kept with no checkpoint asked of the
+    // driver, for the stall book the present watchdog prints when it gives up (vk_lost_book.h).
+    if (LostBook::StallBookFull()) {
+        if (!LostBook::notes) LostBook::notes = std::make_unique<LostBook::NoteSlot[]>(LostBook::NoteSlots);
+        if (!LostBook::passes) LostBook::passes = std::make_unique<LostBook::PassNote[]>(LostBook::PassSlots);
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free35: stall book on (command records kept; printed when the present "
+                                   "watchdog gives up)");
+    } else if (LostBook::StallBookRequested()) { // FEAT-SGT-079 (free38): SHADGT_STALL_BOOK=2
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free38: light stall book on (each submit's waits and signals only, "
+                                   "nothing per command; printed when the present watchdog gives up)");
+    }
+    LostBook::records.store(LostBook::checkpoints.load(std::memory_order_relaxed) || LostBook::StallBookFull(),
+                            std::memory_order_release);
 #ifdef RYTY_GPU
 #ifndef NDEBUG
     if (Native::GpuCheckpoints::Requested()) {
@@ -1288,6 +1315,15 @@ bool Instance::CreateDevice() {
                 .shaderStorageImageMultisample = features.shaderStorageImageMultisample,
                 .shaderStorageImageWriteWithoutFormat =
                     xess && features.shaderStorageImageWriteWithoutFormat,
+                // FEAT-SGT-082: the bindless heap's arrays are indexed by a value read from memory.
+                .shaderUniformBufferArrayDynamicIndexing =
+                    Common::BindlessOn() && features.shaderUniformBufferArrayDynamicIndexing,
+                .shaderSampledImageArrayDynamicIndexing =
+                    Common::BindlessOn() && features.shaderSampledImageArrayDynamicIndexing,
+                .shaderStorageBufferArrayDynamicIndexing =
+                    Common::BindlessOn() && features.shaderStorageBufferArrayDynamicIndexing,
+                .shaderStorageImageArrayDynamicIndexing =
+                    Common::BindlessOn() && features.shaderStorageImageArrayDynamicIndexing,
                 .shaderClipDistance = features.shaderClipDistance,
                 .shaderFloat64 = features.shaderFloat64,
                 .shaderInt64 = features.shaderInt64,
@@ -1310,6 +1346,21 @@ bool Instance::CreateDevice() {
             .shaderSharedInt64Atomics = vk12_features.shaderSharedInt64Atomics,
             .shaderFloat16 = vk12_features.shaderFloat16,
             .shaderInt8 = vk12_features.shaderInt8,
+            // FEAT-SGT-082: the bindless heap (descriptors written while lists that bind the heap run).
+            .descriptorIndexing = Common::BindlessOn() && vk12_features.descriptorIndexing,
+            .descriptorBindingUniformBufferUpdateAfterBind =
+                Common::BindlessOn() && vk12_features.descriptorBindingUniformBufferUpdateAfterBind,
+            .descriptorBindingSampledImageUpdateAfterBind =
+                Common::BindlessOn() && vk12_features.descriptorBindingSampledImageUpdateAfterBind,
+            .descriptorBindingStorageImageUpdateAfterBind =
+                Common::BindlessOn() && vk12_features.descriptorBindingStorageImageUpdateAfterBind,
+            .descriptorBindingStorageBufferUpdateAfterBind =
+                Common::BindlessOn() && vk12_features.descriptorBindingStorageBufferUpdateAfterBind,
+            .descriptorBindingUpdateUnusedWhilePending =
+                Common::BindlessOn() && vk12_features.descriptorBindingUpdateUnusedWhilePending,
+            .descriptorBindingPartiallyBound =
+                Common::BindlessOn() && vk12_features.descriptorBindingPartiallyBound,
+            .runtimeDescriptorArray = Common::BindlessOn() && vk12_features.runtimeDescriptorArray,
             .scalarBlockLayout = vk12_features.scalarBlockLayout,
             .uniformBufferStandardLayout = vk12_features.uniformBufferStandardLayout,
             .separateDepthStencilLayouts = vk12_features.separateDepthStencilLayouts,
@@ -2116,6 +2167,7 @@ void Instance::LogDeviceFault() const {
     Native::GpuCheckpoints::Log(static_cast<VkQueue>(graphics_queue));
 #endif
     GpuMarkers::Report(true); // DIAG-SGT-473: before the driver is asked anything
+    LostBook::Dump(static_cast<VkQueue>(graphics_queue)); // FEAT-SGT-079 (free15)
     const auto get_fault =
         device_fault ? reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(
                            VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(

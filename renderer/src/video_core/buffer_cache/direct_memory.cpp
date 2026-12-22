@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "ryty_gpu/native/ordered_timing.h"
+#include "video_core/renderer_vulkan/vk_lost_book.h" // FEAT-SGT-079 (free15)
+#include "video_core/amdgpu/lock_time.h" // FEAT-SGT-079 (free2)
 #include <stop_token>
 #include "ryty_gpu/native/buffer_sizes.h"
 #include "ryty_gpu/native/descriptor_dead_handles.h"
@@ -45,6 +47,7 @@
 #include "video_core/buffer_cache/proto_import.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "ryty_gpu/native/image_registry.h" // FEAT-SGT-084: the memo counts
 
 namespace VideoCore {
 
@@ -272,6 +275,7 @@ std::optional<DmabufImport> ImportDmabuf(const Vulkan::Instance& instance, VAddr
         r != VK_SUCCESS) {
         return warn("sparse buffer failed", static_cast<int>(r));
     }
+    Native::DeadHandles::Born(buffer); // FEAT-SGT-079 (free13)
     VkMemoryRequirements req{};
     d.vkGetBufferMemoryRequirements(device, buffer, &req);
     std::vector<VkSparseMemoryBind> binds;
@@ -302,11 +306,19 @@ std::optional<DmabufImport> ImportDmabuf(const Vulkan::Instance& instance, VAddr
     VkFence fence{};
     d.vkCreateFence(device, &fence_info, nullptr, &fence);
     VkResult bound;
+    u64 booked = 0; // FEAT-SGT-079 (free55, SHADGT_STALL_BOOK): in the stall book's queue order
     {
         std::scoped_lock queue_lock{Vulkan::Scheduler::submit_mutex};
         bound = d.vkQueueBindSparse(instance.GetGraphicsQueue(), 1, &bind_info, fence);
+        booked = Vulkan::LostBook::NoteQueueOp(
+            Vulkan::LostBook::OpDmabufBind, reinterpret_cast<u64>(static_cast<VkQueue>(instance.GetGraphicsQueue())),
+            s32(bound), 1, reinterpret_cast<u64>(fence), {}, {});
     }
-    if (bound == VK_SUCCESS) bound = d.vkWaitForFences(device, 1, &fence, VK_TRUE, ~u64{0});
+    if (bound == VK_SUCCESS) {
+        Vulkan::LostBook::QueueOpFence(booked, false);
+        bound = d.vkWaitForFences(device, 1, &fence, VK_TRUE, ~u64{0});
+        Vulkan::LostBook::QueueOpFence(booked, true, s32(bound));
+    }
     d.vkDestroyFence(device, fence, nullptr);
     if (bound != VK_SUCCESS) {
         d.vkDestroyBuffer(device, buffer, nullptr);
@@ -508,6 +520,7 @@ void DirectMemory::UnmapPages(VAddr begin, VAddr end) {
       [&](u64 address, u64 first, u64 count) {
         if (u64* l2 = L2For(address, false)) {
             std::fill_n(l2 + first, count, u64{0});
+            Vulkan::LostBook::Add(Vulkan::LostBook::Unmaps, count); // FEAT-SGT-079 (free15)
         }
       });
 }
@@ -625,6 +638,18 @@ namespace {
 const std::vector<std::pair<VAddr, VAddr>>& ListedInPlaceRanges();
 } // namespace
 
+std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindSpan(VAddr address, u64 size) const {
+    if (size == 0 || address > UINT64_MAX - size) return std::nullopt;
+    std::scoped_lock lk{mutex};
+    for (const auto& [key, span] : span_views) {
+        if (key > address) break;
+        if (span.begin <= address && address + size <= span.end && span.wrapper) {
+            return std::make_pair(static_cast<const Buffer*>(span.wrapper.get()), address - span.begin);
+        }
+    }
+    return std::nullopt;
+}
+
 std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAddr address,
                                                                            u64 size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Import}; // DIAG-SGT-023
@@ -646,6 +671,7 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
                                   address - span.begin);
         }
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeImportWork); // FEAT-SGT-079 (free2): a new span view
     static std::atomic<u32> refused{};
     const auto refuse = [&](const char* why) -> std::optional<std::pair<const Buffer*, u64>> {
         if (refused.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -684,6 +710,11 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
     // a failed one left the reads it held to import it again (14-24 ms each, every frame).
     const auto retire_at = [&](VAddr at) {
         if (const auto old = span_views.find(at); old != span_views.end()) {
+            // FEAT-SGT-092: remembered binds (and PERF-SGT-457's) must not outlive it.
+            Native::DeadHandles::Retiring(u64(old->second.buffer), Native::DeadHandles::DeadBuffer,
+                                          "direct memory: a span view replaced by a larger one (FIX-SGT-191)",
+                                          old->second.begin, old->second.end); // FEAT-SGT-079 (free14)
+            imported_view_epoch.fetch_add(1, std::memory_order_acq_rel); // free14: the bind memo's epoch moves
             held_native_releases.push_back(std::move(old->second.lease));
             span_views.erase(old);
             if (!hold_native_releases) {
@@ -836,6 +867,7 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
         unmap_alias(alias);
         return refuse("buffer over the import failed");
     }
+    Native::DeadHandles::Born(buffer); // FEAT-SGT-079 (free13)
     VkBufferDeviceAddressInfo address_info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr,
                                            buffer};
     const vk::DeviceAddress device_address = d.vkGetBufferDeviceAddress(device, &address_info);
@@ -1151,6 +1183,7 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
         UnmapAlias()(alias);
         return fail("buffer over the import failed");
     }
+    Native::DeadHandles::Born(buffer); // FEAT-SGT-079 (free13)
     VkBufferDeviceAddressInfo address_info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr,
                                            buffer};
     trace.Next(5);
@@ -1199,6 +1232,7 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
     trace.Next(7);
     if (TrackParallelDirect()) direct_coherence.Add(this,base,end,
         bool(mem_props.memoryTypes[memory_type_index].propertyFlags & vk::MemoryPropertyFlagBits::eHostCoherent));
+    Native::MemoCountNow(Native::MemoMoveImport); // FEAT-SGT-084
     imported_view_epoch.fetch_add(1, std::memory_order_acq_rel);
     imported_bytes += end - base;
     imported_coverage.Publish(base, end); // publish only the completed view and page table
@@ -1244,14 +1278,22 @@ std::optional<std::vector<DirectMemory::LeasedPart>> DirectMemory::PlanLeasedPar
         });
 }
 
-bool DirectMemory::RetireLeasesAfterSplice(std::vector<std::shared_ptr<void>>& leases, u64 tick) {
+bool DirectMemory::RetireLeasesAfterSplice(std::vector<std::shared_ptr<void>>& leases, u64 tick, bool by_split) {
     if (!leases.empty() && tick == 0) return false;
     auto cleanup = import_cleanup;
     return RetireImportedLeases(leases,
-        [&](auto callback) { scheduler.DeferPriorityOperationAt(tick, std::move(callback)); },
+        [&](auto callback) { scheduler.DeferPriorityOperationAt(tick, std::move(callback), 0, by_split); },
         [cleanup](auto held) {
-            try { cleanup->Enqueue([held] { held->clear(); }); }
-            catch (...) { held->clear(); } // GPU is already complete here.
+            try {
+                cleanup->Enqueue([held] {
+                    // FEAT-SGT-079 (free14): the handle check's destroy site
+                    Native::DeadHandles::Site site{"direct memory: imported view leases freed (their tick done)"};
+                    held->clear();
+                });
+            } catch (...) {
+                Native::DeadHandles::Site site{"direct memory: imported view leases freed (their tick done)"};
+                held->clear(); // GPU is already complete here.
+            }
         });
 }
 
@@ -1444,6 +1486,7 @@ bool DirectMemory::EnsureImported(VAddr address, u64 size) {
 #ifndef NDEBUG
     ++coverage_misses;
 #endif
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeImportWork); // FEAT-SGT-079 (free2): past the lock-free coverage
     trace.Next(6);
     std::scoped_lock lk{mutex};
 #ifdef RYTY_GPU
@@ -1497,6 +1540,9 @@ void DirectMemory::OnUnmap(VAddr address, u64 size) {
 #endif
     OnUnmapImportedViews(views, address, end, held_native_releases, hold_native_releases,
         [&](View& view) {
+        Native::DeadHandles::Retiring(u64(view.buffer), Native::DeadHandles::DeadBuffer,
+                                      "direct memory: an imported view unmapped (OnUnmap)", view.begin,
+                                      view.end); // FEAT-SGT-079 (free14)
         imported_coverage.Clear(view.begin, view.end);
         UnmapPages(view.begin, view.end);
         imported_bytes -= view.end - view.begin;
@@ -1517,6 +1563,9 @@ void DirectMemory::OnUnmap(VAddr address, u64 size) {
     bool spans_dropped = false;
     for (auto it = span_views.begin(); it != span_views.end();) {
         if (it->second.begin < end && it->second.end > address) {
+            Native::DeadHandles::Retiring(u64(it->second.buffer), Native::DeadHandles::DeadBuffer,
+                                          "direct memory: a span view unmapped (OnUnmap)", it->second.begin,
+                                          it->second.end); // FEAT-SGT-079 (free14)
             held_native_releases.push_back(std::move(it->second.lease));
             it = span_views.erase(it);
             spans_dropped = true;

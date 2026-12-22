@@ -23,6 +23,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
+#include "ryty_gpu/native/descriptor_dead_handles.h"
 #include "video_core/renderer_vulkan/image_allocation.h"
 #include <chrono>
 
@@ -508,6 +509,9 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
                vk::to_string(image_ci.usage), vk::to_string(image_ci.tiling));
     image = vk::Image{unsafe_image};
     size_bytes = alloc_info.size;
+    // FEAT-SGT-079 (free25d): not an RHI image, but its handle may be one an RHI image had (the handle
+    // check's image set would call it dead).
+    Native::DeadHandles::Born(unsafe_image);
 }
 
 Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,

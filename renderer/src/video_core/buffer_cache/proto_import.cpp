@@ -17,6 +17,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "core/memory.h"
 #include "ryty_gpu/native/snapshot_backing_protocol.h"
+#include "ryty_gpu/native/descriptor_dead_handles.h" // FEAT-SGT-079 (free14)
 #include <bit>
 #include <chrono>
 
@@ -640,6 +641,7 @@ vk::Buffer ImportGuestView(const Vulkan::Instance& instance, VAddr address, u64 
         d.vkBindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS) {
         return {};
     }
+    Native::DeadHandles::Born(buffer); // FEAT-SGT-079 (free14): a guest buffer made here too
     *view_begin = base;
     *view_end = end;
     return vk::Buffer{buffer};

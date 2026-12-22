@@ -44,8 +44,14 @@ RegionMergeDisposition ReplaceOverlappingRegions(Map& regions, std::uint64_t& be
         return RegionMergeDisposition::Preserve;
     for (auto it = regions.begin(); it != regions.end();) {
         if (it->second.begin < end && it->second.end > begin) {
-            removed(std::move(it->second));
-            it = regions.erase(it);
+            if constexpr (requires { removed(regions.extract(it)); }) {
+                // FEAT-SGT-079 (S12): a callback that takes the node keeps the region whole, at
+                // the same address (extract does not throw).
+                removed(regions.extract(it++));
+            } else {
+                removed(std::move(it->second));
+                it = regions.erase(it);
+            }
         } else ++it;
     }
     return action;

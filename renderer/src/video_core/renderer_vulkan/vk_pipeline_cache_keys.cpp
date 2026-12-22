@@ -96,6 +96,7 @@ void PipelineCache::RefreshSwizzledBlend(u32 cb, Shader::PsColorBuffer& color_bu
 }
 
 bool PipelineCache::RefreshGraphicsKey() {
+    const Native::LockTime::SelScope sel_part{Native::LockTime::SelKey}; // FEAT-SGT-079 (free56)
     std::memset(&S().graphics_key, 0, sizeof(GraphicsPipelineKey));
     const auto& regs = Regs();
     auto& key = S().graphics_key;
@@ -483,6 +484,7 @@ bool PipelineCache::RefreshGraphicsStages() {
     if (vs_info && S().fetch_shader && !instance.IsVertexInputDynamicState()) {
         // Without vertex input dynamic state, the pipeline needs to specialize on format.
         // Stride will still be handled outside the pipeline using dynamic state.
+        const Native::LockTime::SelScope sel_part{Native::LockTime::SelVertexFmt}; // FEAT-SGT-079 (free56)
         u32 vertex_binding = 0;
         for (const auto& attrib : S().fetch_shader->attributes) {
             const auto& buffer = attrib.GetSharp(*vs_info);
@@ -508,6 +510,7 @@ bool PipelineCache::RefreshGraphicsStages() {
 }
 
 bool PipelineCache::RefreshComputeKey() {
+    const Native::LockTime::SelScope sel_part{Native::LockTime::SelKey}; // FEAT-SGT-079 (free56)
     S().key_uses_legacy = false; // D10
     S().legacy_failed = false;
     Shader::Backend::Bindings binding{};

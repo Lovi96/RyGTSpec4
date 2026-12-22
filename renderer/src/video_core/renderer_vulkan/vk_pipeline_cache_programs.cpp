@@ -276,6 +276,62 @@ void RecordSpecInputs(Program::Module& module, const Shader::Info& info,
     module.inputs.start = start;
     module.inputs.valid = true;
 }
+// FEAT-SGT-079 (free57): the same-search skip and its check, each its own switch, off by default.
+bool EnvOne(const char* name) {
+    const char* env = std::getenv(name);
+    return env && env[0] == '1';
+}
+/// PERF-SGT-467: whether the translation a stage matched last still fits this draw. The draw's
+/// user data is flattened into that translation's own info and compared with what it was made
+/// for. Reads and writes only `permutation` and its arguments: no table of the pipeline cache and
+/// no per-draw slot, so the test does not depend on the other stages of the draw.
+bool LastMatchHolds(Shader::HwStage hw_stage, Program::Module& permutation,
+                    const Shader::ShaderParams& params, const Shader::RuntimeInfo& runtime_info,
+                    const Shader::Profile& profile, const Shader::Backend::Bindings& binding) {
+    NoteSearch(hw_stage, SearchLastTried); // DIAG-SGT-024
+    auto& info = *permutation.info;
+    info.pgm_base = params.Base();
+    info.user_data = params.user_data;
+    {
+        Common::PhaseTimer flat_timer{Common::Phase::SelFlatten};
+        const Native::LockTime::SelScope sel_part{Native::LockTime::SelWalk}; // FEAT-SGT-079 (free56)
+        info.RefreshFlatBuf();
+    }
+    const Native::LockTime::SelScope sel_compare{Native::LockTime::SelCompare}; // free56: the rest is the compare
+    const int fast_mode = SpecFastMode();
+    bool packed_match = false;
+    if (fast_mode && permutation.inputs.valid &&
+        Shader::StageSpecialization::Packable(info) &&
+        permutation.inputs.start == binding && permutation.inputs.runtime_info == runtime_info) {
+        static const bool compare_fragment_inputs = [] {
+            const char* setting = std::getenv("SHADGT_COMPARE_FRAGMENT_INPUTS"); // PERF-SGT-229
+            return !(setting && std::string_view(setting) == "0");
+        }();
+        if (compare_fragment_inputs && info.sw_stage == SwStage::Fragment) {
+            packed_match = Shader::StageSpecialization::MatchesFragmentInputs(
+                info, permutation.inputs.words, permutation.spec.fetch_shader_data);
+        } else {
+            thread_local std::vector<u64> words;
+            thread_local Shader::Gcn::FetchShaderData fetch;
+            words.clear();
+            Shader::StageSpecialization::PackInputs(info, words, fetch);
+            packed_match = words == permutation.inputs.words &&
+                           fetch == permutation.spec.fetch_shader_data;
+        }
+    }
+    bool matched = packed_match && fast_mode == 1;
+    if (matched) NoteSearch(hw_stage, SearchLastPacked); // DIAG-SGT-024
+    if (!matched) {
+        Common::PhaseTimer spec_timer{Common::Phase::SelSpec};
+        matched = MatchesLastSpecialization(permutation.spec, info, runtime_info, profile, binding);
+        if (matched) NoteSearch(hw_stage, SearchLastSpec); // DIAG-SGT-024
+        if (packed_match && !matched) {
+            LOG_ERROR(Render_Vulkan, "PERF-GT7-058 packed specialization mismatch: {:#x}", params.hash);
+        }
+        if (matched && fast_mode) RecordSpecInputs(permutation, info, runtime_info, binding);
+    }
+    return matched;
+}
 } // namespace
 
 PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_stage,
@@ -285,6 +341,7 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
     // path used to be outside a recovery scope: a transient invalid draw in the gift-car
     // scene stopped the entire game. Leave the shader unmatched and retry on a later draw.
     const auto original_binding = binding;
+    const Native::LockTime::SelScope sel_part{Native::LockTime::SelProgram}; // FEAT-SGT-079 (free56)
     try {
         Common::RecoverableScope recoverable;
         return GetProgramImpl(hw_stage, sw_stage, params, binding);
@@ -316,15 +373,108 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
     // SHD-002: a stage's bindings start where its own descriptor set does, whatever the stages
     // before it bound.
     binding = Shader::Backend::StageStart(u32(sw_stage));
+    std::optional<Native::LockTime::SelScope> sel_runtime{std::in_place, Native::LockTime::SelRuntime}; // free57
     auto runtime_info = BuildRuntimeInfo(hw_stage, sw_stage);
+    sel_runtime.reset();
     if (t_lookup_only) {
         return GetProgramForJob(hw_stage, params, runtime_info, binding); // NAT-031
     }
+    // FEAT-SGT-079 (free57, SHADGT_GC_SAME_SKIP=1): the stage's search the same as its last one that matched (the same
+    // program, permutation count, program table and runtime info; the start bindings are the stage's own): the
+    // search's own setup below (program lookup, listings, translator-fix checks, translation jobs, memo) would come
+    // to R7's test of the same permutation, which is made here at once. Vertex and fragment stages only, not a
+    // read-ahead state's tessellation-emulated draw, nor with the old translations or translation jobs of the program
+    // running. Its R7 test failing goes on below without testing it again. The runtime info is still built: it is
+    // compared, not its registers (NOT tracked by range).
+    static const bool same_skip = EnvOne("SHADGT_GC_SAME_SKIP");
+    static const bool same_check = EnvOne("SHADGT_GC_SAME_CHECK");
+    static thread_local bool t_same_inner = false; // the check's own full search
+    static const bool same_own_ahead = [] { // as own_ahead_match below
+        const char* value = std::getenv("SHADGT_READ_AHEAD_OWN_MATCH");
+        return !(value && value[0] == '0');
+    }();
+    static const bool same_r7 = Common::PerfFeatureEnabled(133); // R7 tries the last match first
+    const bool same_ahead = same_own_ahead && regs_override != nullptr;
+    bool same_r7_failed = false;
+    if (same_skip && !t_same_inner) {
+        namespace LT = Native::LockTime;
+        auto& last = S().last_search[u32(sw_stage)][same_ahead ? 1 : 0];
+        const bool eligible = same_r7 && (sw_stage == SwStage::Vertex || sw_stage == SwStage::Fragment) &&
+                              (hw_stage == HwStage::Vertex || hw_stage == HwStage::Fragment) && !force_legacy;
+        LT::SkipKind kind = LT::SameHit;
+        if (!eligible) kind = LT::SameIneligible;
+        else if (!last.valid) kind = LT::SameNoRecord;
+        else if (last.hash != params.hash) kind = LT::SameHash;
+        else if (last.table != program_table_gen.load(std::memory_order_relaxed)) kind = LT::SameTable;
+        else if (last.program->modules.size() != last.modules || last.perm >= last.modules ||
+                 !last.program->modules[last.perm].info || last.program->modules[last.perm].stored ||
+                 !last.program->modules[last.perm].info->attribute_flags_known ||
+                 last.program->SearchLastMatch(same_ahead) != last.perm) kind = LT::SameModules;
+        else if (!translate_jobs.empty() && translate_jobs.contains(params.hash)) kind = LT::SameJobs;
+        else if (!(last.runtime_info == runtime_info)) kind = LT::SameRuntime;
+        if (kind == LT::SameHit) {
+            auto& permutation = last.program->modules[last.perm];
+            if (!LastMatchHolds(hw_stage, permutation, params, runtime_info, profile, binding)) {
+                kind = LT::SameLastFailed;
+                same_r7_failed = true;
+            }
+        }
+        LT::SkipCount(kind);
+        if (kind == LT::SameHit) {
+            auto& permutation = last.program->modules[last.perm];
+            auto& info = *permutation.info;
+            const auto start = binding;
+            info.AddBindings(binding);
+            if (auto& fetch = permutation.spec.fetch_shader_data; !fetch.Empty()) {
+                S().fetch_shader = &fetch;
+            }
+            const Result hit{&info, permutation.module, HashCombine(params.hash, last.perm)};
+            if (!same_check) return hit;
+            // SHADGT_GC_SAME_CHECK=1: the full search as well; its answer is taken, a different one counted.
+            const auto hit_binding = binding;
+            binding = start;
+            t_same_inner = true;
+            Result full;
+            try {
+                full = GetProgramImpl(hw_stage, sw_stage, params, binding);
+            } catch (...) {
+                t_same_inner = false;
+                throw;
+            }
+            t_same_inner = false;
+            LT::SkipCount(LT::SameChecked);
+            if (std::get<0>(full) != std::get<0>(hit) || std::get<1>(full) != std::get<1>(hit) ||
+                std::get<2>(full) != std::get<2>(hit) || !(binding == hit_binding)) {
+                LT::SkipCount(LT::SameDisagree);
+                static std::atomic<u32> logged{0};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    LOG_ERROR(Render_Vulkan, "FEAT-SGT-079 free57 same-search skip DISAGREES: {} {:#x}: skip took "
+                              "permutation {}, the full search {:#x}", hw_stage, params.hash, last.perm,
+                              std::get<2>(full));
+                }
+            }
+            return full;
+        }
+    }
+    // FEAT-SGT-079 (free57): what this search found, for the next one of the stage (SHADGT_GC_SAME_SKIP).
+    const auto note_same = [&](Program* program, size_t perm) {
+        if (!same_skip || t_same_inner) return;
+        auto& last = S().last_search[u32(sw_stage)][same_ahead ? 1 : 0];
+        last.valid = true;
+        last.hash = params.hash;
+        last.program = program;
+        last.modules = program->modules.size();
+        last.perm = perm;
+        last.table = program_table_gen.load(std::memory_order_relaxed);
+        last.runtime_info = runtime_info;
+    };
     NoteSearch(hw_stage, SearchCalls); // DIAG-SGT-024
     if (regs_override) NoteSearch(hw_stage, SearchAhead);
     // PERF-SGT-026: the program cache is looked up once here (it was twice, and the listings
-    // erased from on every stage of every draw).
-    const bool program_known = program_cache.contains(params.hash);
+    // erased from on every stage of every draw). PERF-SGT-468: and a known program is not
+    // looked up again below.
+    const auto known_program = program_cache.find(params.hash);
+    const bool program_known = known_program != program_cache.end();
     if (program_known && !pending_listings.empty()) pending_listings.erase(params.hash);
     if (store_readers && !program_known) {
         auto pending = pending_listings.find(params.hash);
@@ -360,7 +510,8 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
             }
         }
     }
-    auto [it_pgm, new_program] = program_cache.try_emplace(params.hash);
+    auto [it_pgm, new_program] = program_known ? std::pair{known_program, false}
+                                               : program_cache.try_emplace(params.hash);
     if (new_program) {
         it_pgm.value() = std::make_unique<Program>();
         if (use_stored_shaders) {
@@ -489,7 +640,9 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
 #endif
             if (!it_pgm.value()->modules.empty()) {
                 // Pipelines already built keep the old modules alive.
+                program_table_gen.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (free57)
                 retired_programs.push_back(std::move(it_pgm.value()));
+                selection_epoch.fetch_add(1, std::memory_order_release); // FEAT-SGT-080
                 it_pgm.value() = std::make_unique<Program>();
             }
         }
@@ -515,11 +668,16 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
     // first waits for any still running, as one of them is likely the permutation it needs.
     // D10: with the fallback a draw does not wait for translations in progress (the old
     // translations draw meanwhile); only when there are none (fallback_nested).
-    bool skip_wait = SkipTranslationWait(sw_stage, params); // SHD-005
+    // PERF-SGT-468: whether the wait may be skipped is only read when this program has
+    // translations in progress or the search below finds nothing, so it is asked then, not on
+    // every lookup. Hull stages still ask here: their budget window counts each ask.
+    const bool has_jobs = !translate_jobs.empty() && translate_jobs.contains(params.hash);
+    bool skip_asked = has_jobs || sw_stage == SwStage::TessellationControl;
+    bool skip_wait = skip_asked && SkipTranslationWait(sw_stage, params); // SHD-005
     // PERF-GT7-115: a hull shader's wait is bounded by the window's budget; past it the draw is
     // skipped like a SHD-005 one.
-    const bool hs_budgeted = HullWaitBudgeted(sw_stage, params);
-    if (!HarvestTranslations(params.hash, regs_override == nullptr && !force_legacy && !skip_wait &&
+    const bool hs_budgeted = has_jobs && HullWaitBudgeted(sw_stage, params);
+    if (has_jobs && !HarvestTranslations(params.hash, regs_override == nullptr && !force_legacy && !skip_wait &&
                                               (!legacy_fallback || fallback_nested),
                              hw_stage, sw_stage, runtime_info, binding, hs_budgeted)) {
         skip_wait = true;
@@ -559,8 +717,8 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
                                              hw_stage == HwStage::Compute);
     bool memo_usable = memo_stage && memo.valid &&
                        memo.modules_size == program->modules.size() &&
-                       memo.runtime_info == runtime_info && memo.start == binding &&
-                       std::ranges::equal(memo.user_data, params.user_data);
+                       std::ranges::equal(memo.user_data, params.user_data) && // cheapest first
+                       memo.start == binding && memo.runtime_info == runtime_info;
     if (memo_usable) NoteSearch(hw_stage, SearchMemo); // DIAG-SGT-024
     const auto start_binding = binding;
     boost::container::small_vector<std::vector<u32>, 4> flats;
@@ -576,47 +734,13 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
     // each one tried builds a specialization (the command thread's largest cost per draw).
     // -DisablePerf 133 searches from the first every time.
     static const bool last_first = Common::PerfFeatureEnabled(133);
-    if (last_first && !memo_usable && hw_stage != HwStage::Hull &&
+    if (last_first && !memo_usable && hw_stage != HwStage::Hull && !same_r7_failed && // free57: tested above
         last_match < program->modules.size()) {
         auto& permutation = program->modules[last_match];
         if (permutation.info && !permutation.stored) {
-            NoteSearch(hw_stage, SearchLastTried); // DIAG-SGT-024
             auto& info = *permutation.info;
-            info.pgm_base = params.Base();
-            info.user_data = params.user_data;
-            { Common::PhaseTimer flat_timer{Common::Phase::SelFlatten}; info.RefreshFlatBuf(); }
-            const int fast_mode = SpecFastMode();
-            bool packed_match = false;
-            if (fast_mode && permutation.inputs.valid &&
-                Shader::StageSpecialization::Packable(info) &&
-                permutation.inputs.start == binding && permutation.inputs.runtime_info == runtime_info) {
-                static const bool compare_fragment_inputs = [] {
-                    const char* setting = std::getenv("SHADGT_COMPARE_FRAGMENT_INPUTS"); // PERF-SGT-229
-                    return !(setting && std::string_view(setting) == "0");
-                }();
-                if (compare_fragment_inputs && info.sw_stage == SwStage::Fragment) {
-                    packed_match = Shader::StageSpecialization::MatchesFragmentInputs(
-                        info, permutation.inputs.words, permutation.spec.fetch_shader_data);
-                } else {
-                    thread_local std::vector<u64> words;
-                    thread_local Shader::Gcn::FetchShaderData fetch;
-                    words.clear();
-                    Shader::StageSpecialization::PackInputs(info, words, fetch);
-                    packed_match = words == permutation.inputs.words &&
-                                   fetch == permutation.spec.fetch_shader_data;
-                }
-            }
-            bool matched = packed_match && fast_mode == 1;
-            if (matched) NoteSearch(hw_stage, SearchLastPacked); // DIAG-SGT-024
-            if (!matched) {
-                Common::PhaseTimer spec_timer{Common::Phase::SelSpec};
-                matched = MatchesLastSpecialization(permutation.spec, info, runtime_info, profile, binding);
-                if (matched) NoteSearch(hw_stage, SearchLastSpec); // DIAG-SGT-024
-                if (packed_match && !matched) {
-                    LOG_ERROR(Render_Vulkan, "PERF-GT7-058 packed specialization mismatch: {:#x}", params.hash);
-                }
-                if (matched && fast_mode) RecordSpecInputs(permutation, info, runtime_info, binding);
-            }
+            const bool matched =
+                LastMatchHolds(hw_stage, permutation, params, runtime_info, profile, binding);
             if (matched &&
                 !(regs_override && !ReadAheadNewShadersEnabled() &&
                   !info.attribute_flags_known && IsTessEmulatedDraw()) &&
@@ -629,6 +753,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
                 if (auto& fetch = permutation.spec.fetch_shader_data; !fetch.Empty()) {
                     S().fetch_shader = &fetch;
                 }
+                note_same(program.get(), last_match); // FEAT-SGT-079 (free57)
                 return std::make_tuple(&info, permutation.module,
                                        HashCombine(params.hash, last_match));
             }
@@ -648,7 +773,11 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
         ++diag_with_info;
         info.pgm_base = params.Base();
         info.user_data = params.user_data;
-        { Common::PhaseTimer flat_timer{Common::Phase::SelFlatten}; info.RefreshFlatBuf(); }
+        {
+            Common::PhaseTimer flat_timer{Common::Phase::SelFlatten};
+            const Native::LockTime::SelScope sel_part{Native::LockTime::SelWalk}; // FEAT-SGT-079 (free56)
+            info.RefreshFlatBuf();
+        }
         if (hw_stage == HwStage::Hull && !tess_checked) {
             // FIX-058: checked with the first translation's info, before a new permutation
             // could be made from garbage constants.
@@ -677,8 +806,10 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
             ++diag_memo;
         } else {
             std::optional<Common::PhaseTimer> spec_timer{std::in_place, Common::Phase::SelSpec};
+            std::optional<Native::LockTime::SelScope> sel_part{std::in_place, Native::LockTime::SelCompare}; // free56
             NoteSearch(hw_stage, SearchLoopSpecs); // DIAG-SGT-024
             const auto spec = TryMatchingSpecialization(info, runtime_info, profile, binding);
+            sel_part.reset();
             spec_timer.reset();
             if (!spec) {
                 ++diag_no_spec;
@@ -742,6 +873,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
         if (auto& fetch = permutation.spec.fetch_shader_data; !fetch.Empty()) {
             S().fetch_shader = &fetch;
         }
+        note_same(program.get(), perm_idx); // FEAT-SGT-079 (free57)
         return std::make_tuple(&info, permutation.module, HashCombine(params.hash, perm_idx));
     }
     match_timer.reset();
@@ -823,6 +955,10 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
         }
         const bool unlocked = t_required_lookup_lock && UnlockedShadersEnabled() && !read_ahead &&
                               !force_legacy && !fallback_nested && PreservesDepthOutput();
+        if (!skip_asked) { // PERF-SGT-468
+            skip_wait = SkipTranslationWait(sw_stage, params);
+            skip_asked = true;
+        }
         if (read_ahead || defer_misses || skip_wait || unlocked) {
             // A shader an upcoming draw needs (or this draw, which looks again once the next
             // draws' shaders are queued too); translated on a worker while this thread reads
@@ -1004,6 +1140,8 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
             if (std::holds_alternative<GraphicsPipelineKey>(key)) {
                 auto& graphics_key = std::get<GraphicsPipelineKey>(key);
                 graphics_pipelines.erase(graphics_key);
+                selection_epoch.fetch_add(1, std::memory_order_release); // FEAT-SGT-080
+                ++graphics_epoch; // FEAT-SGT-079 (free44)
                 prewarm_unclaimed.erase(graphics_key); // FIX-GTS-468
             } else if (std::holds_alternative<ComputePipelineKey>(key)) {
                 auto& compute_key = std::get<ComputePipelineKey>(key);

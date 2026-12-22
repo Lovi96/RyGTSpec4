@@ -23,6 +23,8 @@ set(NATIVE_RASTERIZER_SOURCES
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_targets.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_probes.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_bindings.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_buffer_areas.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_keep.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_vertices.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_sync.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_draw.cpp"
@@ -33,6 +35,7 @@ set(NATIVE_RASTERIZER_SOURCES
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_eviction.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_present.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_reports.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_map.cpp"
 )
 set(NATIVE_RASTERIZER_ALL "${CMAKE_CURRENT_BINARY_DIR}/vk_rasterizer_native_all.cpp")
 add_custom_command(OUTPUT "${NATIVE_RASTERIZER_ALL}"

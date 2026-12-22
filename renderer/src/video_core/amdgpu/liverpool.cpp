@@ -23,6 +23,7 @@
 #include "common/diagnostics.h"
 #include "common/sampling_profiler.h"
 #include "common/scope_exit.h"
+#include "common/buffer_parts.h"
 #include "common/debug.h"
 #include "common/guest_clock.h"
 #include "common/mapping_writeback_gate.h"
@@ -444,13 +445,109 @@ static bool DrawPipeRequested() {
     return requested;
 }
 
+bool Liverpool::DrawPipeWanted() {
+    return DrawPipeRequested();
+}
+
+void Liverpool::SecondRecorder::Run(Common::UniqueFunction<void>& job) {
+    work = &job;
+    state.store(1, std::memory_order_release);
+    state.notify_all();
+    u32 spins = 0;
+    while (state.load(std::memory_order_acquire) != 2) {
+        if (++spins < 20000) {
+            _mm_pause();
+        } else {
+            state.wait(1, std::memory_order_acquire);
+        }
+    }
+    state.store(0, std::memory_order_release);
+    if (failed) {
+        std::rethrow_exception(std::exchange(failed, nullptr));
+    }
+}
+
+void Liverpool::RecorderState::BringUpToDate(std::span<const u32> delta,
+                                             const std::array<CbDbExtent, NUM_COLOR_BUFFERS>& cb,
+                                             const CbDbExtent& db) {
+    if (StateVersionsOn() || KeepPassOn()) { // FEAT-SGT-088
+        ApplyVersioned(delta, regs, versions);
+        if (std::memcmp(&cb_extent, &cb, sizeof(cb)) != 0 || db_extent.raw != db.raw) {
+            cb_extent = cb;
+            db_extent = db;
+            versions.Touch(1u << RegVersions::Targets);
+        }
+    } else {
+        RegsDelta<Regs::NumRegs>::Apply(delta, std::span<u32, Regs::NumRegs>{regs.reg_array});
+        cb_extent = cb;
+        db_extent = db;
+        versions.Forget();
+    }
+}
+
 void Liverpool::StartDrawPipe() {
     recorder = std::make_unique<RecorderState>();
     recorder->regs = regs;
     // Dispatches carry their queue's compute registers; there is no current queue here.
     recorder->cb_extent = last_cb_extent;
     recorder->db_extent = last_db_extent;
+    recorder->versions.last = RegVersions::NewSpace(); // FEAT-SGT-088
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_REGS=1; 2 also compares the copies every 256 jobs): a second
+    // copy of the recorder's registers, kept up to date by the same deltas, which the second
+    // record context's work reads. What a second recorder thread would have for itself.
+    if (const char* env = std::getenv("SHADGT_RECORDER_B_REGS"); env && (env[0] == '1' || env[0] == '2')) {
+        recorder_b = std::make_unique<RecorderState>(*recorder);
+        recorder_b_check = env[0] == '2' ? 256 : 0;
+        LOG_WARNING(Render, "FEAT-SGT-079: the second record context reads its own copy of the "
+                            "draw registers{}", recorder_b_check ? ", compared every 256 jobs" : "");
+    }
+    if (const char* env = std::getenv("SHADGT_RECORDER_B_TAG"); env && env[0] >= '1' && env[0] <= '3') {
+        const char* chunk = std::getenv("SHADGT_RECORDER_B_CHUNK");
+        chunk_tag_size = chunk ? u32(std::strtoul(chunk, nullptr, 10)) : 0;
+        chunk_tag_mode = chunk_tag_size != 0 ? u32(env[0] - '0') : 0;
+        if (chunk_tag_mode) {
+            LOG_WARNING(Render, "FEAT-SGT-079: the command thread tags each draw with its chunk "
+                                "(chunks of {} draws){}", chunk_tag_size,
+                        chunk_tag_mode == 3 ? "; the second owner's draws are recorded on a second thread, in turn"
+                        : chunk_tag_mode == 2 ? "; the recorder follows the tag" : "; compared only");
+        }
+        // FEAT-SGT-079 (free41): the even deal, opt-in (the recorder follows the tag at _TAG=2 or 3 only).
+        if (const char* even = std::getenv("SHADGT_RECORDER_B_EVEN");
+            chunk_tag_mode >= 2 && even && (even[0] == '1' || even[0] == '2')) {
+            even_deal = u32(even[0] - '0');
+            if (const char* a = std::getenv("SHADGT_RECORDER_B_AFFINITY"); a && a[0] == '1') { // free49
+                even_affinity = true;
+                even_affinity_table = std::make_unique<AffinityEntry[]>(AffinityEntries);
+                even_pass_runs = std::make_unique<PassRun[]>(PassRunSlots); // free51
+                LOG_WARNING(Render, "FEAT-SGT-079 (SHADGT_RECORDER_B_AFFINITY=1): a chunk stays with the owner that "
+                                    "had it in the last two frames unless that owner is a chunk's cost ahead");
+            }
+            if (const char* w = std::getenv("SHADGT_RECORDER_B_EVEN_WEIGHTS"); w && *w) {
+                char* end = nullptr;
+                for (u32 k = 0; k < even_weights.size() && *w; ++k) {
+                    const unsigned long v = std::strtoul(w, &end, 10);
+                    if (end == w) break;
+                    even_weights[k] = u32(std::min<unsigned long>(v, 100000));
+                    w = *end == ',' ? end + 1 : end;
+                }
+            }
+            LOG_WARNING(Render, "FEAT-SGT-079 (SHADGT_RECORDER_B_EVEN={}): each chunk goes to the owner with the "
+                                "least cost dealt this frame, from a pass's {} chunk; weights (hundredths) draw "
+                                "on the first owner {}, on another {}, dispatch {}, other job {}",
+                        even_deal, even_deal == 1 ? "second" : "first", even_weights[0], even_weights[1],
+                        even_weights[2], even_weights[3]);
+        }
+    }
+    if (const char* env = std::getenv("SHADGT_RECORDER_B_NUMBERS"); env && (env[0] == '1' || env[0] == '2') && chunk_tag_mode) {
+        job_tags = std::make_unique<std::atomic<u32>[]>(JobTagsSize);
+        DrawPipe::EnableJobInfo();
+        LOG_WARNING(Render, "FEAT-SGT-079: every job has the number the command thread queued it "
+                            "with; the lists' numbers are compared against the order they are "
+                            "published in (counted only)");
+    }
     regs_dirty = {};
+    seen_select = Vulkan::Rasterizer::SeenSelectOn(); // FEAT-SGT-080
+    seen_regs_written = true;
     // PERF-034: the pipeline read-ahead goes on with the draw pipe; -DisablePerf 49 (or 19)
     // turns it off.
     if (Common::PerfFeatureEnabled(49) && Common::PerfFeatureEnabled(19)) {
@@ -467,6 +564,7 @@ void Liverpool::StartDrawPipe() {
         // FIX-044: shader and pipeline compiles on this thread hold the guest clocks too.
         Common::GuestClock::MarkGpuCommandThread();
         recorder_state = recorder.get();
+        t_first_recorder_thread = true; // FEAT-SGT-079
 #ifdef __linux__
         recorder_tid = gettid();
 #endif
@@ -481,6 +579,236 @@ void Liverpool::StartDrawPipe() {
 #endif
         }
     });
+    if (chunk_tag_mode == 3) { // FEAT-SGT-079
+        // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE=1, test): the command thread feeds the second
+        // thread its own queue; still in turn. Only where today's hand-over is never refused for
+        // a static reason (the deal on, no buffer stage) and with each thread's own lists.
+        if (const char* env = std::getenv("SHADGT_RECORDER_B_QUEUE"); env && env[0] == '1') {
+            const auto is = [](const char* name, char value) {
+                const char* v = std::getenv(name);
+                return v && v[0] == value;
+            };
+            if (job_tags && is("SHADGT_RECORDER_B_NUMBERS", '2') && is("SHADGT_RECORDER_B_OWN_LISTS", '1') &&
+                is("SHADGT_RECORDER_B_CTX", '1') && is("SHADGT_RECORDER_B", '1') && !draw_pipe->HasStage()) {
+                second_queue = true;
+                if (!recorder_b) {
+                    recorder_b = std::make_unique<RecorderState>(*recorder);
+                }
+                regs_pending_b = {};
+                first_catch_up.clear();
+                cs_for_b.reset();
+                DrawPipe::SecondQueueHooks hooks;
+                hooks.leave = [this](u32 owner) {
+                    // The owner's own list is published and the turn handed to the other owner.
+                    if (rasterizer) rasterizer->LeaveToOwner(owner == 0);
+                };
+                hooks.catch_up = [this]() -> DrawPipe::Work {
+                    if (first_catch_up.empty()) {
+                        return {};
+                    }
+                    std::vector<u32> delta;
+                    delta.swap(first_catch_up);
+                    return [this, delta = std::move(delta), cb = catch_up_cb, db = catch_up_db] {
+                        auto& state = *recorder;
+                        state.BringUpToDate(delta, cb, db);
+                    };
+                };
+                hooks.poll = [this](bool before_work) {
+                    // The late-publish test: a list the second thread held back goes when due,
+                    // and before its next work.
+                    const u64 due = DrawPipe::LateListDue();
+                    if (due == 0 || !rasterizer) {
+                        return false;
+                    }
+                    const u64 now = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            std::chrono::steady_clock::now().time_since_epoch())
+                                            .count());
+                    if (before_work || now >= due) {
+                        rasterizer->PublishLateList();
+                        return false;
+                    }
+                    return true;
+                };
+                hooks.first_call = [this] {
+                    // FEAT-SGT-079 (free4): on the first owner's thread, a run the second owner asked for.
+#ifdef RYTY_GPU
+                    if (rasterizer) {
+                        if (auto* native = rasterizer->Native()) native->FreeFirstCall();
+                    }
+#endif
+                };
+                // FEAT-SGT-079 (free52, SHADGT_RECORDER_COUNT=3; unset or 2: two owners, as before): a third
+                // recorder thread with a queue, a register copy and a turn lane of its own. Only where its draws
+                // never wait for a turn (FREE=3 configured, no FREE_TURN), with the even deal (which alone deals
+                // to it) and the sequencer's downstream order; a job is dealt to it only at level 3.
+                if (const char* count = std::getenv("SHADGT_RECORDER_COUNT"); count && count[0] == '3') {
+                    // free52: the renderer's half (each owner's context, ring and binder) and the sequencer's
+                    // N-way merge are built: three owners where the rest holds.
+                    constexpr u32 owners_built = 3;
+                    static_assert(owners_built <= Vulkan::MaxRecorders, "a recorder slot per owner");
+#ifdef RYTY_GPU
+                    const bool downstream_set = Vulkan::DownstreamEnvLevel() >= 4;
+#else
+                    const bool downstream_set = false;
+#endif
+                    const bool steady_free = Native::LockTime::FreeConfigured() == 3 && !Native::LockTime::FreeKeepsTurn();
+                    if (owners_built >= 3 && even_deal != 0 && steady_free && downstream_set && job_tags) {
+                        recorder_count = 3;
+                        LOG_WARNING(Render, "FEAT-SGT-079 (free52, SHADGT_RECORDER_COUNT=3): three recorder threads; "
+                                            "a chunk is dealt to the third only for a job at FREE level 3, and the "
+                                            "sequencer merges three owners' lists by job number");
+                    } else {
+                        LOG_WARNING(Render, "FEAT-SGT-079 (free52): SHADGT_RECORDER_COUNT=3 is treated as 2: {}",
+                                    owners_built < 3 ? "the renderer's and the sequencer's half for a third owner is not built yet"
+                                                     : "it needs SHADGT_RECORDER_B_EVEN, FREE=3 without FREE_TURN, "
+                                                       "DOWNSTREAM=4 or more and the job books");
+                    }
+                }
+                for (u32 o = 2; o < recorder_count; ++o) {
+                    recorder_more[o] = std::make_unique<RecorderState>(*recorder);
+                    regs_pending_more[o] = {};
+                    cs_for_more[o].reset();
+                }
+                even_owners = recorder_count;
+                draw_pipe->EnableSecondQueue(std::move(hooks), recorder_count);
+                // FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1, test): urgent work, the idle hook
+                // and the early-fence windows go by job numbers and each owner's own counts.
+                // One decider for both halves: the renderer's (it logs why it is off).
+#ifdef RYTY_GPU
+                const bool downstream_wanted = Vulkan::NativeRenderer::DownstreamSwitch();
+#else
+                const bool downstream_wanted = false;
+#endif
+                if (downstream_wanted) {
+                    downstream = true;
+                    draw_pipe->SetDownstream(true);
+                    LOG_WARNING(Render, "FEAT-SGT-079: downstream ordering: urgent work and the idle hook "
+                                        "run at the first owner's place in job order; early-fence windows "
+                                        "end by each owner's own count");
+                }
+                LOG_WARNING(Render, "FEAT-SGT-079: the command thread queues the second owner's draws to "
+                                    "the second thread's own queue; each thread waits for the other "
+                                    "owner's earlier jobs and ends its own runs (in turn)");
+                // FEAT-SGT-079 (SHADGT_RECORDER_B_AHEAD, test): starting runs ahead of another
+                // owner's is not built yet; only what could run ahead is counted (in turn).
+                if (const char* ahead = std::getenv("SHADGT_RECORDER_B_AHEAD");
+                    ahead && *ahead && std::strtoul(ahead, nullptr, 10) != 0) {
+                    LOG_WARNING(Render, "FEAT-SGT-079: SHADGT_RECORDER_B_AHEAD={} is not built yet: treated "
+                                        "as 0 (in turn)", ahead);
+                }
+            } else {
+                LOG_WARNING(Render, "FEAT-SGT-079: SHADGT_RECORDER_B_QUEUE=1 is off: it needs "
+                                    "SHADGT_RECORDER_B=1, _NUMBERS=2, _OWN_LISTS=1, _CTX=1 and no buffer stage");
+#ifdef RYTY_GPU
+                if (Vulkan::DownstreamEnvLevel() != 0) { // FEAT-SGT-079: the renderer's one parse
+#else
+                if (false) {
+#endif
+                    LOG_WARNING(Render, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM is off: it needs "
+                                        "SHADGT_RECORDER_B_QUEUE=1 in force");
+                }
+            }
+        }
+        second_recorder = std::make_unique<SecondRecorder>();
+        second_recorder->thread = std::jthread{[this](std::stop_token) {
+            Common::SetCurrentThreadName("shadGT:GpuRecorderB");
+            VideoCore::BufferCache::MarkRecorderThread();
+            Common::SamplingProfiler::RegisterCurrentThread("GpuRecorderB");
+            Common::GuestClock::MarkGpuCommandThread();
+            // Its own copy of the draw registers and its own stages.
+            recorder_state = recorder_b ? recorder_b.get() : recorder.get();
+            t_second_recorder_thread = true;
+            t_recorder_owner = 1; // FEAT-SGT-079 (free52)
+            Vulkan::Rasterizer::UseRecorderSlot(1); // free6: not through `rasterizer` (null this early)
+            auto& s = *second_recorder;
+            s.id.store(std::this_thread::get_id(), std::memory_order_release);
+            if (second_queue) {
+                draw_pipe->RunSecond(); // FEAT-SGT-079: its own queue, until the pipe stops
+                return;
+            }
+            for (;;) {
+                u32 spins = 0;
+                u32 state;
+                while ((state = s.state.load(std::memory_order_acquire)) != 1 && state != 3) {
+                    // FEAT-SGT-079 (SHADGT_RECORDER_B_LATE_PUBLISH, test): a list this thread
+                    // held back is published when due; it does not sleep while one is held.
+                    if (const u64 due = DrawPipe::LateListDue(); due != 0) {
+                        const u64 now = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                std::chrono::steady_clock::now().time_since_epoch())
+                                                .count());
+                        if (now >= due) {
+                            rasterizer->PublishLateList();
+                        } else {
+                            std::this_thread::yield();
+                        }
+                        continue;
+                    }
+                    if (++spins < 20000) {
+                        _mm_pause();
+                    } else {
+                        s.state.wait(state, std::memory_order_acquire);
+                    }
+                }
+                if (state == 3) return;
+                if (DrawPipe::LateListDue() != 0) {
+                    rasterizer->PublishLateList(); // FEAT-SGT-079 (late publish test): before its next work
+                }
+                try {
+                    (*s.work)();
+                } catch (...) {
+                    s.failed = std::current_exception();
+                }
+                s.state.store(2, std::memory_order_release);
+                s.state.notify_all();
+            }
+        }};
+        while (second_recorder->id.load(std::memory_order_acquire) == std::thread::id{}) {
+            std::this_thread::yield();
+        }
+        draw_pipe->SetSecondRecorder(second_recorder->id.load(std::memory_order_acquire));
+        // FEAT-SGT-079 (free52, SHADGT_RECORDER_COUNT=3): owners 2 on, each its own thread, queue and register copy.
+        for (u32 o = 2; second_queue && o < recorder_count; ++o) {
+            std::atomic<std::thread::id> id{};
+            more_threads[o] = std::jthread{[this, o, &id](std::stop_token) {
+                Common::SetCurrentThreadName(o == 2 ? "shadGT:GpuRecorderC" : "shadGT:GpuRecorderD");
+                VideoCore::BufferCache::MarkRecorderThread();
+                Common::SamplingProfiler::RegisterCurrentThread(o == 2 ? "GpuRecorderC" : "GpuRecorderD");
+                Common::GuestClock::MarkGpuCommandThread();
+                recorder_state = recorder_more[o].get();
+                t_second_recorder_thread = true; // past the first: as the second, by its own index below
+                t_recorder_owner = o;
+                Vulkan::Rasterizer::UseRecorderSlot(o);
+                id.store(std::this_thread::get_id(), std::memory_order_release);
+                draw_pipe->RunOwner(o); // its own queue, until the pipe stops
+            }};
+            while (id.load(std::memory_order_acquire) == std::thread::id{}) {
+                std::this_thread::yield();
+            }
+            draw_pipe->SetOwnerRecorder(o, id.load(std::memory_order_acquire));
+        }
+        if (second_queue) {
+            own_lists = true; // FEAT-SGT-079: each owner ends its own runs from its own queue
+        } else if (const char* env = std::getenv("SHADGT_RECORDER_B_OWN_LISTS"); env && env[0] == '1' && job_tags) {
+            own_lists = true;
+            draw_pipe->SetBeforeWork([this] {
+                // Anything but a second owner's draw is the first owner's: the second thread
+                // leaves its context itself before the recorder goes on.
+                if (DrawPipe::JobWork() == 2 || !rasterizer || !rasterizer->SecondContextCurrent()) {
+                    return;
+                }
+                const u64 number = DrawPipe::JobNumber(), info = DrawPipe::JobInfo();
+                Common::UniqueFunction<void> leave{[this, number, info] {
+                    DrawPipe::SetJobNumber(number, info); // the job it leaves for
+                    rasterizer->LeaveToOwner(false);
+                    DrawPipe::SetJobNumber(0);
+                }};
+                second_recorder->Run(leave);
+                ++own_list_trips;
+            });
+            LOG_WARNING(Render, "FEAT-SGT-079: each thread leaves its own context when the owner "
+                                "changes (before every job, the idle hook and urgent work)");
+        }
+    }
     pipe_report_start = std::chrono::steady_clock::now();
     pipelined.store(true, std::memory_order_release);
     // PERF-063: SHADGT_EARLY_FENCES=1 signals graphics fences at decode when the work before
@@ -517,6 +845,7 @@ void Liverpool::Record(Common::UniqueFunction<void>&& work, const char* reason) 
     }
     if (draw_pipe) {
         DrawPipe::SetPushTag(reason ? reason : "record"); // DIAG-069
+        DrawPipe::SetPushWork(6); // FEAT-SGT-079
         draw_pipe->Push(std::move(work));
     } else {
         work();
@@ -540,6 +869,7 @@ void Liverpool::RecordDma(Common::UniqueFunction<void>&& work, VAddr src, u64 sr
             record.seq.store(seq, std::memory_order_release);
             labels_pushed.store(seq, std::memory_order_release);
         }
+        DrawPipe::SetPushWork(5); // FEAT-SGT-079
         draw_pipe->Push(
             [this, seq, work = std::move(work)]() mutable {
                 RecorderParts::Scope part{RecorderParts::Part::Dmas}; // DIAG-GT7-005
@@ -570,6 +900,7 @@ void Liverpool::RecordDma(Common::UniqueFunction<void>&& work, VAddr src, u64 sr
     }
     // Covered by the window's capture, but a barrier for the buffer stage (it changes buffers).
     DrawPipe::SetPushTag("captured dma"); // DIAG-069
+    DrawPipe::SetPushWork(5); // FEAT-SGT-079
     draw_pipe->Push([this, work = std::move(work), capture = window_capture]() mutable {
         RecorderParts::Scope part{RecorderParts::Part::Dmas}; // DIAG-GT7-005
         rasterizer->SetReadCapture(capture.get());
@@ -580,6 +911,7 @@ void Liverpool::RecordDma(Common::UniqueFunction<void>&& work, VAddr src, u64 sr
 
 void Liverpool::RecordSafe(Common::UniqueFunction<void>&& work) {
     if (draw_pipe) {
+        DrawPipe::SetPushWork(7); // FEAT-SGT-079
         draw_pipe->Push(std::move(work), DrawPipe::JobKind::Neutral);
     } else {
         work();
@@ -751,6 +1083,18 @@ bool Liverpool::TryEarlyLabel(VAddr address, std::span<const u8> value, u32 drai
     return true;
 }
 
+bool Liverpool::WindowDone(const EarlyWindow& window, u64 finished) const {
+    const bool by_total = window.end_job <= finished;
+    if (!downstream) {
+        return by_total;
+    }
+    bool done = true;
+    for (u32 o = 0; o < std::min<u32>(DrawPipe::OwnerCount(), 4); ++o) {
+        done = done && DrawPipe::OwnerJobsDone(o) >= window.owner_end[o];
+    }
+    return done;
+}
+
 void Liverpool::NoteEarlyFence() {
 #ifndef NDEBUG
     ++early_stats.early;
@@ -762,10 +1106,15 @@ void Liverpool::NoteEarlyFence() {
         // Windows the recorder has finished are not guarded any more (their captures go back
         // to the pool).
         const u64 done = draw_pipe->FinishedJobs();
-        while (!early_windows.empty() && early_windows.front().end_job <= done) {
+        while (!early_windows.empty() && WindowDone(early_windows.front(), done)) {
+            if (downstream) DrawPipe::NoteWindowRelease(early_windows.front().end_job > done);
             early_windows.pop_front();
         }
-        early_windows.push_back({window_capture, draw_pipe->PushedJobs()});
+        EarlyWindow window{window_capture, draw_pipe->PushedJobs()};
+        for (u32 o = 0; downstream && o < std::min<u32>(DrawPipe::OwnerCount(), 4); ++o) {
+            window.owner_end[o] = draw_pipe->OwnerJobsPushed(o);
+        }
+        early_windows.push_back(std::move(window));
     }
     NewWindow();
 }
@@ -775,26 +1124,32 @@ void Liverpool::WaitForEarlyFences(VAddr page) {
         return;
     }
     u64 wait_until = 0;
+    EarlyWindow need{}; // FEAT-SGT-079 (downstream): each owner's count to wait for
     {
         std::scoped_lock lk{early_windows_mutex};
         const u64 done = draw_pipe->FinishedJobs();
-        while (!early_windows.empty() && early_windows.front().end_job <= done) {
+        while (!early_windows.empty() && WindowDone(early_windows.front(), done)) {
+            if (downstream) DrawPipe::NoteWindowRelease(early_windows.front().end_job > done);
             early_windows.pop_front();
         }
         for (const auto& window : early_windows) {
             if (window.capture->Lists(page)) {
                 wait_until = std::max(wait_until, window.end_job);
+                for (u32 o = 0; o < need.owner_end.size(); ++o) {
+                    need.owner_end[o] = std::max(need.owner_end[o], window.owner_end[o]);
+                }
             }
         }
     }
-    if (wait_until == 0 || draw_pipe->FinishedJobs() >= wait_until) {
+    need.end_job = wait_until;
+    if (wait_until == 0 || WindowDone(need, draw_pipe->FinishedJobs())) {
         return;
     }
     Common::Nvtx::Scope nvtx{"CPU fault: wait for early-fenced work"}; // DIAG-056
 #ifndef NDEBUG
     const auto start = std::chrono::steady_clock::now();
 #endif
-    while (draw_pipe->FinishedJobs() < wait_until) {
+    while (!WindowDone(need, draw_pipe->FinishedJobs())) {
         if (recorder_in_wait.load(std::memory_order_acquire)) {
             // The recorder waits for memory a CPU thread writes; it may be this one.
 #ifndef NDEBUG
@@ -877,18 +1232,153 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
 #endif
         return;
     }
+    // FEAT-SGT-079 (free41, LOCKTIME=1): the GC thread's time making and dealing this job, its waits taken out.
+    struct MakingTime {
+        u64 from = 0, waits = 0;
+        MakingTime() {
+            if (!Native::LockTime::t_gc_thread) return;
+            waits = Native::LockTime::GcWaitSum();
+            from = Native::LockTime::Ticks();
+        }
+        ~MakingTime() {
+            if (!from) return;
+            const u64 spent = Native::LockTime::Ticks() - from;
+            const u64 waited = Native::LockTime::GcWaitSum() - waits;
+            Native::LockTime::GcAdd(Native::LockTime::g_gc.making, spent > waited ? spent - waited : 0);
+            Native::LockTime::GcAdd(Native::LockTime::g_gc.makes, 1);
+        }
+    } making_time;
     const u64 ahead_sequence = read_ahead_states && !compute ? read_ahead_states->NextDrawSequence() : 0;
+    u32 chunk_tag = 0; // FEAT-SGT-079
+    if (chunk_tag_mode) {
+        u64 key = 1;
+        if (!compute) {
+            key = XXH3_64bits(&regs.color_buffers, sizeof(regs.color_buffers));
+            key = XXH3_64bits_withSeed(&regs.depth_buffer, sizeof(regs.depth_buffer), key) | 2;
+        }
+        if (key != chunk_tag_key) {
+            chunk_tag_key = key;
+            chunk_tag_index = 0;
+        } else {
+            ++chunk_tag_index;
+        }
+        bool second = !compute && chunk_tag_index != 0 &&
+                      ((chunk_tag_index - 1) / chunk_tag_size) % 2 == 1;
+        if (even_deal != 0) { // FEAT-SGT-079 (free41): the even deal; same chunks, a chunk's owner by cost
+            const u64 frames = even_frames; // the flips queued so far (the frame book's count needs it on)
+            const u64 pushed = draw_pipe->PushedJobs();
+            if (frames != even_frame) {
+                even_frame = frames;
+                even_account = {};
+                even_run = 0; // free49
+            } else if (pushed > even_pushed) { // the other jobs queued since the last one: the first owner's
+                even_account[0] += (pushed - even_pushed) * even_weights[3];
+            }
+            even_pushed = pushed + 1; // this job
+            if (compute || chunk_tag_index == 0) {
+                even_owner = 0;
+                // free49: a run of a pass starts (the affinity's tag). free51: counted by its own key.
+                if (!compute) even_run = even_affinity ? NextPassRun(chunk_tag_key, frames) : even_run + 1;
+            } else if ((chunk_tag_index - 1) % chunk_tag_size == 0) { // a chunk starts
+                const u32 chunk = (chunk_tag_index - 1) / chunk_tag_size;
+                u32 pick = 0;
+                // FEAT-SGT-079 (free52): owners from 2 on are dealt to only for a job that will run at level 3 without
+                // a turn (their draws never wait for one); otherwise the two owners, as before.
+                const u32 deal_owners = even_owners > 2 && (Native::LockTime::FreeLevelOf(pushed + 1) == 3 && !Native::LockTime::FreeKeepsTurn()) ? even_owners : 2;
+                if (even_deal == 2 || chunk != 0) {
+                    for (u32 o = 1; o < deal_owners; ++o) {
+                        if (even_account[o] < even_account[pick]) pick = o;
+                    }
+                    // FEAT-SGT-079 (free49, SHADGT_RECORDER_B_AFFINITY=1, with EVEN): the chunk stays with the owner
+                    // that had it (this pass's targets, the frame's run of them, this chunk) in one of the last two
+                    // frames unless that owner is a chunk's cost or more ahead of the least: each recorder keeps
+                    // meeting its own ranges, its per-context memos and its cache's lines. Only an earlier frame's
+                    // entry is followed. Command thread only; owners by index (N-shaped).
+                    if (even_affinity) {
+                        const u64 tag = (chunk_tag_key ^ (u64(even_run) << 32 | (u64(chunk) + 1)) * 0x9E3779B97F4A7C15ull) | 1;
+                        AffinityEntry& e = even_affinity_table[size_t(tag >> 52)];
+                        u32 counted = 6; // no entry
+                        const bool usable = e.tag == tag && e.owner < deal_owners && e.frame < frames && frames - e.frame <= 2;
+                        if (!usable && Native::LockTime::Timed()) { // free51: why not
+                            namespace L = Native::LockTime;
+                            L::Count(L::g_affinity_miss[e.tag == 0              ? L::AffinityEmpty
+                                                        : e.tag != tag          ? L::AffinityOtherTag
+                                                        : e.frame >= frames     ? L::AffinitySameFrame
+                                                                                : L::AffinityOld]);
+                        }
+                        if (usable) {
+                            const u64 slack = u64(chunk_tag_size) * even_weights[0];
+                            if (e.owner == pick) {
+                                counted = 3; // the cost's pick agreed
+                            } else if (even_account[e.owner] <= even_account[pick] + slack) {
+                                pick = e.owner;
+                                counted = 4; // kept on its owner against the cost's pick
+                            } else {
+                                counted = 5; // moved: its owner too far ahead
+                            }
+                        }
+                        Native::LockTime::Count(Native::LockTime::g_pipe_path[counted]);
+                        e = AffinityEntry{tag, frames, pick};
+                    }
+                }
+                even_owner = pick;
+            }
+            // free52: a chunk of an owner from 2 on whose next job would not run at level 3 (a fall-back or a level
+            // switch since its start) goes on with owner 1.
+            if (even_owner >= 2 && !compute && chunk_tag_index != 0 && !(Native::LockTime::FreeLevelOf(pushed + 1) == 3 && !Native::LockTime::FreeKeepsTurn())) {
+                even_owner = 1;
+            }
+            even_account[compute ? 0 : even_owner] +=
+                compute ? even_weights[2] : even_weights[even_owner == 0 ? 0 : 1];
+            second = even_owner != 0; // the tag's owner bit (not the first owner)
+        }
+        // free52: an owner from 2 on is named in bits 3-7 (OwnerOfTag); owners 0 and 1 leave them clear, as before.
+        const u32 owner_bits = second && even_owner >= 2 ? (even_owner & 31) << 3 : 0;
+        chunk_tag = 1 | (second ? 2 : 0) | (compute ? 4 : 0) | owner_bits | (std::min<u32>(chunk_tag_index, 0xffffff) << 8);
+    }
     // PERF-056: the delta vectors go back and forth between the threads with their capacity.
     std::vector<u32> delta = delta_recycler.Take();
     delta.clear();
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): each owner's copy gets its own jobs' changes. The
+    // second's job takes every block written since its last job; the first's job its own changes,
+    // after the second's (queued before it as a catch-up).
+    const bool to_second = second_queue && (chunk_tag & 2) != 0;
+    // FEAT-SGT-079 (free52): the owner by index (1 with two owners). Owners from 2 on get this job's blocks before
+    // owner `to_owner` takes its own pending ones; with two owners nothing more is done than before.
+    const u32 to_owner = to_second ? std::min(OwnerOfTag(chunk_tag), recorder_count - 1) : 0;
+    if (second_queue) {
+        for (u32 o = 2; o < recorder_count; ++o) {
+            if (o != to_owner) regs_dirty.OrInto(regs_pending_more[o]);
+        }
+        if (to_second) {
+            if (to_owner != 1) regs_dirty.OrInto(regs_pending_b); // free52: a third owner's job, for the second
+            regs_dirty.Absorb(PendingOf(to_owner));
+        } else {
+            regs_dirty.OrInto(regs_pending_b);
+        }
+    }
     regs_dirty.Collect(std::span<const u32, Regs::NumRegs>{regs.reg_array}, delta);
     std::optional<ComputeProgram> cs;
     if (compute) {
         cs = GetCsRegs();
+        if (second_queue) {
+            cs_for_b = cs; // FEAT-SGT-079
+            for (u32 o = 2; o < recorder_count; ++o) cs_for_more[o] = cs; // free52
+        }
     }
     std::unique_ptr<Regs> expected;
     if (verify_interval != 0 && ++verify_count % verify_interval == 0) {
         expected = std::make_unique<Regs>(regs);
+    }
+    if (to_second) {
+        first_catch_up.insert(first_catch_up.end(), delta.begin(), delta.end());
+        catch_up_cb = last_cb_extent;
+        catch_up_db = last_db_extent;
+        cs = std::exchange(CsFor(to_owner), std::nullopt);
+        // The second copy against the registers as they are now, every so many of its jobs (free52: the second's only).
+        if (to_owner == 1 && recorder_b_check && ++second_queue_pushed % recorder_b_check == 0 && !expected) {
+            expected = std::make_unique<Regs>(regs);
+        }
     }
     // PERF-047: the pipeline is selected now, on this thread, from these registers; the
     // recorder checks the selection against the memory it sees before using it.
@@ -906,9 +1396,12 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     }
     decode_draw_packet = nullptr;
 #endif
+    const u64 draw_tag = std::exchange(decode_draw_tag, 0); // FEAT-SGT-080
+    const u64 select_from = Native::LockTime::t_gc_thread ? Native::LockTime::Ticks() : 0; // free42: LOCKTIME
     if (direct_draw && rasterizer->SelectsPipelinesAhead() && !prepared_draw) {
-        selected = compute ? rasterizer->SelectComputePipelineAhead()
-                           : rasterizer->SelectPipelineAhead();
+        selected = compute       ? rasterizer->SelectComputePipelineAhead()
+                   : seen_select ? rasterizer->SelectSeenAhead(draw_tag, seen_regs_written)
+                                 : rasterizer->SelectPipelineAhead();
     }
     // PERF-GT7-031: an indirect draw's pipeline is selected now too, with its parameters (its
     // arguments, in GPU memory, don't change it). In GT7's pause menu a fifth of the draws are
@@ -937,6 +1430,10 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         Native::ShadowCheckPipeline(selected ? selected->pipeline : nullptr, selected != nullptr);
     }
 #endif
+    if (select_from) { // FEAT-SGT-079 (free42, LOCKTIME=1): the selection's share of the GC thread's making
+        Native::LockTime::GcAdd(Native::LockTime::g_gc.selecting, Native::LockTime::Ticks() - select_from);
+        if (selected) Native::LockTime::GcAdd(Native::LockTime::g_gc.selects, 1);
+    }
     // PERF-SGT-299: the pipeline selected ahead is built; read-ahead would only find it again.
     const bool built_ahead = selected && !selected->is_compute && selected->pipeline != nullptr;
     // PERF-062: the upload epoch this draw is decoded in; its pages are hashed now, on this
@@ -1038,15 +1535,54 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                                               : static_cast<const void*>(selected.get());
     const void* const delta_hint = delta.data();
     const size_t delta_hint_bytes = std::min<size_t>(delta.size() * sizeof(u32), 512);
+    // FEAT-SGT-091: and the first two stages' user data. The job itself asks for it as it installs the
+    // stages (PERF-GT7-122), which was too late: its first V# still took 0.35 ms a frame to arrive.
+    std::array<std::pair<const void*, size_t>, 2> data_hints{};
+    if (const auto* const chosen = staged ? staged->selected.get() : selected.get();
+        chosen && !compute && (Common::BufferParts() & Common::BufferPlans)) {
+        u32 hints = 0;
+        for (const auto& stage : chosen->stages) {
+            if (!stage.present || stage.flattened.empty()) continue;
+            if (stage.same_run) continue; // FEAT-SGT-094: not read
+            data_hints[hints] = {stage.flattened.data(),
+                                 std::min<size_t>(stage.flattened.size() * sizeof(u32), 1024)};
+            if (++hints == data_hints.size()) break;
+        }
+    }
     DrawPipe::Work job{[this, delta = std::move(delta), cs, cb_extent = last_cb_extent,
                      db_extent = last_db_extent, expected = std::move(expected),
                      selected = std::move(selected), draw = std::move(draw),
-                     decode_epoch, capture = std::move(capture), staged, indirect_selected, ahead_sequence
+                     decode_epoch, capture = std::move(capture), staged, indirect_selected, ahead_sequence,
+                     chunk_tag, to_second, to_owner
 #ifndef NDEBUG
                      , trace_id, pair_token
 #endif
                      ]() mutable {
         RecorderParts::Scope part{RecorderParts::Part::DrawJobs}; // DIAG-GT7-005
+        const u64 job_number = DrawPipe::JobNumber(); // FEAT-SGT-079
+        const u64 job_info = DrawPipe::JobInfo();
+        if (job_tags && Native::LockTime::Timed()) { // FEAT-SGT-079 (free32): a check for the 10 s line only
+            if (job_number == 0 || draw_pipe->PushedJobs() - job_number >= JobTagsSize) {
+                ++job_number_far;
+            } else if (job_tags[job_number & (JobTagsSize - 1)].load(std::memory_order_relaxed) == chunk_tag) {
+                ++job_number_agrees;
+            } else {
+                ++job_number_differs;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now - job_number_reported >= std::chrono::seconds{10}) {
+                if (job_number_reported != std::chrono::steady_clock::time_point{}) {
+                    LOG_WARNING(Render, "FEAT-SGT-079 job numbers in 10 s: at {} draw jobs the recorder's count "
+                                        "was the number the command thread queued the job with, at {} it was "
+                                        "not; {} could not be looked up; the second thread was asked to "
+                                        "leave its context {} times",
+                                job_number_agrees, job_number_differs, job_number_far, own_list_trips);
+                    own_list_trips = 0;
+                }
+                job_number_reported = now;
+                job_number_agrees = job_number_differs = job_number_far = 0;
+            }
+        }
         if (ahead_sequence && read_ahead_states) read_ahead_states->NoteRecorderStarted(ahead_sequence);
 #ifndef NDEBUG
         GeometryTrace::Scope trace_scope{trace_id};
@@ -1060,28 +1596,165 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             reinterpret_cast<std::uintptr_t>(sel->pipeline),
             reinterpret_cast<std::uintptr_t>(sel->compute), indirect_selected, bool(staged));
 #endif
-        auto& state = *recorder;
-        RegsDelta<Regs::NumRegs>::Apply(delta, std::span<u32, Regs::NumRegs>{state.regs.reg_array});
+        // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): a second owner's job runs on the second thread
+        // and brings its own copy up to date.
+        auto& state = to_second ? *OwnerState(to_owner) : *recorder; // free52: the owner's own copy, by index
+        state.BringUpToDate(delta, cb_extent, db_extent);
         if (cs) {
             state.cs = *cs;
         }
-        state.cb_extent = cb_extent;
-        state.db_extent = db_extent;
-        if (expected) {
+        if (expected && to_second) {
+            // free52: counted for the second owner's copy only (the count is that thread's).
+            if (to_owner == 1 && std::memcmp(&state.regs, expected.get(), sizeof(Regs)) != 0) {
+                ++second_recorder->differs; // the second copy against the command thread's registers
+            }
+        } else if (expected) {
             VerifyRecorderRegs(*expected);
         }
-        rasterizer->SetSelectedPipeline(sel.get());
-        rasterizer->SetDrawEpoch(sel && !indirect_selected ? decode_epoch : 0);
-        rasterizer->SetReadCapture(capture.get());
-        rasterizer->SetBufferPlan(staged ? &staged->plan : nullptr);
-        draw();
+        if (second_queue) {
+            // FEAT-SGT-079: each thread applied its own jobs' changes above.
+        } else if (recorder_b && second_recorder) {
+            // FEAT-SGT-079: the second thread applies the changes to its copy itself.
+            auto& s = *second_recorder;
+            s.pending_delta.insert(s.pending_delta.end(), delta.begin(), delta.end());
+            if (cs) {
+                s.pending_cs = *cs;
+            }
+            ++s.pending_jobs;
+        } else if (recorder_b) { // FEAT-SGT-079
+            auto& second = *recorder_b;
+            second.BringUpToDate(delta, cb_extent, db_extent);
+            if (cs) {
+                second.cs = *cs;
+            }
+            if (recorder_b_check && ++recorder_b_jobs % recorder_b_check == 0 &&
+                std::memcmp(&second.regs, &state.regs, sizeof(Regs)) != 0) {
+                static u32 reports = 0;
+                if (reports++ < 20) {
+                    LOG_ERROR(Render, "FEAT-SGT-079: the second copy of the draw registers differs");
+                }
+            }
+        }
+        // The draw's epoch and read capture are per thread: set on the thread that records.
+        const auto record = [&] {
+            rasterizer->SetSelectedPipeline(sel.get());
+            rasterizer->SetDrawEpoch(sel && !indirect_selected ? decode_epoch : 0);
+            rasterizer->SetReadCapture(capture.get());
+            rasterizer->SetBufferPlan(staged ? &staged->plan : nullptr);
+            t_chunk_tag = chunk_tag; // FEAT-SGT-079
+            // The second thread records this job for the recorder: it takes the job's number.
+            const bool lent = t_second_recorder_thread;
+            if (lent) DrawPipe::SetJobNumber(job_number, job_info);
+            SCOPE_EXIT {
+                if (lent) DrawPipe::SetJobNumber(0);
+                t_chunk_tag = 0;
+                rasterizer->SetBufferPlan(nullptr);
+                rasterizer->SetReadCapture(nullptr);
+                rasterizer->SetDrawEpoch(0);
+                rasterizer->SetSelectedPipeline(nullptr);
+            };
+            draw();
+        };
+        // FEAT-SGT-079: on the second thread, in turn. Whether the second context can take the
+        // draw is settled here, before the thread is chosen: the thread follows the context.
+        // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): the job is already on its owner's thread.
+        const bool second_takes = !second_queue && second_recorder && (chunk_tag & 2) != 0 &&
+                                  rasterizer->SecondRecorderMayTake();
+        if (!second_queue && second_recorder && (chunk_tag & 2) != 0 && !second_takes) {
+            ++second_recorder_kept;
+        }
+        if (own_lists && second_takes) {
+            rasterizer->LeaveToOwner(true); // the recorder leaves its own context before it lends
+        }
+        if (second_takes) {
+            Common::UniqueFunction<void> on_second{[&] {
+                if (recorder_b) {
+                    auto& s = *second_recorder;
+                    auto& second = *recorder_b;
+                    second.BringUpToDate(s.pending_delta, cb_extent, db_extent);
+                    if (s.pending_cs) {
+                        second.cs = *s.pending_cs;
+                        s.pending_cs.reset();
+                    }
+                    s.applied_words += s.pending_delta.size();
+                    s.applied_jobs += s.pending_jobs;
+                    s.pending_delta.clear();
+                    s.pending_jobs = 0;
+                }
+                DrawPipe::SetJobOwner(1); // FEAT-SGT-079 (free17): the mark book's owner of this job
+                record();
+                DrawPipe::NoteOwnerJobDone(1); // FEAT-SGT-079: this thread's own count
+            }};
+            second_recorder->Run(on_second);
+            // The second thread is parked and up to date with this job: the copies must agree.
+            if (recorder_b && ++second_recorder_jobs % 256 == 0 &&
+                (std::memcmp(&recorder_b->regs, &state.regs, sizeof(Regs)) != 0 ||
+                 std::memcmp(&recorder_b->cs, &state.cs, sizeof(state.cs)) != 0)) {
+                ++second_recorder->differs;
+            } else if (!recorder_b) {
+                ++second_recorder_jobs;
+            }
+        } else if (to_second) {
+            // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): on the second thread, from its own queue,
+            // after its owner's turn came. A turn it does not hold (the second context not made
+            // yet, or a refused hand-over) is counted; the deal then decides as before.
+            // free52: the counts are the second thread's; an owner's from 2 on records only.
+            if (to_owner == 1 && !rasterizer->SecondContextCurrent()) ++second_queue_not_own;
+            record();
+            if (to_owner == 1) {
+                ++second_recorder_jobs;
+                auto& s = *second_recorder;
+                ++s.applied_jobs;
+                s.applied_words += delta.size();
+            }
+        } else {
+            record();
+            if (!second_queue && (chunk_tag & 2) != 0) DrawPipe::NoteOwnerJobKept(); // FEAT-SGT-079
+        }
+        if (second_recorder && (!second_queue || to_owner == 1) && Native::LockTime::Timed()) { // free32: the 10 s lines only; free52: the second thread's
+            const auto now = std::chrono::steady_clock::now();
+            if (now - second_recorder_reported >= std::chrono::seconds{10}) {
+                if (second_recorder_reported != std::chrono::steady_clock::time_point{}) {
+                    auto& s = *second_recorder;
+                    LOG_WARNING(Render, "FEAT-SGT-079 second thread in 10 s: {} draws recorded on it; it applied "
+                                        "the register changes of {} jobs to its own copy ({} words); the copies "
+                                        "differed at {} of the checks (one every 256 of its draws); the "
+                                        "recorder kept {} of its draws (the second context could not take them)",
+                                second_recorder_jobs, s.applied_jobs, s.applied_words, s.differs,
+                                second_recorder_kept);
+                    second_recorder_kept = 0;
+                    s.applied_jobs = s.applied_words = s.differs = 0;
+                    if (second_queue) {
+                        const auto q = draw_pipe->TakeSplitStats();
+                        // FEAT-SGT-079 (free53): owners past the second, appended (nothing at two).
+                        std::string more_owners;
+                        for (u32 o = 2; o < std::min<u32>(DrawPipe::OwnerCount(), DrawPipe::MaxOwners); ++o) {
+                            more_owners += fmt::format("; owner {}: jobs taken {}, waits for another owner {} ({} us, "
+                                                       "longest {} us), another owner's mark short {}",
+                                                       o, q.taken[o], q.waits[o], q.wait_us[o], q.wait_max_us[o],
+                                                       q.mark_short[o]);
+                        }
+                        LOG_WARNING(Render, "FEAT-SGT-079 second queue in 10 s: jobs taken by the recorder {}, by the "
+                                            "second thread {}; waits for the other owner: recorder {} ({} us, longest "
+                                            "{} us), second thread {} ({} us, longest {} us); runs ended by the "
+                                            "recorder {}, by the second thread at an end item {} / when it ran dry {}; "
+                                            "register catch-ups {}; the other owner's mark short: recorder {}, second "
+                                            "thread {}; idle hook deferred {}, urgent work deferred {}; fallback: second "
+                                            "owner's draws recorded while the turn was not its context's {}{}",
+                                    q.taken[0], q.taken[1], q.waits[0], q.wait_us[0], q.wait_max_us[0], q.waits[1],
+                                    q.wait_us[1], q.wait_max_us[1], q.leaves, q.gc_ends, q.self_ends, q.catch_ups,
+                                    q.mark_short[0], q.mark_short[1], q.idle_deferred, q.urgent_deferred,
+                                    second_queue_not_own, more_owners);
+                        second_queue_not_own = 0;
+                    }
+                }
+                second_recorder_reported = now;
+                second_recorder_jobs = 0;
+            }
+        }
 #ifndef NDEBUG
         if (trace_id) GeometryTrace::Record("recorder_end", trace_id);
 #endif
-        rasterizer->SetBufferPlan(nullptr);
-        rasterizer->SetReadCapture(nullptr);
-        rasterizer->SetDrawEpoch(0);
-        rasterizer->SetSelectedPipeline(nullptr);
         delta_recycler.Give(std::move(delta));
         if (sel) {
             rasterizer->RecycleSelectedPipeline(std::move(sel));
@@ -1089,6 +1762,38 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     }};
     job.SetPrefetchHint(0, selection_hint, selection_hint ? 960 : 0);
     job.SetPrefetchHint(1, delta_hint, delta_hint_bytes);
+    for (u32 i = 0; i < data_hints.size(); ++i) {
+        job.SetPrefetchHint(2 + i, data_hints[i].first, data_hints[i].second);
+    }
+    // FEAT-SGT-079 (free18): the frame book's first-into note: this draw is the first into its colour
+    // target (CB0) in the frame (frames counted at the flip jobs queued so far).
+    if (!compute && DrawPipe::frame_book_on.load(std::memory_order_relaxed)) {
+        static std::unordered_map<VAddr, u64> target_frames; // this thread only
+        static VAddr last_target = 0;
+        static u64 last_frame = ~u64{0};
+        bool first = false;
+        if (regs.color_control.mode != ColorControl::OperationMode::Disable && regs.color_buffers[0] &&
+            regs.color_target_mask.GetMask(0)) {
+            const VAddr target = regs.color_buffers[0].Address();
+            const u64 frames = DrawPipe::FramesPushed();
+            if (frames != last_frame && target_frames.size() > 4096) {
+                target_frames.clear(); // at a frame's first draw: every entry is of a past frame
+            }
+            if (target != last_target || frames != last_frame) {
+                auto [it, fresh] = target_frames.try_emplace(target, frames);
+                first = fresh || it->second != frames;
+                it->second = frames;
+                last_target = target;
+                last_frame = frames;
+            }
+        }
+        DrawPipe::SetPushFirstInto(first);
+    }    DrawPipe::SetPushWork(compute ? 3 : (chunk_tag & 2) != 0 ? 2 : 1); // FEAT-SGT-079
+    if (recorder_count > 2 && !compute && (chunk_tag & 2) != 0) DrawPipe::SetPushOwner(OwnerOfTag(chunk_tag)); // free52
+    DrawPipe::SetPushPassFirst(!compute && chunk_tag != 0 && (chunk_tag >> 8) == 0); // FEAT-SGT-079
+    if (job_tags) { // FEAT-SGT-079: this thread is the only one that queues jobs
+        job_tags[(draw_pipe->PushedJobs() + 1) & (JobTagsSize - 1)].store(chunk_tag, std::memory_order_relaxed);
+    }
     draw_pipe->Push(std::move(job), kind, std::move(prepare), std::move(order));
     if (read_ahead_states && !compute) {
         OfferDrawState(ahead_sequence, built_ahead
@@ -1193,6 +1898,7 @@ bool Liverpool::WaitsYieldToRecorder() const {
 }
 
 void Liverpool::SyncRecorder(std::string_view reason) {
+    if (rasterizer) rasterizer->ForgetPixelRun(); // FEAT-SGT-094: memory may be written after it
     if (!draw_pipe) {
         return;
     }
@@ -1200,6 +1906,7 @@ void Liverpool::SyncRecorder(std::string_view reason) {
 #ifndef NDEBUG
     const auto start = std::chrono::steady_clock::now();
 #endif
+    Native::LockTime::GcWaitScope gc_wait{Native::LockTime::GcDrain}; // FEAT-SGT-079 (free41): the GC thread's only
     draw_pipe->Drain();
 #ifndef NDEBUG
     auto& entry = sync_reasons[reason];
@@ -1254,6 +1961,7 @@ void Liverpool::RecordLabelWrite(VAddr address, std::vector<u8> value,
         labels_pushed.store(label_seq, std::memory_order_release);
     }
     DrawPipe::SetPushTag("label write"); // DIAG-069
+    DrawPipe::SetPushWork(4); // FEAT-SGT-079
     draw_pipe->Push([this, address, job, label_seq, work = std::move(work)] {
         RecorderParts::Scope part{RecorderParts::Part::Labels}; // DIAG-GT7-005
         work();
@@ -1352,6 +2060,11 @@ void Liverpool::VerifyRecorderRegs(const Regs& expected) {
                           actual[i], expected.reg_array[i]);
             }
             recorder->regs = expected;
+            recorder->versions.Touch(RegVersions::All); // FEAT-SGT-088
+            if (recorder_b) { // FEAT-SGT-079
+                recorder_b->regs = expected;
+                recorder_b->versions.Touch(RegVersions::All);
+            }
             return;
         }
     }
@@ -1472,7 +2185,9 @@ bool Liverpool::WritesLiveCommands(VAddr address, u64 size) const {
 }
 
 bool Liverpool::IsGpuThread(std::thread::id id) const {
-    return id == gpu_id || (Pipelined() && id == draw_pipe->RecorderThreadId());
+    return id == gpu_id ||
+           (Pipelined() && (id == draw_pipe->RecorderThreadId() || // FEAT-SGT-079: or the second recorder
+                            (second_recorder && id == second_recorder->id.load(std::memory_order_acquire))));
 }
 
 #ifdef __linux__
@@ -1483,6 +2198,7 @@ bool Liverpool::IsGpuThreadTid(u32 tid) const {
 
 void Liverpool::OnGpuThreadFault() {
     if (Pipelined() && std::this_thread::get_id() == gpu_id) {
+        Native::LockTime::GcWaitScope gc_wait{Native::LockTime::GcDrain}; // FEAT-SGT-079 (free41)
         draw_pipe->Drain();
     }
 }
@@ -1553,10 +2269,13 @@ void Liverpool::ProcessCommands() {
     // Process incoming commands with high priority
     while (num_commands) {
         Common::UniqueFunction<void> callback{};
+        bool frame_end = false;
         {
             std::scoped_lock lk{submit_mutex};
             callback = std::move(command_queue.front());
             command_queue.pop();
+            frame_end = command_frame_end.front(); // FEAT-SGT-079 (free18)
+            command_frame_end.pop();
             --num_commands;
         }
         if (record) {
@@ -1564,6 +2283,9 @@ void Liverpool::ProcessCommands() {
             // PERF-063: flips and fault flushes read no guest memory for the window's work (a
             // barrier for the buffer stage all the same).
             if (draw_pipe) {
+                DrawPipe::SetPushWork(8); // FEAT-SGT-079
+                if (frame_end) DrawPipe::SetPushFrameEnd(); // FEAT-SGT-079 (free18): a flip
+                even_frames += frame_end; // FEAT-SGT-079 (free41): the even deal's frame
                 draw_pipe->Push(std::move(callback));
             } else {
                 callback();
@@ -1589,8 +2311,17 @@ void Liverpool::Process(std::stop_token stoken) {
     gpu_tid = gettid();
 #endif
     [[maybe_unused]] bool boosted = false;
+    Native::LockTime::t_gc_thread = Native::LockTime::Timed(); // FEAT-SGT-079 (free41)
 
     while (!stoken.stop_requested()) {
+        if (Native::LockTime::t_gc_thread) [[unlikely]] { // FEAT-SGT-079 (free41): the report's CPU read
+            auto& gc = Native::LockTime::g_gc;
+            if (gc.handle.load(std::memory_order_relaxed) == 0) {
+                if (auto* get = Native::LockTime::g_thread_handle.load(std::memory_order_relaxed)) {
+                    gc.handle.store(get(), std::memory_order_relaxed);
+                }
+            }
+        }
 #ifdef RYTY_GPU
         native_priority.Update(Vulkan::NativeModeRequested() && Common::NativeCpuPriorityRequested());
 #endif
@@ -1599,6 +2330,8 @@ void Liverpool::Process(std::stop_token stoken) {
         }
         Common::UpdateCoreOwner(0, true); // PERF-GT7-048
         {
+            Native::LockTime::WhereScope where_wait{Native::LockTime::AtGcWait}; // FEAT-SGT-079 (free20)
+            Native::LockTime::GcWaitScope gc_wait{Native::LockTime::GcGame}; // FEAT-SGT-079 (free41)
             std::unique_lock lk{submit_mutex};
             const auto has_work = [this] { return num_commands || num_tasks || submit_done; };
             // PERF-098: while the splash screen shows, or stored pipelines remain, the idle
@@ -1646,6 +2379,7 @@ void Liverpool::Process(std::stop_token stoken) {
             ProcessCommands();
 
             curr_qid = (curr_qid + 1) % num_mapped_queues.load(std::memory_order_acquire);
+            Native::LockTime::SetWhere(Native::LockTime::AtGcDecode, u32(curr_qid)); // FEAT-SGT-079 (free20)
 
             auto& queue = mapped_queues[curr_qid];
 
@@ -2166,6 +2900,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 case PM4CmdNop::PayloadType::PatchedFlip: {
                     // There is no evidence that GPU CP drives flip events by parsing
                     // special NOP packets. For convenience lets assume that it does.
+                    DrawPipe::SetPushFrameEnd(); // FEAT-SGT-079 (free18): an EOP flip ends the frame
+                    ++even_frames;               // FEAT-SGT-079 (free41): the even deal's frame
                     RecordSafe(
                         [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip); });
                     break;
@@ -2218,6 +2954,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 regs.SetDefaults();
                 regs_dirty.MarkAll();
                 pipeline_regs_written = true;
+                seen_regs_written = true; // FEAT-SGT-080
                 break;
             }
             case PM4ItOpcode::SetConfigReg: {
@@ -2398,6 +3135,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 staged_index_offset = 0; // MT-005
                 decode_draw_packet = cmd_address; // OPT-012
+                decode_draw_tag = seen_select ? PM4CmdNop::DrawTagOf(lookahead_dcb) : 0; // FEAT-SGT-080
                 const bool world_hud = PM4CmdNop::FollowsWorldSpaceDraw(lookahead_dcb);
                 RecordDraw(
                     [this, cmd_address, world_hud] {
@@ -2437,6 +3175,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const u32 index_offset = draw_index_off->index_offset;
                 staged_index_offset = index_offset; // MT-005
                 decode_draw_packet = cmd_address; // OPT-012
+                decode_draw_tag = seen_select ? PM4CmdNop::DrawTagOf(lookahead_dcb) : 0; // FEAT-SGT-080
                 const bool world_hud = PM4CmdNop::FollowsWorldSpaceDraw(lookahead_dcb);
                 RecordDraw(
                     [this, cmd_address, index_offset, world_hud] {
@@ -2471,6 +3210,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 decode_draw_packet = cmd_address; // OPT-012
+                decode_draw_tag = seen_select ? PM4CmdNop::DrawTagOf(lookahead_dcb) : 0; // FEAT-SGT-080
                 const bool world_hud = PM4CmdNop::FollowsWorldSpaceDraw(lookahead_dcb);
                 RecordDraw(
                     [this, cmd_address, world_hud] {
@@ -3131,6 +3871,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::WaitRegMem: {
+                if (rasterizer) rasterizer->ForgetPixelRun(); // FEAT-SGT-094: the CPU wrote before it
                 const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
                 // ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
                 // Optimization: VO label waits are special because the emulator
@@ -3221,6 +3962,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const bool waited = !wait_reg_mem->Test(regs.reg_array);
                 if (vo_port->IsVoLabel(wait_addr) &&
                     num_tasks == mapped_queues[GfxQueueId].submits.size()) {
+                    Native::LockTime::GcWaitScope gc_wait{Native::LockTime::GcFlip}; // FEAT-SGT-079 (free41)
                     vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); },
                                          report_wait);
                     if (waited) {
@@ -3928,6 +4670,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::WaitRegMem: {
+                if (rasterizer) rasterizer->ForgetPixelRun(); // FEAT-SGT-094: the CPU wrote before it
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
             const auto wait_start = FrontendWaitNow();

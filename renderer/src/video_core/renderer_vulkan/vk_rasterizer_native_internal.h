@@ -50,6 +50,7 @@
 #include "ryty_gpu/native/writeback_plan.h"
 #include "ryty_gpu/native/page_download_ranges.h"
 #include "ryty_gpu/native/safe_page_snapshot.h"
+#include "ryty_gpu/native/gpu_write_pages.h"
 #include "ryty_gpu/native/upload_cause.h"
 #include "ryty_gpu/native/local_tiled_source.h"
 #include "video_core/renderer_vulkan/async_mirror_buffer.h"
@@ -60,6 +61,7 @@
 #include "video_core/renderer_vulkan/snapshot_protection_receipt.h"
 #include "common/mapping_writeback_gate.h"
 #include "common/scope_exit.h"
+#include "common/lean_switch.h"
 #include "video_core/renderer_vulkan/snapshot_source_hints.h"
 #include "video_core/renderer_vulkan/freshness_range_search.h"
 #include "video_core/renderer_vulkan/draw_preparation_options.h"
@@ -516,6 +518,17 @@ inline ParallelRuntime* FindParallelRuntime(const NativeRenderer* renderer) {
     cache={renderer,it==parallel_sidecars.end()?nullptr:it->second.get(),parallel_sidecars_generation.load(std::memory_order_relaxed)};
     return cache.sidecar;
 }
+/// FEAT-SGT-088: a part of a draw's set-up, timed for the draws RecordDraw picks.
+struct SetupClock {
+    Native::MemoCounter counter;
+    u64 from;
+    SetupClock(bool timed, Native::MemoCounter counter_)
+        : counter{counter_}, from{timed ? __rdtsc() : 0} {}
+    SetupClock(const SetupClock&) = delete;
+    ~SetupClock() {
+        if (from) Native::MemoCount(counter, __rdtsc() - from);
+    }
+};
 inline bool ParallelRecordingRequested() {
     static const bool requested=[] {const char* p=std::getenv("SHADGT_PARALLEL_RECORDING");return p&&p[0]=='1'&&p[1]=='\0';}();return requested;
 }
@@ -1072,6 +1085,22 @@ inline bool MatchExperimentalCompositionTexture(AmdGpu::Image& sharp, const Shad
         }
     }
     return true;
+}
+
+/// FEAT-SGT-087: whether MatchExperimentalCompositionTexture may change a T# of the stage or note
+/// something from one (its conditions, without the T#'s): its pictures then depend on more than
+/// their T#s.
+inline bool CompositionReads(const Shader::Info& stage) {
+    static const bool never = [] {
+        const u32 width = RytySceneSize().width, height = RytySceneSize().height;
+        return width < 320 || width > 7680 || height < 180 || height > 2160 ||
+               (width == 1920 && height == 1080);
+    }();
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADGT_EXPERIMENTAL_SCENE_VIEWPORT");
+        return (env && std::strcmp(env, "1") == 0) || RytyWideScene();
+    }();
+    return !never && (enabled || stage.pgm_hash == 0x5589ec47 || stage.pgm_hash == 0xcc4e73c3);
 }
 
 inline std::pair<u32, u64> DiagnosticPassOptions(u64 frame) {
@@ -1827,6 +1856,12 @@ inline VAddr PerFrameEnd() {
     return end != 0 ? end : PerFrameListed().second;
 }
 
+inline u64 NativeRenderer::RangeCut(u64 views) const {
+    return PerFrameEnd() +
+           (1 + unmap_generation.load(std::memory_order_acquire) + views) * 0x9E3779B97F4A7C15ull +
+           u64(buffer_hard_generation) * 0xC2B2AE3D27D4EB4Full; // (a shift lost its top bits)
+}
+
 /// FIX-GT7-122: whether [address, address + size) is inside GT7's per-frame memory as seen.
 inline bool InPerFrameMemory(VAddr address, u64 size) {
     const VAddr begin = PerFrameListed().first;
@@ -2073,13 +2108,33 @@ inline std::atomic<u64> gpu_write_range_stamp{0};
 inline size_t GpuWriteSlot(u64 page) {
     return size_t((page * 0x9E3779B97F4A7C15ull) >> 48);
 }
+// PERF-SGT-472: the pages again, each in a place of its own: noted and asked without the mutex, a
+// hash or an allocation. A note cost a node of the map and a line of the stamps a page, both
+// scattered: 0.18 ms of the recorder's frame in GT7's Tokyo cockpit replay. The ranges above are
+// kept as before. The pages and stamps above are for SHADGT_LEAN=0.
+inline Native::GpuWritePages gpu_write_table;
+/// Frames before this one note and ask both ways: after a switch neither record alone knows the
+/// last four frames (NativeRenderer::SetLean). From the second one on, the answers are compared.
+/// FEAT-SGT-094: moves on with every note of a GPU write.
+inline std::atomic<u64> gpu_write_notes{0};
+inline std::atomic<u64> gpu_notes_both_until{0};
+inline std::atomic<u64> gpu_notes_checked_from{~u64{0}};
 } // namespace NativeRendererShared
 
 inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
+    gpu_write_notes.fetch_add(1, std::memory_order_release); // FEAT-SGT-094
     if (!ComputePrefixSnapshotOn() || size == 0) return;
+    const bool ranged = size > 16_MB || !Native::GpuWritePages::Covers(address, size);
+    if (!ranged) { // PERF-SGT-472
+        const bool lean = Common::LeanOn(); // (asked first: SetLean sets it last)
+        const bool both = frame < gpu_notes_both_until.load();
+        if (lean || both) gpu_write_table.Note(address, size, frame);
+        if (lean && !both) return;
+    }
     std::scoped_lock lock{gpu_writes_mutex};
     if (frame != gpu_writes_pruned) { // drop what is older than four frames
-        if (frame >= gpu_pages_pruned + 64 || frame < gpu_pages_pruned) { // the pages now and then
+        // The pages now and then (not every 64 frames: the turns of SHADGT_LEAN_AB repeat after 64).
+        if (frame >= gpu_pages_pruned + 61 || frame < gpu_pages_pruned) {
             gpu_pages_pruned = frame;
             std::erase_if(gpu_write_pages, [&](const auto& p) { return p.second + 4 < frame; });
         }
@@ -2087,7 +2142,7 @@ inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
         std::erase_if(gpu_write_ranges, [&](const auto& w) { return std::get<0>(w) + 4 < frame; });
     }
     const u64 stamp = frame + 1;
-    if (size > 16_MB) {
+    if (ranged) {
         gpu_write_ranges.emplace_back(frame, address, address + size);
         if (gpu_write_range_stamp.load(std::memory_order_relaxed) < stamp) {
             gpu_write_range_stamp.store(stamp);
@@ -2103,7 +2158,7 @@ inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
     }
 }
 
-inline bool GpuWroteLately(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
+inline bool GpuWroteLatelyByMap(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
     // PERF-SGT-463: PERF-SGT-462 asks this for every small read-only buffer a draw binds
     // (8,000 times a frame in GT7's paused Tokyo cockpit replay), and taking the mutex each time
     // was over a quarter of what the copy cost the recorder. The stamps answer "no" without it;
@@ -2131,6 +2186,50 @@ inline bool GpuWroteLately(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
                address < std::get<2>(w);
     });
 }
+
+inline bool GpuWroteLately(u64 frame, VAddr address, u64 size) { // PERF-SGT-472
+    const auto by_table = [&] {
+        if (gpu_write_table.WroteLately(address, size, frame, 4)) return true;
+        if (gpu_write_range_stamp.load() + 4 <= frame) return false; // a stamp is its frame + 1
+        std::scoped_lock lock{gpu_writes_mutex};
+        return std::ranges::any_of(gpu_write_ranges, [&](const auto& w) {
+            return std::get<0>(w) + 4 >= frame && std::get<1>(w) < address + size &&
+                   address < std::get<2>(w);
+        });
+    };
+    const bool lean = Common::LeanOn(); // (asked first: SetLean sets it last)
+    if (frame >= gpu_notes_both_until.load()) {
+        return lean ? by_table() : GpuWroteLatelyByMap(frame, address, size);
+    }
+    const bool table = by_table(), map = GpuWroteLatelyByMap(frame, address, size);
+    if (frame >= gpu_notes_checked_from.load()) {
+        Native::MemoCount(Native::MemoLeanAsked);
+        // (Asked again: another thread may have noted a write between the two.)
+        if (table != map && by_table() != GpuWroteLatelyByMap(frame, address, size)) {
+            Native::MemoCount(Native::MemoLeanDiffered);
+            static std::atomic<u32> logged{};
+            if (logged.fetch_add(1) < 16) {
+                LOG_WARNING(Render_Vulkan,
+                            "PERF-SGT-472: write notes differ: {:#x}+{:#x} in frame {}: by table {}, by "
+                            "map {}", address, size, frame, table, map);
+            }
+        }
+    }
+    return table || map;
+}
+
+/// PERF-SGT-472: adds a scope's ticks to this thread's sums (the paired phase) and to a count.
+struct LeanTimer {
+    u64 Native::DrawTicks::*part;
+    Native::MemoCounter counter;
+    const u64 from = Native::MemoCountsOn() ? __rdtsc() : 0;
+    ~LeanTimer() {
+        if (!from) return;
+        const u64 ticks = __rdtsc() - from;
+        Native::t_draw_ticks.*part += ticks;
+        Native::MemoCount(counter, ticks);
+    }
+};
 
 // PERF-SGT-462: in races and replays small read-only shader buffers (constants) were read by the
 // GPU in place, from imported guest memory in system RAM: GT7 rewrites most of them every frame,
@@ -2229,6 +2328,20 @@ inline bool InPlaceDmaWritebackKept() {
 inline std::array<std::atomic<u64>, 5> g_fault_part_ns{};
 inline std::atomic<u64> g_fault_count{};
 
+// FEAT-SGT-079 (free58): SHADGT_OCCLUSION_SEQ=1 (opt-in, off by default): the occlusion queries' begin, end, copy
+// and reset are decided where the commands are replayed (the sequencer), in GPU order (OcclusionPredication::seq).
+// free59: =2 also gives the book, the predicate and the conditional rendering's word to the replay side.
+inline u32 OcclusionSeqLevel() {
+    static const u32 level = [] {
+        const char* env = std::getenv("SHADGT_OCCLUSION_SEQ");
+        return env && (env[0] == '1' || env[0] == '2') ? u32(env[0] - '0') : 0u;
+    }();
+    return level;
+}
+inline bool OcclusionSeqOn() {
+    return OcclusionSeqLevel() == 1;
+}
+
 // FIX-SGT-314: one issue of a draw in the scene's list: a Vulkan occlusion query around it when
 // an open guest query counts it, conditional rendering when it is predicated. Defined here
 // as the other nested types (_draw issues it).
@@ -2241,6 +2354,48 @@ public:
             return;
         }
         cmd = s.cmd;
+        if (OcclusionSeqLevel() >= 2) {
+            // FEAT-SGT-079 (free59): every draw gets a begin and an end entry; the replay side decides there, in
+            // GPU order, whether the open query counts it and whether it is predicated. No book read here.
+            constexpr u32 DbCountControl = AmdGpu::Regs::ContextRegWordOffset + 1;
+            replay = o;
+            cmd.Invoke([o, count_ok = (regs.reg_array[DbCountControl] & 1) == 0,
+                        rendering = s.rendering](vk::CommandBuffer c) {
+                std::scoped_lock lock{o->seq_mutex};
+                auto& scope = o->scope;
+                scope = {};
+                if (count_ok && o->book.IsOpen()) {
+                    const u32 q = o->book.CountDraw(rendering);
+                    if (q != OcclusionQueryBook::NoSlot) {
+                        u32 u = ++o->uses[q];
+                        if (u == 0) u = ++o->uses[q];
+                        auto& slot = o->seq[q];
+                        if (slot.begun == 0) {
+                            slot.begun = u;
+                            scope.query = q;
+                            scope.use = u;
+                            c.beginQuery(o->pool, q, {});
+                        } else {
+                            Native::LockTime::SkipCount(Native::LockTime::OccBeginSkipped);
+                        }
+                    }
+                }
+                if (o->predicate != OcclusionQueryBook::NoSlot) {
+                    Native::LockTime::SkipCount(Native::LockTime::OccDrawsPredicated);
+                    scope.predicated = true;
+                    c.beginConditionalRenderingEXT(vk::ConditionalRenderingBeginInfoEXT{
+                        .buffer = vk::Buffer{Handle<VkBuffer_T>(o->words->NativeHandle())},
+                        .offset = u64(o->predicate) * sizeof(u32),
+                        .flags = o->inverted ? vk::ConditionalRenderingFlagBitsEXT::eInverted
+                                             : vk::ConditionalRenderingFlagsEXT{}});
+                }
+            });
+            return;
+        }
+        // FEAT-SGT-079 (free21): the book is `mutex`'s: a draw without it takes it before using one.
+        if (o->book.IsOpen() || o->predicate != OcclusionQueryBook::NoSlot) {
+            Native::LockTime::FreeTakeAt(Native::LockTime::PointOcclusion);
+        }
         // DB_COUNT_CONTROL (context register 1): ZPASS_INCREMENT_DISABLE (bit 0) leaves the
         // draw out of the count.
         constexpr u32 DbCountControl = AmdGpu::Regs::ContextRegWordOffset + 1;
@@ -2248,7 +2403,24 @@ public:
             query = o->book.CountDraw(s.rendering);
             if (query != OcclusionQueryBook::NoSlot) {
                 pool = o->pool;
-                cmd.beginQuery(pool, query);
+                if (OcclusionSeqOn()) {
+                    // FEAT-SGT-079 (free58): begun where replayed, only if the slot is reset there.
+                    seq = o;
+                    use = ++o->uses[query];
+                    if (use == 0) use = ++o->uses[query]; // 0 means reset on the replay side
+                    cmd.Invoke([o, q = query, u = use, p = pool](vk::CommandBuffer c) {
+                        std::scoped_lock lock{o->seq_mutex};
+                        auto& slot = o->seq[q];
+                        if (slot.begun != 0) {
+                            Native::LockTime::SkipCount(Native::LockTime::OccBeginSkipped);
+                            return;
+                        }
+                        slot.begun = u;
+                        c.beginQuery(p, q, {});
+                    });
+                } else {
+                    cmd.beginQuery(pool, query);
+                }
             }
         }
         if (o->predicate != OcclusionQueryBook::NoSlot) {
@@ -2261,10 +2433,33 @@ public:
         }
     }
     ~OcclusionScope() {
+        if (replay) { // FEAT-SGT-079 (free59): ends what the replay side began for this draw
+            cmd.Invoke([o = replay](vk::CommandBuffer c) {
+                std::scoped_lock lock{o->seq_mutex};
+                const auto scope = std::exchange(o->scope, {});
+                if (scope.predicated) c.endConditionalRenderingEXT();
+                if (scope.query != OcclusionQueryBook::NoSlot) {
+                    auto& slot = o->seq[scope.query];
+                    slot.ended = scope.use;
+                    slot.ended_in = static_cast<VkCommandBuffer>(c);
+                    c.endQuery(o->pool, scope.query);
+                }
+            });
+            return;
+        }
         if (predicated) {
             cmd.endConditionalRenderingEXT();
         }
-        if (query != OcclusionQueryBook::NoSlot) {
+        if (query != OcclusionQueryBook::NoSlot && seq) { // FEAT-SGT-079 (free58): ended only if its begin was
+            cmd.Invoke([o = seq, q = query, u = use, p = pool](vk::CommandBuffer c) {
+                std::scoped_lock lock{o->seq_mutex};
+                auto& slot = o->seq[q];
+                if (slot.begun != u || slot.ended == u) return;
+                slot.ended = u;
+                slot.ended_in = static_cast<VkCommandBuffer>(c);
+                c.endQuery(p, q);
+            });
+        } else if (query != OcclusionQueryBook::NoSlot) {
             cmd.endQuery(pool, query);
         }
     }
@@ -2276,6 +2471,9 @@ private:
     vk::QueryPool pool{};
     u32 query = OcclusionQueryBook::NoSlot;
     bool predicated = false;
+    OcclusionPredication* seq = nullptr; ///< FEAT-SGT-079 (free58): SHADGT_OCCLUSION_SEQ's
+    OcclusionPredication* replay = nullptr; ///< FEAT-SGT-079 (free59): SHADGT_OCCLUSION_SEQ=2's
+    u32 use = 0;
 };
 
 } // namespace Vulkan

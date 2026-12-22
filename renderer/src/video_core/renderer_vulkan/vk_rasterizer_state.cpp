@@ -20,6 +20,100 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
     dynamic_state.Commit(instance, scheduler.CommandBuffer());
 }
 
+void Rasterizer::UpdateChangedState(const GraphicsPipeline* pipeline, const bool is_indexed,
+                                    const bool quad_triangles) const {
+    using Versions = AmdGpu::RegVersions;
+    const Versions* const versions =
+        AmdGpu::StateVersionsOn() ? liverpool->DrawRegVersions() : nullptr;
+    if (!versions) {
+        UpdateViewportScissorState();
+        UpdateDepthStencilState();
+        UpdatePrimitiveState(is_indexed, quad_triangles);
+        UpdateRasterizationState(pipeline);
+        UpdateColorBlendingState(pipeline);
+        return;
+    }
+    // The update functions and the setters of viewports and scissors clear a part's version, so a
+    // part has one only while it holds what these registers give.
+    auto& state = DynState();
+    auto& made = state.made_from;
+    const auto& now = versions->at;
+    enum : u32 { Viewports = 1, DepthStencil = 2, Primitive = 4, Raster = 8, Blend = 16 };
+    u32 kept = 0;
+    bool plain_view = UiHires::DrawMapping().scale == 0.0f; // else they depend on more than registers
+#ifdef RYTY_GPU
+    plain_view = plain_view && !ctx->dlssNativeDraw;
+#endif
+    if (plain_view && made.viewports == now[Versions::Viewport]) {
+        kept |= Viewports;
+    } else {
+        UpdateViewportScissorState();
+        made.viewports = plain_view ? now[Versions::Viewport] : 0;
+    }
+    if (made.depth_stencil == now[Versions::DepthStencil]) {
+        kept |= DepthStencil;
+    } else {
+        UpdateDepthStencilState();
+        made.depth_stencil = now[Versions::DepthStencil];
+    }
+    if (made.primitive == now[Versions::Primitive] && made.quad_triangles == quad_triangles) {
+        kept |= Primitive;
+    } else {
+        UpdatePrimitiveState(is_indexed, quad_triangles);
+        made.primitive = now[Versions::Primitive];
+        made.quad_triangles = quad_triangles;
+    }
+    const u32 samples = pipeline->SampleLocationSamples();
+    if (made.raster == now[Versions::Raster] && made.samples == samples) {
+        kept |= Raster;
+    } else {
+        UpdateRasterizationState(pipeline);
+        made.raster = now[Versions::Raster];
+        made.samples = samples;
+    }
+    const auto* fragment = pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
+    const u64 fragment_hash = fragment ? fragment->pgm_hash : 0;
+    if (made.blend == now[Versions::Blend] && made.fragment_hash == fragment_hash) {
+        kept |= Blend; // but for what the pipeline and the draw's feedback give
+        state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
+        state.SetAttachmentFeedbackLoopEnabled(t_feedback_loop ? *t_feedback_loop // FEAT-SGT-079
+                                                               : ctx->attachment_feedback_loop);
+    } else {
+        UpdateColorBlendingState(pipeline);
+        made.blend = now[Versions::Blend];
+        made.fragment_hash = fragment_hash;
+    }
+    Native::MemoCount(Native::MemoStateKept, std::popcount(kept));
+    Native::MemoCount(Native::MemoStateMade, 5 - std::popcount(kept));
+    if (kept == 0 || !Native::g_setup_verify.load(std::memory_order_relaxed)) return;
+    // The verify phase: made again, a kept part changes nothing (a setter marks what it changes).
+    DynamicState again = state;
+    std::memset(&again.dirty_state, 0, sizeof(again.dirty_state));
+    const auto clean = again.dirty_state;
+    DynamicState* const saved = t_dynamic_state;
+    t_dynamic_state = &again;
+    if (kept & Viewports) UpdateViewportScissorState();
+    if (kept & DepthStencil) UpdateDepthStencilState();
+    if (kept & Primitive) UpdatePrimitiveState(is_indexed, quad_triangles);
+    if (kept & Raster) UpdateRasterizationState(pipeline);
+    if (kept & Blend) UpdateColorBlendingState(pipeline);
+    t_dynamic_state = saved;
+    Native::MemoCount(Native::MemoStateVerified);
+    if (std::memcmp(&again.dirty_state, &clean, sizeof(clean)) != 0) {
+        Native::MemoCount(Native::MemoStateDiffered);
+        static std::atomic<u32> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 20) {
+            u32 dirty = 0;
+            std::memcpy(&dirty, &again.dirty_state,
+                        std::min(sizeof(dirty), sizeof(again.dirty_state)));
+            LOG_WARNING(Render_Vulkan,
+                        "FEAT-SGT-088: kept dynamic state is not what the registers give: parts "
+                        "{:#x}, values {:#x}",
+                        kept, dirty);
+        }
+    }
+}
+
 void Rasterizer::UpdateViewportScissorState() const {
     const auto& regs = liverpool->DrawRegs();
 
@@ -151,7 +245,7 @@ void Rasterizer::UpdateViewportScissorState() const {
                                               regs.viewport_scissors[i].bottom_right_y);
         }
         // FEAT-SGT-189: GT7's race HUD clip, made for a 1920x1080 screen, at a smaller one.
-        if (const auto& ui = UiHires::Get(); ui.scale != 0.0f && ui.widen_x_from) {
+        if (const auto& ui = UiHires::DrawMapping(); ui.scale != 0.0f && ui.widen_x_from) {
             if (u32(vp_scsr.bottom_right_x) == ui.widen_x_from) vp_scsr.bottom_right_x = s16(ui.widen_x_to);
             if (u32(vp_scsr.bottom_right_y) == ui.widen_y_from) vp_scsr.bottom_right_y = s16(ui.widen_y_to);
         }
@@ -194,6 +288,7 @@ void Rasterizer::UpdateViewportScissorState() const {
 void Rasterizer::UpdateDepthStencilState() const {
     const auto& regs = liverpool->DrawRegs();
     auto& dynamic_state = DynState(); // NAT-101
+    dynamic_state.made_from.depth_stencil = 0; // FEAT-SGT-088
 
     const auto depth_test_enabled =
         regs.depth_control.depth_enable && regs.depth_buffer.DepthValid();
@@ -314,6 +409,7 @@ void Rasterizer::UpdateDepthStencilState() const {
 void Rasterizer::UpdatePrimitiveState(const bool is_indexed, const bool quad_triangles) const {
     const auto& regs = liverpool->DrawRegs();
     auto& dynamic_state = DynState(); // NAT-101
+    dynamic_state.made_from.primitive = 0; // FEAT-SGT-088
 
     const auto is_list_topology = [](const AmdGpu::PrimitiveType type) {
         const auto topology = LiverpoolToVK::PrimitiveType(type);
@@ -352,6 +448,7 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed, const bool quad_tri
 void Rasterizer::UpdateRasterizationState(const GraphicsPipeline* pipeline) const {
     const auto& regs = liverpool->DrawRegs();
     auto& dynamic_state = DynState(); // NAT-101
+    dynamic_state.made_from.raster = 0; // FEAT-SGT-088
     dynamic_state.SetLineWidth(regs.line_control.Width());
     dynamic_state.SetSampleLocations(SampleLocationPattern(pipeline)); // NEO-GTS-508
 }
@@ -377,6 +474,7 @@ SampleLocations::Pattern Rasterizer::SampleLocationPattern(const GraphicsPipelin
 void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) const {
     const auto& regs = liverpool->DrawRegs();
     auto& dynamic_state = DynState(); // NAT-101
+    dynamic_state.made_from.blend = 0; // FEAT-SGT-088
 #ifdef RYTY_GPU
     const auto* fragment = pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
     const u64 fragment_hash = fragment ? fragment->pgm_hash : 0;
@@ -391,7 +489,8 @@ void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) cons
     dynamic_state.SetBlendConstants(regs.blend_constants);
 #endif
     dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
-    dynamic_state.SetAttachmentFeedbackLoopEnabled(ctx->attachment_feedback_loop);
+    dynamic_state.SetAttachmentFeedbackLoopEnabled(t_feedback_loop ? *t_feedback_loop
+                                                                     : ctx->attachment_feedback_loop);
 }
 
 void Rasterizer::ScopeMarkerBegin(const std::string_view& str, bool from_guest) {

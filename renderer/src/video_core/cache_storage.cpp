@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/bindless_switch.h"
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
@@ -12,6 +13,7 @@
 #include "common/thread.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/bindless_rows.h"
 #include "shader_recompiler/direct_learning.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/lane_read_policy.h"
@@ -312,6 +314,19 @@ void DataBase::Open() {
                     env && env[0] == '0') {
                     parts += ", branch-off descriptors read";
                 }
+                // FEAT-SGT-082: bindless translations (table and heap, no stage sets).
+                if (Common::BindlessOn()) {
+                    parts += ", bindless uniform tables"; // M1d: stage tables in uniform buffer windows
+                    if (Shader::Backend::SPIRV::BindlessWalkBranchEnabled()) {
+                        parts += ", walk branch"; // PERF-SGT-476
+                    }
+                    if (Shader::DirectLearning::TessInPlace()) {
+                        parts += ", tess in place"; // PERF-SGT-477
+                    }
+                    if (Shader::BindlessConstantsByAddress()) {
+                        parts += ", constants by address"; // PERF-SGT-478
+                    }
+                }
                 // PERF-GTS-473: direct buffer reads that share one branch per run of reads.
                 if (Shader::Backend::SPIRV::DirectLoadGroupsEnabled()) {
                     parts += ", direct groups";
@@ -319,6 +334,9 @@ void DataBase::Open() {
                 // PERF-SGT-263/264: relaxed float and interpolation by attribute.
                 if (Shader::RelaxedFloat()) {
                     parts += ", relaxed float";
+                }
+                if (Shader::JoinedMad()) { // PERF-SGT-479
+                    parts += ", joined mad";
                 }
                 if (Shader::InterpByAttribute()) {
                     parts += ", interp by attribute (switch)";

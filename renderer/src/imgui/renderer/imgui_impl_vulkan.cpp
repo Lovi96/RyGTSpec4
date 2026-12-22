@@ -10,6 +10,7 @@
 #include <imgui.h>
 
 #include "imgui_impl_vulkan.h"
+#include "video_core/renderer_vulkan/vk_lost_book.h" // FEAT-SGT-079 (free55)
 #include "video_core/host_shaders/imgui_hdr_frag.h"
 
 #ifndef IM_MAX
@@ -254,8 +255,18 @@ void UploadTextureData::Upload() {
         .commandBufferCount = 1,
         .pCommandBuffers = &command_buffer,
     };
-    CheckVkErr(v.queue.submit({submit_info}));
-    CheckVkErr(v.queue.waitIdle());
+    const vk::Result submitted = v.queue.submit({submit_info});
+    // FEAT-SGT-079 (free55, SHADGT_STALL_BOOK): in the stall book's queue order (called under submit_mutex, from
+    // QueueSessions).
+    // Its queue idle wait (under submit_mutex) is booked as its fence wait (fence 1: a queue wait, not a fence).
+    const u64 booked = ::Vulkan::LostBook::NoteQueueOp(::Vulkan::LostBook::OpOverlaySubmit,
+                                                       reinterpret_cast<u64>(static_cast<VkQueue>(v.queue)),
+                                                       s32(submitted), 1, 1, {}, {});
+    CheckVkErr(submitted);
+    ::Vulkan::LostBook::QueueOpFence(booked, false);
+    const vk::Result idle = v.queue.waitIdle();
+    ::Vulkan::LostBook::QueueOpFence(booked, true, s32(idle));
+    CheckVkErr(idle);
 
     v.device.destroyBuffer(upload_buffer, v.allocator);
     v.device.freeMemory(upload_buffer_memory, v.allocator);

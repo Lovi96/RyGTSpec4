@@ -45,7 +45,12 @@ void NativeRenderer::NotePerFrameRange(VAddr address, u64 size) {
         }
         return;
     }
-    g_per_frame_end.store(range_end, std::memory_order_relaxed);
+    // FEAT-SGT-079 (free8): only ever raised. Two recorders (one without `mutex`) testing against
+    // the same old end and storing in turn could move it back.
+    VAddr seen = end;
+    while (seen < range_end &&
+           !g_per_frame_end.compare_exchange_weak(seen, range_end, std::memory_order_relaxed)) {
+    }
     static std::atomic<u32> logged{};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 20) {
         LOG_WARNING(Render_Vulkan,
@@ -71,10 +76,16 @@ void NativeRenderer::NotePerFrameRegion(const Region& region) {
 
 void NativeRenderer::DropDuePerFrameRegions() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::PerFrameDrops}; // DIAG-SGT-023
-    if (!per_frame_drop_due) {
+    if (!per_frame_drop_due) { // FEAT-SGT-079 (free2): a relaxed atomic
         return;
     }
-    per_frame_drop_due = false;
+    if (Native::LockTime::FreeConvert()) [[unlikely]] { // FEAT-SGT-079 (free2): one taker
+        if (!per_frame_drop_due.value.exchange(false, std::memory_order_relaxed)) return;
+    } else {
+        per_frame_drop_due = false;
+    }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeDropDue); // FEAT-SGT-079 (free1)
+    if (region_execute) S15Start(S15Scan, nullptr); // FEAT-SGT-079 (S15): a scan due, by thread
     const VAddr begin = PerFrameListed().first;
     const VAddr end = PerFrameEnd();
     // At most 32 drops a session (past that the regions stay, as before), one in 120 frames at
@@ -92,25 +103,46 @@ void NativeRenderer::DropDuePerFrameRegions() {
             LOG_WARNING(Render_Vulkan, "FIX-GT7-122: a region in GT7's per-frame memory came back "
                                        "within 120 frames of a drop; left until then");
         }
+        if (region_execute) S15Note(S15Scan, S15Limit); // FEAT-SGT-079 (S15)
         return;
     }
+    // FEAT-SGT-079: before any lock and the region scan; not when the limit above refuses.
+    TurnStop turn_stop{*this, 4};
     std::vector<std::pair<VAddr, VAddr>> inside;
     for (const auto& [base, region] : regions) {
         if (region.begin >= begin && region.end <= end) {
             inside.emplace_back(region.begin, region.end);
         }
     }
+    // FEAT-SGT-079 (S14): on a recorder in a job (sampled), the scan made over the view as well
+    // and compared (in turn: the same); the live scan's regions are the ones dropped.
+    if (region_writers) {
+        S14Extents s14_view;
+        const auto s14_from = std::chrono::steady_clock::now();
+        if (S14ViewExtents(s14_view, S14PerFrame)) {
+            std::vector<std::pair<VAddr, VAddr>> s14_inside;
+            for (const auto& [base, extent] : s14_view) {
+                if (extent.begin >= begin && extent.end <= end) s14_inside.emplace_back(extent.begin, extent.end);
+            }
+            S14Planned(S14PerFrame, s14_inside == inside, begin, end, S14Since(s14_from));
+        }
+    }
     if (inside.empty()) {
+        if (region_execute) S15Note(S15Scan, S15Nothing); // FEAT-SGT-079 (S15)
         return;
     }
     ++drops;
     per_frame_drop_frame = frame;
     u32 dropped = 0;
+    s15_scan_drops = region_execute; // FEAT-SGT-079 (S15): counted as the scan's drops
     for (const auto& [from, to] : inside) {
         dropped += DropRegionsOver(from, to - from); // the region and the mirrors over it
     }
+    s15_scan_drops = false;
+    ++buffer_hard_generation; // PERF-GT7-047 // FEAT-SGT-079 (free45): the hard generation first
+    std::atomic_thread_fence(std::memory_order_release);
     ++buffer_generation;      // OPT-003
-    ++buffer_hard_generation; // PERF-GT7-047
+    Native::MemoCountNow(Native::MemoMoveHard); // FEAT-SGT-084
     LOG_WARNING(Render_Vulkan,
                 "FIX-GT7-122: {} regions in GT7's per-frame memory {:#x}-{:#x} dropped ({} with "
                 "the mirrors over them; one at {:#x}-{:#x}); {} times so far",
@@ -220,7 +252,14 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     if (size == 0) {
         return std::nullopt;
     }
+    Native::LockTime::LookupClock lookup_time{Native::LockTime::GuestLookup}; // FEAT-SGT-079 (LOCKTIME)
+    // FEAT-SGT-079 (HITS): a call outside a stage's run (indices, indirect arguments, fills and
+    // copies) is a run of its own, applied as it returns.
+    HitRun call_run{*this};
+    ChunkGateBind(address, size); // FEAT-SGT-079
+    MapReadStructure(address, address + size); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     if (write) {
+        HitApply(); // FEAT-SGT-079 (HITS): a written range is not a hit (its books below)
         SnapshotLease::MarkUnsafe(address, size, 16);
         NoteGpuWrite(frame, address, size); // PERF-SGT-247
     }
@@ -274,6 +313,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
         memo_at = &Ctx().buffer_memos[slot & (Ctx().buffer_memos.size() - 1)];
     }
     BufferMemo& memo = *memo_at;
+    bool revalidated = false; // FEAT-SGT-079 (free14): for the handle check's label
     // PERF-GT7-047 (Will Scarlett): unrelated region/mirror changes do not
     // invalidate owned-range memos. In-place reads still take the full lookup.
     if (memo.Matches(address, size, flags) && memo.generation != buffer_generation) {
@@ -290,32 +330,60 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
         // longer updated, and scenery dropped out every other culling run until a restart.
         // SHADGT_NATIVE_BUFFER_REVALIDATE=0 removed it. GT Sport lists no such ranges.
         const bool listed = ListedInPlace(address, size);
-        if (revalidate && !listed && (memo.RegionOf() || memo.MirrorOf()) &&
+        // FEAT-SGT-079 (free8): not in a draw without `mutex`. The writers (under `mutex`) bump
+        // buffer_generation before they note the change in buffer_log: read between the two, the
+        // log shows nothing and the memo would be taken as current at the new generation, missing
+        // the change for good (a buffer bound from a region or mirror taken out). The full lookup
+        // below goes through its marks instead.
+        if (revalidate && !listed && !Native::LockTime::FreeLock::Unlocked() && (memo.RegionOf() || memo.MirrorOf()) &&
             memo.hard_generation == buffer_hard_generation &&
             buffer_log.Seq() - memo.log_seq <= 64 &&
             buffer_log.Untouched(memo.log_seq, {&range, 1})) {
             memo.generation = buffer_generation;
             memo.log_seq = buffer_log.Seq();
+            revalidated = true; // FEAT-SGT-079 (free14)
         }
+    }
+    if (memo.Matches(address, size, flags)) lookup_time.Set(Native::LockTime::GuestStale); // FEAT-SGT-079 (LOCKTIME)
+    // FEAT-SGT-079 (free14): the safety net: a memo naming a buffer in the handle check's dead set
+    // is not taken (before its region or mirror is read): forgotten, the full lookup answers
+    // (counted: must be 0; the release bumps make such a memo stale first).
+    if (memo.generation == buffer_generation && memo.Matches(address, size, flags) && memo.buffer &&
+        Native::DeadHandles::IsDead(u64(VkBuffer(memo.buffer)), Native::DeadHandles::DeadBuffer)) [[unlikely]] {
+        dead_refused[RefuseMemo].fetch_add(1, std::memory_order_relaxed);
+        memo.generation = ~u64{0};
+        memo.address = 0;
     }
     if (memo.generation == buffer_generation && memo.Matches(address, size, flags)) {
         Region* const memo_r = memo.RegionOf(); // PERF-SGT-018
         Mirror* const memo_m = memo.MirrorOf();
         if (memo_r || memo_m) {
-            SortRegionWrites(); // CPU writes since: pages to copy in (may drop a mirror)
+            // FEAT-SGT-079 (HITS): with nothing pending its test is a read; with CPU writes to
+            // sort the records go first (it may drop a mirror) and it runs as before.
+            if (!HitRunOpen() || has_pending_region_writes.load(std::memory_order_acquire)) {
+                if (HitRunOpen()) HitShared(3); // a hit that met CPU writes to sort
+                HitApply();
+                SortRegionWrites(); // CPU writes since: pages to copy in (may drop a mirror)
+            }
         }
         const bool mirror_allowed = memo.generation == buffer_generation &&
             (!memo_m || MirrorOutsideCpuStacks(memo_m->begin, memo_m->end));
-        const bool fresh =
-            mirror_allowed && memo.generation == buffer_generation &&
-            (!memo_r || memo_r->dirty_pages.empty()) &&
-            (!memo_m || memo_m->dirty_pages.empty());
+        const bool fresh = mirror_allowed && memo.generation == buffer_generation &&
+                           (!memo_r || RegionFresh(*memo_r)) && (!memo_m || MirrorFresh(*memo_m));
+        if (!fresh && memo_r && Native::LockTime::Timed() && RegionMadeLater(*memo_r)) { // FEAT-SGT-079 (free36): counting only
+            memo_later_reroutes.fetch_add(1, std::memory_order_relaxed);
+        }
         if (fresh) {
+            lookup_time.Set(Native::LockTime::GuestFresh);
             if (memo_r) {
                 NATIVE_DIAGNOSTIC(++stats.region_binds);
             } else if (memo_m) {
                 NATIVE_DIAGNOSTIC(++stats.mirror_binds);
-                memo_m->used_frame = frame;
+                if (HitRunOpen()) {
+                    HitStampMirror(*memo_m); // FEAT-SGT-079 (HITS): applied before any other work
+                } else {
+                        MirrorStamp(*memo_m); // FEAT-SGT-079 (stamps1)
+                }
             }
             Ctx().last_bound = memo.BoundAs();
             Ctx().last_mirror = memo_m; // OPT-004
@@ -335,15 +403,41 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
                                frame);
             }
             if (order_on) Ctx().order_now.push_back(memo); // PERF-SGT-120
+            // FEAT-SGT-079 (free14): for the handle check's DEAD line
+            t_guest_path = revalidated ? (order_entry ? "GuestBuffer: the order memo, revalidated (PERF-GT7-047)"
+                                                      : "GuestBuffer: the hashed memo, revalidated (PERF-GT7-047)")
+                           : order_entry ? "GuestBuffer: the order memo (PERF-SGT-120)"
+                                         : "GuestBuffer: the hashed memo (OPT-003)";
             return std::pair{memo.buffer, memo.Offset()};
         }
     }
+    HitApply(); // FEAT-SGT-079 (HITS): the full lookup is not a hit
     Ctx().memo_kind = MemoKind::None;
     Ctx().memo_region = nullptr;
     Ctx().memo_mirror = nullptr;
     g_inplace_diag_snapshot = false; // DIAG-GTS-524
     g_mirror_miss = 0;
+    // FEAT-SGT-079 (free14): a buffer released while the lookup ran may be its answer, and the
+    // generation read for the memo below is already past that release: not remembered then.
+    const u64 releases_before = release_bumped.load(std::memory_order_acquire);
+    // Nor when another thread changed the maps while it ran, or was changing them as it began (the
+    // lookup may wait for `mutex` with a region in hand that is taken out meanwhile): the generation
+    // read below would stand for a change the answer does not know of.
+    const bool maps_ready = MapsReady();
+    const u64 live_before = buffer_generation.Live(), own_before = RecorderCounter::t_own;
     const auto result = GuestBufferLookup(address, size, write, mirror, copy_small);
+    // FEAT-SGT-079 (free47, SHADGT_RECORDER_B_MEMO_MARKED=1): an answer that may be remembered is marked
+    // before the generations and the release count are read: a release of it either finds the mark and
+    // moves the generations, or counted itself before the count is read here (not remembered then).
+    if (result && Ctx().memo_kind != MemoKind::None) MarkMemoAnswer(u64(VkBuffer(result->first)));
+    // The generations first, then the count (a release counts before it bumps them).
+    const u64 generation_after = buffer_generation, hard_after = buffer_hard_generation;
+    const bool released_meanwhile = release_bumped.load(std::memory_order_acquire) != releases_before;
+    const bool changed_meanwhile =
+        !maps_ready || buffer_generation.Live() - live_before != RecorderCounter::t_own - own_before;
+    t_guest_path = Ctx().last_bound == Bound::Region   ? "GuestBuffer: full lookup, a region"
+                   : Ctx().last_bound == Bound::Mirror ? "GuestBuffer: full lookup, a mirror"
+                                                       : "GuestBuffer: full lookup, in place or a copy"; // FEAT-SGT-079 (free14)
     if (result && BindSplitDiagOn() && Ctx().last_bound != Bound::Mirror &&
         !(Ctx().last_bound == Bound::InPlace && g_inplace_diag_snapshot)) { // DIAG-SGT-003
         NoteBindSplit(address, size,
@@ -362,7 +456,8 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     if (result && Ctx().memo_kind == MemoKind::Mirror) {
         Ctx().last_mirror = Ctx().memo_mirror; // OPT-004
     }
-    if (result && Ctx().memo_kind != MemoKind::None && result->second <= BufferMemo::OffsetMask) {
+    if (result && Ctx().memo_kind != MemoKind::None && result->second <= BufferMemo::OffsetMask &&
+        !released_meanwhile && !changed_meanwhile) {
         // PERF-SGT-018: a mirror's pointer only when the lookup's kind says mirror, a region's only
         // for a region, as the two separate fields held them.
         Region* const keep_region = Ctx().memo_region;
@@ -370,8 +465,8 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
         memo = BufferMemo{
             .address = address,
             .size = size,
-            .generation = buffer_generation,
-            .hard_generation = buffer_hard_generation,
+            .generation = generation_after, // FEAT-SGT-079 (free14): read before the release count
+            .hard_generation = hard_after,
             .log_seq = buffer_log.Seq(),
             .buffer = result->first,
             .offset_meta = BufferMemo::Pack(result->second, flags, Ctx().last_bound, keep_region,
@@ -388,6 +483,21 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
                                                                              nullptr, nullptr)});
     }
     return result;
+}
+
+bool NativeRenderer::RegionFresh(const Region& region) {
+    if (region.dirty_any.Any() ||                  // FEAT-SGT-079: no lock
+        region.flush_current_any.Any() ||          // PERF-GT7-262: held marks there go
+        RegionMadeLater(region)) {                 // free35: writes noted, reads as of the job
+        return false;
+    }
+    if (!Native::LockTime::Free37TakeOn()) return true; // free37: pages a later job took
+    const u64 job = ClearedMetaJob();
+    return job == 0 || std::atomic_ref<u64>{const_cast<u64&>(region.take_job)}.load(std::memory_order_relaxed) <= job;
+}
+
+bool NativeRenderer::MirrorFresh(const Mirror& mirror) {
+    return !mirror.dirty_any.Any() && !MirrorFilledLater(mirror); // free34: else read in place
 }
 
 // PERF-SGT-120 (on by default; SHADGT_NATIVE_BUFFER_ORDER=0 turns it off). GT7 Tokyo replay,
@@ -411,7 +521,17 @@ u64 NativeRenderer::BufferOrderHash(const std::array<u64, 3>& key) {
 
 void NativeRenderer::BufferOrderFrame() {
     if (!BufferOrderOn()) return;
-    auto& c = Ctx();
+    // FEAT-SGT-079: every context's, whichever is current as the frame ends (one never rotated
+    // would grow its list every frame).
+    for (RecordContext* const context : {&main_record_context, b_record_context.get()}) {
+        if (context) BufferOrderFrame(*context);
+    }
+    for (auto& context : more_contexts) { // FEAT-SGT-079 (free52): owners 2 on (none below 3)
+        if (context) BufferOrderFrame(*context);
+    }
+}
+
+void NativeRenderer::BufferOrderFrame(RecordContext& c) {
     c.order_last.swap(c.order_now);
     c.order_now.clear();
     c.order_now.reserve(c.order_last.size() + c.order_last.size() / 4);
@@ -513,6 +633,14 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
         NotePerFrameRegion(*region); // FIX-GT7-122: dropped before the next work binds
         if (address < region->begin || address + size > region->end) {
             region = MakeRegion(address, size, write);
+            if (!region && Ctx().free37_refused) { // FEAT-SGT-079 (free37): a read over a region a later job made
+                Ctx().free37_refused = false;
+                if (Native::LockTime::Timed()) free37_counts[0].fetch_add(1, std::memory_order_relaxed);
+                if (auto own = Free37Own(address, size)) return own; // not remembered (no memo kind set)
+                Ctx().free37_force = true; // not possible as of this job: taken in, as before
+                region = MakeRegion(address, size, write);
+                Ctx().free37_force = false;
+            }
             if (!region && RegionOver(address, size)) {
                 // The failed merge left GPU-authoritative bytes in an overlapping region.
                 // A direct guest-memory fallback would observe or overwrite stale data.
@@ -520,6 +648,36 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
             }
         }
         if (region) {
+            // FEAT-SGT-079 (free35): a read of a region a later job made (its fill replays after this draw) is bound
+            // as of this job (not remembered: the memo holds the live region), unless this job wrote it: writes and
+            // their reads stay on the live region, as before.
+            if (Native::LockTime::Free35On()) {
+                if (const u64 job = ClearedMetaJob(); job != 0) {
+                    auto& c = Ctx();
+                    if (c.free35_job != job) {
+                        c.free35_written.clear();
+                        c.free35_job = job;
+                    }
+                    const void* const key = region;
+                    const bool wrote = std::ranges::find(c.free35_written, key) != c.free35_written.end();
+                    if (write && !wrote) c.free35_written.push_back(key);
+                    if (!write && RegionMadeLater(*region)) {
+                        if (wrote) {
+                            if (Native::LockTime::Timed()) region_later[6].fetch_add(1, std::memory_order_relaxed);
+                        } else if (auto as_of = RegionAsOfJob(*region, address, size)) {
+                            return as_of;
+                        }
+                    }
+                    if (Native::LockTime::Timed()) { // FEAT-SGT-079 (free36): counting only
+                        if (std::atomic_ref<u64>{region->take_job}.load(std::memory_order_relaxed) > job) {
+                            region_later[4].fetch_add(1, std::memory_order_relaxed);
+                        }
+                        if (region->late_job != 0 && job >= region->late_job) {
+                            region_later[5].fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
             RefreshRegion(*region, address, size);
             NATIVE_DIAGNOSTIC(++stats.region_binds);
             Ctx().memo_kind = MemoKind::Region; // OPT-003
@@ -688,6 +846,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SnapshotRange(VAddr ad
         // than protecting one-off sources that may never be requested again.
         if (SnapshotLease::Requested() && protocol.Available() && source_pages &&
             readable == size && candidate) {
+            Native::LockTime::NoteFreeRead(Native::LockTime::FreeSnapshotUnread); // FEAT-SGT-079 (free3): the lease path's libc.prx protocol calls, not read
             source_stack.emplace(Native::CpuStacks());
             const bool stack_allowed = source_stack->Allowed(
                 source_pages->address, source_pages->address + source_pages->size);
@@ -772,6 +931,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SnapshotRange(VAddr ad
                             // Fast path: backing unchanged, receipt valid under pin.
                             protected_source = true;
                         } else {
+                            Native::LockTime::NoteFreeRead(Native::LockTime::FreeSnapshotUnread); // FEAT-SGT-079 (free2): page manager not read
                             // Slow path: either no KnownBacking, or receipt invalidated by
                             // protection change. Run full ProtectAndVerify to verify current state.
                             try {
@@ -929,6 +1089,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SnapshotRange(VAddr ad
                                  captured, reinterpret_cast<const void*>(address), readable)) {
             exact_capture = false;
             finish_capture(false);
+            Native::LockTime::NoteFreeRead(Native::LockTime::FreeSnapshotUnread); // FEAT-SGT-079 (free2): CopySparseMemory not read
             r.memory->CopySparseMemory(address, captured, readable);
         }
         if (readable < size) std::memset(captured + readable, 0, size - readable);
@@ -961,6 +1122,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SnapshotRange(VAddr ad
     // FIX-160: the game can release part of the range meanwhile (zeros there then).
     if (readable != 0 &&
         !Core::RytyMemory::GuardedCopy(data, reinterpret_cast<const void*>(address), readable)) {
+        Native::LockTime::NoteFreeRead(Native::LockTime::FreeSnapshotUnread); // FEAT-SGT-079 (free2): CopySparseMemory not read
         r.memory->CopySparseMemory(address, data, readable);
     }
     if (readable < size) {

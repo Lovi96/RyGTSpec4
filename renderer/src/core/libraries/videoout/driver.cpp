@@ -16,6 +16,7 @@
 #include "core/libraries/videoout/videoout_error.h"
 #include "imgui/renderer/imgui_core.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "video_core/amdgpu/lock_time.h" // FEAT-SGT-079 (free20): the hang report
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "ryty_gpu/ryty_diag.h"
 #ifdef RYTY_GPU
@@ -346,6 +347,7 @@ void ReportFlipStats() {
 #endif
 
 void VideoOutDriver::Flip(const Request& req) {
+    const Native::LockTime::WhereScope where{Native::LockTime::AtFlip}; // FEAT-SGT-079 (free20): the hang report
 #ifndef NDEBUG
     Common::FrameQueueTrace::Row trace{};
     trace.ticket = req.trace;
@@ -553,7 +555,7 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
 
     if (!is_eop) {
         // Non EOP flips can arrive from any thread so ask GPU thread to perform them
-        liverpool->SendCommand(
+        liverpool->SendCommand<false, true>( // FEAT-SGT-079 (free18): a flip
             [=, this]() { SubmitFlipInternal(port, index, flip_arg, is_eop, trace, anti_lag_frame); });
     } else {
         SubmitFlipInternal(port, index, flip_arg, is_eop, trace, anti_lag_frame);

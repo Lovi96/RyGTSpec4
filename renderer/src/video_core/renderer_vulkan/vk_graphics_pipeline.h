@@ -204,16 +204,25 @@ public:
     void GetVertexInputs(VertexInputs<Attribute>& attributes, VertexInputs<Binding>& bindings,
                          VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
                          VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0,
-                         u32 step_rate_1) const {
+                         u32 step_rate_1, const AmdGpu::Buffer* raw = nullptr) const {
         GetVertexInputs(attributes, bindings, divisors, guest_buffers, step_rate_0, step_rate_1,
-                        GetStage(Shader::SwStage::Vertex));
+                        GetStage(Shader::SwStage::Vertex), raw);
     }
     /// OPT-011: the same with the vertex stage's info given (a game job thread's copy).
+    /// FEAT-SGT-090: from the V#s ReadRawVertexSharps read (raw), not read again.
     template <typename Attribute, typename Binding>
     void GetVertexInputs(VertexInputs<Attribute>& attributes, VertexInputs<Binding>& bindings,
                          VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
                          VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0,
-                         u32 step_rate_1, const Shader::Info& vs_info) const;
+                         u32 step_rate_1, const Shader::Info& vs_info,
+                         const AmdGpu::Buffer* raw = nullptr) const;
+    /// FEAT-SGT-090: the V#s of the vertex attributes as they are in the game's memory, and how
+    /// many; -1 where they do not lie there in one piece or must not be read here.
+    int ReadRawVertexSharps(std::array<AmdGpu::Buffer, MaxVertexBufferCount>& raw) const;
+    /// FEAT-SGT-090: a number no other pipeline has or had.
+    u32 Serial() const noexcept {
+        return serial;
+    }
 
 private:
     void BuildDescSetLayout(bool preloading);
@@ -275,6 +284,8 @@ private:
     u32 lds_vertex_bytes{};
     Shader::Gcn::FetchShaderData fetch_shader{};
     bool group_vertex_sharps{};
+    bool single_vertex_sharp{}; ///< FEAT-SGT-090: one attribute, its V# in memory
+    u32 serial{};               ///< FEAT-SGT-090
     ParallelStageSummary parallel_stage_summary;
 };
 

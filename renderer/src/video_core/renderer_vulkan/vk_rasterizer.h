@@ -89,6 +89,10 @@ public:
         /// FIX-077: a copy of the cache's info, made under the lookup lock the first time the
         /// command thread selects it, so the recorder makes its shadow without taking the lock.
         std::shared_ptr<const Shader::Info> seed;
+        /// FEAT-SGT-094 (a pixel stage selected by SelectSeenAhead, else 0): one number for as long
+        /// as its program, registers and flattened user data stay the same from draw to draw.
+        u64 run{};
+        bool same_run{}; ///< the draw before's
     };
     struct SelectedPipeline {
         SelectedPipeline() = default;
@@ -110,6 +114,11 @@ public:
         bool indirect{};
         u16 vertex_sgpr_offset{};
         u32 instance_sgpr_offset{};
+        /// FEAT-SGT-083: the draw's identity tag as SelectSeenAhead saw it (0: none), for the
+        /// recorder's retained draws.
+        u64 seen_tag{};
+        /// FEAT-SGT-083: SHADGT_RETAINED_AB's verify phase (the recorder checks its hits).
+        bool retained_verify{};
     };
     /// PERF-GT7-125: a selection stays where it was made (about 1.4 KB of stage arrays); the
     /// command thread, the draw's job and the recycler pass its pointer. By value it was moved
@@ -125,6 +134,12 @@ public:
         const DrawIndirectParams* indirect = nullptr);
     /// PERF-055: the same for a direct dispatch it is decoding (-DisablePerf 66: none).
     SelectedPipelinePtr SelectComputePipelineAhead();
+    /// FEAT-SGT-080 (SHADGT_SEEN_SELECT=1): on the command thread, a direct draw's selection: the
+    /// one stored for its identity tag when its registers and descriptors are as then, else
+    /// SelectPipelineAhead (and that is stored). regs_written: a pipeline register was written
+    /// since the last call (cleared here).
+    SelectedPipelinePtr SelectSeenAhead(u64 tag, bool& regs_written);
+    static bool SeenSelectOn();
     /// NAT-030: on a game job thread whose registers Liverpool::SetThreadDrawState installed,
     /// the built pipeline of its draw, or nullptr (special draws, quad lists, not built yet).
     const GraphicsPipeline* LookupJobPipeline(std::shared_ptr<const void>& keepalive,
@@ -229,7 +244,7 @@ public:
 
     /// PERF-063 (recorder): the capture of the job being recorded, or null.
     void SetReadCapture(const Common::ReadCapture* capture) {
-        read_capture = capture;
+        Rec().read_capture = capture; // FEAT-SGT-079: per recorder thread
         buffer_cache.SetReadCapture(capture);
         Common::t_read_capture = capture;
     }
@@ -239,6 +254,21 @@ public:
         buffer_cache.SetDrawEpoch(epoch);
     }
     /// PERF-047: on the recorder thread, around the draw it selected the pipeline for.
+    /// FEAT-SGT-079: the calling thread is the second recorder: it binds through its own stages.
+    /// FEAT-SGT-079: whether the second record context can take the next draw now.
+    bool SecondRecorderMayTake();
+    void LeaveToOwner(bool second);   ///< FEAT-SGT-079
+    void PublishLateList();           ///< FEAT-SGT-079 (late publish test)
+    bool SecondContextCurrent() const; ///< FEAT-SGT-079
+    /// FEAT-SGT-079 (free6): the calling recorder thread installs, binds and reads through slot
+    /// `slot` (its RecorderStages and each pipeline's draw_stages[slot]); 0 is the first recorder's
+    /// and every other thread's. Static: set at the thread's start, which may come before a
+    /// rasterizer is bound. Before free6 nothing set t_recorder_slot, so every recorder used slot 0
+    /// of each pipeline; and the stages were chosen through `rasterizer`, maybe still null then.
+    static void UseRecorderSlot(u32 slot) {
+        ASSERT(slot < MaxRecorders);
+        t_recorder_slot = slot;
+    }
     void SetSelectedPipeline(SelectedPipeline* selected) {
         Rec().selected_pipeline = selected;
     }
@@ -449,6 +479,9 @@ private:
     /// NAT-101: the dynamic state the Update*State functions fill: the scheduler's, or a native
     /// command list's while native mode records into it.
     static inline thread_local DynamicState* t_dynamic_state = nullptr;
+    /// FEAT-SGT-079: the feedback-loop aspects of the native draw whose state is filled, set
+    /// with t_dynamic_state (the draw's own, not the shared draw context's).
+    static inline thread_local const vk::ImageAspectFlags* t_feedback_loop = nullptr;
     DynamicState& DynState() const {
         return t_dynamic_state ? *t_dynamic_state : scheduler.GetDynamicState();
     }
@@ -461,6 +494,10 @@ private:
 
     void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed,
                             bool quad_triangles = false) const;
+    /// FEAT-SGT-088: all of these for a draw, but for the parts whose registers are as they were
+    /// when DynState() was last made from them.
+    void UpdateChangedState(const GraphicsPipeline* pipeline, bool is_indexed,
+                            bool quad_triangles) const;
     void UpdateViewportScissorState() const;
     void UpdateDepthStencilState() const;
     void UpdatePrimitiveState(bool is_indexed, bool quad_triangles) const;
@@ -541,6 +578,7 @@ private:
         std::unique_ptr<Shader::Info> info;
         u64 identity{};
         std::array<u32, Shader::NUM_USER_DATA_REGS> user_data{};
+        u64 run{}; ///< FEAT-SGT-094: SelectedStage::run of what was put in last
     };
     /// FEAT-SGT-022 step 2: what one recorder thread installs and reads for the draw it records.
     /// Its own shadow infos, so two recorders binding the same shader never write one copy.
@@ -550,13 +588,16 @@ private:
         std::array<std::pair<const Shader::Info*, ShadowInfo*>, 512> shadow_lookup{};
         SelectedPipeline* selected_pipeline{}; ///< PERF-047
         BufferPlan* buffer_plan{};             ///< PERF-067
+        u64 pixel_run{}; ///< FEAT-SGT-094: SelectedStage::run of the draw's pixel stage
+        const Common::ReadCapture* read_capture{}; ///< PERF-063 (FEAT-SGT-079: per recorder thread)
     };
-    RecorderStages main_recorder_stages;
+    /// FEAT-SGT-079 (free6): one per recorder slot (t_recorder_slot, UseRecorderSlot).
+    std::array<RecorderStages, MaxRecorders> recorder_stages;
     RecorderStages& Rec() {
-        return main_recorder_stages;
+        return recorder_stages[t_recorder_slot];
     }
     const RecorderStages& Rec() const {
-        return main_recorder_stages;
+        return recorder_stages[t_recorder_slot];
     }
     // FIX-077 (under the lookup lock): the identity each cache info was last seeded with.
     tsl::robin_map<const Shader::Info*, u64, Common::PointerHash> seeded_infos; ///< PERF-SGT-026
@@ -573,7 +614,15 @@ private:
     std::atomic<u32> shared_lookup_turn{};  ///< PERF-415
     std::atomic<u32> shared_lookup_draws{}; ///< PERF-415: not yet counted by the cache
     Common::Recycler<SelectedPipelinePtr, 4096> selected_recycler;
-    const Common::ReadCapture* read_capture{}; // PERF-063
+    struct SeenTable; ///< FEAT-SGT-080 (vk_rasterizer_seen.cpp)
+    SeenTable* seen_table{};
+    void SeenTick(SeenTable& t);
+public:
+    /// FEAT-SGT-094 (command thread): the next pixel stage selected is not the last one's, whatever it
+    /// reads: guest memory may have been written since without a job of the recorder's.
+    void ForgetPixelRun();
+private:
+    void SeenWindow(SeenTable& t, bool force_line);
     const char* capture_failure{};
     std::vector<std::pair<VAddr, u64>> capture_writes; // PERF-070
     std::atomic<u64> guards_dropped{};

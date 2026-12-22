@@ -93,5 +93,9 @@ struct LayerHashShared {
     std::atomic<bool> changed{false};
     std::atomic<std::uint64_t> generation{0};
     std::atomic<std::uint64_t> checked_frame{UINT64_MAX};
+    /// FEAT-SGT-079 (S8): the sequencer found a hash-only upload candidate of the picture due (no
+    /// bytes to record); its next use marks it stale again. Here, so the sequencer never touches
+    /// the entry and no level allocates more.
+    std::atomic<bool> s8_restale{false};
 };
 }

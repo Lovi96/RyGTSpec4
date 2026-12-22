@@ -212,19 +212,80 @@ Native::MadeImage NativeRenderer::MakeImage(const VideoCore::ImageInfo& info, bo
         };
         recycle_key = XXH3_64bits(shape.data(), sizeof(shape)) | 1;
         std::scoped_lock lock{recycle_mutex};
-        if (const auto found = recycle_pool.find(recycle_key);
-            found != recycle_pool.end() && !found->second.empty()) {
-            auto& free = found->second.front();
-            made.image = std::move(free.image);
-            made.usage = free.usage;
-            made.features = free.features;
-            if (!free.records.empty()) {
-                recycle_views[made.image->NativeHandle()] = std::move(free.records);
+        Native::LockTime::LeafHold leaf_hold_214{Native::LockTime::LeafRecycle}; // FEAT-SGT-079 (free26)
+        // FEAT-SGT-079 (free9): not reused while a job begun before its texture went may still bind
+        // it (a draw without `mutex` holding the old entry): a new image is made instead (counted).
+        const auto settled = [&](RecycledImage& free) {
+            if (free.flight != 0 && !AmdGpu::DrawPipe::FlightClear(free.flight)) {
+                ++recycle_held;
+                return false;
             }
-            found->second.pop_front();
-            --recycle_free;
-            ++recycle_taken;
-            return made;
+            // FEAT-SGT-079 (free25d): and only once every list that may still use it has run and its submit is
+            // done: the mark is taken once the flight cleared (a job in flight could still begin a list).
+            if (life_marks.on.load(std::memory_order_relaxed)) {
+                if (free.life == 0) free.life = ListMark(r.scheduler.CurrentTick());
+                if (!MarkFree(free.life, r.scheduler.GetWorkSemaphore()->KnownGpuTick())) {
+                    recycle_cooling.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                }
+            }
+            return true;
+        };
+        // FEAT-SGT-079 (free25d): with lifetime marks, the first settled one (its marks are taken ahead, each
+        // frame: CoolRecyclePool); without, the front only, as before.
+        if (const auto found = recycle_pool.find(recycle_key); found != recycle_pool.end() && !found->second.empty()) {
+            auto& pool = found->second;
+            // FEAT-SGT-079 (free25e): a pooled image is given only when its own description is the shape asked
+            // for. One that is not (pooled under a key its handle inherited from an earlier image) is dropped
+            // and counted (must be 0): given out, a copy of this shape's mips would write past its end.
+            const auto wanted_format = Native::Rhi::FormatFromVk(static_cast<u32>(format));
+            std::erase_if(pool, [&](RecycledImage& free) {
+                if (!free.image) return true;
+                const auto& d = free.image->Desc();
+                if (d.width == image_ci.extent.width && d.height == image_ci.extent.height &&
+                    d.depth == image_ci.extent.depth && d.mips == image_ci.mipLevels &&
+                    d.layers == image_ci.arrayLayers && d.format == wanted_format) {
+                    return false;
+                }
+                static std::atomic<u32> logged{};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    LOG_ERROR(Render_Vulkan, "FEAT-SGT-079 free25e: pooled image {:#x} is {}x{}x{} mips {} layers {} "
+                              "format {}, its pool's shape {}x{}x{} mips {} layers {} format {} (for {:#x}): dropped",
+                              free.image->NativeHandle(), d.width, d.height, d.depth, d.mips, d.layers, u32(d.format),
+                              image_ci.extent.width, image_ci.extent.height, image_ci.extent.depth,
+                              image_ci.mipLevels, image_ci.arrayLayers, u32(wanted_format), info.guest_address);
+                }
+                recycle_wrong_shape.fetch_add(1, std::memory_order_relaxed);
+                const u64 handle = free.image->NativeHandle();
+                recycle_keys.erase(handle);
+                // Kept for the run, never given out (no list may still use it; destroyed at teardown).
+                if (const auto kept = recycle_views.find(handle); kept != recycle_views.end()) {
+                    for (auto& record : kept->second) free.records.push_back(std::move(record));
+                    recycle_views.erase(kept);
+                }
+                recycle_quarantine.push_back(std::move(free));
+                --recycle_free;
+                return true;
+            });
+            auto it = pool.begin();
+            if (life_marks.on.load(std::memory_order_relaxed)) {
+                while (it != pool.end() && !settled(*it)) ++it;
+            } else if (!settled(*it)) {
+                it = pool.end();
+            }
+            if (it != pool.end()) {
+                auto& free = *it;
+                made.image = std::move(free.image);
+                made.usage = free.usage;
+                made.features = free.features;
+                if (!free.records.empty()) {
+                    recycle_views[made.image->NativeHandle()] = std::move(free.records);
+                }
+                pool.erase(it);
+                --recycle_free;
+                ++recycle_taken;
+                return made;
+            }
         }
     }
     Native::Rhi::ImageDesc desc{};
@@ -243,10 +304,65 @@ Native::MadeImage NativeRenderer::MakeImage(const VideoCore::ImageInfo& info, bo
     made.features = static_cast<u64>(static_cast<VkFormatFeatureFlags2>(features));
     if (recycle_key != 0 && made.image) {
         std::scoped_lock lock{recycle_mutex};
+        Native::LockTime::LeafHold leaf_hold_252{Native::LockTime::LeafRecycle}; // FEAT-SGT-079 (free26)
         recycle_keys[made.image->NativeHandle()] = recycle_key;
         ++recycle_made;
+        if (const auto kept = recycle_views.find(made.image->NativeHandle()); kept != recycle_views.end()) {
+            RecycledImage views_only{}; // free25e: an earlier image's views under this new handle
+            views_only.records = std::move(kept->second);
+            recycle_quarantine.push_back(std::move(views_only));
+            recycle_views.erase(kept);
+            recycle_stale_keys.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else if (made.image && RecycleFrameTextures()) {
+        // FEAT-SGT-079 (free25e): a new image of no pooled shape whose handle an earlier image had: that one's
+        // books go (whatever path let it go without them), so this one is never pooled under its shape.
+        std::scoped_lock lock{recycle_mutex};
+        Native::LockTime::LeafHold leaf_hold_e1{Native::LockTime::LeafRecycle}; // FEAT-SGT-079 (free26)
+        const u64 handle = made.image->NativeHandle();
+        if (recycle_keys.erase(handle) != 0) recycle_stale_keys.fetch_add(1, std::memory_order_relaxed);
+        if (const auto kept = recycle_views.find(handle); kept != recycle_views.end()) {
+            RecycledImage views_only{}; // the earlier image's views (kept for the run; counted by size)
+            views_only.records = std::move(kept->second);
+            recycle_quarantine.push_back(std::move(views_only));
+            recycle_views.erase(kept);
+        }
     }
     return made;
+}
+
+// FEAT-SGT-079 (free25e): an image MakeImage made (or took from the pool) for a texture another thread had made
+// meanwhile, given back by the registry. One of a pooled shape goes (back) to the pool with its views: never bound
+// (no entry held it), so free at once. Any other loses its pool books before it goes: its handle may come back for
+// another image, which would otherwise be pooled under this one's shape and given to a texture of that shape (the
+// copies of its mips written past the image's end: the free25b and free25d device faults).
+void NativeRenderer::UnusedMadeImage(std::unique_ptr<Native::Rhi::Image>& image, u32 usage, u64 features) {
+    if (!image) return;
+    std::scoped_lock lock{recycle_mutex};
+    Native::LockTime::LeafHold leaf_hold_e2{Native::LockTime::LeafRecycle}; // FEAT-SGT-079 (free26)
+    const u64 handle = image->NativeHandle();
+    std::vector<ViewRecord> records;
+    if (const auto kept = recycle_views.find(handle); kept != recycle_views.end()) {
+        records = std::move(kept->second);
+        recycle_views.erase(kept);
+    }
+    const auto key = recycle_keys.find(handle);
+    if (key != recycle_keys.end() && RecycleFrameTextures() && recycle_free < 96) {
+        RecycledImage free{std::move(image), std::move(records), usage, features};
+        recycle_pool[key->second].push_back(std::move(free));
+        ++recycle_free;
+        recycle_returned.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (key != recycle_keys.end()) {
+        recycle_keys.erase(key);
+        recycle_forgotten.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (!records.empty()) { // views of an image that goes now (kept for the run; counted by size)
+        RecycledImage views_only{};
+        views_only.records = std::move(records);
+        recycle_quarantine.push_back(std::move(views_only));
+    }
 }
 
 // DIAG-SGT-019 (SHADGT_DIAG_DESCRIPTOR_REUSE=1): what a view shows, for the report of the
@@ -266,9 +382,21 @@ static void DiagNameView(Stats& stats, const Native::ImageEntry& entry, vk::Imag
         entry.info.resources.layers, at >> 24);
 }
 
+bool NativeRenderer::HasView(const Native::ImageEntry& entry, const VideoCore::ImageViewInfo& requested,
+                             ViewUse use) {
+    std::scoped_lock lock{views_mutex};
+    Native::LockTime::LeafHold leaf_hold_278{Native::LockTime::LeafViews}; // FEAT-SGT-079 (free26)
+    const auto found = views.find(&entry);
+    if (found == views.end()) return false;
+    return std::ranges::any_of(found->second, [&](const auto& record) {
+        return record.use == use && record.info == requested;
+    });
+}
+
 vk::ImageView NativeRenderer::View(const Native::ImageEntry& entry,
                                    const VideoCore::ImageViewInfo& requested, ViewUse use) {
-    std::scoped_lock lock{views_mutex};
+    std::unique_lock lock{views_mutex}; // free25b: let go to take `mutex` (below)
+    Native::LockTime::LeafHold leaf_hold_288{Native::LockTime::LeafViews}; // FEAT-SGT-079 (free26)
     auto trace_view=[&](vk::ImageView handle,bool cached){
         if(!SceneTrace::Id())return;
         const auto& d=entry.image->Desc();const u32 mips=std::max(d.mips,1u),layers=d.dim==Native::Rhi::ImageDim::D3?1u:std::max(d.layers,1u);
@@ -277,10 +405,16 @@ vk::ImageView NativeRenderer::View(const Native::ImageEntry& entry,
         const float min_lod=requested.min_lod && r.instance.IsImageViewMinLodSupported()?std::min(float(requested.min_lod)/256.f,float(first+count-1)):0.f;
         r.FrameDumpEvent(fmt::format("scene-view id={} address={:#x} handle={:#x} use={} cached={} normalized_mip={}+{} normalized_layer={}+{} effective_min_lod={} min_lod_supported={} image_format={} requested_format={}",SceneTrace::Id(),entry.info.guest_address,reinterpret_cast<u64>(static_cast<VkImageView>(handle)),u32(use),cached,first,count,layer,layer_count,min_lod,r.instance.IsImageViewMinLodSupported(),u32(d.format),u32(requested.format)));
     };
+    // FEAT-SGT-079 (free25b): a draw without `mutex` that must make a view takes `mutex` with views_mutex let
+    // go, then looks again. free25 took it here holding views_mutex (OrdView is a hard bit): the other recorder,
+    // holding `mutex`, then waited for views_mutex, and both stopped (the free25 lock-up: a draw waiting for
+    // `mutex` at ordered bit 4, the other holding it). Elsewhere (no draw without `mutex`): as before.
+    for (bool again = true;; again = false) {
     auto& records = views[&entry];
     if (records.empty() && entry.image && RecycleFrameTextures()) {
         // PERF-SGT-021: an image from the pool comes with its views
         std::scoped_lock recycle_lock{recycle_mutex};
+        Native::LockTime::LeafHold leaf_hold_305{Native::LockTime::LeafRecycle}; // FEAT-SGT-079 (free26)
         const u64 image_handle = entry.image->NativeHandle();
         if (recycle_keys.contains(image_handle)) {
             if (const auto kept = recycle_views.find(image_handle); kept != recycle_views.end()) {
@@ -299,6 +433,18 @@ vk::ImageView NativeRenderer::View(const Native::ImageEntry& entry,
             return *record.view;
         }
     }
+    if (again && Native::LockTime::FreeLock::Unlocked()) {
+        lock.unlock();
+        leaf_hold_288.Leave(); // FEAT-SGT-079 (free26)
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdView); // takes `mutex` (no other lock held here)
+        lock.lock();
+        leaf_hold_288.Enter();
+        continue;
+    }
+    break;
+    }
+    auto& records = views[&entry];
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdView); // FEAT-SGT-079 (ordered1)
     // As the texture cache's ImageView (texture_cache/image_view.cpp), on the native image.
     const auto& image_desc = entry.image->Desc();
     const vk::Image image{Handle<VkImage_T>(entry.image->NativeHandle())};
@@ -394,6 +540,7 @@ vk::ImageView NativeRenderer::View(const Native::ImageEntry& entry,
         return {};
     }
     const vk::ImageView handle = *view;
+    Native::DeadHandles::Born(static_cast<VkImageView>(handle)); // FEAT-SGT-079 (free13)
     trace_view(handle,false);
     if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-view-created id={} handle={:#x} format={} aspect={} type={}",SceneTrace::Id(),reinterpret_cast<u64>(static_cast<VkImageView>(handle)),u32(format),u32(aspect),u32(view_type)));
     records.push_back({requested, use, std::move(view)});
@@ -567,6 +714,7 @@ void NativeRenderer::RecycleSamplers() {
     }
     const u64 epoch = sampler_epoch.load(std::memory_order_relaxed);
     const u64 tick = r.scheduler.CurrentTick() + 1;
+    NoteMark(5, tick);
     // SamplersAPass at most: the first pass of a session finds everything the table took to fill,
     // and this runs under the lock every sampler lookup takes. What is left keeps its old epoch
     // and goes with the next passes.
@@ -576,9 +724,13 @@ void NativeRenderer::RecycleSamplers() {
         if (it->second.epoch < epoch) {
             // Kept descriptor sets written with it go before anything can bind them again
             // (PERF-GTS-375: the recorder takes the note before its next lookup).
-            Native::DeadHandles::Note(static_cast<VkSampler>(it->second.sampler->Handle()));
+            // Not with bindless tables: lists still to run have its heap slot, which goes with the
+            // sampler (its destruction notes it).
+            if (!Common::BindlessOn()) {
+                Native::DeadHandles::Note(static_cast<VkSampler>(it->second.sampler->Handle()));
+            }
             gone.push_back(&it->second);
-            retired_samplers.emplace_back(tick, std::move(it->second.sampler));
+            retired_samplers.emplace_back(ListMark(tick), std::move(it->second.sampler));
             it = samplers.erase(it);
         } else {
             ++it;
@@ -588,7 +740,11 @@ void NativeRenderer::RecycleSamplers() {
     sampler_epoch_start = now;
     sampler_stand_in_lines.clear(); // each was for the epoch that ends here
     if (!gone.empty()) {
-        samplers_dropped.fetch_add(gone.size(), std::memory_order_acq_rel);
+        if (g_v1_generations.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (S16, views2)
+            V1GenBump(samplers_dropped, 3, gone.size());
+        } else {
+            samplers_dropped.fetch_add(gone.size(), std::memory_order_acq_rel);
+        }
         // Every memo holding a sampler handle (the thread caches, the job draws' proofs and
         // sealed image batches) is keyed by this epoch: none outlives the drop.
         sampler_cache_epoch.fetch_add(1, std::memory_order_acq_rel);
@@ -606,7 +762,7 @@ void NativeRenderer::DestroyRetiredSamplers() {
     // sampler_mutex held. SamplersAPass at most a call, as the drops.
     const u64 done = r.scheduler.GetWorkSemaphore()->KnownGpuTick();
     for (u32 n = 0; n < SamplersAPass && !retired_samplers.empty() &&
-                    retired_samplers.front().first <= done;
+                    MarkFree(retired_samplers.front().first, done);
          ++n) {
         retired_samplers.pop_front();
     }
@@ -812,7 +968,9 @@ vk::Sampler NativeRenderer::MakeSampler(const AmdGpu::Sampler& sharp,
                                        0, {state.raw0, state.raw1}, is_depth})
                  .first;
         ++samplers_made;
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdSampler); // FEAT-SGT-079 (ordered1)
     }
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdSamplerBook); // FEAT-SGT-079 (ordered1)
     it->second.epoch = sampler_epoch.load(std::memory_order_relaxed); // FIX-GTS-503
     if (sampler_lookup.size() > (1u << 20)) {
         sampler_lookup.clear();

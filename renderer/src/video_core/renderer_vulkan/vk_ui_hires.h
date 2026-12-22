@@ -30,6 +30,7 @@
 #include "ryty_gpu/ryty_dlss_layout.h"
 #include "ryty_gpu/ryty_pro_mode.h"
 #include "ryty_gpu/ryty_hdr_ui.h"
+#include "ryty_gpu/native/descriptor_dead_handles.h" // FEAT-SGT-079 (free13)
 #include "video_core/renderer_vulkan/hud_tall_layout.h"
 #include "video_core/renderer_vulkan/ui_fit_policy.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -109,15 +110,6 @@ struct State {
     std::unordered_map<VAddr, Proxy> proxies;
     std::deque<Retired> retired; ///< freed some frames later: the GPU may still read them
     u64 frames = 0;
-    /// Nonzero while a draw into the proxy is recorded: its viewport and scissor scale.
-    float scale = 0.0f;
-    /// WIDE-001: the vertical scale and the offset of that mapping (scale is the horizontal one).
-    float scale_y = 0.0f;
-    float offset_x = 0.0f;
-    float offset_y = 0.0f;
-    /// FEAT-SGT-189: a viewport scissor edge at `from` is widened to `to` before scaling (GT7's
-    /// race HUD clips at its screen times screen / 1920 x 1080; 0 = none).
-    u32 widen_x_from = 0, widen_x_to = 0, widen_y_from = 0, widen_y_to = 0;
     /// Lock-free checks for every draw: the display buffer addresses with a proxy, and how
     /// many proxies hold draws their display buffer has not.
     std::array<std::atomic<VAddr>, 8> addresses{};
@@ -127,6 +119,25 @@ struct State {
 inline State& Get() {
     static State state;
     return state;
+}
+
+/// FEAT-SGT-079: how the draw being recorded maps into the proxy. Every draw sets it before it
+/// reads it, on the thread that records it, so each thread has its own (two recorder threads).
+struct Mapping {
+    /// Nonzero while a draw into the proxy is recorded: its viewport and scissor scale.
+    float scale = 0.0f;
+    /// WIDE-001: the vertical scale and the offset of that mapping (scale is the horizontal one).
+    float scale_y = 0.0f;
+    float offset_x = 0.0f;
+    float offset_y = 0.0f;
+    /// FEAT-SGT-189: a viewport scissor edge at `from` is widened to `to` before scaling (GT7's
+    /// race HUD clips at its screen times screen / 1920 x 1080; 0 = none).
+    u32 widen_x_from = 0, widen_x_to = 0, widen_y_from = 0, widen_y_to = 0;
+};
+
+inline Mapping& DrawMapping() {
+    static thread_local Mapping mapping;
+    return mapping;
 }
 
 inline void MarkStale(Proxy& proxy, bool stale) {
@@ -214,7 +225,8 @@ inline vk::Rect2D UiRect(const Proxy& proxy) {
 
 /// The viewport and scissor mapping of draws into the proxy: game coordinates (the display
 /// buffer's) to the proxy's. `full`: to the whole proxy (a wide race scene's composition).
-inline void SetMapping(State& state, const Proxy& proxy, bool full) {
+inline void SetMapping(const Proxy& proxy, bool full) {
+    Mapping& state = DrawMapping(); // FEAT-SGT-079
     if (full || !Wide()) {
         state.scale = float(proxy.size.width) / float(proxy.native.width);
         state.scale_y = full ? float(proxy.size.height) / float(proxy.native.height) : state.scale;
@@ -302,6 +314,7 @@ inline vk::ImageView View(const Instance& instance, Proxy& proxy, vk::Format for
         return {};
     }
     const vk::ImageView handle = *view.value;
+    Native::DeadHandles::Born(static_cast<VkImageView>(handle)); // FEAT-SGT-079 (free13)
     proxy.views.emplace_back(key, std::move(view.value));
     return handle;
 }
@@ -350,6 +363,7 @@ inline bool CreateImages(const Instance& instance, Proxy& proxy, vk::Format form
     if (view.result != vk::Result::eSuccess) {
         return false;
     }
+    Native::DeadHandles::Born(static_cast<VkImageView>(*view.value)); // FEAT-SGT-079 (free13)
     proxy.scaled_view = std::move(view.value);
     proxy.layout = vk::ImageLayout::eUndefined;
     proxy.ui = VideoCore::UniqueImage(instance.GetDevice(), instance.GetAllocator());
@@ -377,6 +391,7 @@ inline bool CreateImages(const Instance& instance, Proxy& proxy, vk::Format form
     if (ui_view.result != vk::Result::eSuccess) {
         return false;
     }
+    Native::DeadHandles::Born(static_cast<VkImageView>(*ui_view.value)); // FEAT-SGT-079 (free13)
     proxy.ui_view = std::move(ui_view.value);
     proxy.ui_layout = vk::ImageLayout::eUndefined;
     LOG_INFO(Render_Vulkan, "UI-HIRES: proxy {}x{} for a {}x{} display buffer, {}",
@@ -711,7 +726,7 @@ Redirect Prepare(Ctx& ctx, u32 num_color, bool ui_layer, const Instance& instanc
                  Scheduler& scheduler, Runtime& runtime, VideoCore::TextureCache& texture_cache,
                  bool external_display = false) {
     auto& state = Get();
-    state.scale = 0.0f;
+    DrawMapping().scale = 0.0f;
     if (!Enabled()) {
         return Redirect{.skip = ui_layer};
     }
@@ -828,7 +843,7 @@ void Apply(const Redirect& redirect, Ctx& ctx, RenderState& render_state,
     attachment.image_layout = vk::ImageLayout::eGeneral;
     render_state.width = u16(proxy.size.width);
     render_state.height = u16(proxy.size.height);
-    SetMapping(state, proxy, false);
+    SetMapping(proxy, false);
 }
 
 struct Shown {
@@ -1111,12 +1126,12 @@ inline std::optional<Shown> TakeFrame(const Instance& instance, vk::CommandBuffe
 
 /// Viewport and scissor of a draw into the proxy.
 inline void ScaleViewport(vk::Viewport& viewport, vk::Rect2D& scissor) {
-    const float scale = Get().scale;
+    const auto& state = DrawMapping(); // FEAT-SGT-079
+    const float scale = state.scale;
     if (scale == 0.0f) {
         return;
     }
     // WIDE-001: separate vertical scale and an offset (the 16:9 middle of a wide output).
-    const auto& state = Get();
     const float scale_y = state.scale_y != 0.0f ? state.scale_y : scale;
     const float ox = state.offset_x;
     const float oy = state.offset_y;

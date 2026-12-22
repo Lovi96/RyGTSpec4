@@ -24,6 +24,8 @@
 #include <intrin.h>
 #endif
 
+#include "../../src/video_core/amdgpu/lock_time.h" // FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKTIME)
+
 namespace Native::OrderedTiming {
 
 enum class Kind : std::uint8_t {
@@ -102,6 +104,52 @@ inline constexpr std::array<const char*, SiteCount> kName{
     "BindPhase",      "EncodePhase",
 };
 
+/// FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKTIME=1): the coarse phase each site's time inside the
+/// renderer's `mutex` goes to (lock_time.h); the draw and dispatch totals have none ("other").
+inline constexpr std::array<std::uint8_t, SiteCount> kLockPhase = [] {
+    namespace L = Native::LockTime;
+    std::array<std::uint8_t, SiteCount> p{};
+    p.fill(L::PhaseNone);
+    for (const Site s : {MakeRegion, RefreshRegion, SortRegionWrites, MirrorBuffer, RefreshMirror,
+                         MakePendingMirrors, DropMirrors, PerFrameDrops, GatherOnGpu, SnapshotRange,
+                         Import, RegionPlan, Mapping}) {
+        p[s] = L::PhaseMap;
+    }
+    for (const Site s : {Targets, PrepareImages, RefreshSources, ApplyRewrite, RegistryFind, MakeImage,
+                         NoteWrites, FindDisplay}) {
+        p[s] = L::PhasePicture;
+    }
+    p[PipelineLookup] = L::PhasePipeline;
+    p[BindPhase] = L::PhaseBinding;
+    p[CommitPrepared] = L::PhaseBindPrepared;
+    for (const Site s : {EncodePhase, Begin, Splice, FillCopyWrite, LongSetsUpkeep}) {
+        p[s] = L::PhaseEmit;
+    }
+    for (const Site s : {WritebacksBefore, FlushWritebacks, GlobalBarrier}) {
+        p[s] = L::PhaseWriteback;
+    }
+    return p;
+}();
+
+/// FEAT-SGT-079 (free1): the read inventory's sites counted when entered at all: each reads or
+/// writes state only the renderer's `mutex` protects before any per-job early test. Begin,
+/// Targets, PerFrameDrops, PrepareImages, WritebacksBefore, ApplyRewrite, LongSetsUpkeep,
+/// RefreshMirror and NoteWrites are counted by LockTime::NoteFreeRead marks past their early tests instead;
+/// RegistryFind (shard locks) and PipelineLookup (the cache's shared lookup lock) are not
+/// counted; the totals and phases hold no state. free2: SortRegionWrites (an atomic early test
+/// past which the job is ordered), RefreshRegion (atomic tests; marked where it finds work),
+/// MirrorBuffer (marked where the live index or the candidate books answer), SnapshotRange (the
+/// context's own memo and upload chunks; leases and chunks under their own locks) and Import
+/// (DirectMemory's own lock and lock-free coverage) are no longer counted on entry.
+inline constexpr std::uint64_t kMutexOnlySites = [] {
+    std::uint64_t m = 0;
+    for (const Site s : {MakeRegion, MakePendingMirrors, DropMirrors, GatherOnGpu, RegionPlan, GlobalBarrier,
+                         FlushWritebacks, RefreshSources, MakeImage, CommitPrepared, Splice,
+                         FindDisplay, FillCopyWrite, Mapping}) {
+        m |= std::uint64_t{1} << s;
+    }
+    return m;
+}();
 #ifdef SHADGT_DIAGNOSTICS
 // PERF-SGT-367: checked by every scope (Common::DiagSwitch).
 inline constinit Common::DiagSwitch g_enabled{[] {
@@ -239,11 +287,21 @@ inline Stack& LocalStack() {
 class Scope {
 public:
     explicit Scope(Site site) {
+        if (Native::LockTime::On()) { // FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKTIME)
+            if (Native::LockTime::Timed()) {
+                Native::LockTime::PhaseEnter(kLockPhase[site]);
+                phased = true;
+            }
+            Native::LockTime::NoteSite(site); // ordered1: the sites a job entered
+        }
         if (Enabled()) [[unlikely]] {
             Begin(site);
         }
     }
     ~Scope() {
+        if (phased) [[unlikely]] {
+            Native::LockTime::PhaseLeave();
+        }
         if (active) [[unlikely]] {
             End();
         }
@@ -293,13 +351,32 @@ private:
     }
 
     bool active = false;
+    bool phased = false;
 };
 #else
+// FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKTIME=1): in Release a scope only marks the lock-time phase;
+// off, one test of the switch (read once).
 class Scope {
 public:
-    explicit Scope(Site) noexcept {}
+    explicit Scope(Site site) noexcept {
+        if (Native::LockTime::On()) {
+            if (Native::LockTime::Timed()) {
+                Native::LockTime::PhaseEnter(kLockPhase[site]);
+                phased = true;
+            }
+            Native::LockTime::NoteSite(site); // ordered1: the sites a job entered
+        }
+    }
+    ~Scope() {
+        if (phased) {
+            Native::LockTime::PhaseLeave();
+        }
+    }
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
+
+private:
+    bool phased = false;
 };
 #endif
 

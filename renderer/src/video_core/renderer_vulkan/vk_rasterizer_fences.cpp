@@ -87,6 +87,7 @@ void NoteHeldLabelAbFlip() {
 
 void Rasterizer::FlushDeferredFences() {
     if (deferred_unflushed.exchange(false, std::memory_order_acq_rel)) {
+        const Scheduler::CpuReadScope cpu_reads; // FEAT-SGT-079 (S5, check)
         scheduler.Flush();
 #ifdef RYTY_GPU
         if (native && NativeFenceBatchInterval() > 0) last_native_fence_submit_ns.store(
@@ -259,9 +260,17 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
 #endif
 #ifdef RYTY_GPU
     // FIX-SGT-266: the work's results reach guest memory before the game sees this fence.
-    if (native) native->QueueCpuWritebacks(scheduler.CurrentTick());
+    if (native) {
+        native->NoteMark(7, scheduler.CurrentTick());
+        native->QueueCpuWritebacks(scheduler.CurrentTick(), true);
+    }
 #endif
-    scheduler.DeferPriorityOperation(
+    const u64 ride_tick = scheduler.CurrentTick();
+    u64 ride = 0; // FEAT-SGT-079: it may go with a split of the command thread's first
+#ifdef RYTY_GPU
+    if (native && !brings_data) ride = native->HeldLabelRide(ride_tick);
+#endif
+    scheduler.DeferPriorityOperationAt(ride_tick,
         [this, address,
 #ifdef RYTY_GPU
          mapping_token = std::move(mapping_token),
@@ -291,7 +300,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
             if (brings_data) {
                 --readback_fences;
             }
-        });
+        }, ride);
     // Submit so the deferred tick can complete; the GPU thread does not wait.
     // D5: in direct mode most fences are held only to keep order (labels written by WRITE_DATA
     // between draws). Those ride the next submit, the next EOP's or the one the recorder makes
@@ -322,12 +331,16 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
         // spun-label addresses apply to GT7 only (Gt7SpunLabel), never to GT Sport.
     }
 #endif
+#ifdef RYTY_GPU
+    if (native) native->NoteFenceNumber(submit_now); // FEAT-SGT-079 (count only, opt-in)
+#endif
     if (submit_now) {
 #ifdef RYTY_GPU
         if (HeldLabelMode() == 2) {
             g_held_ab_submits[HeldLabelAbArm()].fetch_add(1, std::memory_order_relaxed);
         }
 #endif
+        const Scheduler::CpuReadScope cpu_reads; // FEAT-SGT-079 (S5, check)
         scheduler.Flush();
         deferred_unflushed.store(false, std::memory_order_relaxed);
     } else {

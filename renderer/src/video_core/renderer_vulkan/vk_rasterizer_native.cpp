@@ -150,7 +150,7 @@ u64 NativeRenderer::ReuseGeneration() const {
     // FIX-GTS-503: a dropped sampler's handle may come back for another sampler (no caller in
     // the merged renderer; the binding commands' generation carries the same count).
     return registry->Generation() + unmap_generation.load(std::memory_order_relaxed) +
-           buffer_generation + samplers_dropped.load(std::memory_order_relaxed);
+           buffer_generation + UnmarkedReleases() + SamplersDropped(); // FEAT-SGT-079 (free47)
 }
 
 std::pair<vk::Buffer, u64> NativeRenderer::UploadBytes(u32 slot, const void* data, u32 size,
@@ -184,6 +184,11 @@ void NativeRenderer::DrawBindings::Clear() {
     key_layout = nullptr;
     buffers.clear();
     images.clear();
+    bindless_rows.clear();
+    direct_tables = verify_tables = false; // FEAT-SGT-085 (a table is emptied as its bind begins)
+    table_sets = 0;
+    buffer_places.clear();
+    image_places.clear();
     push = {};
     sampled.clear();
     stored.clear();
@@ -197,6 +202,7 @@ void NativeRenderer::DrawBindings::Clear() {
     writes_buffers = false;
     failed = false;
     diag_records = 0;
+    pixel = {}; // FEAT-SGT-094
 }
 
 GtsSceneImage NativeRenderer::TemporalImage(const Native::ImageEntry& entry) {
@@ -375,6 +381,7 @@ bool NativeRenderer::BeginNativeFsr(const GraphicsPipeline& pipeline, Targets& t
             .image = image, .viewType = vk::ImageViewType::e2D, .format = scratch->format,
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}});
         if (result != vk::Result::eSuccess) return false;
+        Native::DeadHandles::Born(static_cast<VkImageView>(*view)); // FEAT-SGT-079 (free13)
         scratch->view = std::move(view);
         fsr_composition = std::move(scratch);
         PrepareImages();
@@ -383,6 +390,7 @@ bool NativeRenderer::BeginNativeFsr(const GraphicsPipeline& pipeline, Targets& t
     // Leave unusual or ambiguous views to the game.
     {
         std::scoped_lock lock{views_mutex};
+        Native::LockTime::LeafHold leaf_hold_371{Native::LockTime::LeafViews}; // FEAT-SGT-079 (free26)
         const auto found = views.find(*scene);
         if (found == views.end()) return false;
         vk::DescriptorImageInfo* slot{};
@@ -400,7 +408,7 @@ bool NativeRenderer::BeginNativeFsr(const GraphicsPipeline& pipeline, Targets& t
     }
     Splice();
     Begin();
-    UiHires::Get().scale = 0.f;
+    UiHires::DrawMapping().scale = 0.f;
     fsr_wide_full = IsWideRaceComposition(fs->pgm_hash); // WIDE-001
     // GT7 can request a scene-sized viewport for this draw on a full-sized display image.
     // In that case its coordinates already address the DLSS input directly.
@@ -484,6 +492,8 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     : r{rasterizer}, in_place_storage_writes{InPlaceStorageWritesRequested()} {
     const char* dedup = std::getenv("SHADGT_DEDUP_DOWNLOAD_PAGES"); // PERF-SGT-231
     dedup_download_pages = !(dedup && dedup[0] == '0' && dedup[1] == '\0');
+    if (KeepsOn()) KeepsStart(); // FEAT-SGT-079 (KEEPS): the book, before any thread can drop
+    HandlesCheckStart(this); // FEAT-SGT-079 (free13): SHADGT_RECORDER_B_FREE_HANDLES
     copy_literal_samplers = true; // PERF-SGT-232: on unless exactly 0
     if (const char* value = std::getenv("SHADGT_COPY_LITERAL_SAMPLERS")) { // PERF-SGT-232
         copy_literal_samplers = !(value[0] == '0' && value[1] == '\0');
@@ -524,6 +534,9 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     registry->SetImageFactory([this](const VideoCore::ImageInfo& info, bool render_target) {
         return MakeImage(info, render_target);
     });
+    registry->SetImageUnused([this](std::unique_ptr<Native::Rhi::Image>& image, u32 usage, u64 features) {
+        UnusedMadeImage(image, usage, features); // FEAT-SGT-079 (free25e)
+    });
     registry->SetBackingValidator([this](VAddr address, u64 size) {
         return HasImageBacking(address, size);
     });
@@ -551,6 +564,10 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
         auto* direct = r.buffer_cache.GetDirectMemory();
         const VAddr address = entry.info.guest_address;
         const u64 size = entry.info.guest_size;
+        // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): map reads from here are the upload's (shape).
+        MapScope map_route{map_count, MapSetRoute, MapViaUpload};
+        MapScope map_use{map_count, MapSetUse, MapShape};
+        MapReadStructure(address, address + size);
         const auto cpu_source = [&]() {
             Native::ImageRegistry::UploadSource staged;
             if (size == 0 || size > 64_MB) return staged;
@@ -622,7 +639,10 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
             region && address >= region->begin && address + size <= region->end &&
             (address - region->begin) % r.instance.StorageMinAlignment() == 0) {
             trace.Next(1);
-            RefreshRegion(*region, address, size);
+            {
+                ChurnScope churn_use{ChurnTextureSource}; // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1)
+                RefreshRegion(*region, address, size);
+            }
             // RefreshRegion may record transfer writes after FlushUploads' initial barrier.
             // The upload or untiling dispatch must read those refreshed bytes (FIX-196).
             // SHADGT_NATIVE_UPLOAD_BARRIER=0: no barrier, as before FIX-196 (diagnosis only:
@@ -781,12 +801,13 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
                 // The texture can straddle several GPU-written regions and imported guest
                 // memory. Keep guest bytes in the gaps, but use the GPU's current bytes for
                 // every overlap. Reading the whole range from the import loses those writes.
-                for (auto it = FirstRegion(address); // PERF-SGT-031: the regions over it
-                     it != regions.end() && it->second.begin < address + size; ++it) {
-                    Region& region = it->second;
+                for (auto it = RegionsFrom(address, address + size); // PERF-SGT-031, FEAT-SGT-079 (S13)
+                     it.More(); it.Next()) {
+                    Region& region = *it;
                     const VAddr begin = std::max(address, region.begin);
                     const VAddr end = std::min(address + size, region.end);
                     if (begin < end) {
+                        ChurnScope churn_use{ChurnTextureSource}; // FEAT-SGT-079 (CHURN)
                         RefreshRegion(region, begin, end - begin);
                     }
                 }
@@ -794,9 +815,9 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
                                  Native::Rhi::ScopeTransfer,
                              Native::Rhi::ScopeTransfer);
                 trace.Next(8);
-                for (auto it = FirstRegion(address); // PERF-SGT-031
-                     it != regions.end() && it->second.begin < address + size; ++it) {
-                    Region& region = it->second;
+                for (auto it = RegionsFrom(address, address + size); // PERF-SGT-031, FEAT-SGT-079 (S13)
+                     it.More(); it.Next()) {
+                    Region& region = *it;
                     const VAddr begin = std::max(address, region.begin);
                     const VAddr end = std::min(address + size, region.end);
                     if (begin < end) {
@@ -836,11 +857,21 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
         }
     }
     VideoCore::DirectMemory::HoldReleasesForSplice(); // FIX-205
+    if (DownstreamLevel() >= 5) {
+        registry->SetUploadedHook(&NativeRenderer::S5NoteUploaded); // FEAT-SGT-079 (S5)
+    }
     registry->SetUploadHook([this](Native::ImageEntry& entry) {
         // PERF-GT7-052: small textures in GT7's per-frame memory are checked each frame instead
         // (their pages hold the data the game rewrites every frame: watched, every one of those
         // writes faulted, 170,000-257,000 times in 10 s of a race).
         const u64 size = std::max<u64>(entry.info.guest_size, 1);
+        if (ChurnOn()) [[unlikely]] { // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1): counted only
+            // Its bytes compared only where the CPU reads them anyway: no GPU-written backing, no
+            // region over it (the renderer does not read those on the CPU).
+            ChurnTextureDue(entry, PolledFrameTexture(entry.info.guest_address, size),
+                            !entry.gpu_backing_written.load(std::memory_order_relaxed) &&
+                                !RegionOver(entry.info.guest_address, size));
+        }
         if (PolledFrameTexture(entry.info.guest_address, size)) {
             std::scoped_lock lock{polled_mutex};
             polled_textures.emplace_back(entry.info.guest_address, size);
@@ -964,8 +995,12 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
 }
 
 NativeRenderer::~NativeRenderer() {
-    if (binder) { // FEAT-SGT-022: every job made before anything its jobs use goes
-        binder->Drain();
+    HandlesCheckStop(this); // FEAT-SGT-079 (free14): the release and context hooks go first
+    order_shutdown = true; // FEAT-SGT-079
+    CloseOrderedRun();
+    r.scheduler.before_command_thread_wait = {};
+    for (auto& binder : binders) { // FEAT-SGT-022: every job made before anything its jobs use goes
+        if (binder) binder->Drain();
     }
     g_lds_owned_epoch.fetch_add(1, std::memory_order_acq_rel); // PERF-GT7-133
     auto expected_observer = one_off_observer;
@@ -980,7 +1015,8 @@ NativeRenderer::~NativeRenderer() {
         r.scheduler.Finish();
         r.scheduler.SyncCommandThread();
     }
-    if (binder) { // FEAT-SGT-022: its placeholders replayed, nothing points at it any more
+    for (auto& binder : binders) { // FEAT-SGT-022: its placeholders replayed, nothing points at it any more
+        if (!binder) continue;
         binder->WaitReplayed();
         binder.reset();
     }
@@ -988,7 +1024,8 @@ NativeRenderer::~NativeRenderer() {
     if(SceneTrace::state.pool){const auto pool=SceneTrace::state.pool;const auto device=r.instance.GetDevice();r.scheduler.DeferOperation([device,pool]{device.destroyQueryPool(pool);});SceneTrace::state={};}
     mirror_preparation.reset(); // Join before any device or direct-memory teardown.
     sampler_cache_epoch.fetch_add(1, std::memory_order_acq_rel);
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteOther}; // FEAT-SGT-079 (LOCKTIME)
+    if (KeepsOn()) KeepsClose(); // FEAT-SGT-079 (KEEPS): what is kept goes, as before, device alive
     if (auto* sidecar=FindParallelRuntime(this)) {
         sidecar->closing=true;
         EndRendering();Splice();
@@ -1016,12 +1053,20 @@ NativeRenderer::~NativeRenderer() {
     if (Ctx().stream.list) Splice();
     // Snapshot owners also need GPU retirement when direct imports are unavailable.
     r.scheduler.Finish();
+    if (S3()) { // FEAT-SGT-079 (S3): the GPU is idle: list ends still kept go now
+        ResolveParkedEnds(-1, true);
+        retire_marks.closed.store(true, std::memory_order_release);
+    }
     if (ParallelRingOn()) { // PERF-GTS-399: as without parallel recording, above
         ApplyRingPriority(false);
         r.scheduler.SyncCommandThread();
     }
     ClearTemporalPictures();
-    retired_pipeline_owners.ClearAfterGpuIdle();
+    main_record_context.retired_pipeline_owners.ClearAfterGpuIdle();
+    if (b_record_context) b_record_context->retired_pipeline_owners.ClearAfterGpuIdle();
+    for (auto& c : more_contexts) { // FEAT-SGT-079 (free52): owners 2 on (none below 3)
+        if (c) c->retired_pipeline_owners.ClearAfterGpuIdle();
+    }
     Ctx().stream.writeback_plan_leases.clear();
     retired_writeback_plans.ClearAfterGpuIdle();
     if (auto* direct = r.buffer_cache.GetDirectMemory()) {
@@ -1107,10 +1152,12 @@ bool NativeRenderer::HudStreamOn() {
 void NativeRenderer::BeginHudStream() {
     Stream& s = Ctx().stream;
     s.hud = true; // FIX-SGT-314
+    if (OrderNumbersOn()) StampJob(s); // FEAT-SGT-079
     if (s.list) {
         return;
     }
     AcquireList(s); // PERF-GT7-018
+    BookListBegun(s); // FEAT-SGT-079 (free17)
     s.rendering = false;
     s.dynamic.Invalidate();
     s.pipelines.Invalidate();
@@ -1138,6 +1185,7 @@ void NativeRenderer::SpliceHudStream(u64 tick) {
     SpliceStream(Ctx().hud_stream, tick);
     SpliceStream(Ctx().hud_black_stream, tick); // DLSS-GT7-001
     temporal.hud_batch_open = false;
+    NoteOrder(OrderHudBatch, 0); // FEAT-SGT-079 (free13)
 }
 
 bool NativeRenderer::HudBatchOn() {
@@ -1150,6 +1198,7 @@ bool NativeRenderer::HudBatchOn() {
 
 void NativeRenderer::CloseHudBatch() {
     temporal.hud_batch_open = false;
+    NoteOrder(OrderHudBatch, 0); // FEAT-SGT-079 (free13)
     if (++temporal.batches == 1 || temporal.batches % 6000 == 0) {
         LOG_WARNING(Render_Vulkan,
                     "DLSS-GT7-001: HUD draws batched in their own lists: {} draws in {} batches",
@@ -1162,7 +1211,11 @@ void NativeRenderer::CloseHudBatch() {
     r.scheduler.EndRendering();
     const u64 tick = r.scheduler.CurrentTick();
     SpliceHudStream(tick);
-    SealTemporalPictures(std::max(tick, ActiveSubmitSignal()));
+    if (S3()) { // FEAT-SGT-079 (S3): with the submit that carries the HUD lists just published
+        SealTemporalPicturesAfterOwnList(std::max(tick, ActiveSubmitSignal()));
+    } else {
+        SealTemporalPictures(std::max(tick, ActiveSubmitSignal()));
+    }
 }
 
 void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
@@ -1176,8 +1229,33 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
         s.rendering = false;
     }
     s.list->End();
-    r.scheduler.CommandBuffer().executeCommands(s.cmd);
-    device->MarkExecuted(s.list, {timeline.get(), tick});
+    ExecuteList(s.cmd, &s); // FEAT-SGT-079
+    s.book_key = 0; // FEAT-SGT-079 (free17): released; a stamp before the next list waits for it
+    if (const u64 list_pos = S3() ? t_published_pos : 0; list_pos != 0) {
+        // FEAT-SGT-079 (S3): the HUD list has its own place in the queue; its end work waits for
+        // the submit that really carries it.
+        ParkListEnd(t_published_owner, list_pos, tick, ParkHudList,
+                    [this, list = s.list, chunks = std::exchange(s.chunks, {}), pools = std::exchange(s.pools, {}),
+                     windows = std::exchange(s.table_windows, {}),
+                     snapshots = std::exchange(s.pooled_snapshots, {})](u64 at) mutable {
+                        device->MarkExecuted(list, {timeline.get(), at});
+                        GiveBackTableWindows(std::move(windows), at);
+                        {
+                            std::scoped_lock chunk_lock{chunk_mutex};
+                            for (auto& chunk : chunks) {
+                                chunk.retire_tick = at;
+                                retiring_chunks.push_back(std::move(chunk));
+                            }
+                            for (const auto pool : pools) {
+                                retiring_pools.emplace_back(at, pool);
+                            }
+                        }
+                        for (auto& snapshot : snapshots) snapshot_pool.Retire(snapshot, at);
+                    });
+    } else {
+        device->MarkExecuted(s.list, {timeline.get(), tick});
+        GiveBackTableWindows(std::exchange(s.table_windows, {}), tick);
+    }
     {
         std::scoped_lock chunk_lock{chunk_mutex};
         for (auto& chunk : s.chunks) {
@@ -1269,6 +1347,7 @@ void NativeRenderer::Gt7ShowMiddle(DrawBindings& b, bool hud, u64 dw, u64 dh) {
         std::vector<std::pair<size_t, VideoCore::ImageViewInfo>> uses;
         {
             std::scoped_lock lock{views_mutex};
+            Native::LockTime::LeafHold leaf_hold_1314{Native::LockTime::LeafViews}; // FEAT-SGT-079 (free26)
             const auto it = views.find(sampled);
             if (it != views.end()) {
                 for (size_t i = 0; i < b.images.size(); ++i) {

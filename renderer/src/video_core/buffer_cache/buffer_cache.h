@@ -485,6 +485,7 @@ private:
     };
 
     ArenaBinds* BindsForArena(const Buffer* arena) {
+        arena_binds_queued.store(true, std::memory_order_release); // FEAT-SGT-079 (S4)
         auto it = std::ranges::find(pending_binds, arena, &ArenaBinds::arena);
         if (it != pending_binds.end()) {
             return std::addressof(*it);
@@ -657,6 +658,23 @@ private:
     std::deque<Buffer> arenas;
     std::vector<ArenaBinds> pending_binds;
     Vulkan::Semaphore memory_semaphore;
+    /// FEAT-SGT-079 (S4): read by the command thread without the lock: binds queued and not
+    /// bound yet, and the memory semaphore's value after the last bind.
+    std::atomic<bool> arena_binds_queued{false};
+    std::atomic<u64> arena_bound_value{0};
+
+public:
+    const std::atomic<bool>* ArenaBindsQueued() const noexcept {
+        return &arena_binds_queued;
+    }
+    const std::atomic<u64>* ArenaBoundValue() const noexcept {
+        return &arena_bound_value;
+    }
+    vk::Semaphore ArenaSemaphore() const noexcept {
+        return memory_semaphore.Handle();
+    }
+
+private:
 
     struct Backing : public Interval {
         vk::DeviceMemory memory;

@@ -7,6 +7,7 @@ namespace Vulkan {
 
 void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::FillCopyWrite}; // DIAG-SGT-023
+    Native::LockTime::NoteJobKind(Native::LockTime::JobFill); // FEAT-SGT-079 (ordered1)
     if (!is_gds) {
         NoteProgramTextureWrite(address, num_bytes, "fill"); // DIAG-185 (diagnosis)
         NoteHistory(address, num_bytes, 4, value);           // DIAG-187 (diagnosis)
@@ -21,7 +22,7 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
         return;
     }
     YieldToMappingChanges(); // PERF-GTS-368
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteFill}; // FEAT-SGT-079 (LOCKTIME)
     if (!is_gds) {
         SyncUiRange(address, num_bytes, false);
     }
@@ -34,7 +35,7 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
         ++s.commands;
         return;
     }
-    const bool meta = known_meta.contains(address);
+    const bool meta = KnownMeta(address);
     if (r.FrameDumpActive()) {
         r.FrameDumpEvent(fmt::format("fill {:#x}+{:#x} = {:#x}{}", address, num_bytes, value,
                                      meta ? " (metadata clear)" : "")); // NAT-117
@@ -66,14 +67,13 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
         CmdBuf{s.cmd}.fillBuffer(found->first, found->second, num_bytes, value);
         if (in_place) { // FIX-SGT-042: the regions over it get the value too
             NoteInPlaceDma(address, num_bytes, "fill");
-            for (auto it = FirstRegion(address);
-                 it != regions.end() && it->second.begin < address + num_bytes; ++it) {
-                const VAddr begin = std::max<VAddr>(address, it->second.begin);
-                const VAddr end = std::min<VAddr>(address + num_bytes, it->second.end);
+            for (auto it = RegionsFrom(address, address + num_bytes); it.More(); it.Next()) { // FEAT-SGT-079 (S13)
+                const VAddr begin = std::max<VAddr>(address, it->begin);
+                const VAddr end = std::min<VAddr>(address + num_bytes, it->end);
                 if (begin < end) {
                     CmdBuf{s.cmd}.fillBuffer(
-                        vk::Buffer{Handle<VkBuffer_T>(it->second.buffer->NativeHandle())},
-                        begin - it->second.begin, end - begin, value);
+                        vk::Buffer{Handle<VkBuffer_T>(it->buffer->NativeHandle())},
+                        begin - it->begin, end - begin, value);
                 }
             }
         }
@@ -87,7 +87,8 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
         }
     }
     if (meta) {
-        cleared_meta.insert(address); // a CMASK/HTILE cleared by the CP
+        NoteClearedMeta(address); // a CMASK/HTILE cleared by the CP (FEAT-SGT-079 free6: own lock)
+        ++Ctx().image_epoch;                // FEAT-SGT-089
         NATIVE_DIAGNOSTIC(++stats.meta_clears);
     }
     RecordRegionWriteback(writeback);
@@ -97,6 +98,7 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
 
 void NativeRenderer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::FillCopyWrite}; // DIAG-SGT-023
+    Native::LockTime::NoteJobKind(Native::LockTime::JobFill); // FEAT-SGT-079 (ordered1)
     if (!dst_gds) {
         NoteProgramTextureWrite(dst, num_bytes, "copy"); // DIAG-185 (diagnosis)
         NoteHistory(dst, num_bytes, 5, src_gds ? 0 : src); // DIAG-187 (diagnosis)
@@ -110,7 +112,7 @@ void NativeRenderer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gd
         return;
     }
     YieldToMappingChanges(); // PERF-GTS-368
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteFill}; // FEAT-SGT-079 (LOCKTIME)
     if (!src_gds) {
         SyncUiRange(src, num_bytes, true);
     }
@@ -135,13 +137,13 @@ void NativeRenderer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gd
     const vk::Buffer gds_buffer{Handle<VkBuffer_T>(gds->NativeHandle())};
     auto source = src_gds ? std::optional{std::pair{gds_buffer, u64(src)}}
                                 : GuestBuffer(src, num_bytes, false);
-    const u64 before_destination = regions_taken_in;
+    const u64 before_destination = TakenInNow(); // FEAT-SGT-079 (S14)
     const auto dest = dst_gds ? std::optional{std::pair{gds_buffer, u64(dst)}}
                               : GuestBuffer(dst, num_bytes, true);
     // FIX-SGT-042: written in place (a listed range) while a region covers it.
     const bool in_place = !dst_gds && dest && Ctx().last_bound == Bound::InPlace &&
                           !InPlaceDmaWritebackKept() && RegionOver(dst, num_bytes) != nullptr;
-    if (!src_gds && regions_taken_in != before_destination) source = GuestBuffer(src, num_bytes, false);
+    if (!src_gds && TakenInNow() != before_destination) source = GuestBuffer(src, num_bytes, false);
     WritebackPlan candidate;
     const std::pair<VAddr, u64> written{dst, num_bytes};
     if (!dst_gds && !in_place && !PrepareRegionWriteback(candidate, std::span{&written, 1}, false)) {
@@ -165,16 +167,15 @@ void NativeRenderer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gd
                                                 .size = num_bytes});
         if (in_place) { // FIX-SGT-042: the regions over it get the bytes too, from the same source
             NoteInPlaceDma(dst, num_bytes, src_gds ? "GDS copy" : "copy");
-            for (auto it = FirstRegion(dst);
-                 it != regions.end() && it->second.begin < dst + num_bytes; ++it) {
-                const VAddr begin = std::max<VAddr>(dst, it->second.begin);
-                const VAddr end = std::min<VAddr>(dst + num_bytes, it->second.end);
+            for (auto it = RegionsFrom(dst, dst + num_bytes); it.More(); it.Next()) { // FEAT-SGT-079 (S13)
+                const VAddr begin = std::max<VAddr>(dst, it->begin);
+                const VAddr end = std::min<VAddr>(dst + num_bytes, it->end);
                 if (begin < end) {
                     CmdBuf{s.cmd}.copyBuffer(
                         source->first,
-                        vk::Buffer{Handle<VkBuffer_T>(it->second.buffer->NativeHandle())},
+                        vk::Buffer{Handle<VkBuffer_T>(it->buffer->NativeHandle())},
                         vk::BufferCopy{.srcOffset = source->second + (begin - dst),
-                                       .dstOffset = begin - it->second.begin,
+                                       .dstOffset = begin - it->begin,
                                        .size = end - begin});
                 }
             }
@@ -211,12 +212,13 @@ void NativeRenderer::NoteInPlaceDma(VAddr address, u64 size, const char* what) {
 
 bool NativeRenderer::InlineWrite(VAddr address, std::span<const u8> data) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::FillCopyWrite}; // DIAG-SGT-023
+    Native::LockTime::NoteJobKind(Native::LockTime::JobFill); // FEAT-SGT-079 (ordered1)
     if (data.empty() || data.size() % 4 != 0 || data.size() > 65536 || address % 4 != 0) {
         return false;
     }
     NoteHistory(address, data.size(), 6, 0); // DIAG-187 (diagnosis)
     YieldToMappingChanges(); // PERF-GTS-368
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteFill}; // FEAT-SGT-079 (LOCKTIME)
     SnapshotLease::MarkUnsafe(address, data.size(), 16);
     auto* direct = r.buffer_cache.GetDirectMemory();
     if (!direct || !direct->EnsureImported(address, data.size())) {
@@ -232,9 +234,9 @@ bool NativeRenderer::InlineWrite(VAddr address, std::span<const u8> data) {
     CmdBuf{s.cmd}.updateBuffer(found->first->Handle(), found->second, data.size(), data.data());
     registry->ForgetFills(address, data.size()); // FIX-GT7-036: the bytes are no longer the fill
     // NAT-146: a region over the range holds what the GPU reads there: it gets the bytes too.
-    for (auto it = FirstRegion(address); // PERF-SGT-031
-         it != regions.end() && it->second.begin < address + data.size(); ++it) {
-        Region& region = it->second;
+    for (auto it = RegionsFrom(address, address + data.size()); // PERF-SGT-031, FEAT-SGT-079 (S13)
+         it.More(); it.Next()) {
+        Region& region = *it;
         const VAddr begin = std::max<VAddr>(address, region.begin);
         const VAddr end = std::min<VAddr>(address + data.size(), region.end);
         if (begin < end) {
@@ -266,8 +268,10 @@ bool NativeRenderer::InlineWrite(VAddr address, std::span<const u8> data) {
 void NativeRenderer::CancelLinearDownloads(VAddr address, u64 size) {
     // Removing the queue entry permits a surviving target to be admitted again.
     Native::CancelOverlappingLinearPlans(pending_linear_downloads, writebacks, [&](const auto* entry) {
-        return Native::LinearDownloadOverlaps(entry->info.guest_address, entry->info.guest_size,
-                                              address, size);
+        const bool overlaps = Native::LinearDownloadOverlaps(entry->info.guest_address,
+                                                             entry->info.guest_size, address, size);
+        if (overlaps) EraseQueuedWriteback(entry); // FEAT-SGT-079: every context's queue
+        return overlaps;
     });
 }
 
@@ -316,9 +320,11 @@ void NativeRenderer::OnUnmap(VAddr address, u64 size) {
     trace.Next(2);
     registry->Invalidate(address, size, Native::ImageRegistry::Stale::Unmap);
     trace.Next(3);
+    Native::LockTime::FreeGate free_gate; // FEAT-SGT-079 (free4): no draw runs without the lock past here
     mapping_waiters.fetch_add(1, std::memory_order_acq_rel); // PERF-GTS-368
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteMapping}; // FEAT-SGT-079 (LOCKTIME)
     mapping_waiters.fetch_sub(1, std::memory_order_acq_rel);
+    VersionSourceScope version_source{*this, VersionSource::Mapping}; // FEAT-SGT-079
     trace.Next(4);
     CancelLinearDownloads(address, size);
     if (FaultAheadEnabled() && size != 0) {
@@ -326,31 +332,76 @@ void NativeRenderer::OnUnmap(VAddr address, u64 size) {
                                     VideoCore::PageManager::GetNextPageAddr(address + size - 1));
     }
     DropRegionsOver(address, size, MirrorUnmapDrop);
+    ++buffer_hard_generation;   // PERF-GT7-047: invalidates even disjoint memos // FEAT-SGT-079 (free45): the hard generation first
+    std::atomic_thread_fence(std::memory_order_release);
     ++buffer_generation;        // OPT-003
-    ++buffer_hard_generation;   // PERF-GT7-047: invalidates even disjoint memos
+    Native::MemoCountNow(Native::MemoMoveHard); // FEAT-SGT-084
     ++unmap_generation;         // OPT-002
 }
 
 u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) {
     // NAT-146, FIX-GT7-086: regions over the range go (the device frees their buffers once the
     // GPU is done with them), and the mirrors over it. With `mutex` held. Returns how many.
+    TurnStop turn_stop{*this, 3}; // FEAT-SGT-079: before any lock
+    S10EmitScope s10_emit{*this}; // FEAT-SGT-079 (S10): its intent, once the locks are released
+    if (region_execute) S15Start(s15_scan_drops ? S15ScanDrop : S15Drop, nullptr); // FEAT-SGT-079 (S15)
     u32 dropped = 0;
+    std::vector<std::pair<VAddr, VAddr>> map_dropped; // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+    const bool retire = S12(); // FEAT-SGT-079 (S12): dropped regions stay whole until freed
+    std::vector<RegionNode> kept;
+    // FEAT-SGT-079 (S14): on a recorder in a job (sampled), the regions to drop found in the view
+    // as well and compared with those the live map drops (in turn: the same).
+    S14Extents s14_view;
+    const auto s14_from = region_writers ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool s14_plan = region_writers && S14ViewExtents(s14_view, S14Drop);
+    std::vector<VAddr> s14_drops, live_drops;
+    if (s14_plan) {
+        for (const auto& [base, extent] : s14_view) {
+            if (extent.begin < address + size && extent.end > address) s14_drops.push_back(extent.begin);
+        }
+    }
+    const u64 s14_ns = s14_plan ? S14Since(s14_from) : 0;
     {
         std::unique_lock map_lock{buffer_map_mutex}; // OPT-010
         for (auto it = regions.begin(); it != regions.end();) {
             if (it->second.begin < address + size && it->second.end > address) {
+                StampBuffers(it->second.begin, it->second.end); // FEAT-SGT-084
+                Native::MemoCountNow(Native::MemoMoveRegionDrop);
+                if (s14_plan) live_drops.push_back(it->second.begin); // FEAT-SGT-079 (S14)
                 buffer_log.Note(it->second.begin, it->second.end);
                 retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
+                ChunkGateChange(it->second.begin, it->second.end); // FEAT-SGT-079
+                if (map_count) map_dropped.emplace_back(it->second.begin, it->second.end);
                 NoteHistory(it->second.begin, it->second.end - it->second.begin, 11,
                             0); // DIAG-187 (diagnosis)
                 NoteOwnedMapChange(); // PERF-GT7-133
-                it = regions.erase(it);
+                Native::LockTime::NoteOrdered(Native::LockTime::OrdRegion); // FEAT-SGT-079 (ordered1)
+                if (retire) {
+                    S12Hold(&it->second); // FEAT-SGT-079 (free12): before the rebuild publishes it
+                    kept.push_back(regions.extract(it++)); // FEAT-SGT-079 (S12)
+                } else {
+                    if (it->second.buffer) { // FEAT-SGT-079 (free14): the handle check's unlink
+                        Native::DeadHandles::Retiring(it->second.buffer->NativeHandle(),
+                                                      Native::DeadHandles::DeadBuffer,
+                                                      "a region dropped (DropRegionsOver, S12 not in force)",
+                                                      it->second.begin, it->second.end);
+                    }
+                    it = regions.erase(it);
+                }
                 ++dropped;
             } else {
                 ++it;
             }
         }
+        if (s14_plan) S14Planned(S14Drop, s14_drops == live_drops, address, address + size, s14_ns);
         if (dropped != 0) RebuildRegionIndex(); // PERF-SGT-046
+        if (!kept.empty()) S12Retire(std::move(kept), 1); // FEAT-SGT-079 (S12)
+    }
+    for (const auto& [from, to] : map_dropped) { // FEAT-SGT-079: its page books go with it
+        NoteMapChange(MapRegionDropped, from, to);
+        MapRangeCleared(MapRegionDirty, from, to);
+        MapRangeCleared(MapCpuPages, from, to);
+        MapRangeCleared(MapGpuPages, from, to);
     }
     const size_t mirrors_before = mirrors.size();
     DropMirrors(address, size, mirror_reason); // NAT-150
@@ -368,16 +419,23 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
         Native::EraseKeysIn(remapped_pages, first_page, end, 4096);
         Native::EraseKeysIn(fault_chunks, Common::AlignDown(address, 64_KB), end, 64_KB);
         Native::EraseKeysIn(downloaded_ranges, first_page, end, 4096);
+        if (!flush_current_pages.empty()) { // PERF-GT7-262: held marks go with the downloads
+            flush_current_pages.erase(flush_current_pages.lower_bound(first_page),
+                                      flush_current_pages.lower_bound(end));
+        }
     }
+    if (map_count) MapRangeCleared(MapDownloads, Common::AlignDown(address, 4096), address + size); // FEAT-SGT-079
     return dropped;
 }
 
 void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Mapping}; // DIAG-SGT-023
     if (!size) return;
+    Native::LockTime::FreeGate free_gate; // FEAT-SGT-079 (free4): no draw runs without the lock past here
     mapping_waiters.fetch_add(1, std::memory_order_acq_rel); // PERF-GTS-368
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteMapping}; // FEAT-SGT-079 (LOCKTIME)
     mapping_waiters.fetch_sub(1, std::memory_order_acq_rel);
+    VersionSourceScope version_source{*this, VersionSource::Mapping}; // FEAT-SGT-079
     CancelLinearDownloads(address, size);
     std::optional<std::vector<Native::MappingRefreshRange>> plan;
     std::unordered_set<VAddr> prepared_pages;
@@ -387,12 +445,15 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
             UNREACHABLE_MSG("new guest mapping is not safely page aligned");
             std::terminate();
         }
-        for (const auto& range : *plan) {
-            auto& region = regions.at(range.region);
-            const auto count = (range.end - range.first) / 4096;
-            Native::ReserveAdditional(region.dirty_pages, count);
-            for (VAddr page = range.first; page < range.end; page += 4096)
-                prepared_pages.insert(page);
+        {
+            std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079: the reserve may move the list
+            for (const auto& range : *plan) {
+                auto& region = regions.at(range.region);
+                const auto count = (range.end - range.first) / 4096;
+                Native::ReserveAdditional(region.dirty_pages, count);
+                for (VAddr page = range.first; page < range.end; page += 4096)
+                    prepared_pages.insert(page);
+            }
         }
         {
             std::scoped_lock dirty_lock{region_dirty_mutex};
@@ -406,13 +467,16 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
     // Notification follows a successful guest mapping. Old aliases imported in the
     // unmap/map gap stay leased until the GPU completes their actual submission.
     if (auto* direct = r.buffer_cache.GetDirectMemory()) direct->OnUnmap(address, size);
+    std::vector<VAddr> map_remapped; // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     {
+        std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079: before region_dirty_mutex
         std::scoped_lock dirty_lock{region_dirty_mutex};
         for (const auto& range : *plan) {
             auto& region = regions.at(range.region);
             diag_region_marks[2].fetch_add((range.end - range.first) / 4096,
                                            std::memory_order_relaxed); // DIAG-GTS-411
             for (VAddr page = range.first; page < range.end; page += 4096) {
+                if (map_count) map_remapped.push_back(page);
                 region.dirty_pages.push_back(page);
                 region.cpu_pages->erase(page);
                 region.gpu_pages->erase(page);
@@ -420,14 +484,24 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
                 cpu_recent_pages.erase(page);
                 ahead_pages.erase(page);
                 downloaded_ranges.erase(page);
+                if (!flush_current_pages.empty()) flush_current_pages.erase(page); // PERF-GT7-262
             }
             region.dirty_sorted = false;
+            region.dirty_any.Set(!region.dirty_pages.empty()); // FEAT-SGT-079
         }
         remapped_pages.merge(prepared_pages);
     }
+    if (map_count && !map_remapped.empty()) { // FEAT-SGT-079: dirty again, their G marks gone
+        MapPagesCleared(MapCpuPages, std::vector<VAddr>(map_remapped));
+        MapPagesCleared(MapGpuPages, std::vector<VAddr>(map_remapped));
+        MapPagesCleared(MapDownloads, std::vector<VAddr>(map_remapped));
+        MapPagesSet(MapRegionDirty, std::move(map_remapped));
+    }
     DropMirrors(address, size, MirrorUnmapDrop);
+    ++buffer_hard_generation; // FEAT-SGT-079 (free45): the hard generation first
+    std::atomic_thread_fence(std::memory_order_release);
     ++buffer_generation;
-    ++buffer_hard_generation;
+    Native::MemoCountNow(Native::MemoMoveHard); // FEAT-SGT-084
     ++unmap_generation;
     registry->InvalidateNewMapping(address, size);
 }
@@ -601,6 +675,7 @@ void NativeRenderer::FaultAhead(VAddr begin, VAddr end) {
                     if (!Native::CopyPageWithoutFault(copy->data(), reinterpret_cast<void*>(page), 4096))
                         return false;
                     page_snapshots.emplace(page, std::move(copy));
+                    ++snapshots_taken; // PERF-SGT-473
                 }
                 ahead_pages.insert(page);
                 return true;
@@ -689,6 +764,7 @@ void NativeRenderer::OnCpuWrite(VAddr address, u64 size, u64 exact) {
                 auto& slot = page_snapshots[page];
                 if (!slot) {
                     slot = std::move(copy); // the first write since the page was copied in counts
+                    ++snapshots_taken; // PERF-SGT-473
                 }
             }
         }

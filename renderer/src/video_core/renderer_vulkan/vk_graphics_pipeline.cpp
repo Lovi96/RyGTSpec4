@@ -41,6 +41,8 @@
 #include "video_core/renderer_vulkan/shader_object_cache.h"
 #include "video_core/renderer_vulkan/shader_object_policy.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#include "common/bindless_switch.h"
+#include "video_core/renderer_vulkan/vk_bindless_heap.h"
 #include "video_core/renderer_vulkan/compiler_worker_budget.h"
 #include "video_core/renderer_vulkan/idle_compile_queue.h"
 #include "video_core/renderer_vulkan/shared_pipeline_policy.h"
@@ -531,6 +533,8 @@ GraphicsPipeline::GraphicsPipeline(
     const Shader::Gcn::FetchShaderData* fetch_shader_, std::span<const vk::ShaderModule> modules,
     SerializationSupport& sdata, bool preloading, bool try_whole_binary)
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_} {
+    static std::atomic<u32> serials{0};
+    serial = serials.fetch_add(1, std::memory_order_relaxed) + 1; // FEAT-SGT-090
     if (infos[u32(Shader::SwStage::TessellationControl)]) {
         const auto& tcs = runtime_infos[u32(Shader::SwStage::TessellationControl)].sw.tcs;
         lds_emulation = tcs.lds_emulation;
@@ -545,6 +549,9 @@ GraphicsPipeline::GraphicsPipeline(
             return !(env && std::string_view(env) == "0");
         }();
         group_vertex_sharps = group && ConsecutiveVertexSharps(fetch_shader);
+        single_vertex_sharp = group && fetch_shader.attributes.size() == 1 &&
+                              fetch_shader.attributes.front().sgpr_base !=
+                                  Shader::IR::NumScalarRegs;
 #endif
     }
 
@@ -1364,7 +1371,8 @@ GraphicsPipeline::GraphicsPipeline(
             for (u32 set = 0; set < num_sets; ++set) {
                 const bool fragment_set = set == Shader::Backend::StageSet(
                                                      u32(Shader::SwStage::Fragment));
-                if (fragment_set == fragment && set_layout_hashes[set] != 0) {
+                // FEAT-SGT-082: in bindless mode both libraries read the heap (set 0).
+                if ((fragment_set == fragment || Common::BindlessOn()) && set_layout_hashes[set] != 0) {
                     sets[set] = set_layouts[set];
                     count = set + 1;
                 }
@@ -2379,7 +2387,7 @@ void GraphicsPipeline::GetVertexInputs(
     VertexInputs<Attribute>& attributes, VertexInputs<Binding>& bindings,
     VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
     VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0, u32 step_rate_1,
-    const Shader::Info& vs_info) const {
+    const Shader::Info& vs_info, const AmdGpu::Buffer* raw) const {
     if (fetch_shader.Empty() || fetch_shader.attributes.empty()) {
         return;
     }
@@ -2389,10 +2397,26 @@ void GraphicsPipeline::GetVertexInputs(
                          undefined_formats, excessive_strides, read, attributes, bindings, divisors,
                          guest_buffers, step_rate_0, step_rate_1, vs_info);
     };
+    if (raw) { // FEAT-SGT-090
+        build([&](const auto& attrib, u32 i) { return attrib.ApplyFetchOverrides(raw[i]); });
+        return;
+    }
     if (group_vertex_sharps && BuildGroupedInputs(fetch_shader, vs_info, build)) {
         return;
     }
     build([&](const auto& attrib, u32) { return attrib.GetSharp(vs_info); });
+}
+
+int GraphicsPipeline::ReadRawVertexSharps(
+    std::array<AmdGpu::Buffer, MaxVertexBufferCount>& raw) const {
+    if (fetch_shader.Empty() || fetch_shader.attributes.empty()) {
+        return 0;
+    }
+    if (!(group_vertex_sharps || single_vertex_sharp) ||
+        !ReadVertexSharpTable(fetch_shader, GetStage(Shader::SwStage::Vertex), raw)) {
+        return -1;
+    }
+    return static_cast<int>(fetch_shader.attributes.size());
 }
 
 // Declare templated GetVertexInputs for necessary types.
@@ -2401,16 +2425,28 @@ template void GraphicsPipeline::GetVertexInputs(
     VertexInputs<vk::VertexInputBindingDescription>& bindings,
     VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
     VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0, u32 step_rate_1,
-    const Shader::Info& vs_info) const;
+    const Shader::Info& vs_info, const AmdGpu::Buffer* raw) const;
 template void GraphicsPipeline::GetVertexInputs(
     VertexInputs<vk::VertexInputAttributeDescription2EXT>& attributes,
     VertexInputs<vk::VertexInputBindingDescription2EXT>& bindings,
     VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
     VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0, u32 step_rate_1,
-    const Shader::Info& vs_info) const;
+    const Shader::Info& vs_info, const AmdGpu::Buffer* raw) const;
 
 void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
-    // SHD-002: one set per stage, its bindings numbered from 0.
+    if (BindlessHeap* const heap = BindlessHeap::Get(instance.GetDevice())) {
+        // FEAT-SGT-082: every stage reads the one heap (set 0) and its push table address.
+        push_set = NoPushSet;
+        set_dynamic_buffers = {};
+        set_layout_hashes = {};
+        set_layout_hashes[0] = 0xB1D1E55ull << 8 | 1; // non-zero: both libraries take it
+        desc_layouts = {};
+        set_layouts = {};
+        set_layouts[0] = heap->Layout();
+        num_sets = 1;
+        shared_layout = heap->GraphicsLayout();
+        return;
+    }    // SHD-002: one set per stage, its bindings numbered from 0.
     std::array<boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32>,
                Shader::Backend::MaxDescriptorSets>
         set_bindings;

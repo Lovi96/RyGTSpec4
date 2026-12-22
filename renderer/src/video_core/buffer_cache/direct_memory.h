@@ -87,6 +87,8 @@ public:
     /// (span view) is made and kept until an unmap meets it; it has no page-table entries. Up
     /// to 1 GiB each (FIX-SGT-041; 256 MiB before), 32 in all.
     std::optional<std::pair<const Buffer*, u64>> FindOrImportSpan(VAddr address, u64 size);
+    /// FEAT-SGT-092: the span view FindOrImportSpan would give, if there is one already.
+    std::optional<std::pair<const Buffer*, u64>> FindSpan(VAddr address, u64 size) const;
 
     /// NAT-107: the imported views holding [address, address + size) in order:
     /// fn(view buffer, offset in it, offset in the range, bytes). False (after calling fn for
@@ -104,7 +106,8 @@ public:
     std::optional<std::vector<LeasedPart>> PlanLeasedParts(VAddr address, u64 size,
                                                            u64 alignment, u64 size_alignment) const;
     // Transfer stream leases only after its actual submission tick is known.
-    bool RetireLeasesAfterSplice(std::vector<std::shared_ptr<void>>& leases, u64 tick);
+    /// by_split: see Scheduler::DeferPriorityOperationAt (for leases only the keyed list uses).
+    bool RetireLeasesAfterSplice(std::vector<std::shared_ptr<void>>& leases, u64 tick, bool by_split = false);
     void HoldNativeReleases();
     bool ReleaseHeldAfterSplice(u64 tick, bool stop_holding = false);
     void ReleaseHeldAfterGpuIdle(); // caller has waited for all prior submissions

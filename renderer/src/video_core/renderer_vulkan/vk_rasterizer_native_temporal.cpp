@@ -311,6 +311,7 @@ void NativeRenderer::ReleaseTemporalPicture(std::shared_ptr<TemporalScratchImage
     if (!picture) return;
     {
         std::scoped_lock lock{views_mutex};
+        Native::LockTime::LeafHold leaf_hold_313{Native::LockTime::LeafViews}; // FEAT-SGT-079 (free26)
         const auto found = views.find(picture.get());
         if (found != views.end()) {
             for (const auto& record : found->second) {

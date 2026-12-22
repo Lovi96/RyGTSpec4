@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include "common/types.h"
 #include "shader_recompiler/ir/type.h"
 #include "video_core/amdgpu/resource.h"
@@ -380,6 +381,20 @@ struct PushData {
     /// 96 offsets, each stage with its own range (Backend::StageBufferOffsetBase).
     std::array<u8, 96> buf_offsets;
     std::array<u32, 2> quad_sample_mask{~0u, ~0u};
+
+    /// FEAT-SGT-082 (bindless): where in buf_offsets a stage set's table address (u64) lies.
+    static constexpr u32 BindlessTableByte(u32 set) {
+        return 16 + set * 8;
+    }
+    void SetBindlessTable(u32 set, u64 address) {
+        std::memcpy(&buf_offsets[BindlessTableByte(set)], &address, sizeof(address));
+    }
+
+    u64 BindlessTable(u32 set) const { // FEAT-SGT-094
+        u64 address = 0;
+        std::memcpy(&address, &buf_offsets[BindlessTableByte(set)], sizeof(address));
+        return address;
+    }
 
     void AddOffset(u32 binding, u32 offset) {
         ASSERT(offset < 256 && binding < buf_offsets.size());

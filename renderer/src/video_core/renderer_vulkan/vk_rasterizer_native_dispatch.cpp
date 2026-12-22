@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: NativeRenderer's GPU fills, rewrites and dispatches, moved from vk_rasterizer_native.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "video_core/renderer_vulkan/vk_lost_book.h" // FEAT-SGT-079 (free15)
 
 namespace Vulkan {
 
@@ -88,7 +89,15 @@ static std::optional<u64> SameTexelKey(const Shader::Info& cs,
 
 void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* pattern,
                               bool exact) {
-    const u64 clock = ++write_clock; // NAT-148: when the memory was rewritten
+    // FEAT-SGT-079 (free32, Free32On): with the turn skipped, the pending clear a fill leaves on a render target was
+    // taken by whichever job used the picture next in arrival order, and a fill arriving after a later job's draw was
+    // left out (free8): GT7's event-menu track maps showed another tile's map or none, its mirrors flickered. The
+    // filling job records the clears itself, in its own list (its place in job order). It holds `mutex` for them
+    // from here (a draw in its stretch without it takes it; a non-draw job holds it already).
+    const bool at_job = Native::LockTime::Free32On() && pattern;
+    if (at_job) Native::LockTime::FreeTake(Native::LockTime::FreeRewriteWork);
+    std::vector<Native::ImageEntry*> fills_now;
+    const u64 clock = NextWriteVersion(1); // NAT-148: when the memory was rewritten
     // A private region can contain GPU-only bytes that a CPU partial write must merge.
     // Remember only a complete directly imported range with no overlapping region.
     bool guest_authoritative = false;
@@ -115,23 +124,52 @@ void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>*
             fill_watched_ranges.emplace_back(VideoCore::PageManager::GetPageAddr(address),
                 VideoCore::PageManager::GetNextPageAddr(address + size - 1));
         }
-        registry->GpuWrote(address, size, pattern, exact, clock, frame, guest_authoritative);
+        registry->GpuWrote(address, size, pattern, exact, clock, frame, guest_authoritative,
+                           at_job ? &fills_now : nullptr);
     }
+    // FEAT-SGT-079 (free32): the filling job's own clears, with no registry or leaf lock held.
+    const auto record_fills = [&] {
+        for (Native::ImageEntry* entry : fills_now) {
+            ApplyRewrite(*entry);
+            // An older fill ApplyRewrite left pending (a queued commit, a volume fill tried again) would be
+            // applied by the next user in arrival order, over the later job's write: left out, as free8 did.
+            if (entry->rewrite == Native::ImageEntry::Rewrite::Clear && entry->rewrite_clock == clock &&
+                clock < entry->write_version.load(std::memory_order_relaxed)) {
+                entry->rewrite = Native::ImageEntry::Rewrite::None;
+                Native::NoteState(entry, Native::StateRewrite); // FEAT-SGT-079 (views2)
+            }
+        }
+    };
     // A fill of a stencil plane: depth images whose stencil is there clear it at next use.
+    std::unique_lock stencil_lock{stencil_owners_mutex}; // FEAT-SGT-079
+    Native::LockTime::LeafHold leaf_hold_122{Native::LockTime::LeafStencilOwners}; // FEAT-SGT-079 (free26)
     const auto it = stencil_owners.find(address);
     if (it == stencil_owners.end() || !pattern) {
+        stencil_lock.unlock();
+        leaf_hold_122.Leave();
+        record_fills();
         return;
     }
     const u32 lo = (*pattern)[0];
     const bool uniform = (*pattern)[0] == (*pattern)[1] && lo == (lo & 0xffu) * 0x01010101u;
     if (!uniform) {
+        stencil_lock.unlock();
+        leaf_hold_122.Leave();
+        record_fills();
         return;
     }
     for (auto* entry : it->second) {
+        if (at_job && std::ranges::find(fills_now, entry) == fills_now.end()) fills_now.push_back(entry); // free32
         entry->stencil_clear_pending = true;
+        NoteOrder(OrderClearPending, entry->info.guest_address); // FEAT-SGT-079 (free13)
+        Native::NoteState(entry, Native::StateStencil); // FEAT-SGT-079 (views2)
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
         entry->stencil_clear_value = static_cast<u8>(lo);
         entry->rewrite_clock = std::max(entry->rewrite_clock, clock);
     }
+    stencil_lock.unlock();
+    leaf_hold_122.Leave();
+    record_fills();
 }
 
 const Native::Rhi::Buffer* NativeRenderer::PatternBuffer(u32 lo, u32 hi, u64 bytes) {
@@ -340,17 +378,25 @@ bool NativeRenderer::FillImage(Native::ImageEntry& entry, u32 lo, u32 hi, u32 ro
 
 void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::ApplyRewrite}; // DIAG-SGT-023
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): its map reads are counted, by route.
+    MapScope map_pic{map_count, MapSetPic, MapPicRewrite};
+    MapScope map_route{map_count, MapSetRoute, MapDirect};
     registry->QueueUploadForUse(entry);
     using Rewrite = Native::ImageEntry::Rewrite;
     if (entry.rewrite == Rewrite::None && !entry.stencil_clear_pending) {
         return;
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeRewriteWork); // FEAT-SGT-079 (free1)
+    NoteOrder(OrderRewrite, entry.info.guest_address); // FEAT-SGT-079 (free13)
     // FIX-SGT-072 (review): after an attempt that failed for lack of memory in this frame, a
     // partial 3D fill waits for a later one (a failed allocation can take milliseconds).
     if (entry.volume_fill_failed_frame == frame && entry.rewrite == Rewrite::Clear &&
         !entry.stencil_clear_pending && entry.rewrite_bytes < entry.info.guest_size &&
         entry.image && entry.image->Desc().dim == Native::Rhi::ImageDim::D3) {
         return;
+    }
+    if (QueueCommit(CommitKind::ApplyRewrite, &entry)) {
+        return; // PERF-SGT-062: the rewrite stays pending until the commit
     }
     auto claim = registry->ClaimRememberedFill(entry);
     bool fill_pending = false; // FIX-SGT-072 (review): the fill is tried again at the next use
@@ -365,6 +411,8 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
     };
     if (!claim.valid) {
         entry.rewrite = Rewrite::Upload;
+        Native::NoteState(entry, Native::StateRewrite); // FEAT-SGT-079 (views2)
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
     }
     const auto& info = entry.info;
 #if !defined(NDEBUG)
@@ -389,9 +437,13 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
                     entry.rewrite_pattern[0], entry.rewrite_pattern[1], entry.rewrite_clock,
                     static_cast<const void*>(&entry)); // DIAG-208 (diagnosis)
     }
+    GateNote(GateSite::Rewrite); // FEAT-SGT-079: the rewrite is this taker's
     const Rewrite rewrite = std::exchange(entry.rewrite, Rewrite::None);
     const bool stencil = std::exchange(entry.stencil_clear_pending, false) &&
                          info.props.has_stencil && entry.image;
+    LostBook::ClearPendingTaken(info.guest_address, ClearedMetaJob(), stencil); // FEAT-SGT-079 (free15)
+    if (rewrite != Rewrite::None) Native::NoteState(entry, Native::StateRewrite); // FEAT-SGT-079 (views2)
+    if (stencil) Native::NoteState(entry, Native::StateStencil); // FEAT-SGT-079 (views2)
     const u32 lo = entry.rewrite_pattern[0];
     const u32 hi = entry.rewrite_pattern[1];
     const bool partial = rewrite == Rewrite::Clear && entry.rewrite_bytes < info.guest_size;
@@ -448,6 +500,8 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
             fill_pending = ++entry.volume_fill_failures < VolumeFillAttempts;
             if (fill_pending) {
                 entry.rewrite = Rewrite::Clear;
+                Native::NoteState(entry, Native::StateRewrite); // FEAT-SGT-079 (views2)
+                Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
             } else {
                 entry.volume_fill_failures = 0; // dropped, as before
             }
@@ -587,7 +641,7 @@ bool NativeRenderer::MetaClearDispatch(const Shader::Info& cs) {
     // such memory for pictures).
     for (const auto& desc : cs.buffers) {
         if (!desc.IsSpecial() && !desc.is_written &&
-            known_meta.contains(desc.GetSharp(cs).base_address)) {
+            KnownMeta(desc.GetSharp(cs).base_address)) {
             return false;
         }
     }
@@ -597,8 +651,9 @@ bool NativeRenderer::MetaClearDispatch(const Shader::Info& cs) {
     bool cleared = false;
     for (const auto& desc : cs.buffers) {
         const VAddr address = desc.GetSharp(cs).base_address;
-        if (!desc.IsSpecial() && desc.is_written && known_meta.contains(address)) {
-            cleared_meta.insert(address);
+        if (!desc.IsSpecial() && desc.is_written && KnownMeta(address)) {
+            NoteClearedMeta(address, true); // FEAT-SGT-079 (free6): under its own lock (free39: from a dispatch)
+            ++Ctx().image_epoch; // FEAT-SGT-089
             cleared = true;
             if (r.FrameDumpActive()) {
                 r.FrameDumpEvent(fmt::format("dispatch: metadata clear {:#x}", address));
@@ -612,9 +667,16 @@ bool NativeRenderer::MetaClearDispatch(const Shader::Info& cs) {
 void NativeRenderer::DispatchDirect() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DispatchTotal}; // DIAG-SGT-023
     GpuMarkers::ResetInputs(); // DIAG-SGT-474
+    Native::LockTime::NoteJobKind(Native::LockTime::JobDispatchDirect); // FEAT-SGT-079 (ordered1)
     YieldToMappingChanges(); // PERF-GTS-368
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteDispatch}; // FEAT-SGT-079 (LOCKTIME)
+    LeanTimer lean_timer{&Native::DrawTicks::dispatches, Native::MemoLeanDispatchTicks}; // PERF-SGT-472
+    Native::MemoCount(Native::MemoLeanDispatches);
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::Dispatches};
+    TurnWork turn_work{*this}; // FEAT-SGT-079
+    RecorderBDeal(true, r.liverpool->DrawRegs()); // FEAT-SGT-079
+    GateWorkStart(); // FEAT-SGT-079
+    r.liverpool->SelectRecorderCopy(ContextIndex()); // FEAT-SGT-079 (free50): by index
 #if !defined(NDEBUG)
     const auto start = std::chrono::steady_clock::now();
     struct Timed {
@@ -635,7 +697,10 @@ void NativeRenderer::DispatchDirect() {
 #if !defined(NDEBUG)
     t_timed = false; // OPT-001: the phase timers are the draws'
 #endif
-    r.scheduler.PopPendingOperations();
+    // FEAT-SGT-079 (free50, SHADGT_RECORDER_B_DUE_OPS=1): a recorder's job leaves the due operations to the submits.
+    if (!(Native::LockTime::DueOpsAtSubmitOn() && Native::LockTime::FreeConfigured() == 3 && t_ctx)) {
+        r.scheduler.PopPendingOperations();
+    }
     const auto& cs_program = r.liverpool->DrawCsRegs();
     const ComputePipeline* pipeline = r.AcquireComputePipeline();
     if (!pipeline) {
@@ -657,14 +722,17 @@ void NativeRenderer::DispatchDirect() {
             reinterpret_cast<std::uintptr_t>(pipeline), 0);
 #endif
     const auto& regs = r.liverpool->DrawRegs();
-    MetaClearDispatch(pipeline->GetStage(Shader::SwStage::Compute));
+    // FEAT-SGT-079 (free39): with Free39On the clear is noted after Begin() below, so a list (and its ring) is open.
+    const bool free39 = Native::LockTime::Free39On();
+    if (!free39) MetaClearDispatch(pipeline->GetStage(Shader::SwStage::Compute));
     if (r.FrameDumpActive()) {
         r.FrameDumpDispatch(pipeline->GetStage(Shader::SwStage::Compute), cs_program,
                             false); // NAT-118
     }
-    UiHires::Get().scale = 0.f;
+    UiHires::DrawMapping().scale = 0.f;
     SyncUiReads(pipeline->GetStages());
     Stream& s = Begin();
+    if (free39) MetaClearDispatch(pipeline->GetStage(Shader::SwStage::Compute));
     const u64 work_before = s.resource_recording_serial;
     DrawBindings& b = NextBindings();
     std::optional<Native::OrderedTiming::Scope> bind_phase; // DIAG-SGT-023
@@ -679,7 +747,7 @@ void NativeRenderer::DispatchDirect() {
     }
     NoteSkippedReads(b, &pipeline->GetStage(Shader::SwStage::Compute)); // FIX-SGT-048
     ReadFillShader(pipeline->GetStage(Shader::SwStage::Compute), b); // NAT-120
-    const bool image_work = device->PendingImageInit() || registry->HasPendingUploads();
+    const bool image_work = InitsPending(s) || registry->HasPendingUploads(); // FEAT-SGT-079 (S6)
 #if !defined(NDEBUG)
     {
         // DIAG-GTS-452: what "image work recorded" is, for listed programs' dispatches.
@@ -704,7 +772,17 @@ void NativeRenderer::DispatchDirect() {
         ReadFillShader(pipeline->GetStage(Shader::SwStage::Compute), b);
         PrepareImages();
     }
+    // FEAT-SGT-079 (S15): a recorder in a job skips the work (counted) instead of stopping.
+    if (b.region_writeback && region_execute && S15PlanRefused(*b.region_writeback)) return;
     if (b.region_writeback) ValidateRegionPlan(*b.region_writeback);
+    if (s5_books.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (S5): the dispatch's users
+        if (S7()) { // FEAT-SGT-079 (S7): open upload tickets' points first
+            S7Uses(Ctx().stream, b.sampled);
+            S7Uses(Ctx().stream, b.stored);
+        }
+        S5Uses(Ctx().stream, b.sampled);
+        S5Uses(Ctx().stream, b.stored);
+    }
     const u64 program = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
     const bool recorded = image_work || s.resource_recording_serial != work_before;
     bind_phase.reset();
@@ -1038,6 +1116,7 @@ void NativeRenderer::DispatchDirect() {
             });
         }
         ProbeDispatch(pipeline->GetStage(Shader::SwStage::Compute), b, false); // DIAG-175
+        LostBook::NotePipe(pipeline->KeyHash(), cs.pgm_hash, 0); // FEAT-SGT-079 (free25)
         // DIAG-SGT-473: the GPU's own record of starting and finishing this dispatch.
         const u32 gpu_marker =
             GpuMarkers::On()
@@ -1047,7 +1126,8 @@ void NativeRenderer::DispatchDirect() {
                                         u64(cs_program.dim_y & 0x1fffff) << 21 |
                                         u64(cs_program.dim_z & 0x1fffff) << 42)
                 : 0;
-        cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+        // PERF-SGT-478: never with the tables of the dispatch before (PushBindings failed).
+        if (!b.failed) cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
         if (gpu_marker) GpuMarkers::End(s.cmd, gpu_marker);
         if (pipeline->GetStage(Shader::SwStage::Compute).pgm_hash == GridLastProgram) {
             GridScratch(nullptr, 0, 0); // PERF-SGT-284: the pass is done
@@ -1103,17 +1183,27 @@ void NativeRenderer::DispatchDirect() {
 void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DispatchTotal}; // DIAG-SGT-023
     GpuMarkers::ResetInputs(); // DIAG-SGT-474
+    Native::LockTime::NoteJobKind(Native::LockTime::JobDispatchIndirect); // FEAT-SGT-079 (ordered1)
     YieldToMappingChanges(); // PERF-GTS-368
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteDispatch}; // FEAT-SGT-079 (LOCKTIME)
+    LeanTimer lean_timer{&Native::DrawTicks::dispatches, Native::MemoLeanDispatchTicks}; // PERF-SGT-472
+    Native::MemoCount(Native::MemoLeanDispatches);
 #if !defined(NDEBUG)
     SceneTrace::CpuScope scene_trace{r.FrameDumpCollecting(),frame,"dispatch-indirect"};
 #endif
     if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-pass id={} kind=dispatch-indirect arguments={:#x}+{} bytes={}",SceneTrace::Id(),address,offset,size));
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::Dispatches};
+    TurnWork turn_work{*this}; // FEAT-SGT-079
+    RecorderBDeal(true, r.liverpool->DrawRegs()); // FEAT-SGT-079
+    GateWorkStart(); // FEAT-SGT-079
+    r.liverpool->SelectRecorderCopy(ContextIndex()); // FEAT-SGT-079 (free50): by index
 #if !defined(NDEBUG)
     t_timed = false; // OPT-001
 #endif
-    r.scheduler.PopPendingOperations();
+    // FEAT-SGT-079 (free50, SHADGT_RECORDER_B_DUE_OPS=1): a recorder's job leaves the due operations to the submits.
+    if (!(Native::LockTime::DueOpsAtSubmitOn() && Native::LockTime::FreeConfigured() == 3 && t_ctx)) {
+        r.scheduler.PopPendingOperations();
+    }
     const ComputePipeline* pipeline = r.AcquireComputePipeline();
     if (!pipeline) {
         NATIVE_DIAGNOSTIC(++stats.no_pipeline);
@@ -1131,7 +1221,7 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         r.FrameDumpDispatch(pipeline->GetStage(Shader::SwStage::Compute),
                             r.liverpool->DrawCsRegs(), true); // NAT-118
     }
-    UiHires::Get().scale = 0.f;
+    UiHires::DrawMapping().scale = 0.f;
     SyncUiReads(pipeline->GetStages());
     Stream& s = Begin();
     auto args = GuestBuffer(address + offset, std::max<u32>(size, 12), false);
@@ -1142,14 +1232,14 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     DrawBindings& b = NextBindings();
     b.Clear();
     b.push = UserData(regs);
-    const u64 indirect_region_before = regions_taken_in;
+    const u64 indirect_region_before = TakenInNow(); // FEAT-SGT-079 (S14)
     BindStagesStable(pipeline->GetStages(), regs, true, b);
     if (b.failed) {
         NATIVE_DIAGNOSTIC(++stats.skipped);
         return;
     }
     NoteSkippedReads(b, &pipeline->GetStage(Shader::SwStage::Compute)); // FIX-SGT-048
-    if (regions_taken_in != indirect_region_before) {
+    if (TakenInNow() != indirect_region_before) {
         args = GuestBuffer(address + offset, std::max<u32>(size, 12), false);
         if (!args) {
             NATIVE_DIAGNOSTIC(++stats.skipped);
@@ -1168,7 +1258,17 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         if (b.failed) return;
         PrepareImages();
     }
+    // FEAT-SGT-079 (S15): a recorder in a job skips the work (counted) instead of stopping.
+    if (b.region_writeback && region_execute && S15PlanRefused(*b.region_writeback)) return;
     if (b.region_writeback) ValidateRegionPlan(*b.region_writeback);
+    if (s5_books.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (S5): the dispatch's users
+        if (S7()) { // FEAT-SGT-079 (S7): open upload tickets' points first
+            S7Uses(Ctx().stream, b.sampled);
+            S7Uses(Ctx().stream, b.stored);
+        }
+        S5Uses(Ctx().stream, b.sampled);
+        S5Uses(Ctx().stream, b.stored);
+    }
     GlobalBarrier();
     if (b.region_writeback) {
         ApplyRegionWritebackFallback(*b.region_writeback);
@@ -1200,12 +1300,13 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         } else r.FrameDumpEvent(fmt::format("scene-indirect-snapshot id={} skipped=allocation",SceneTrace::Id()));
     }else if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-indirect-snapshot id={} skipped=capacity",SceneTrace::Id()));
     SceneTrace::GpuBegin(s.cmd);
+    LostBook::NotePipe(pipeline->KeyHash(), pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, 0); // free25
     // DIAG-SGT-473: the GPU's own record of starting and finishing this dispatch.
     const u32 gpu_marker =
         GpuMarkers::On() ? GpuMarkers::Begin(s.cmd, GpuMarkers::Kind::DispatchIndirect, frame, 0,
                                              pipeline->GetStages(), 0)
                          : 0;
-    cmdbuf.dispatchIndirect(args->first, args->second);
+    if (!b.failed) cmdbuf.dispatchIndirect(args->first, args->second); // PERF-SGT-478
     if (gpu_marker) GpuMarkers::End(s.cmd, gpu_marker);
     if (GpuSegment* seg = GpuSeg()) { // DIAG-GT7-001 (groups unknown here)
         ++seg->dispatches;
@@ -1237,9 +1338,17 @@ void NativeRenderer::ResolveDraw(const AmdGpu::Regs& regs) {
     if (!src || !dst) {
         return;
     }
+    // FEAT-SGT-079 (free33): the resolve's write copies into the textures a later job already bound, at its end.
+    struct PushScope {
+        NativeRenderer* r;
+        explicit PushScope(NativeRenderer* renderer) : r{renderer} { OpenPushSources(); }
+        ~PushScope() { r->PushSources(); }
+    } push_scope{this};
     // GT7-UW: a resolve of a picture drawn with depth this frame (a race's minimaps are drawn
     // with MSAA and resolved before the HUD shows them) passes that on to its result.
     if (HudSplitOn()) {
+        std::scoped_lock hud_depth_lock{hud_depth_mutex}; // FEAT-SGT-079 (free23)
+        Native::LockTime::LeafHold leaf_hold_1278{Native::LockTime::LeafHudDepth}; // FEAT-SGT-079 (free26)
         const auto it = hud_depth_drawn.find(src->info.guest_address);
         if (it != hud_depth_drawn.end() && it->second == frame) {
             hud_depth_drawn[dst->info.guest_address] = frame;
@@ -1405,7 +1514,10 @@ void NativeRenderer::ResolveDraw(const AmdGpu::Regs& regs) {
                 .usage = Native::Rhi::ImageUsageTransferSrc | Native::Rhi::ImageUsageTransferDst,
                 .name = "resolve format intermediate"});
             if (!scratch) UNREACHABLE_MSG("Unable to allocate resolve format intermediate");
-            device->RecordPendingImageInit(*s.list);
+            std::vector<u64> s5_inited; // FEAT-SGT-079 (S5)
+            const bool s5 = s5_books.load(std::memory_order_relaxed) != nullptr;
+            RecordInits(s, S6ResolveScratch, s5 ? &s5_inited : nullptr); // FEAT-SGT-079 (S6)
+            if (s5) S5Inited(s, s5_inited);
             auto middle = region;
             middle.dstSubresource.baseArrayLayer = 0;
             const vk::Image temporary{Handle<VkImage_T>(scratch->NativeHandle())};

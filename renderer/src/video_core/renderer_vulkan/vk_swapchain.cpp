@@ -42,6 +42,7 @@
 #include "video_core/renderer_vulkan/gpu_markers.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "video_core/renderer_vulkan/vk_lost_book.h" // FEAT-SGT-079 (free35): the stall book
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 
 #ifdef _WIN32
@@ -287,6 +288,14 @@ bool os_check = false;
                                      "work it waits for was lost (a GPU reset drops it); closing "
                                      "the game",
                                      what, lost_work.Seconds());
+                    }
+                    // FEAT-SGT-079 (free35, SHADGT_STALL_BOOK=1): the submits' semaphores now, and the last draws of
+                    // the oldest unfinished ones (asks only for semaphore values, on a thread of its own: a driver that
+                    // does not answer them either cannot keep the game from closing).
+                    if (LostBook::StallBookRequested()) {
+                        const VkDevice raw = static_cast<VkDevice>(device);
+                        std::thread([raw] { LostBook::StallDump(raw); }).detach();
+                        std::this_thread::sleep_for(std::chrono::seconds{2});
                     }
                     Common::Log::Flush();
                     // The fault report asks the driver too, which may not answer either.
@@ -802,6 +811,10 @@ bool Swapchain::Present(u64 anti_lag_frame) {
         result = instance.GetPresentQueue().presentKHR(&present_info);
 #endif
     }
+    // FEAT-SGT-079 (free55, SHADGT_STALL_BOOK): in the stall book's queue order (its wait is binary).
+    LostBook::NoteQueueOp(LostBook::OpPresent, reinterpret_cast<u64>(static_cast<VkQueue>(instance.GetPresentQueue())),
+                          s32(result), 1, 0,
+                          {{reinterpret_cast<u64>(static_cast<VkSemaphore>(present_ready[image_index])), 0}}, {});
     // FIX-218: a lost surface or exclusive fullscreen (Alt+Tab) recreates the swapchain too,
     // instead of stopping the game; a lost surface is replaced as well.
     if (RecoverSwapchainTimeout(result, "presentation")) {

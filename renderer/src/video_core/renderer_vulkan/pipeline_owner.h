@@ -34,6 +34,20 @@ public:
         identities.clear();
         last = nullptr;
     }
+    /// FEAT-SGT-079 (S3): the open list's references, retired later with the tick of the submit
+    /// that carried the list (RetireTaken).
+    std::vector<std::shared_ptr<const void>> TakeActive() {
+        std::vector<std::shared_ptr<const void>> taken = std::move(active);
+        active.clear();
+        identities.clear();
+        last = nullptr;
+        return taken;
+    }
+    void RetireTaken(std::vector<std::shared_ptr<const void>>&& owners, std::uint64_t tick) {
+        pending.reserve(pending.size() + owners.size());
+        for (auto& owner : owners) pending.emplace_back(tick, std::move(owner));
+        owners.clear();
+    }
     template <typename Release>
     void Collect(std::uint64_t completed, Release release) {
         std::vector<std::shared_ptr<const void>> completed_owners;

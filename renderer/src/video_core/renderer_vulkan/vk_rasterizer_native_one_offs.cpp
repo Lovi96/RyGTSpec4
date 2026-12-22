@@ -462,6 +462,7 @@ void NativeRenderer::CheckRaceMissing() {
 #endif // SHADGT_DIAGNOSTICS
 
 void NativeRenderer::CheckOneOffs() {
+    HitReaderCheck(); // FEAT-SGT-079 (HITS): reads the sampled frames
     if (!OneOffTrackOn() || one_off_watch.empty()) {
         return;
     }
@@ -470,7 +471,7 @@ void NativeRenderer::CheckOneOffs() {
         const Native::ImageEntry* entry = registry->FindExisting(
             address, [](const Native::ImageEntry& e) { return !e.from_cpu && e.image != nullptr; });
         const u64 written = entry ? entry->written_frame.load(std::memory_order_relaxed) : 0;
-        const u64 sampled = entry ? entry->sampled_frame.load(std::memory_order_relaxed) : 0;
+        const u64 sampled = entry ? Native::StampSeen(entry->sampled_frame, entry->sampled_sent, Native::StampOneOff) : 0; // FEAT-SGT-079 (stamps1)
         size_t outcome;
         if (written > watch.frame) {
             const u64 after = written - watch.frame;

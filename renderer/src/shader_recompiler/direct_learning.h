@@ -28,6 +28,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "common/bindless_switch.h"
 #include "common/types.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/renderer_vulkan/native_mode.h"
@@ -160,15 +161,34 @@ inline bool VertexInPlace() {
     return on;
 }
 
-/// Whether any stage reads in place by descriptor (PERF-SGT-257/262).
-inline bool AnyInPlace() {
-    return FragmentInPlace() || VertexInPlace();
+inline bool IsTessStage(SwStage sw_stage) {
+    return sw_stage == SwStage::TessellationControl || sw_stage == SwStage::TessellationEval;
 }
 
-/// Whether a stage's direct candidates are translated without the path (PERF-SGT-257/262).
+/// PERF-SGT-477 (SHADGT_TESS_IN_PLACE, on by default; =0 off; bindless only:
+/// the native renderer alone binds those modules): the
+/// same for hull and domain shaders, which read by device address (BindlessAddressRow). Every read
+/// jumped over the page-table walk, code hardly any draw runs (about 3 buffers of GT7's frame need
+/// it): two thirds of the samples at those reads waited for instructions. The heaviest hull shader's
+/// draws took 29% less GPU time without it (RTX 4070 Laptop, a test of its own).
+inline bool TessInPlace() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_TESS_IN_PLACE");
+        return !(env && env[0] == '0') && Common::BindlessOn();
+    }();
+    return on;
+}
+
+/// Whether any stage reads in place by descriptor (PERF-SGT-257/262).
+inline bool AnyInPlace() {
+    return FragmentInPlace() || VertexInPlace() || TessInPlace();
+}
+
+/// Whether a stage's direct candidates are translated without the path (PERF-SGT-257/262/477).
 inline bool StageInPlace(HwStage hw_stage, SwStage sw_stage) {
     return (sw_stage == SwStage::Fragment && FragmentInPlace()) ||
-           (hw_stage == HwStage::Vertex && sw_stage == SwStage::Vertex && VertexInPlace());
+           (hw_stage == HwStage::Vertex && sw_stage == SwStage::Vertex && VertexInPlace()) ||
+           (IsTessStage(sw_stage) && TessInPlace());
 }
 
 /// Whether slot `slot` of shader `hash` is translated without the direct-memory path.

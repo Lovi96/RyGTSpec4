@@ -45,6 +45,10 @@ void PipelineCache::ReleaseCompletedPipelineOwners(std::vector<std::shared_ptr<c
 }
 std::shared_ptr<const void> PipelineCache::KeepAlive(const GraphicsPipeline* pipeline) const {
     if (!pipeline) return {};
+    // FEAT-SGT-079 (free44): the selection memo's pipeline, held with its owner (no second find).
+    if (t_select_memo && t_memo.pipeline.get() == pipeline && t_memo.epoch == graphics_epoch) {
+        return t_memo.pipeline;
+    }
     const auto it = graphics_pipelines.find(pipeline->GetGraphicsKey());
     ASSERT(it != graphics_pipelines.end() && it->second.get() == pipeline);
     return it->second;
@@ -55,6 +59,27 @@ std::shared_ptr<const void> PipelineCache::KeepAlive(const ComputePipeline* pipe
     ASSERT(it != compute_pipelines.end() && it->second.get() == pipeline);
     return it->second;
 }
+void PipelineCache::SeenHousekeeping(u32 hits) {
+    std::unique_lock lock{lookup_mutex};
+    if (hits) NoteDrawsWithoutLookup(hits);
+    if (catch_up_poll.Due()) {
+        UpdateCatchUp(std::chrono::steady_clock::now());
+    }
+    BuildQueuedStates({}, false);
+    InstallPrewarmed();
+}
+
+void PipelineCache::SeenPin(std::span<const Shader::Info* const> infos) {
+    std::unique_lock lock{lookup_mutex};
+    seen_pins.insert(infos.begin(), infos.end());
+}
+
+void PipelineCache::SeenRepin(std::vector<const Shader::Info*> infos) {
+    std::unique_lock lock{lookup_mutex};
+    seen_pins.clear();
+    seen_pins.insert(infos.begin(), infos.end());
+}
+
 void PipelineCache::TrimUnusedPipelines() {
     using namespace std::chrono;
     const auto now = steady_clock::now();
@@ -213,6 +238,7 @@ void PipelineCache::TrimUnusedPipelines() {
             }
             retired.emplace_back(std::move(it.value()));
             cache.erase(it);
+            ++graphics_epoch; // FEAT-SGT-079 (free44): either map (compute's too: harmless)
         }
     };
     if (under_pressure) {
@@ -275,6 +301,7 @@ void PipelineCache::ReleasePrewarmModules() {
     for (const auto* stage : S().infos) {
         if (stage) in_use.insert(stage);
     }
+    in_use.insert(seen_pins.begin(), seen_pins.end()); // FEAT-SGT-080
     std::vector<vk::ShaderModule> doomed;
     for (const auto& [pgm_hash, perm_idx] : prewarm_loaded) {
         const auto it = program_cache.find(pgm_hash);
@@ -300,6 +327,7 @@ void PipelineCache::ReleasePrewarmModules() {
     // use. Translations find programs by hash, and pipelines destroyed later never read their
     // stage metadata, so a draw that needs one lists it from the store again (GetProgram).
     size_t dropped_programs = 0;
+    program_table_gen.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (free57): programs may go
     for (const u64 pgm_hash : prewarm_programs) {
         const auto it = program_cache.find(pgm_hash);
         if (it == program_cache.end() || !it->second) continue;
@@ -333,6 +361,7 @@ void PipelineCache::ReleasePrewarmModules() {
 // it reads it again, PERF-032), once the pipelines and builds made from it are gone. Lookup mutex
 // held.
 void PipelineCache::ReleaseIdleStoredModules() {
+    program_table_gen.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (free57): modules and programs may go
     std::unordered_set<const Shader::Info*> in_use;
     const auto add = [&](const auto& pipeline) {
         if (!pipeline) return;
@@ -353,6 +382,7 @@ void PipelineCache::ReleaseIdleStoredModules() {
     for (const auto* stage : S().infos) {
         if (stage) in_use.insert(stage);
     }
+    in_use.insert(seen_pins.begin(), seen_pins.end()); // FEAT-SGT-080
     std::vector<vk::ShaderModule> doomed;
     for (auto& [pgm_hash, program] : program_cache) {
         if (!program) continue;
@@ -446,6 +476,7 @@ void PipelineCache::RetireUnclaimedPrewarm(std::vector<std::shared_ptr<const voi
         pipeline_last_use.erase(it->second.get());
         retired.emplace_back(std::move(it.value()));
         graphics_pipelines.erase(it);
+        ++graphics_epoch; // FEAT-SGT-079 (free44)
         prewarm_unclaimed.erase(key);
         NoteReleased(key); // FIX-GTS-498
         ++taken;

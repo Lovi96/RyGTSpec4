@@ -132,6 +132,7 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
     }
 
     Native::BufferSizes::Note(static_cast<VkBuffer>(buffer), buffer_ci.size); // PERF-SGT-020
+    Native::DeadHandles::Born(static_cast<VkBuffer>(buffer)); // FEAT-SGT-079 (free13)
     if (with_bda) {
         const vk::BufferDeviceAddressInfo bda_info = {
             .buffer = buffer,
@@ -148,6 +149,7 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
       buffer{instance.GetDevice(), instance.GetAllocator()} {
     buffer.buffer = imported;
     Native::BufferSizes::Note(static_cast<VkBuffer>(imported), size_bytes); // PERF-SGT-020
+    Native::DeadHandles::Born(static_cast<VkBuffer>(imported)); // FEAT-SGT-079 (free13)
     is_coherent = true;
 }
 
