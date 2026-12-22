@@ -3326,6 +3326,148 @@ void HookRaceSteps(Native::NearCode& code, u8* exe_base, u8* game) {
 }
 
 #ifdef RYGT_VR_DEV
+// DIAG-GT7-461: logs every path the game asks its data volume (PDISTD::FileSystemMPH) for.
+// The index's hash (IndexerMPH, 0x31849d0: `u32 (this, const char* key)`) sees every volume path;
+// the volume's `bool lookup(this, path)` (0x317ff60) and `stat(out, this, path)` (0x3180180) are
+// hooked too, for the answer and the volume object. SHADGT_MPH_LOG=<file> gets one line a call:
+// "key <path>", "lookup <0|1> <path>", "stat <path>". SHADGT_MPH_PROBE=<file> names more paths, one
+// a line, asked through the lookup once the volume object is known; their answers are logged as
+// "probe <0|1> <path>". Diagnostics builds only.
+using MphLookup = bool(PS4_SYSV_ABI*)(u8*, const char*);
+using MphStat = u64(PS4_SYSV_ABI*)(u8*, u8*, const char*, u64, u64, u64);
+using MphIndex = u32(PS4_SYSV_ABI*)(u8*, const char*);
+MphLookup g_mph_lookup{};
+MphStat g_mph_stat{};
+MphIndex g_mph_index{};
+std::recursive_mutex g_mph_lock; // the probes go through the hooked lookup, which hashes again
+std::FILE* g_mph_log{};
+u8* g_mph_volume{};
+bool g_mph_probed = false;
+u8* g_mph_game{};
+u32 g_mph_keys = 0;
+bool MphReadable(const void* at, size_t size) {
+    MEMORY_BASIC_INFORMATION info{};
+    return at && VirtualQuery(at, &info, sizeof info) && info.State == MEM_COMMIT &&
+           !(info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+           static_cast<const u8*>(at) + size <= static_cast<const u8*>(info.BaseAddress) + info.RegionSize;
+}
+/// The volume object (PDISTD::FileSystemMPH, vtable 0x54dcd50, its indexer at +0x58): looked for
+/// behind the file manager's device list (the singleton at 0x67f3980, the list at +0x20).
+u8* MphFindVolume(const u8* indexer) {
+    u8* const vtable = g_mph_game + 0x54dcd50;
+    const auto is_volume = [&](u8* at) {
+        return MphReadable(at, 0x70) && *reinterpret_cast<u8**>(at) == vtable &&
+               *reinterpret_cast<const u8**>(at + 0x58) == indexer;
+    };
+    u8* const manager = g_mph_game + 0x67f3980;
+    if (!MphReadable(manager, 0x40)) {
+        return nullptr;
+    }
+    std::fprintf(g_mph_log, "# manager words:");
+    for (int i = 0; i < 8; ++i) {
+        std::fprintf(g_mph_log, " %#llx", (unsigned long long)reinterpret_cast<u64*>(manager)[i]);
+    }
+    std::fprintf(g_mph_log, "\n");
+    std::vector<u8*> seen;
+    std::vector<u8*> todo;
+    for (int i = 2; i < 8; ++i) {
+        todo.push_back(reinterpret_cast<u8**>(manager)[i]);
+    }
+    for (size_t n = 0; n < todo.size() && seen.size() < 400; ++n) {
+        u8* const at = todo[n];
+        if (!MphReadable(at, 0x100) || std::find(seen.begin(), seen.end(), at) != seen.end()) {
+            continue;
+        }
+        seen.push_back(at);
+        if (is_volume(at)) {
+            return at;
+        }
+        for (int i = 0; i < 32; ++i) { // the words of a node or an array of pointers
+            todo.push_back(reinterpret_cast<u8**>(at)[i]);
+        }
+    }
+    return nullptr;
+}
+void MphProbes() { // under g_mph_lock, once the volume is known
+    if (g_mph_probed || !g_mph_volume || !g_mph_lookup) {
+        return;
+    }
+    g_mph_probed = true;
+    std::fprintf(g_mph_log, "# volume object %p\n", static_cast<void*>(g_mph_volume));
+    const char* const probes = std::getenv("SHADGT_MPH_PROBE");
+    if (!probes || !*probes) {
+        return;
+    }
+    if (std::FILE* const list = std::fopen(probes, "r")) {
+        char line[512];
+        while (std::fgets(line, sizeof line, list)) {
+            line[std::strcspn(line, "\r\n")] = 0;
+            if (line[0]) {
+                std::fprintf(g_mph_log, "probe %d %s\n", g_mph_lookup(g_mph_volume, line) ? 1 : 0, line);
+            }
+        }
+        std::fclose(list);
+    }
+}
+bool PS4_SYSV_ABI MphLookupHook(u8* volume, const char* path) {
+    const bool found = g_mph_lookup(volume, path);
+    std::scoped_lock lock{g_mph_lock};
+    g_mph_volume = volume;
+    std::fprintf(g_mph_log, "lookup %d %s\n", found ? 1 : 0, path ? path : "(null)");
+    MphProbes();
+    std::fflush(g_mph_log);
+    return found;
+}
+u64 PS4_SYSV_ABI MphStatHook(u8* out, u8* volume, const char* path, u64 a, u64 b, u64 c) {
+    {
+        std::scoped_lock lock{g_mph_lock};
+        g_mph_volume = volume;
+        std::fprintf(g_mph_log, "stat %s\n", path ? path : "(null)");
+        MphProbes();
+        std::fflush(g_mph_log);
+    }
+    return g_mph_stat(out, volume, path, a, b, c);
+}
+u32 PS4_SYSV_ABI MphIndexHook(u8* indexer, const char* key) {
+    {
+        std::scoped_lock lock{g_mph_lock};
+        std::fprintf(g_mph_log, "key %s\n", key ? key : "(null)");
+        if (++g_mph_keys == 50 && !g_mph_volume) {
+            g_mph_volume = MphFindVolume(indexer);
+            std::fprintf(g_mph_log, "# volume %s\n", g_mph_volume ? "found" : "not found behind the manager");
+            MphProbes();
+        }
+        std::fflush(g_mph_log);
+    }
+    return g_mph_index(indexer, key);
+}
+void MphLookupLog(Native::NearCode& code, u8* exe_base) {
+    const char* const path = std::getenv("SHADGT_MPH_LOG");
+    if (!path || !*path) {
+        return;
+    }
+    // push rbp; mov rbp, rsp; push r15; push r14; push rbx; sub rsp, 0x128
+    static constexpr std::array<u8, 16> lookup{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56,
+                                               0x53, 0x48, 0x81, 0xec, 0x28, 0x01, 0x00, 0x00};
+    // push rbp; mov rbp, rsp; push r15; push r14; push r13; push r12; push rbx
+    static constexpr std::array<u8, 13> pushes{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41,
+                                               0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+    g_mph_game = exe_base + Native::kEbootToExe;
+    g_mph_log = std::fopen(path, "w");
+    if (!g_mph_log) {
+        Log("DIAG-GT7-461: cannot write %s", path);
+        return;
+    }
+    g_mph_index = reinterpret_cast<MphIndex>(Native::HookEntry(
+        code, exe_base, 0x31849d0, pushes, reinterpret_cast<void*>(&MphIndexHook), "GT7 volume index"));
+    g_mph_stat = reinterpret_cast<MphStat>(Native::HookEntry(
+        code, exe_base, 0x3180180, pushes, reinterpret_cast<void*>(&MphStatHook), "GT7 volume stat"));
+    g_mph_lookup = reinterpret_cast<MphLookup>(Native::HookEntry(
+        code, exe_base, 0x317ff60, lookup, reinterpret_cast<void*>(&MphLookupHook), "GT7 volume lookup"));
+    Log("DIAG-GT7-461: volume paths to %s (index %d, stat %d, lookup %d)", path, g_mph_index != nullptr,
+        g_mph_stat != nullptr, g_mph_lookup != nullptr);
+}
+
 /// Logs the large pictures the game makes and every one it could not (0x178df80).
 using MakeTarget = bool(PS4_SYSV_ABI*)(u64*, u32, u32, u32, u32, u32, u32, u32, u32);
 MakeTarget g_make_target{};
@@ -4545,6 +4687,7 @@ void InstallGamePatches(u8* exe_base) {
 #endif
 #ifdef RYGT_VR_DEV
         StartWatch(game);
+        MphLookupLog(code, exe_base); // DIAG-GT7-461
 #endif
         g_game = game;
         Log("the game's VR path is ready");
