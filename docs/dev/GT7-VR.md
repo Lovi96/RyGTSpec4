@@ -914,6 +914,8 @@ the arrow signs after the first corners of Lago Maggiore were smeared into strip
 in a turn, on this track); it isn't proven to be the one the driver saw. Glass is drawn twice: a tint that only darkens (Zero / SrcColor, no depth write), then with the same triangles its
 reflection (One / OneMinusSrcAlpha, depth write). `glass_motion.h` takes the motion target's write mask away from draws mixed into the picture that write no depth, and from the reflection of
 triangles tinted before. `SHADGT_VR_GLASS_MOTION=1`: as the game does. What the glass reflects now smears a little instead.
+So could solid print on it, a race car's windscreen banner say, while that car turns: not seen yet, the test races have road cars only. A Demio's heater wires, a pixel thin, stay sharp, but they
+run along the movement. `RepeatDraw` leaves a draw to the full way only if its motion would be written otherwise than the last draw's; refusing all of them cost 120 to 270 full draws a frame.
 Ways that did not do: only the draws without depth write (windows write it); all mixed draws (a fence's mesh near by falls to pieces, its wires are looked up where the hill was); by each pixel's
 opacity in the shader (the mesh's wires are thinner than a pixel, so they lost their motion as well, at any limit that let the windows through).
 

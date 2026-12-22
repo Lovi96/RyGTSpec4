@@ -856,7 +856,10 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
         if (RytyVr::LeaveProgramOut('p', fs->pgm_hash, frame, r.liverpool->DrawRegs().depth_control.depth_enable && r.liverpool->DrawRegs().num_indices > 6)) return true;
     }
 #endif
-    if (GlassMotion::Concerns(pipeline->GetGraphicsKey())) { // GFX-GT7-456: other triangles may be other glass
+    // GFX-GT7-456: other triangles may be other glass, or none: only if the motion would be written otherwise than recorded.
+    // Asked for the others too, it takes note of tints.
+    if (const auto& key = pipeline->GetGraphicsKey(); GlassMotion::Concerns(key) &&
+        GlassMotion::Leaves(key, r.liverpool->DrawRegs()) == bool(s.dynamic.color_write_masks[1])) {
         REPEAT_END(OtherPipeline);
         return false;
     }
