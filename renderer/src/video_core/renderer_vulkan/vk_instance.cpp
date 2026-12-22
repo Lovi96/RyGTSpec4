@@ -38,6 +38,7 @@
 #ifdef RYTY_GPU
 #include "ryty_gpu/ryty_dlss.h"
 #include "ryty_gpu/ryty_dlssg.h"
+#include "ryty_gpu/native/card_trail.h"
 #include "ryty_gpu/native/gpu_checkpoints.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_xess.h"
@@ -1119,6 +1120,9 @@ bool Instance::CreateDevice() {
     // GPU's last writes are not left in them.
     bool gpu_markers = false, gpu_markers_coherent = false;
     bool address_reports = false; // DIAG-GT7-300
+#ifdef RYTY_GPU
+    if (CardTrail::Wanted() && !GpuMarkers::Requested()) add_extension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME); // DIAG-GT7-737
+#endif
     if (GpuMarkers::Requested()) {
         address_reports =
             physical_device
@@ -2210,6 +2214,7 @@ void Instance::LogDeviceFault() const {
     }
 #ifdef RYTY_GPU
     Native::GpuCheckpoints::Log(static_cast<VkQueue>(graphics_queue));
+    CardTrail::Report("the device was lost"); // DIAG-GT7-737
 #endif
     GpuMarkers::Report(true); // DIAG-SGT-473: before the driver is asked anything
     const auto get_fault =

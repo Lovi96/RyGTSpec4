@@ -38,6 +38,7 @@
 
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_focus.h"
+#include "ryty_gpu/native/card_trail.h"
 #include "video_core/host_shaders/vr_taa_frag.h"
 
 namespace Vulkan::RytyVr {
@@ -750,7 +751,19 @@ void VKAPI_CALL SetScissors(VkCommandBuffer cmd, u32 count, const VkRect2D* r) {
         Real.vkCmdSetScissorWithCount(to, many, moved.data());
     });
 }
+/// DIAG-GT7-737: this thread's last pipelines, for the trail's names.
+struct BoundNow {
+    VkCommandBuffer cmd;
+    std::array<VkPipeline, 2> pipelines;
+    u32 pass; ///< the open pass
+};
+thread_local BoundNow t_bound{};
+BoundNow& BoundIn(VkCommandBuffer cmd) {
+    if (t_bound.cmd != cmd) t_bound = {.cmd = cmd};
+    return t_bound;
+}
 void VKAPI_CALL BindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) {
+    if (CardTrail::On()) BoundIn(cmd).pipelines[point == VK_PIPELINE_BIND_POINT_COMPUTE] = pipeline;
     Real.vkCmdBindPipeline(cmd, point, pipeline);
     if (Tracked(cmd)) {
 #ifdef RYGT_VR_DEV
@@ -1709,7 +1722,20 @@ struct DrawHook<Member> {
             const List& list = ListOf(cmd);
             wide = !(list.tracked && list.not_wide && list.pass.active && list.pass.info.layerCount == 2);
         }
+        u32 trail = 0;
+        if (CardTrail::On()) { // DIAG-GT7-737
+            static thread_local u32 many = 0;
+            const bool ends = (++many & 7) == 0;
+            const std::tuple<Args...> all{args...};
+            u32 first = 0, second = 0;
+            if constexpr (std::is_same_v<std::tuple_element_t<0, std::tuple<Args...>>, u32>) first = std::get<0>(all), second = std::get<1>(all);
+            const List& list = ListOf(cmd);
+            trail = CardTrail::Begin(cmd, 'D', BoundIn(cmd).pipelines[0], first, second,
+                                     list.pass.active ? static_cast<u32>(list.pass.commands.size()) : 0, ends);
+            if (!ends) trail = 0;
+        }
         if (wide) (Real.*Member)(cmd, args...);
+        CardTrail::End(cmd, trail);
 #ifdef RYGT_VR_DEV
         if (g_count.load(std::memory_order_relaxed)) CountWork(true);
         if (g_measure.load(std::memory_order_relaxed)) ++ListOf(cmd).measured_draws;
@@ -1758,6 +1784,10 @@ void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info)
                      (info->pNext ? "n" : ""));
     }
 #endif
+    if (CardTrail::On()) { // DIAG-GT7-737
+        BoundIn(cmd).pass = CardTrail::Begin(cmd, 'P', {}, info->renderArea.extent.width, info->renderArea.extent.height,
+                                             info->layerCount << 16 | info->colorAttachmentCount);
+    }
     Real.vkCmdBeginRendering(cmd, info);
 #ifdef RYGT_VR_DEV
     ListOf(cmd).mirror = info->renderArea.extent.width == mirror_width && info->renderArea.extent.height == mirror_height && info->colorAttachmentCount != 0
@@ -1823,6 +1853,8 @@ void VKAPI_CALL EndCondition(VkCommandBuffer cmd) {
 
 void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
     Real.vkCmdEndRendering(cmd);
+    const u32 trail_wide = CardTrail::On() ? std::exchange(BoundIn(cmd).pass, 0) : 0; // DIAG-GT7-737
+    CardTrail::End(cmd, trail_wide);
 #ifdef RYGT_VR_DEV
     if (const VkImageView view = std::exchange(ListOf(cmd).mirror, VkImageView{}); view && g_mirror_shots.load(std::memory_order_relaxed) > 0) {
         TakeMirror(cmd, view);
@@ -1869,8 +1901,21 @@ void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
     const u32 measured = number_wide == ~0u ? ~0u : MeasureBegin(cmd, "sharp-of " + std::to_string(number_wide));
 #endif
     Real.vkCmdBeginRendering(cmd, &info);
-    for (const Command& command : pass.commands) command(cmd);
-    Real.vkCmdEndRendering(cmd);
+    if (CardTrail::On()) { // DIAG-GT7-737
+        const u32 trail = CardTrail::Begin(cmd, 'S', {}, trail_wide, static_cast<u32>(pass.commands.size()), pass.draws);
+        u32 at = 0, part = 0;
+        for (const Command& command : pass.commands) {
+            if (at % 32 == 0) part = CardTrail::Begin(cmd, 'M', {}, trail_wide, at, at + 31);
+            command(cmd);
+            if (++at % 32 == 0) CardTrail::End(cmd, std::exchange(part, 0));
+        }
+        CardTrail::End(cmd, part);
+        Real.vkCmdEndRendering(cmd);
+        CardTrail::End(cmd, trail);
+    } else {
+        for (const Command& command : pass.commands) command(cmd);
+        Real.vkCmdEndRendering(cmd);
+    }
 #ifdef RYGT_VR_DEV
     MeasureEnd(cmd, measured, pass.draws);
 #endif
@@ -1942,9 +1987,11 @@ void VKAPI_CALL ClearColor(VkCommandBuffer cmd, VkImage image, VkImageLayout lay
     }
     if (twin) Real.vkCmdClearColorImage(cmd, twin, VK_IMAGE_LAYOUT_GENERAL, value, count, ranges);
 }
-#ifdef RYGT_VR_DEV
 void VKAPI_CALL Dispatch(VkCommandBuffer cmd, u32 x, u32 y, u32 z) {
+    const u32 trail = CardTrail::On() ? CardTrail::Begin(cmd, 'C', BoundIn(cmd).pipelines[1], x, y, z) : 0; // DIAG-GT7-737
     Real.vkCmdDispatch(cmd, x, y, z);
+    CardTrail::End(cmd, trail);
+#ifdef RYGT_VR_DEV
     if (g_count.load(std::memory_order_relaxed)) CountWork(false);
     if (!Tracked(cmd)) return;
     if (g_log.load(std::memory_order_relaxed)) {
@@ -1956,14 +2003,20 @@ void VKAPI_CALL Dispatch(VkCommandBuffer cmd, u32 x, u32 y, u32 z) {
     if (g_compute.load(std::memory_order_relaxed) && x >= 512 && y == 1) {
         Real.vkCmdDispatch(cmd, x, y, z);
     }
+#endif
 }
 void VKAPI_CALL DispatchIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset) {
+    const u32 trail = CardTrail::On() ? CardTrail::Begin(cmd, 'I', BoundIn(cmd).pipelines[1], 0, 0, 0) : 0; // DIAG-GT7-737
     Real.vkCmdDispatchIndirect(cmd, buffer, offset);
+    CardTrail::End(cmd, trail);
+#ifdef RYGT_VR_DEV
     if (g_log.load(std::memory_order_relaxed)) {
         std::scoped_lock lock{g_trace_mutex};
         Line(cmd, "COMPUTE indirect " + ReadsOf(g_traces[cmd].bound[1]));
     }
+#endif
 }
+#ifdef RYGT_VR_DEV
 
 void VKAPI_CALL CopyImage(VkCommandBuffer cmd, VkImage from, VkImageLayout a, VkImage to, VkImageLayout b,
                           u32 count, const VkImageCopy* regions) {
@@ -2107,6 +2160,7 @@ void GlassNext(VkImageView seen, VkImageLayout layout) {
 
 void FocusNotePipeline(VkPipeline pipeline, const std::string& name, bool window_places, const GlassSet* glass) {
     if (g_side == 0) return;
+    CardTrail::Name(pipeline, name);
 #ifdef RYGT_VR_DEV
     {
         std::scoped_lock lock{g_trace_mutex};
@@ -2934,6 +2988,8 @@ void FocusFlip(bool eyes) {
     g_log = log && !logged; // one frame
     logged = log;
     g_compute = g_word("twincs");
+    static bool told_trail = false; // word "trail"
+    if (const bool asked = g_word("trail"); asked != told_trail && (told_trail = asked)) CardTrail::Report("asked");
     CountFrame(g_word("passcount"));
     MeasureFrame(g_word("passstats"));
 #endif
@@ -3062,10 +3118,14 @@ void FocusStart(VmaAllocator allocator, VkDevice device, u32 side, bool (*word)(
     }
     d.vkCmdClearDepthStencilImage = ClearDepth;
     d.vkCmdClearColorImage = ClearColor;
-#ifdef RYGT_VR_DEV
-    d.vkCmdDispatch = Dispatch;
-    d.vkCmdDispatchIndirect = DispatchIndirect;
+    CardTrail::Start(allocator, device);
+#ifndef RYGT_VR_DEV
+    if (CardTrail::On())
 #endif
+    {
+        d.vkCmdDispatch = Dispatch;
+        d.vkCmdDispatchIndirect = DispatchIndirect;
+    }
     d.vkCreateImageView = CreateView;
 #ifdef RYGT_VR_DEV
     d.vkCmdCopyImage = CopyImage;
