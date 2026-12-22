@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's guest buffers, snapshots and per-frame ranges, moved from vk_rasterizer_native.cpp.
+#include "ryty_gpu/ryty_vr_in_place.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -441,6 +442,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
                 memo_m->used_frame = frame;
             }
             Ctx().last_bound = memo.BoundAs();
+            if (RytyVr::InPlaceWatch::g_on && Ctx().last_bound == Bound::InPlace) RytyVr::InPlaceWatch::Note(address, size, 2); // DIAG-GT7-762
             Ctx().last_mirror = memo_m; // OPT-004
             NATIVE_DIAGNOSTIC(++stats.buffer_memo_hits);
             if (BindSplitDiagOn() && Ctx().last_bound != Bound::Mirror) { // DIAG-SGT-003
@@ -466,6 +468,8 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     Ctx().memo_mirror = nullptr;
     g_inplace_diag_snapshot = false; // DIAG-GTS-524
     g_mirror_miss = 0;
+    if (write && RytyVr::InPlaceWatch::g_on) RytyVr::InPlaceWatch::Written(address, size); // DIAG-GT7-762
+    if (RytyVr::InPlaceWatch::g_on) RytyVr::InPlaceWatch::g_bound = {g_bind_hash, address, size, GpuWroteLately(frame, address, size)};
     const auto result = GuestBufferLookup(address, size, write, mirror, copy_small);
     if (result && BindSplitDiagOn() && Ctx().last_bound != Bound::Mirror &&
         !(Ctx().last_bound == Bound::InPlace && g_inplace_diag_snapshot)) { // DIAG-SGT-003

@@ -1075,9 +1075,18 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         if (!sent_regs) sent_regs = std::make_unique<Regs>(regs);
         const u64 job = draw_pipe->PushedJobs();
         const std::span<u32, Regs::NumRegs> sent{sent_regs->reg_array};
-        const bool plain = direct_draw && !compute && !indirect && regs.primitive_type != PrimitiveType::QuadList &&
-                           !regs.stage_enable.hs_en && !regs.stage_enable.gs_en;
-        bool changes = !plain || Delta::Changes(delta, sent, user_data_marks);
+        // PERF-GT7-761 (SHADGT_VR_REPEAT_INDIRECT=0 off): draws whose numbers are in the card's memory too, after one that
+        // takes its first vertex and instance in the same registers. Where the numbers are is told with each.
+        static const bool with_indirect = [] {
+            const char* env = std::getenv("SHADGT_VR_REPEAT_INDIRECT");
+            return !(env && env[0] == '0');
+        }();
+        const u64 key = indirect ? 1ull << 63 | u64{indirect->vertex} << 32 | indirect->instance : 0;
+        const bool plain = (indirect ? with_indirect && Vulkan::RytyVr::Ab::Side('i') : direct_draw) && !compute &&
+                           regs.primitive_type != PrimitiveType::QuadList && !regs.stage_enable.hs_en && !regs.stage_enable.gs_en;
+        const bool same_key = key == sent_key;
+        sent_key = key;
+        bool changes = !plain || !same_key || Delta::Changes(delta, sent, user_data_marks);
         // PERF-GT7-404 (SHADGT_VR_REPEAT_INDICES=0 off): the same material's next piece of mesh: other indices,
         // everything else as it was. A third of the draws in traffic. (The draws the renderer knows by their few
         // indices are not among them.) RepeatDraw binds the indices.
@@ -1085,7 +1094,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             const char* env = std::getenv("SHADGT_VR_REPEAT_INDICES");
             return !(env && env[0] == '0');
         }();
-        if (changes && plain && other_indices && regs.num_indices > 6 && job == sent_job + 1) {
+        if (changes && plain && same_key && other_indices && (indirect || regs.num_indices > 6) && job == sent_job + 1) {
             static const std::array<u32, Delta::NumBlocks>& piece_marks = [&] () -> const auto& {
                 static std::array<u32, Delta::NumBlocks> marks = user_data_marks;
                 for (const size_t reg : {offsetof(Regs, index_base_address) / sizeof(u32),
@@ -1192,7 +1201,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             .tessellate_quads = true,
             .is_indirect = true,
         };
-        selected = rasterizer->SelectPipelineAhead(&params, false, pipeline_state);
+        selected = rasterizer->SelectPipelineAhead(&params, repeats, pipeline_state);
         indirect_selected = selected != nullptr;
     }
 #ifdef RYTY_GPU
@@ -3326,7 +3335,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                            event.int_sel.Value() != InterruptSelect::None &&
                                            Vulkan::RytyVr::TakeEarlyFrameEnd());
                         if (early) {
-                            Vulkan::RytyVr::FrameEndRecorded();
+                            Vulkan::RytyVr::FrameEndRecorded(*rasterizer);
                         }
                         if (at_decode) {
                             retire_prepared();

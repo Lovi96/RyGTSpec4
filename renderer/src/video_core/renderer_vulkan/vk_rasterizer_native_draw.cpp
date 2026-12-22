@@ -792,6 +792,9 @@ struct RepeatCheck {
     std::vector<vk::DescriptorImageInfo> images;
     Shader::PushData push{};
     size_t writes = 0;
+    vk::Buffer args{}, count{}; ///< PERF-GT7-761
+    u64 args_offset = 0, count_offset = 0;
+    u32 max_count = 0;
 } g_repeat_check;
 #ifdef RYGT_VR_DEV
 std::array<u64, 6> g_joins{}; ///< DIAG-GT7-714: joined; not: no other eye, pipeline, nothing kept, other mesh, handed over
@@ -881,18 +884,28 @@ bool NativeRenderer::JoinDraw(const GraphicsPipeline& pipeline, bool is_indexed,
     return true;
 }
 
-bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
+bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const IndirectDraw* indirect) {
     RepeatedDraw& last = repeated;
     Stream& s = Ctx().stream;
     auto* const selected = r.Rec().selected_pipeline;
     static const bool trusted = Common::PerfFeatureEnabled(69);
-    if (!last.pipeline || !trusted || !selected || selected->is_compute || selected->indirect ||
+    if (!last.pipeline || !trusted || !selected || selected->is_compute || selected->indirect != (indirect != nullptr) ||
         selected->is_quad_list || last.job + 1 != r.Rec().job || last.frame != frame || last.list != s.list ||
         last.stream_serial != s.serial || last.recording_serial != s.resource_recording_serial || !s.rendering ||
         last.generation != ReuseGeneration() || last.is_indexed != is_indexed ||
         !binder || !s.cmd.Ring() || temporal.hud_batch_open || in_async || s.fb_held || s.fb_open ||
         RytyVr::t_star_box.known || !late_bound_done.empty() || !binder_held.empty()) {
         REPEAT_END(NothingBefore);
+        return false;
+    }
+    if (last.is_indirect != (indirect != nullptr) ||
+        (indirect && (last.indirect.vertex_sgpr_offset != indirect->vertex_sgpr_offset || last.indirect.stride != indirect->stride ||
+                      last.indirect.instance_sgpr_offset != indirect->instance_sgpr_offset ||
+                      selected->vertex_sgpr_offset != indirect->vertex_sgpr_offset ||
+                      selected->instance_sgpr_offset != indirect->instance_sgpr_offset ||
+                      last.indirect.max_count != indirect->max_count ||
+                      (last.indirect.count_address != 0) != (indirect->count_address != 0)))) { // PERF-GT7-761
+        REPEAT_END(OtherPipeline);
         return false;
     }
     const GraphicsPipeline* const pipeline = last.pipeline;
@@ -969,7 +982,7 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
             last.index_base + last.num_indices * 2ull == now.index_base_address.Address<u64>() ? "next" : "other", now.viewports[0].xoffset));
     }
 #endif
-    if (JoinDraw(*pipeline, is_indexed, index_offset)) { // PERF-GT7-714
+    if (!indirect && JoinDraw(*pipeline, is_indexed, index_offset)) { // PERF-GT7-714
         REPEAT_END(Done);
         ChunkFlushCheck();
         Report();
@@ -986,6 +999,8 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
     static thread_local VertexIndexState indices; // its index half only, but for other vertex buffers
     DropDuePerFrameRegions();
     const auto taken_in = regions_taken_in;
+    std::optional<IndirectBuffers> arguments; // PERF-GT7-761: looked up before the buffers, as the full way does
+    if (indirect) arguments = ResolveIndirect(*indirect, is_indexed);
     DrawBindings& before = *last.bindings;
     DrawBindings& b = NextBindings();
     b.Clear();
@@ -1024,6 +1039,8 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
                 taken_in == regions_taken_in && before.writes.size() >= buffers &&
                 b.buffers.size() == before.buffers.size() && last.list == s.list && s.rendering &&
                 last.recording_serial == s.resource_recording_serial && last.generation == ReuseGeneration();
+    // PERF-GT7-761: numbers a dispatch of this list wrote want a barrier first; asked last, a lookup above may have written.
+    if (indirect && (!arguments || s.buffers_written)) good = false;
     if (good && other_textures) {
         // The full way for a picture this list wrote, one to be uploaded, a target.
         good = b.stored.empty() && b.writes.size() == before.writes.size() && !device->PendingImageInit() &&
@@ -1057,10 +1074,28 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
             g_repeat_check.images.assign(b.images.begin(), b.images.end());
             g_repeat_check.push = b.push;
             g_repeat_check.writes = b.writes.size();
+            if (arguments) {
+                g_repeat_check.args = arguments->args, g_repeat_check.args_offset = arguments->args_offset;
+                g_repeat_check.count = arguments->count, g_repeat_check.count_offset = arguments->count_offset;
+                g_repeat_check.max_count = arguments->max_count;
+            }
         }
         r.InstallDrawStages(pipeline, selected->stages, true); // as they were
         REPEAT_END(good ? Done : BindFailed);
         return false;
+    }
+    if (indirect) {
+        const auto* const vs = stages[u32(Shader::SwStage::Vertex)];
+        CardWrites::NoteDraw(frame, vs ? vs->pgm_hash : 0, indirect->address, r.scheduler.CurrentTick()); // DIAG-GT7-458
+#ifdef RYGT_VR_DEV
+        static const bool cull_watch = std::getenv("RYGT_CULL_WATCH") != nullptr; // DIAG-GT7-457
+        if (cull_watch && vs && !CullWatch::Draw(indirect->address, arguments->args, arguments->args_offset, vs->pgm_hash, frame)) {
+            ++stats.skipped; // the card would be lost
+            last.pipeline = nullptr;
+            return true;
+        }
+#endif
+        ++stats.indirect_draws;
     }
     struct RingHold {
         CommandRing* ring;
@@ -1094,7 +1129,11 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
         last.num_indices = regs.num_indices;
         last.index_offset = index_offset;
     }
-    {
+    if (indirect) {
+        const OcclusionScope occlusion_scope{*this, regs};
+        RecordIndirect(*indirect, *arguments, is_indexed);
+        last.numbers = nullptr;
+    } else {
         const auto [vertex_offset, instance_offset] =
             DrawOffsets(regs, pipeline->GetStage(Shader::SwStage::Vertex), pipeline->GetFetchShader());
         const CmdBuf cmdbuf{s.cmd};
@@ -1119,7 +1158,7 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset) {
     return true;
 }
 
-void NativeRenderer::CheckRepeat(const DrawBindings& b) {
+void NativeRenderer::CheckRepeat(const DrawBindings& b, const IndirectBuffers* arguments) {
     auto& check = g_repeat_check;
     check.waiting = false;
     static u64 checked = 0, wrong = 0;
@@ -1141,6 +1180,13 @@ void NativeRenderer::CheckRepeat(const DrawBindings& b) {
         same = check.images[i] == b.images[i];
         if (!same) at = int(1000 + i);
     }
+    static u64 with_arguments = 0;
+    if (same && arguments) { // PERF-GT7-761
+        ++with_arguments;
+        same = check.args == arguments->args && check.args_offset == arguments->args_offset && check.count == arguments->count &&
+               check.count_offset == arguments->count_offset && check.max_count == arguments->max_count;
+        if (!same) at = 2000;
+    }
     ++checked;
     if (!same && wrong++ < 40) {
         std::fprintf(stderr, "[vr] draw repeat check: differs at %d (buffers %zu/%zu images %zu/%zu writes %zu/%zu push %d)\n", at,
@@ -1148,8 +1194,8 @@ void NativeRenderer::CheckRepeat(const DrawBindings& b) {
                      b.writes.size(), std::memcmp(&check.push, &b.push, sizeof(b.push)));
     }
     if (checked % 100000 == 0) {
-        std::fprintf(stderr, "[vr] draw repeat check: %llu checked, %llu differ\n", (unsigned long long)checked,
-                     (unsigned long long)wrong);
+        std::fprintf(stderr, "[vr] draw repeat check: %llu checked (%llu indirect), %llu differ\n", (unsigned long long)checked,
+                     (unsigned long long)with_arguments, (unsigned long long)wrong);
     }
 }
 
@@ -1358,7 +1404,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         AmdGpu::g_job_height = Ctx().stream.render.height;
     };
 #endif
-    if (!indirect && !world_hud && r.Rec().same_registers && RepeatDraw(is_indexed, index_offset)) {
+    if (!world_hud && r.Rec().same_registers && RepeatDraw(is_indexed, index_offset, indirect)) {
 #ifdef RYGT_VR_DEV
         AmdGpu::g_job_kind = 2;
 #endif
@@ -5554,9 +5600,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         NoteTemporalDraw(*pipeline, targets, b); // DLSS-GT7-001
     }
     tail_partition.Finish();
-    if (g_repeat_check.waiting) CheckRepeat(b);
+    if (g_repeat_check.waiting) CheckRepeat(b, arguments ? &*arguments : nullptr);
     // PERF-GT7-384: what the next draw needs to be recorded from this one.
-    if (plain_draw && r.Rec().job != ~u64{0} && !indirect && !quad_list && !quad_triangles && !from_prepared &&
+    if (plain_draw && r.Rec().job != ~u64{0} && !quad_list && !quad_triangles && !from_prepared &&
         !prepared && feedback.empty() && !depth_snapshot && !scale_composition && !native_fsr_composition &&
         !use_game_taa && !hud_layer && !hud_black_state && !hud_white_state && !hud_batched && !lds_safe_draw &&
         !pipeline->LdsEmulation() && !regs.stage_enable.hs_en && b.stored.empty() && !b.writes_buffers &&
@@ -5573,6 +5619,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         repeated.num_indices = regs.num_indices;
         repeated.index_base = regs.index_base_address.Address<VAddr>();
         repeated.is_indexed = is_indexed;
+        repeated.is_indirect = indirect != nullptr; // PERF-GT7-761
+        repeated.indirect = indirect ? *indirect : IndirectDraw{};
         std::ranges::copy(targets.colors, repeated.targets.begin());
         repeated.targets[8] = targets.depth;
         repeated.pipeline = pipeline;

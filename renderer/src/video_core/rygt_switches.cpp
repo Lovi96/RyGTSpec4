@@ -73,6 +73,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_VR_STEPS_FIRST|flag|VR|1|0 = off|The full-screen programs the sharp view needs are built before all others (FIX-GT7-740).",
     "RYGTSW1|SHADGT_DRAW_REPEAT|choice|VR|on|0 = off, check = both ways, compared|A mesh drawn twice in a row with other user data only (GT7's two eyes): the second draw is recorded from the first (PERF-GT7-384).",
     "RYGTSW1|SHADGT_VR_REPEAT_INDICES|flag|VR|on|0 = off|GT7 in the headset: the next piece of mesh of one material (other indices, vertices or pictures, the same state) is recorded from the draw before it (PERF-GT7-404).",
+    "RYGTSW1|SHADGT_VR_REPEAT_INDIRECT|flag|VR|on|0 = off|GT7 in the headset: draws whose numbers the card worked out itself (crowd, trees, grass, cars far away) are recorded from the one before them too (PERF-GT7-761).",
     "RYGTSW1|SHADGT_VR_BUILD_EARLY|flag|VR|off|1 = on|GT7 in the headset: the next frame is built as soon as the one before it is recorded, not when the card has finished it (PERF-GT7-397); surfaces out of place for one picture were seen with it (FIX-GT7-443).",
     "RYGTSW1|SHADGT_DEPTH_READ_RUNS|flag|Native recorder & sync|on in GT7|0 = off|Draws in a row that sample the depth they are tested against stay in one pass (PERF-GT7-426).",
     "RYGTSW1|SHADGT_VR_NOISE|flag|VR|on|0 = off|GT7 in the headset: in the sharp view the noise that softens shadows and lights goes by the view's own pixels, so it evens out (GFX-GT7-429).",

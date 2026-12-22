@@ -279,7 +279,9 @@ if (RYGT_OPENXR_SDK)
             src/video_core/renderer_vulkan/vk_rasterizer_native_memory.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_native_sync.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_native_writebacks.cpp
-            src/video_core/renderer_vulkan/vk_async_compute.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_fences.cpp
+            src/video_core/renderer_vulkan/vk_async_compute.cpp src/video_core/buffer_cache/direct_memory.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_guest_buffers.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_native_async.cpp APPEND PROPERTY COMPILE_DEFINITIONS RYGT_VR_DEV)
     endif()
 endif()

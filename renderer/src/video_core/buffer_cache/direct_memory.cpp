@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "ryty_gpu/native/ordered_timing.h"
+#include "ryty_gpu/ryty_vr_in_place.h"
 #include <stop_token>
 #include "ryty_gpu/native/buffer_sizes.h"
 #include "ryty_gpu/native/descriptor_dead_handles.h"
@@ -1418,6 +1419,7 @@ bool DirectMemory::EnsureImported(VAddr address, u64 size) {
         {"pending-lock", "completion-query", "destroy-wrapper", "free-memory", "unmap-alias",
          "recent-cache", "view-mutex", "mapping-generation", "lookup-import"}};
     trace.Next(0, address, size);
+    Vulkan::RytyVr::InPlaceWatch::Note(address, size, 1); // DIAG-GT7-762
     // Imported-view destruction is queued at OnUnmap to the scheduler's
     // GPU-gated background runner. Never drain old imports on a draw's bind path.
     // PERF-GT7-129 (port): this already keeps view releases off the recorder, always, so

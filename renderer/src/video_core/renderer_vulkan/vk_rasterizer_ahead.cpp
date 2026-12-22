@@ -637,14 +637,17 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     selected.quad_tess_pipeline = nullptr;
     selected.repeats = selected.other_textures = selected.other_vertices = selected.other_eye = false;
     bool other_textures = false;
-    const GraphicsPipeline* const pipeline_before = last_selection.pipeline;
+    // PERF-GT7-761: an indirect draw repeats only one of its own kind.
+    const u64 key = indirect ? 1ull << 63 | u64{indirect->vertex_sgpr_offset} << 32 | indirect->instance_sgpr_offset : 0;
+    const bool same_key = std::exchange(last_selection.key, key) == key;
+    const GraphicsPipeline* const pipeline_before = same_key ? last_selection.pipeline : nullptr;
     std::unique_lock lk{pipeline_cache.LookupMutex()};
     refreshed = {};
-    if (repeats && last_selection.pipeline && RepeatSelection(selected, other_textures)) { // PERF-GT7-384
+    if (repeats && same_key && last_selection.pipeline && RepeatSelection(selected, other_textures)) { // PERF-GT7-384
         selected.repeats = true;
         if (ChecksRepeats()) {
             static u64 checked = 0, wrong = 0;
-            const auto* const own = pipeline_cache.GetGraphicsPipelineUnlocked(DrawIndirectParams{
+            const auto* const own = pipeline_cache.GetGraphicsPipelineUnlocked(indirect ? *indirect : DrawIndirectParams{
                 .vertex_sgpr_offset = 0, .instance_sgpr_offset = 0, .tessellate_quads = false}, lk);
             if (own != selected.pipeline && wrong++ < 20) {
                 std::fprintf(stderr, "[vr] selection repeat check: %p, not %p\n", (const void*)selected.pipeline,
@@ -676,9 +679,6 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
         ++remembered;
 #endif
         selected.other_textures = other_textures && selected.pipeline == pipeline_before;
-        if (indirect) {
-            last_selection.pipeline = nullptr;
-        }
         if (ChecksRepeats()) {
             static u64 checked = 0, wrong = 0;
             const auto* const own = pipeline_cache.GetGraphicsPipelineUnlocked(indirect ? *indirect : DrawIndirectParams{
@@ -739,9 +739,6 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
             }
 #endif
             RememberSelection(selected, state);
-        }
-        if (indirect) {
-            last_selection.pipeline = nullptr;
         }
     }
     if (quad_list) {

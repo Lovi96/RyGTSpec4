@@ -1510,13 +1510,16 @@ private:
         std::array<const Native::ImageEntry*, 9> targets{}; ///< PERF-GT7-389: no picture of the next one
         CmdBuf::DrawNumbers* numbers = nullptr; ///< PERF-GT7-714: of its draw command, which the other eye's can go into
         u64 numbers_at = 0;
+        IndirectDraw indirect{}; ///< PERF-GT7-761: its numbers' place, if in the card's memory
+        bool is_indirect = false;
     } repeated;
     /// Records the draw from the one before; false: nothing was done, the full way it is.
-    bool RepeatDraw(bool is_indexed, u32 index_offset);
+    bool RepeatDraw(bool is_indexed, u32 index_offset, const IndirectDraw* indirect);
     /// PERF-GT7-714: puts the draw into the one before, the same for the other eye; false: nothing was done.
     bool JoinDraw(const GraphicsPipeline& pipeline, bool is_indexed, u32 index_offset);
     bool OcclusionIdle() const;
-    void CheckRepeat(const DrawBindings& b);
+    struct IndirectBuffers;
+    void CheckRepeat(const DrawBindings& b, const IndirectBuffers* arguments);
     const RepeatedDraw* repeating = nullptr; ///< BindBuffers takes unchanged buffers from it
     /// FIX-GT7-090: BindStages again when a region made while binding took in one an earlier
     /// binding of the same draw or dispatch was given (its writes would go to the old buffer).

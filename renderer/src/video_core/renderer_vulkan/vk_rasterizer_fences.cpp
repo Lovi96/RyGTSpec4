@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: Rasterizer's write hazards, held labels and deferred fences, moved from vk_rasterizer.cpp.
+#include "ryty_gpu/ryty_vr_ab.h"
 #include "ryty_gpu/ryty_vr_times.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
@@ -87,6 +88,27 @@ void NoteHeldLabelAbFlip() {
 #endif
 }
 
+void Rasterizer::AfterReplay(void (*call)()) {
+    // FIX-GT7-764: the particle programs read their emitters where the game wrote them (cs 67aa3f3c, by turns two lists),
+    // so the frame's compute lists have to be done on the card too. They come first in a frame.
+    AsyncCompute* const lists = native ? native->Async() : nullptr;
+    u64 value = lists ? lists->OpenValue() - 1 : 0;
+#ifdef RYGT_VR_DEV
+    if (RytyVr::Ab::g_on && RytyVr::Ab::g_what == 'l' && !RytyVr::Ab::Side('l')) value = 0;
+#endif
+    const auto then = [call, lists, value] {
+        if (value != 0) {
+            lists->Defer(value, call);
+        } else {
+            call();
+        }
+    };
+    if (auto* const ring = scheduler.CommandThreadRing()) {
+        ring->RecordControl([then](Scheduler&) { then(); });
+    } else {
+        then();
+    }
+}
 void Rasterizer::FlushDeferredFences() {
     if (deferred_unflushed.exchange(false, std::memory_order_acq_rel)) {
         scheduler.Flush();

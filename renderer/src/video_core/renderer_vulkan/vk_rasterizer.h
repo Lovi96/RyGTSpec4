@@ -146,6 +146,7 @@ public:
         std::array<std::vector<u32>, Shader::MaxStageTypes> flat;
         std::array<const RepeatRules*, Shader::MaxStageTypes> rules{};
         std::unordered_map<const Shader::Info*, RepeatRules> known;
+        u64 key = 0; ///< PERF-GT7-761: 0 of a direct draw, else the indirect one's registers
     } last_selection;
     /// PERF-GT7-396: what of a stage's flat words decides which variant and pipeline a draw gets: formats and
     /// kinds, not which picture or buffer.
@@ -299,6 +300,9 @@ public:
     /// registers are the last draw job's but for user data. ~0: not in a draw job.
     static bool RepeatsDraws();
     static bool ChecksRepeats();
+    /// FIX-GT7-763 (recorder's thread): called once the command thread has done all that is recorded so far
+    /// and the card the compute lists among it (FIX-GT7-764).
+    void AfterReplay(void (*call)());
     void SetDrawRepeats(bool same_registers, u64 job) {
         Rec().same_registers = same_registers;
         Rec().job = job;

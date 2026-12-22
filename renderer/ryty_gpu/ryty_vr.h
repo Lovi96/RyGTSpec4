@@ -20,6 +20,7 @@
 namespace Vulkan {
 class Instance;
 class NativeRenderer;
+class Rasterizer;
 class Scheduler;
 } // namespace Vulkan
 
@@ -84,7 +85,8 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
 /// of pipe event; true: signal it now, and call FrameEndOnGpu when the GPU gets there.
 bool TakeEarlyFrameEnd();
 void FrameEndOnGpu();
-void FrameEndRecorded(); ///< the recorder got to it (PERF-GT7-397)
+void FrameEndRecorded(Rasterizer& rasterizer); ///< the recorder got to it (PERF-GT7-397)
+void FrameEndReplayed(); ///< and the command thread (FIX-GT7-763)
 /// PERF-GT7-395: whether a stereo frame's end is signaled once it is decoded, not only when recorded.
 bool EndsAtDecode();
 bool DepthReadRuns(); ///< PERF-GT7-426: false with the test word "noruns"
@@ -181,7 +183,7 @@ inline bool TakeEarlyFrameEnd() {
     return false;
 }
 inline void FrameEndOnGpu() {}
-inline void FrameEndRecorded() {}
+inline void FrameEndRecorded(Rasterizer&) {}
 inline bool DepthReadRuns() {
     return true;
 }

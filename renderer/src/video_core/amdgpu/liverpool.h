@@ -459,6 +459,7 @@ private:
     /// PERF-GT7-384: the registers as of the last draw or dispatch, and that draw's job.
     std::unique_ptr<Regs> sent_regs;
     u64 sent_job = ~u64{1};
+    u64 sent_key = 0; ///< PERF-GT7-761: 0 a direct draw, else the registers an indirect one's first vertex and instance go to
     /// PERF-GT7-396: a hash of sent_regs' registers a pipeline depends on, kept up with each delta.
     u64 pipeline_state = 0;
     decltype(last_cb_extent) sent_cb_extent{};

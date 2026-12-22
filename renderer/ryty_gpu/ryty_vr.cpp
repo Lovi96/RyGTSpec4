@@ -44,11 +44,13 @@
 #include "ryty_gpu/native/entry_hook.h"
 #include "ryty_gpu/native/card_trail.h"
 #include "ryty_gpu/ryty_vr_focus.h"
+#include "ryty_gpu/ryty_vr_in_place.h"
 #include "ryty_gpu/ryty_vr_times.h"
 #include "core/memory.h"
 #include "video_core/renderer_vulkan/card_writes.h"
 #include "video_core/renderer_vulkan/shader_work.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -5504,10 +5506,17 @@ bool EndsAtDecode() {
            g_running.load(std::memory_order_relaxed);
 }
 
-void FrameEndRecorded() {
+void FrameEndRecorded(Rasterizer& rasterizer) {
 #ifdef RYGT_VR_DEV
     Ab::g_pictures.fetch_add(1, std::memory_order_relaxed);
 #endif
+    InPlaceWatch::Recorded();
+    // FIX-GT7-763: not before the command thread is here too: it copies the frame's constants, instances and
+    // vertices (PERF-GT7-304), and the next build writes over the oldest of them.
+    rasterizer.AfterReplay(&FrameEndReplayed);
+}
+
+void FrameEndReplayed() {
     {
         std::scoped_lock lock{g_ends_mutex};
         ++g_ends_recorded;
@@ -5516,6 +5525,7 @@ void FrameEndRecorded() {
 }
 
 void FrameEndOnGpu() {
+    InPlaceWatch::Done(BuildsEarly());
     {
         std::scoped_lock lock{g_ends_mutex};
         ++g_ends_done;

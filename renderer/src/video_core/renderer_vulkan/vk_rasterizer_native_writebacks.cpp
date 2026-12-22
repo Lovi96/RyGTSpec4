@@ -1,6 +1,7 @@
 // REFACTOR-SGT-308: NativeRenderer's image writebacks, upload chunks and descriptor pools, moved from vk_rasterizer_native.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "video_core/renderer_vulkan/card_writes.h"
+#include "ryty_gpu/ryty_vr_in_place.h"
 #include "ryty_gpu/ryty_vr_ab.h"
 
 namespace Vulkan {
@@ -257,6 +258,7 @@ void NativeRenderer::FlushWritebacks() {
         for (auto* entry : writebacks) {
             const VAddr address = entry->info.guest_address;
             const u64 size = entry->info.guest_size;
+            if (RytyVr::InPlaceWatch::g_on) RytyVr::InPlaceWatch::Written(address, size); // DIAG-GT7-762
             std::optional<std::vector<VideoCore::DirectMemory::LeasedPart>> parts;
             std::vector<Native::LinearDownloadCopy> linear;
             const bool chunked = size > 256_MB;

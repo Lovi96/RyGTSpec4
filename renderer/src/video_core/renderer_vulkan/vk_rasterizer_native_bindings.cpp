@@ -1,6 +1,7 @@
 // REFACTOR-SGT-308: NativeRenderer's buffer and texture bindings, long-lived sets and late binding, moved from vk_rasterizer_native.cpp.
 #include <map>
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "ryty_gpu/ryty_vr_in_place.h"
 #include "ryty_gpu/ryty_vr.h"
 #ifdef RYGT_VR_DEV
 namespace Vulkan {
@@ -528,6 +529,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 if (desc.is_written) {
                     SnapshotLease::MarkUnsafe(base, size, 16);
                     b.gpu_writes.emplace_back(base, size); // NAT-119
+                    if (RytyVr::InPlaceWatch::g_on) RytyVr::InPlaceWatch::g_bound_hash = stage.pgm_hash, RytyVr::InPlaceWatch::Written(base, size); // DIAG-GT7-762
                 }
             }
             if (bindable && size != 0 && !grid) {
@@ -849,6 +851,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     if (desc.is_written) {
                         SnapshotLease::MarkUnsafe(base, size, 16);
                         b.gpu_writes.emplace_back(base, size); // NAT-119
+                    if (RytyVr::InPlaceWatch::g_on) RytyVr::InPlaceWatch::g_bound_hash = stage.pgm_hash, RytyVr::InPlaceWatch::Written(base, size); // DIAG-GT7-762
                     }
                 } else if (RegionOver(base, size)) {
                     // A failed overlapping merge cannot fall back to a null descriptor:
