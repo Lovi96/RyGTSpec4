@@ -43,7 +43,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_VR_CROWD|choice|VR|0|1 = as many as on a monitor; 2 = not thinned out either|GT7 in the headset: how full the stands are; the game cuts the spectators to 0.6 there (GFX-GT7-710).",
     "RYGTSW1|SHADGT_VR_GRASS|float|VR|0|1 = as on a monitor; above 1, up to 1.5 = thicker (test)|GT7 in the headset: how much grass stands beside the road; the game may thin it out there and leave out the farther grass (GFX-GT7-731).",
     "RYGTSW1|SHADGT_VR_TREES|flag|VR|off|1 = on|GT7 in the headset: trees at the distances of a PS4 Pro on a 1080p screen, where the course has them (GFX-GT7-731).",
-    "RYGTSW1|SHADGT_VR_RATES|choice|VR|2|0 = none; 2; 4|GT7 in the headset: the largest block of pixels that shares one shader run away from the gaze (GFX-GT7-712).",
+    "RYGTSW1|SHADGT_VR_RATES|choice|VR|0|0 = none; 2; 4|GT7 in the headset: the largest block of pixels that shares one shader run away from the gaze (GFX-GT7-712).",
     "RYGTSW1|SHADGT_VR_MIRROR_GLARE|flag|VR|off|1 = on|GT7 in the headset: the car's mirrors show the glare of lamps, as on a monitor (GFX-GT7-732).",
     "RYGTSW1|SHADGT_VR_FAR_HEADLIGHTS|flag|VR|off|1 = on|GT7: other cars' headlights light the road as far in the cockpit view as from outside (GFX-GT7-732).",
     "RYGTSW1|SHADGT_VR_VIRTUAL_PROBES|flag|VR|off|1 = on|GT7 in the headset: the virtual light probes a monitor has, also on courses that leave them out in VR (GFX-GT7-732).",

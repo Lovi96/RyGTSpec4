@@ -2672,10 +2672,12 @@ bool MakeRates(u32 width, u32 height) {
 
 /// GFX-GT7-712 (SHADGT_VR_RATES): the largest block of pixels that shares one shader run in the wide view: 4 (4x4, as it
 /// was made for one large view), 2 (2x2) or 0 (none). At 1280 pixels its blocks showed: clouds were made of squares.
+/// GFX-GT7-747: 0 unless asked. Only the left eye had it (what is drawn for the right alone goes to passes of one layer, which take
+/// no rates), so the eyes differed; and it saves 1 to 2 % of the card at High Speed Ring, where the card is the limit.
 u32 LargestRate() {
     static const u32 wanted = [] {
         const char* const env = std::getenv("SHADGT_VR_RATES");
-        return env && *env ? u32(std::clamp(std::atoi(env), 0, 4)) : 2u;
+        return env && *env ? u32(std::clamp(std::atoi(env), 0, 4)) : 0u;
     }();
     return Dev("norates") ? 0u : Dev("rates2") ? 2u : Dev("rates4") ? 4u : wanted;
 }
@@ -2749,6 +2751,16 @@ void UpdateRates(Scheduler& scheduler, u32 width, u32 height) {
         WriteRates(g_rates.mapped + offset + size * eye, columns, rows, views.fov[eye], gaze[eye],
                    views.gaze_valid);
     }
+#ifdef RYGT_VR_DEV
+    if (static u32 told = 0; told++ < 4 || told % 2000 == 0) { // DIAG-GT7-746
+        for (u32 eye = 0; eye < 2; ++eye) {
+            const u8* const p = g_rates.mapped + offset + size * eye;
+            Log("rates of eye %u: %u of %u in full detail, gaze %.2f %.2f %.2f (tracked %u), fov %.2f %.2f %.2f %.2f", eye, u32(std::count(p, p + size, u8{0})),
+                u32(size), gaze[eye].x, gaze[eye].y, gaze[eye].z, u32(views.gaze_valid), views.fov[eye].angleLeft, views.fov[eye].angleRight,
+                views.fov[eye].angleUp, views.fov[eye].angleDown);
+        }
+    }
+#endif
     scheduler.EndRendering();
     const auto commands = scheduler.CommandBuffer();
     vk::ImageMemoryBarrier2 barrier{

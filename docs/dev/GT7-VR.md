@@ -783,7 +783,9 @@ high, outlines too, as if the smoothing over time were missing. It was not the s
 with the depth attached, for a stencil test. Passes with a depth take the shading rates, so 2x2 pixels got one run of it. A step over the whole screen without a depth test now has
 full detail (`SHADGT_VR_STEPS_FULL=0`: as before). `lr2.py <run>` measures it: differences across even against odd pixel borders, 0.6 before, 0.97 to 1.00 after, in both eyes.
 Words `taaparts` (share of the new picture, motion, distance to the limits as red, green, blue) and `taaold` (the old picture as read) paint the smoothing.
-The right eye did not show it, nor anything with `allrates` (every pass takes the rates): its layer of the rates has no effect.
+The right eye did not show it, nor anything with `allrates`: the map is the same for both (log "rates of eye"), but passes of one layer take no rates, and the log has such passes
+of an eye's size; that these are the right eye's is likely, not proven. So the eyes differed. One run each at High Speed Ring (card 93 %, about 80 pictures a second either way):
+the rates save 9 W of 242 and no measurable time. GFX-GT7-747: `SHADGT_VR_RATES` is 0 unless asked (was 2). Checked at Daytona, Grand Valley and Tokyo Expressway: 0.92 to 1.02 in both eyes.
 
 Tools: word `mirrorshot` (dev builds) writes the mirror picture after each of its passes, `mirshot.sh` and `mirdraw.py` show it; `mireyes.sh` and `mireyes.py` the
 eyes' pictures as sent to the headset.
