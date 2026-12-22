@@ -948,10 +948,55 @@ processor, and compare builds in turn, never against numbers of another hour.
 One start of 104 since the wheel code of GT7-450 ended within a second, without an error or a crash event, the last line of its log being the wheel's settings ("[wheel] strength ..."). So between that and
 the hooks in `dinput8.dll` (`ryty_wheel.cpp`, `Start`), or something else at the same time. The same start worked twice right after.
 
-### Open: the card is lost now and then (2026-12-21)
+### The card is lost now and then: a draw of far too many instances (FIX-GT7-459, FIX-GT7-460, 2026-12-22)
 
-A run of build 547 at Lago Maggiore, some seconds into the race, stopped with "the GPU did not finish a frame in 5 s" and a lost device; another did at 04:59 the same day in a test in Tokyo. Both
-reports (DIAG-206) look alike: some 400 running waves in two programs of 0x49d0 bytes each, spread evenly over the whole of them, no bad address. So a loop of about 1,180 of the card's
-instructions that does not end. Not the hang of PERF-GT7-351, where the card stood idle. The loss of 2026-12-18 was another one, a read of an invalid address. Which shader it is is not known: the
-checkpoints that would tell (`SHADGT_GPU_CHECKPOINTS`) are in debug builds only. Among the captured shaders (`loops.py`) two have a loop of that size: cs b8d2d8f4 (goes through a list to the end its
-buffer's description gives) and cs 905f97a8 (the sky). That is a hint, not a proof; the card's code can be longer than the game's.
+Two runs of 2026-12-21 lost the device, build 547 at Lago Maggiore (21:32) and a test in Tokyo (04:59): "the GPU did not finish a frame in 5 s", some 400 running waves in a program of 0x49d0 bytes, no
+bad address. **The program is found and its draws have a limit now. Why a count was wrong is not proven.**
+
+**The program** is vertex shader `bfa922ca` in both. The report's instruction addresses were laid over the compiled code of the captured shaders: the places where waves wait must be places where that
+code can wait. It fits at 8.7 and 9.8 standard deviations, the best of 2,796 wrong places at 4.3. Its two address windows are one program, not two; the guesses of before (cs `b8d2d8f4`, `905f97a8`)
+were wrong. Two losses of 2026-12-19 were its relatives: `ddf8e513` (09:41, 10.7) and `aa11f7b2` (10:27, 8.8). **It has no loop.** What can keep it busy for seconds is a draw of far too many instances.
+
+**Where the count comes from.** GT7 culls on the GPU, on a compute queue, about 17 rounds a frame: `5972569e` counts what is seen, `9c199f98` adds up, `7dd8d7b6` makes the list, `542d1c1c` copies the
+counts into the draws' arguments, with no upper limit. All draws of `bfa922ca` take their count from there.
+
+**The limit (FIX-GT7-460).** The translated `542d1c1c` writes 0 instances where the count is 65,536 or more or the draw has 4,194,304 indices or more (`SHADGT_LIMIT_DRAW_COUNTS=<n>`, 0: none). The most
+seen in one draw is 523. A wrong count of billions now leaves an object out of a picture. A wrong count below the limit still draws; it is far from what holds the card for 5 s.
+Tried with a limit of 2 (build 610): no draw had more than 1 instance after it. The limit guards the count where it is made, not bytes that go over it later; FIX-GT7-459 does that.
+
+**A fault found on the way (FIX-GT7-459).** The arguments lie in the per-frame memory, so in its copy in video memory (PERF-GT7-303). That compute queue runs ahead: more than half of these draws (87,039 of
+141,052 in Tokyo) read arguments recorded before the flip of the frame before. The copy left what the GPU wrote alone for two frames, counted from the writing, so it gave them up while the GPU could still be
+at the draws that read them, and when their page was copied again just then, the game's old bytes went over them: about 100 sets of arguments in the first 40 s at Lago Maggiore, 1 to 62 in Tokyo. Now such
+a range stays for a frame after the one that read it, and a page is copied again only when the GPU is done with the frames that read it (`SHADGT_GT7_FRAME_COPY_WAIT=0`: does not wait). **This is not shown to
+be the cause of the losses:** the old bytes were 0 in every case, and over whole runs the game's bytes under these draws, when they were recorded, had a count other than 0 for 16 to 92 draws, the largest 1. That leaves an
+object out for one picture; it does not hold the card.
+
+FIX-GT7-458 closes the same kind of hole in the regions (a page the CPU writes was copied over what the GPU had written there); found by reading the code, no case seen. `SHADGT_KEEP_CARD_WRITES=0`: as before.
+
+**Where a count of billions could come from.** The game uses this memory again at once, for floats: read as an instance count, -1.0 is 3.2 billion, with as many indices. In build 611 358,852 draws had such
+bytes under their arguments later, 26,846 of them already one frame after the draw, but none while the card was not done with them. So all hangs on the game being told of a frame's end only when the card is
+done, and on the copy not taking the new bytes in too early; without the fix it took some in too early a few times a run (`[cull] CHANGED BY THE GAME`), 0 each time. That fits the losses and nothing else found
+does, but it was never caught in the act. The losses of 2026-12-19 would fit too: then the game was told of a frame's end before the card was done (PERF-GT7-316).
+
+**Also open:** some counters are not 0 before the culling, and some add up to more than the groups can count (up to 17,659), probably because several rounds add into the same ones; who clears them was not found.
+
+**At the next loss** the log tells, in all builds: when a frame takes 5 s, and again in the fault report, DIAG-GT7-460 writes the largest draws the card was not done with, with the
+arguments as they are in video memory at that moment (indices, instances, shader). A huge count there: the limit was passed by, look at who wrote it after `542d1c1c`. All counts ordinary: another cause.
+DIAG-GT7-458 and 459 say how often each fix had work to do. `RYGT_CULL_WATCH=1` in test builds checks the culling's numbers all the time.
+
+**Runs with it** on the Varjo, wheel without force: release build 612 (commit 8f0842189), Lago Maggiore three times and Tokyo twice, 45 s of race each: no lost device, 80 to 89 pictures a second at Lago Maggiore
+and 88 to 90 in Tokyo after the first seconds, as build 584. Before that 16 races with test builds 603 to 611, none lost. The loss is rare, so this does not prove that it is gone. One run (01:24) had
+loaded another track; the scripts now compare the number of the course's textures (Lago Maggiore 378) and leave such a run out.
+
+**The resets in Windows' log** (System, `nvlddmkm` 153) of 2026-12-21, compared with the test runs:
+
+| time | what |
+|---|---|
+| 04:59:55 | the loss in Tokyo |
+| 20:14:29 to 20:15:04 | no run; the Apple TV app had opened at 20:14:06 and written its copy protection's files at 20:14:20 |
+| 21:32:45 | the loss at Lago Maggiore; the Apple TV app was open too |
+| 21:33:16, 21:33:33, 21:33:51 | after that run had ended; the Apple TV app wrote its copy protection's files at 21:33:29 |
+| 22:37:51, 22:38:30 | between two runs, none of them lost the device; not explained. VarjoBase hung at 22:38:23 and 22:39:19, the PC was restarted from the Start menu at 22:40:20 |
+| 23:20:33 | one error, 2 s after a run was closed; probably the closing |
+
+The user's guess is that the Apple TV app, playing a protected film while xrdesk captured the screen, upset the driver. The times fit for 20:14 and 21:33. It does not explain the loss at 04:59.
