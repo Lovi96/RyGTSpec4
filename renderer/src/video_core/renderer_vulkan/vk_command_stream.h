@@ -152,7 +152,7 @@ public:
     void Release() noexcept {
         if (--hold_depth == 0) {
             held_here = nullptr;
-            PublishHeld();
+            if (!per_list) PublishHeld();
         }
     }
     /// For waits other threads make too (the presenter's): only the thread that holds the ring
@@ -169,6 +169,13 @@ public:
                 Wake();
             }
         }
+    }
+
+    /// FEAT-SGT-079: a recorder's own ring: the command thread reads it only up to the end of a list handed
+    /// over to it (Scheduler::ReplayChunk), so its commands are published there (PublishHeld), not one by
+    /// one: each took a locked store, and the line it is on from the other thread's cache.
+    void PublishPerList() noexcept {
+        per_list = true;
     }
 
     bool PublishesAtJobEnd() const noexcept {
@@ -333,7 +340,7 @@ private:
 
     void Publish(u32 bytes) noexcept {
         head_local += bytes;
-        if (PublishesAtJobEnd() || hold_depth != 0) {
+        if (PublishesAtJobEnd() || hold_depth != 0 || per_list) {
             return;
         }
         head.store(head_local, std::memory_order_seq_cst);
@@ -346,6 +353,7 @@ private:
     const Publication publication;
     u64 head_local{}; ///< Recorder side.
     u32 hold_depth{}; ///< Recorder side (PERF-SGT-463).
+    bool per_list{};  ///< Recorder side: see PublishPerList.
     static inline thread_local const CommandRing* held_here = nullptr;
     alignas(64) std::atomic<u64> head{};
     alignas(64) std::atomic<u64> tail{};

@@ -1135,7 +1135,18 @@ void DrawPipe::Run(std::stop_token stop) {
 #ifdef RYTY_GPU
         native_priority.Update(Vulkan::NativeModeRequested() && Common::NativeCpuPriorityRequested());
 #endif
-        if (first_call_wanted.load(std::memory_order_acquire)) [[unlikely]] RunFirstCall(); // FEAT-SGT-079 (free4)
+        if (first_call_wanted.load(std::memory_order_acquire)) [[unlikely]] { // FEAT-SGT-079 (free4)
+            // Not while a caller holds the drained pipe (it writes the main ring too), and a drain waits for it.
+            std::unique_lock lk{mutex};
+            if (!exclusive) {
+                recorder_callback_running = true;
+                lk.unlock();
+                RunFirstCall();
+                lk.lock();
+                recorder_callback_running = false;
+                done_cv.notify_all();
+            }
+        }
         {
             RecorderParts::Running running; // DIAG-GT7-005
             RunUrgent();
@@ -1220,7 +1231,7 @@ void DrawPipe::Run(std::stop_token stop) {
                     return !queue.empty() ||
                            (!urgent.empty() && !exclusive && FirstMayRunLocked(false)) ||
                            (idle_owed && FirstMayRunLocked(false)) || stop.stop_requested() ||
-                           first_call_wanted.load(std::memory_order_acquire) || // FEAT-SGT-079 (free4)
+                           (first_call_wanted.load(std::memory_order_acquire) && !exclusive) || // FEAT-SGT-079 (free4)
                            (PublishAsked(0) && !exclusive); // FEAT-SGT-079 (free16)
                 });
                 recorder_waiting = false;
@@ -1234,7 +1245,8 @@ void DrawPipe::Run(std::stop_token stop) {
 #endif
             }
             if (queue.empty()) {
-                if ((!urgent.empty() || idle_owed || first_call_wanted.load(std::memory_order_acquire) ||
+                if ((!urgent.empty() || idle_owed ||
+                     (first_call_wanted.load(std::memory_order_acquire) && !exclusive) ||
                      (PublishAsked(0) && !exclusive)) && // FEAT-SGT-079 (free16): published below
                     !stop.stop_requested()) {
                     continue; // urgent work only (or the idle hook owed, FEAT-SGT-079)
@@ -1319,7 +1331,17 @@ void DrawPipe::Run(std::stop_token stop) {
                 NoteAheadStart(0, number); // FEAT-SGT-079 (counted only)
                 // FEAT-SGT-079 (free4): a draw at level 2 or 3 does not wait for the turn; other jobs do.
                 // free10: and with FREE_TURN it does.
-                if (!Native::LockTime::FreeSkipsTurn(number) || !IsDrawJob(number)) WaitTurn(0, number);
+                static const bool labels_wait = [] {
+                    const char* env = std::getenv("SHADGT_RECORDER_B_LABEL_TURN");
+                    return env && env[0] == '1';
+                }();
+                if (!Native::LockTime::FreeSkipsTurn(number)) {
+                    WaitTurn(0, number);
+                } else if (!labels_wait && IsLabelJob(number)) {
+                    t_turn_due = number; // taken where it is needed (TakeTurn)
+                } else if (!IsDrawJob(number)) {
+                    WaitTurn(0, number);
+                }
                 if (Native::LockTime::Timed()) split_counts.taken[0].fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (free32): the 10 s line's count
                 t_job_number = number;
             } else {
@@ -1340,6 +1362,7 @@ void DrawPipe::Run(std::stop_token stop) {
                 work();
                 if (const auto end = job_end_hook.load(std::memory_order_relaxed)) [[unlikely]] end(); // FEAT-SGT-079 (free3)
             }
+            t_turn_due = 0;
             if (job_info && (t_job_info & 0xff) != 2) NoteOwnerJobDone(0); // the first owner's
             t_job_number = 0;
             t_job_info = 0;

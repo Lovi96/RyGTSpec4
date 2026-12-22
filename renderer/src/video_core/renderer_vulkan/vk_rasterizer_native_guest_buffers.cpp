@@ -619,7 +619,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
             if (found) {
                 Ctx().last_bound = Bound::InPlace;
                 if (write) {
-                    DropMirrors(address, size); // NAT-150: the GPU writes guest memory there
+                    DropMirrorsWritten(address, size); // NAT-150: the GPU writes guest memory there
                 } else if (!mirror) {
                     Ctx().memo_kind = MemoKind::InPlace; // OPT-003
                 }
@@ -730,7 +730,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
     }
     Ctx().last_bound = Bound::InPlace;
     if (write) {
-        DropMirrors(address, size); // NAT-150: the GPU writes guest memory there
+        DropMirrorsWritten(address, size); // NAT-150: the GPU writes guest memory there
     }
     if (auto* direct = r.buffer_cache.GetDirectMemory();
         direct && direct->EnsureImported(address, size)) {

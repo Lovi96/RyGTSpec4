@@ -1632,6 +1632,14 @@ private:
     bool CopiedMirrors() const; // PERF-SGT-265
     void MakePendingMirrors();
     void DropMirrors(VAddr address, u64 size, u32 diagnostic_reason = ~u32{0});
+    /// DropMirrors for a range the GPU writes in place. One it does this to again and again (made by that
+    /// frame's reads, dropped by the next frame's write) is read in place from the third time on.
+    void DropMirrorsWritten(VAddr address, u64 size);
+    struct WrittenDrop {
+        u64 frame = 0;
+        u32 times = 0;
+    };
+    std::unordered_map<u64, WrittenDrop> written_drops; ///< by the range's first granule (write_books_mutex)
     void NoteMirrorDiagnostic(u32 reason,u64 requested_begin,u64 requested_end,
                               u64 expanded_begin,u64 expanded_end,u64 generation,
                               u64 granule = ~u64{0},u64 age = ~u64{0});
@@ -1940,8 +1948,8 @@ private:
         return Native::StampIdle(at, idle);
     }
     /// The sequencer: a list's stamp records stored (max with what is there), counted.
-    static void StampsApply(const std::vector<std::pair<Native::ImageEntry*, u64>>& textures,
-                            const std::vector<std::pair<void*, u64>>& mirrors);
+    static void StampsApply(std::span<const std::pair<Native::ImageEntry*, u64>> textures,
+                            std::span<const std::pair<void*, u64>> mirrors);
     /// Sends this thread's records down its own ring (false: no own ring open here).
     bool StampsSend(std::vector<std::pair<Native::ImageEntry*, u64>>& textures,
                     std::vector<std::pair<void*, u64>>& mirrors);

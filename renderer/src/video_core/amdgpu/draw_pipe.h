@@ -208,6 +208,20 @@ public:
         const u64 work = JobInfoOf(number) & 0xff;
         return work == 1 || work == 2;
     }
+    /// FEAT-SGT-079: whether job `number` writes a label (work kind 4).
+    static bool IsLabelJob(u64 number) noexcept {
+        return (JobInfoOf(number) & 0xff) == 4;
+    }
+    /// FEAT-SGT-079: a label held for the GPU needs no turn: the command thread lets it go only once every
+    /// owner's work before it is run (Scheduler::TakeLabels). So a label's job starts without it, and what
+    /// in it does need the order (a write recorded for the GPU, a full submit, a label that goes by a
+    /// submit's tick) takes it here first. Nothing in any other job. SHADGT_RECORDER_B_LABEL_TURN=1: every
+    /// label's job waits for the turn.
+    static void TakeTurn() {
+        if (const u64 number = std::exchange(t_turn_due, u64{0})) [[unlikely]] {
+            if (DrawPipe* pipe = first_pipe.load(std::memory_order_acquire)) pipe->WaitTurn(0, number);
+        }
+    }
     /// FEAT-SGT-079 (free4): the command thread's waits for queue space in Push, in all (ns).
     /// FEAT-SGT-079 (free4): turns not given within 2 s (with FREE=2 or 3 configured), since the last call.
     static u64 TakeTurnTimeouts() noexcept {
@@ -755,6 +769,7 @@ private:
     std::atomic<u64> stage_sync_us{};
     static inline thread_local const char* push_tag = nullptr; // DIAG-069
     static inline thread_local u64 t_job_number = 0;           // FEAT-SGT-079
+    static inline thread_local u64 t_turn_due = 0;             // FEAT-SGT-079: see TakeTurn
     std::function<void()> before_work;
     std::atomic<bool> before_work_on{false};
     static inline thread_local u32 t_job_where = 3;

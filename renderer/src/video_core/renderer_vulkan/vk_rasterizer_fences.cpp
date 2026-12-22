@@ -122,6 +122,11 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
     // They ride along like GDS readbacks: deferring fences for them made races slower
     // (14-18 FPS vs 20-35), as did deferring compute-queue fences for image readbacks
     // (PERF-009 v1). Compute-queue fences are only deferred to keep an address's order.
+    // (FEAT-SGT-079: the caches' readbacks below are of earlier jobs' work. Native mode has none.)
+#ifdef RYTY_GPU
+    if (!native)
+#endif
+        AmdGpu::DrawPipe::TakeTurn();
     buffer_cache.RecordHotPageReadbacks();
     // FIX-032: GT Sport's car thumbnail is drawn in passes (a silhouette, then the car) and
     // read by the CPU after a compute-queue fence. Signaled before the later passes were read
@@ -223,6 +228,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
         }
     }
     if (!readbacks_pending && !address_pending && !earlier_deferred && !direct_hold) {
+        AmdGpu::DrawPipe::TakeTurn(); // FEAT-SGT-079: the caller writes the label now
         return false;
     }
     // DIAG-068: why fences wait for the GPU.
@@ -234,6 +240,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
                 .count(),
             std::memory_order_relaxed);
     }
+    if (readbacks_pending) AmdGpu::DrawPipe::TakeTurn(); // FEAT-SGT-079: copies of what earlier jobs drew
     texture_cache.ReleaseFinishedReadbacks();
     buffer_cache.ReleaseFinishedAsyncReadbacks();
     auto readbacks = texture_cache.RecordPendingReadbacks();
@@ -265,11 +272,15 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
         native->QueueCpuWritebacks(scheduler.CurrentTick(), true);
     }
 #endif
-    const u64 ride_tick = scheduler.CurrentTick();
-    u64 ride = 0; // FEAT-SGT-079: it may go with a split of the command thread's first
+    u64 ride_tick = scheduler.CurrentTick();
+    u64 ride = 0; // FEAT-SGT-079: it goes with the first submit or split that carried all work before it
 #ifdef RYTY_GPU
     if (native && !brings_data) ride = native->HeldLabelRide(ride_tick);
 #endif
+    if (ride == 0) { // by the next submit's tick: that has to carry every earlier job
+        AmdGpu::DrawPipe::TakeTurn();
+        ride_tick = scheduler.CurrentTick();
+    }
     scheduler.DeferPriorityOperationAt(ride_tick,
         [this, address,
 #ifdef RYTY_GPU
@@ -340,6 +351,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
             g_held_ab_submits[HeldLabelAbArm()].fetch_add(1, std::memory_order_relaxed);
         }
 #endif
+        AmdGpu::DrawPipe::TakeTurn(); // FEAT-SGT-079: a full submit carries every earlier job
         const Scheduler::CpuReadScope cpu_reads; // FEAT-SGT-079 (S5, check)
         scheduler.Flush();
         deferred_unflushed.store(false, std::memory_order_relaxed);

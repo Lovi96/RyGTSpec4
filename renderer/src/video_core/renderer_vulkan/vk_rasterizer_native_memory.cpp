@@ -213,6 +213,9 @@ void NativeRenderer::NoteInPlaceDma(VAddr address, u64 size, const char* what) {
 bool NativeRenderer::InlineWrite(VAddr address, std::span<const u8> data) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::FillCopyWrite}; // DIAG-SGT-023
     Native::LockTime::NoteJobKind(Native::LockTime::JobFill); // FEAT-SGT-079 (ordered1)
+    // FEAT-SGT-079: from a label's job (WRITE_DATA): the maps' books go in order, and refused here the caller
+    // may write it at once.
+    AmdGpu::DrawPipe::TakeTurn();
     if (data.empty() || data.size() % 4 != 0 || data.size() > 65536 || address % 4 != 0) {
         return false;
     }

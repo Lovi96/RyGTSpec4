@@ -477,6 +477,11 @@ inline std::array<std::atomic<u64>, 4> g_stamp_evict_where{};
 inline std::atomic<bool (*)(ImageEntry&, u64, u8)> g_stamp_record{nullptr};
 inline void StampUse(ImageEntry& entry, u64 frame, u8 what = 1) {
     if (const auto record = g_stamp_record.load(std::memory_order_relaxed)) [[unlikely]] {
+        // Stored or sent for this frame already (nine binds of ten): nothing to add.
+        if (what == 1 && std::max(entry.last_use.load(std::memory_order_relaxed),
+                                  entry.last_use_sent.load(std::memory_order_relaxed)) >= frame) {
+            return;
+        }
         if (record(entry, frame, what)) return;
     }
     if (what & 1) entry.last_use.store(frame, std::memory_order_relaxed);

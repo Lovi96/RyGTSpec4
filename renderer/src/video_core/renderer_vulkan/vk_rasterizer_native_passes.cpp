@@ -1881,6 +1881,7 @@ bool NativeRenderer::AcquireList(Stream& s, bool free_begin) {
         std::unique_ptr<CommandRing>& own_ring = OwnRingSlot(ContextIndex()); // free52: b_ring for the second
         if (!own_ring) {
             own_ring = r.scheduler.NewWorkerRing();
+            own_ring->PublishPerList();
             // FEAT-SGT-079 (views2, SHADGT_RECORDER_B_LOCKTIME=1): commands recorded in a job, counted
             if (Native::LockTime::Timed()) own_ring->SetEmitWatch(&Native::LockTime::NoteEmit);
         }
@@ -1899,6 +1900,7 @@ bool NativeRenderer::AcquireList(Stream& s, bool free_begin) {
         !ParallelRecordingRequested()) {
         if (!a_ring) {
             a_ring = r.scheduler.NewWorkerRing();
+            a_ring->PublishPerList();
             if (Native::LockTime::Timed()) a_ring->SetEmitWatch(&Native::LockTime::NoteEmit); // FEAT-SGT-079 (views2)
             LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the first context records through its own command "
                                        "ring too; the main ring carries the order of the chunks");

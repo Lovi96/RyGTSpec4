@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <vector>
-#include <unordered_set>
 #include <utility>
 
 namespace Vulkan {
@@ -20,10 +19,12 @@ public:
     void Hold(const std::shared_ptr<const void>& owner) {
         if (!owner) return;
         if (last == owner.get()) return;
-        auto [it, inserted] = identities.insert(owner.get());
-        if (inserted) {
-            try { active.push_back(owner); }
-            catch (...) { identities.erase(it); throw; }
+        if ((active.size() + 1) * 2 > held.size()) Grow();
+        std::size_t at = Place(owner.get());
+        while (held[at] && held[at] != owner.get()) at = (at + 1) & (held.size() - 1);
+        if (!held[at]) {
+            active.push_back(owner); // (first: it may throw)
+            held[at] = owner.get();
         }
         last = owner.get();
     }
@@ -31,16 +32,15 @@ public:
         pending.reserve(pending.size() + active.size());
         for (auto& owner : active) pending.emplace_back(tick, std::move(owner));
         active.clear();
-        identities.clear();
-        last = nullptr;
+        Forget();
     }
     /// FEAT-SGT-079 (S3): the open list's references, retired later with the tick of the submit
     /// that carried the list (RetireTaken).
     std::vector<std::shared_ptr<const void>> TakeActive() {
         std::vector<std::shared_ptr<const void>> taken = std::move(active);
         active.clear();
-        identities.clear();
-        last = nullptr;
+        Forget();
+        active.reserve(taken.size() + 8); // the next list has about as many
         return taken;
     }
     void RetireTaken(std::vector<std::shared_ptr<const void>>&& owners, std::uint64_t tick) {
@@ -63,11 +63,27 @@ public:
         std::erase_if(pending, [](const auto& entry) { return !entry.second; });
         release(std::move(completed_owners));
     }
-    void ClearAfterGpuIdle() { active.clear(); pending.clear(); identities.clear(); last = nullptr; }
+    void ClearAfterGpuIdle() { active.clear(); pending.clear(); Forget(); }
 private:
+    void Forget() {
+        std::fill(held.begin(), held.end(), nullptr);
+        last = nullptr;
+    }
+    std::size_t Place(const void* owner) const {
+        return (reinterpret_cast<std::uintptr_t>(owner) * 0x9E3779B97F4A7C15ull >> 32) & (held.size() - 1);
+    }
+    void Grow() {
+        std::vector<const void*> larger(held.empty() ? 128 : held.size() * 2, nullptr);
+        larger.swap(held);
+        for (const auto& owner : active) {
+            std::size_t at = Place(owner.get());
+            while (held[at]) at = (at + 1) & (held.size() - 1);
+            held[at] = owner.get();
+        }
+    }
     std::vector<std::shared_ptr<const void>> active;
     std::vector<std::pair<std::uint64_t, std::shared_ptr<const void>>> pending;
-    std::unordered_set<const void*> identities;
+    std::vector<const void*> held; // active's, by address (a node of a set was allocated for each before)
     const void* last{};
 };
 } // namespace Vulkan

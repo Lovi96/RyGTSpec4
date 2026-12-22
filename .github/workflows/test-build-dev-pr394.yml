@@ -1,9 +1,9 @@
 # Test build: RyGT development + PR #394 (several recorders, cheaper draws), laid out as the
 # files to copy over an existing RyGT folder.
-name: Dev + PR 394 test build
+name: Dev + PR 394 test build 2
 on:
   push:
-    branches: [rygt-dev-pr394-test]
+    branches: [rygt-dev-pr394-test2]
   workflow_dispatch:
 permissions:
   contents: read
@@ -41,7 +41,7 @@ jobs:
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: rygt-dev-pr394-${{ matrix.target }}
+          name: rygt-dev-pr394-c97be0d-${{ matrix.target }}
           path: artifacts/**
           if-no-files-found: error
           retention-days: 30

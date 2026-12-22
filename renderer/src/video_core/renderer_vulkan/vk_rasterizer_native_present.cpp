@@ -19,9 +19,10 @@ static bool Gt7TitlePageAfter(u64 finished) {
 }
 
 void NativeRenderer::StampJob(Stream& s) {
-    CtxCheck(3);
     const u64 number = AmdGpu::DrawPipe::JobNumber();
     const u64 chunk = AmdGpu::DrawPipe::JobChunk();
+    if (s.list && number != 0 && number == s.job_last && chunk == s.chunk_last) return; // this job's already
+    CtxCheck(3);
     if (number != 0 && number != s.job_last) {
         if (const u32 work = AmdGpu::DrawPipe::JobWork(); work == 1 || work == 2) {
             const bool in_second = ContextIndex() != 0;
@@ -772,6 +773,10 @@ void NativeRenderer::PrepareOrderLocked() {
                                                      r.buffer_cache.ArenaBoundValue(),
                                                      r.buffer_cache.ArenaSemaphore());
                 f.labels = std::make_unique<Follow::HeldLabel[]>(Follow::LabelRoom);
+                f.ask_run = [this] {
+                    std::scoped_lock run_lock{order_mutex};
+                    if (!order_run_open && !order_shutdown) FreeAskRun();
+                };
                 const char* seq_feeds = std::getenv("SHADGT_RECORDER_B_SEQ_FEEDS");
                 f.seq_feeds = !(seq_feeds && seq_feeds[0] == '0');
                 LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: S4: the command thread feeds the GPU, at the first "
@@ -840,7 +845,8 @@ u64 NativeRenderer::HeldLabelRide(u64 tick) {
     }();
     Scheduler::MergeFollow& f = merge_follow;
     // (Only with the mark book: without it a mark can pass a job whose HUD list is still open.)
-    if (!on || !f.ct_feeds || !f.labels || !t_ctx || AmdGpu::DrawPipe::JobItem() || DownstreamLevel() < 4 ||
+    // (And with S5, whose counts say which write-back copies have run.)
+    if (!on || !f.ct_feeds || !f.labels || !f.s5_on || !t_ctx || AmdGpu::DrawPipe::JobItem() ||
         !AmdGpu::DrawPipe::book_on.load(std::memory_order_relaxed)) {
         return 0;
     }
@@ -853,10 +859,7 @@ u64 NativeRenderer::HeldLabelRide(u64 tick) {
     label.job = job;
     label.run = merge_run;
     label.tick = tick;
-    label.shared = f.wb_shared.load(std::memory_order_acquire); // before the counts: a finished take is in them
-    for (size_t o = 0; o < label.copies.size(); ++o) {
-        label.copies[o] = f.s5_wb_written[o].load(std::memory_order_acquire);
-    }
+    label.counted = false;
     f.labels_held.store(before + 1, std::memory_order_release);
     return before + 1;
 }
@@ -1598,7 +1601,8 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
                                             "{}; of the second owner 1 {}, 2 {}, more {}; submits with no job: idle "
                                             "hook {}, urgent {}, another thread {}, between jobs {}, command thread {}; "
                                             "held labels released by a split {}, by a submit {}; splits {}, of them "
-                                            "with labels {}, while waiting for a list {}; {} us in all",
+                                            "with labels {}, while waiting for a list {}; {} us in all; labels "
+                                            "released late, by the tick (must be 0) {}",
                                             take(k.crossed[0]), take(k.crossed[1]), take(k.crossed[2]),
                                             k.per_chunk[0][0], k.per_chunk[0][1], k.per_chunk[0][2],
                                             k.per_chunk[1][0], k.per_chunk[1][1], k.per_chunk[1][2],
@@ -1606,7 +1610,8 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
                                             k.submits_no_job[4], k.submits_no_job[5],
                                             take(merge_follow.rides_by_split), take(merge_follow.rides_by_submit),
                                             take(merge_follow.splits_made), take(merge_follow.label_splits),
-                                            take(merge_follow.splits_waiting), take(merge_follow.split_ns) / 1000);
+                                            take(merge_follow.splits_waiting), take(merge_follow.split_ns) / 1000,
+                                            merge_follow.rides_late.load(std::memory_order_relaxed));
                                 k.per_chunk = {};
                                 k.submits_no_job = {};
                             }

@@ -2235,6 +2235,28 @@ void NativeRenderer::MakePendingMirrors() {
     }
 }
 
+void NativeRenderer::DropMirrorsWritten(VAddr address, u64 size) {
+    boost::container::small_vector<std::pair<VAddr, VAddr>, 4> over; // the parts of mirrors it writes
+    for (auto it = FirstMirror(address); it != mirrors.end() && it->second.begin < address + size; ++it) {
+        over.emplace_back(std::max(address, it->second.begin), std::min(address + size, it->second.end));
+    }
+    DropMirrors(address, size);
+    if (over.empty()) return;
+    constexpr u64 Again = 120; // frames
+    std::scoped_lock books{write_books_mutex};
+    if (written_drops.size() > 4096) written_drops.clear();
+    WrittenDrop& drop = written_drops[address >> 16];
+    drop.times = drop.times != 0 && frame - drop.frame <= Again ? drop.times + 1 : 1;
+    drop.frame = frame;
+    if (drop.times < 3) return;
+    for (const auto& [begin, end] : over) {
+        for (u64 granule = begin >> 16; granule <= (end - 1) >> 16; ++granule) {
+            dynamic_granules[granule] = frame; // as one the CPU keeps writing (IsDynamic)
+            ++dynamic_strikes[granule];
+        }
+    }
+}
+
 void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason) {
     V1EmitScope v1_emit{*this}; // FEAT-SGT-079 (S16): mirror intents, once the map lock is released
     HitReaderCheck(); // FEAT-SGT-079 (HITS): frees mirrors a record may name
@@ -2646,6 +2668,7 @@ void NativeRenderer::RecordCpuWriteback(WritebackPlan& plan) {
 }
 
 void NativeRenderer::QueueCpuWritebacks(u64 tick, bool fence) {
+    if (fence && CpuWriteback()) AmdGpu::DrawPipe::TakeTurn(); // FEAT-SGT-079: every earlier job's, below
     std::vector<CpuWritebackBatch> batches;
     {
         std::scoped_lock lock{cpu_writeback_mutex};

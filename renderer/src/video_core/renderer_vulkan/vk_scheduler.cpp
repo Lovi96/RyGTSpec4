@@ -163,6 +163,7 @@ vk::CommandBuffer ReplayCommandBuffer(Scheduler& scheduler, CmdTarget target) {
     if (target == CmdTarget::Upload) {
         return scheduler.OpenUploadCommandBuffer();
     }
+    scheduler.primary_clean = false; // the main ring's owner may count on what this sets
     return scheduler.sessions.back().primary;
 }
 
@@ -240,15 +241,16 @@ void Scheduler::ReplayOrdered(OrderedChunk* table, u64 mask, u64 from, std::atom
     }
 }
 
+static bool AskTime(u32 spins);
+static void AskOwnerPublish(Scheduler::MergeFollow& m, u32 p);
+
 // Whether all the work of jobs before a held label's is run by now, on this thread: every owner's lists that
-// hold any (published, by the owner's mark, and none left in its queue), the main ring's commands from before
-// it, and the write-back copies recorded for it.
-static bool LabelCovered(const Scheduler::MergeFollow& m, Scheduler::MergeFollow::HeldLabel& label, u64 run) {
+// hold any (published, by the owner's mark, and none left in its queue), and, with `copies`, the write-back
+// copies of the pictures they drew. (The main ring's commands from before it: TakeLabels.)
+static bool LabelCovered(const Scheduler::MergeFollow& m, Scheduler::MergeFollow::HeldLabel& label, bool copies) {
     using Follow = Scheduler::MergeFollow;
     using Pipe = AmdGpu::DrawPipe;
-    if (run < label.run || !Pipe::JobBooksOn() || Pipe::JobsTaken() - label.job >= Pipe::JobBooksWindow() / 2) {
-        return false;
-    }
+    if (!Pipe::JobBooksOn() || Pipe::JobsTaken() - label.job >= Pipe::JobBooksWindow() / 2) return false;
     const u32 owners = std::min<u32>(m.owners, Follow::Owners);
     for (u32 p = 0; p < owners; ++p) {
         if (Pipe::OwnerMark(p) < Pipe::OwnerJobsBefore(p, label.job)) return false; // first: a list is queued before its mark
@@ -258,27 +260,34 @@ static bool LabelCovered(const Scheduler::MergeFollow& m, Scheduler::MergeFollow
             if (entry.first == 0 || entry.first <= label.job) return false;
         }
     }
-    if (label.shared) {
-        // A picture of an earlier job may wait there for whoever takes it. Once the queue is seen empty all
-        // have been taken, by the copies counted now (later ones are not this label's).
-        if (!m.s5_on || m.wb_shared.load(std::memory_order_acquire)) return false;
+    if (!copies) return true;
+    if (!label.counted) {
+        // All its jobs are recorded: a picture of theirs has been copied, or waits in the queue every owner
+        // takes from. Once that is seen empty, the copies counted now hold them all.
+        if (m.wb_shared.load(std::memory_order_acquire)) return false;
         for (u32 p = 0; p < owners; ++p) label.copies[p] = m.s5_wb_written[p].load(std::memory_order_acquire);
-        label.shared = false;
+        label.counted = true;
     }
-    for (u32 p = 0; m.s5_on && p < owners; ++p) {
+    for (u32 p = 0; p < owners; ++p) {
         if (m.s5_wb_ran[p].load(std::memory_order_acquire) < label.copies[p]) return false;
     }
     return true;
 }
 
-void Scheduler::TakeLabels(MergeFollow& m, u64 run) {
+void Scheduler::TakeLabels(MergeFollow& m, u64 run, u64 signal, u64 limit) {
     const u64 through = m.labels_through.load(std::memory_order_relaxed);
-    const u64 held = m.labels_held.load(std::memory_order_acquire);
+    const u64 held = std::min(m.labels_held.load(std::memory_order_acquire), limit);
+    const u64 given_up = m.labels_given_up.load(std::memory_order_acquire);
+    const u64 submitted = submitted_tick.load(std::memory_order_relaxed);
     u64 at = through;
     for (; at < held; ++at) {
         auto& label = m.labels[at % MergeFollow::LabelRoom]; // (this thread's until it is passed)
-        if (label.tick <= submitted_tick.load(std::memory_order_relaxed)) continue; // gone with that submit
-        if (!LabelCovered(m, label, run)) break;
+        // What the main ring held before it is run in the run open then, or at a submit asked for since.
+        if (at < given_up) continue; // (its number is at + 1)
+        if (signal != 0 ? label.tick > signal : run < label.run) break;
+        // Write-back copies are waited for by one that goes before its own submit only: that submit takes
+        // what was recorded by then, as it did before, and a picture may wait for a list long after it.
+        if (!LabelCovered(m, label, signal == 0 && label.tick > submitted)) break;
         m.labels_ready = true;
     }
     if (at != through) m.labels_through.store(at, std::memory_order_release);
@@ -292,11 +301,44 @@ bool Scheduler::SentDone(const Sent& sent) {
 }
 
 void Scheduler::FeedIfDue(MergeFollow& m, u64 run, bool forced, bool waiting) {
-    // The rule: never more than one submit ahead of the one the GPU is in, so its work is there before it
-    // runs out; an idle GPU gets a smaller piece, or only the labels whose work is done.
-    static constexpr u64 IdleMin = 32;
     if (m.stops[run & (MergeFollow::Size - 1)].cut.load(std::memory_order_relaxed) == 0) return;
     if (m.labels) TakeLabels(m, run);
+    Feed(m, forced, waiting, false);
+}
+
+void Scheduler::FeedWhileIdle(MergeFollow& m, CommandRing& commands, u64 position, const std::stop_token& stoken) {
+    using Pipe = AmdGpu::DrawPipe;
+    const auto from = std::chrono::steady_clock::now();
+    u32 spins = 0;
+    while (commands.Published() == position && !stoken.stop_requested()) {
+        const u64 held = m.labels_held.load(std::memory_order_acquire);
+        if (m.unfed_commands == 0 && !m.labels_ready && held == m.labels_through.load(std::memory_order_relaxed)) return;
+        if ((spins & 63) == 0) {
+            // Those labels' main-ring commands were published before them: none is left to run.
+            if (commands.Published() != position) return;
+            if (m.labels) TakeLabels(m, ~u64{0}, 0, held);
+            Feed(m, false, true, true);
+        }
+        // An owner whose open list a label waits for is asked for it, as the merges do.
+        if (const u64 next = m.labels_through.load(std::memory_order_relaxed); next < held && AskTime(spins)) {
+            const u64 job = m.labels[next % MergeFollow::LabelRoom].job;
+            for (u32 p = 0; p < m.owners; ++p) {
+                if (Pipe::OwnerListOpen(p) && Pipe::OwnerMark(p) < Pipe::OwnerJobsBefore(p, job)) AskOwnerPublish(m, p);
+            }
+        }
+        if (++spins < 4096) {
+            _mm_pause();
+        } else {
+            if (std::chrono::steady_clock::now() - from > std::chrono::milliseconds{20}) return;
+            std::this_thread::yield();
+        }
+    }
+}
+
+void Scheduler::Feed(MergeFollow& m, bool forced, bool waiting, bool idle) {
+    // The rule: never more than one submit ahead of the one the GPU is in, so its work is there before it
+    // runs out; an idle GPU gets a smaller piece, or only the labels whose work is done.
+    const u64 IdleMin = idle ? 1 : 32;
     if (m.unfed_commands == 0 && !m.labels_ready) return;
     if (!forced || m.unfed_commands == 0) {
         if (!SentDone(sent_before)) {
@@ -619,6 +661,7 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
         if (!a && !b) {
             if (closed && !requests_left) {
                 follow.Done();
+                if (stop.cut.load(std::memory_order_relaxed) != 0) primary_clean = true;
                 m.runs_done.store(run + 1, std::memory_order_release);
                 return;
             }
@@ -1082,6 +1125,7 @@ void Scheduler::ReplayMergedN(MergeFollow& m, u64 run) {
         if (present == 0) {
             if (closed && !requests_left) {
                 follow.Done();
+                if (stop.cut.load(std::memory_order_relaxed) != 0) primary_clean = true;
                 m.runs_done.store(run + 1, std::memory_order_release);
                 return;
             }
@@ -1446,6 +1490,8 @@ void Scheduler::WaitSubmitted(u64 tick) {
 }
 
 vk::CommandBuffer Scheduler::DirectCommandBuffer() {
+    // The caller records into the primary itself: the command thread, idle meanwhile, must not cut it.
+    if (ring) ring->RecordControl([](Scheduler& scheduler) { scheduler.primary_clean = false; });
     SyncCommandThread();
     return sessions.back().primary;
 }
@@ -1491,6 +1537,10 @@ void Scheduler::CommandThread(std::stop_token stoken) {
                 // (once per such stretch of lists).
                 stranded_at = m->unfed_oldest_ns;
                 m->stranded.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (MergeFollow* m = follow_requests; m && m->seq_feeds && m->ct_feeds && primary_clean) {
+                FeedWhileIdle(*m, commands, position, stoken);
+                if (commands.Published() != position) continue;
             }
             {
                 Native::LockTime::SeqScope idle_time{Native::LockTime::SeqIdle}; // FEAT-SGT-079 (LOCKTIME)
@@ -1753,6 +1803,7 @@ void Scheduler::OpenSession() {
     };
     session.primary = command_pool.Commit();
     Check(session.primary.begin(begin_info));
+    primary_clean = true;
 }
 
 void Scheduler::EndSession() {
@@ -1774,6 +1825,7 @@ void Scheduler::EndSession() {
 }
 
 void Scheduler::CloseSession() {
+    primary_clean = false; // ended here; its submit and the next session are commands of their own
     const auto& session = sessions.back();
     if (session.upload) {
         // PERF-066: the session's work sees the uploads.
@@ -1925,17 +1977,15 @@ void Scheduler::SubmitSessions(SubmitInfo& info, u64 signal_value) {
         }
         NoteFed(*m, NowNs());
     }
+    MergeFollow* const feeds = follow_requests && follow_requests->ct_feeds ? follow_requests : nullptr;
+    if (feeds && feeds->labels) TakeLabels(*feeds, 0, signal_value);
     QueueSessions(info, true, signal_value);
-    if (follow_requests) { // (what FeedIfDue goes by)
-        sent_before = last_sent;
-        last_sent = {signal_value, false};
-        follow_requests->labels_ready = false;
-    }
+    if (feeds) NoteCarried(*feeds, signal_value, false); // before its tick reads as submitted (WaitCarried)
     work_semaphore.Refresh();
     if (ring) {
         submitted_tick.store(signal_value, std::memory_order_release);
         submitted_tick.notify_all();
-        submits_made.fetch_add(1, std::memory_order_release); // see WaitSplit
+        submits_made.fetch_add(1, std::memory_order_release); // see WaitCarried
         submits_made.notify_all();
     }
 }
@@ -2123,6 +2173,21 @@ void Scheduler::NoteFed(MergeFollow& m, u64 now_ns) {
     m.unfed_oldest_ns = 0;
 }
 
+void Scheduler::NoteCarried(MergeFollow& m, u64 value, bool split) {
+    const u64 number = carried_count.load(std::memory_order_relaxed) + 1;
+    Carried& c = carried[number % carried.size()];
+    c.rides.store(m.labels_through.load(std::memory_order_relaxed), std::memory_order_release);
+    c.value.store(value, std::memory_order_release);
+    c.split.store(split, std::memory_order_release);
+    for (u32 o = 0; o < MergeFollow::Owners; ++o) {
+        c.lists[o].store(m.stamps[o].executed, std::memory_order_release);
+    }
+    carried_count.store(number, std::memory_order_release);
+    m.labels_ready = false;
+    sent_before = last_sent;
+    last_sent = {value, split};
+}
+
 bool Scheduler::SplitSubmit(MergeFollow& m) {
     // FEAT-SGT-079 (S4, the command thread, between lists in a run): the primary so far goes to
     // the queue now, as one more batch in submission order, with no work tick: every tick and
@@ -2148,18 +2213,10 @@ bool Scheduler::SplitSubmit(MergeFollow& m) {
     CloseSession();
     QueueSessions(info, false); // and forgets them
     OpenSession();
-    // What it carried, before its value (WaitSplit).
-    SplitCarried& split = splits[value % splits.size()];
-    split.rides.store(m.labels_through.load(std::memory_order_relaxed), std::memory_order_release);
-    split.tick.store(submitted_tick.load(std::memory_order_relaxed), std::memory_order_release); // (this thread's)
-    for (u32 o = 0; o < MergeFollow::Owners; ++o) {
-        split.lists[o].store(m.stamps[o].executed, std::memory_order_release);
-    }
     m.splits_made.fetch_add(1, std::memory_order_relaxed);
-    if (std::exchange(m.labels_ready, false)) m.label_splits.fetch_add(1, std::memory_order_relaxed);
-    sent_before = last_sent;
-    last_sent = {value, true};
+    if (m.labels_ready) m.label_splits.fetch_add(1, std::memory_order_relaxed);
     feed_last.store(value, std::memory_order_release);
+    NoteCarried(m, value, true);
     submits_made.fetch_add(1, std::memory_order_release);
     submits_made.notify_all();
     feed_wait_due = true;
@@ -2240,38 +2297,62 @@ void Scheduler::PerfMonitorThread(std::stop_token stoken) {
 }
 
 #endif
-bool Scheduler::WaitSplit(const PendingOp& op, const std::stop_token& stoken) {
-    const auto carried = [&](const SplitCarried& split) {
-        return op.ride != 0 ? split.rides.load(std::memory_order_acquire) >= op.ride
-                            : split.lists[op.owner].load(std::memory_order_acquire) >= op.list;
+Scheduler::CarriedBy Scheduler::WaitCarried(const PendingOp& op, const std::stop_token& stoken) {
+    using Clock = std::chrono::steady_clock;
+    const auto has = [&](const Carried& c) {
+        return op.ride != 0 ? c.rides.load(std::memory_order_acquire) >= op.ride
+                            : c.lists[op.owner].load(std::memory_order_acquire) >= op.list;
     };
+    Clock::time_point late{}, asked{};
     for (;;) {
         // Before what it announces is read, the stop too (its callback moves it).
         const u64 made = submits_made.load(std::memory_order_acquire);
-        if (stoken.stop_requested()) return false;
-        const u64 fed = feed_last.load(std::memory_order_acquire);
-        // The books hold the last 64: far behind, a later split is asked (it carried no less).
-        if (fed >= next_split + splits.size() / 2) next_split = fed - splits.size() / 2 + 1;
-        while (next_split <= fed && !carried(splits[next_split % splits.size()])) ++next_split;
-        if (next_split <= fed) {
-            const u64 before = splits[next_split % splits.size()].tick.load(std::memory_order_acquire);
-            if (feed_last.load(std::memory_order_acquire) - next_split >= splits.size() - 1) {
+        if (stoken.stop_requested()) return CarriedBy::None;
+        const u64 last = carried_count.load(std::memory_order_acquire);
+        // The books hold the last 64: far behind, a later submit is asked (it carried no less).
+        if (last >= next_carried + carried.size() / 2) next_carried = last - carried.size() / 2 + 1;
+        u64 at = next_carried; // (kept only where found: the next operation may have gone with one passed here)
+        while (at <= last && !has(carried[at % carried.size()])) ++at;
+        if (at <= last) {
+            const Carried& c = carried[at % carried.size()];
+            const u64 value = c.value.load(std::memory_order_acquire);
+            const bool split = c.split.load(std::memory_order_acquire);
+            if (carried_count.load(std::memory_order_acquire) - at >= carried.size() - 1) {
                 continue; // written over while it was read
             }
-            if (before >= op.gpu_tick) return false; // the submit with its tick went before this split
-            feed_semaphore->Wait(next_split);
-            return true;
+            next_carried = at;
+            (split ? *feed_semaphore : work_semaphore).Wait(value);
+            return split ? CarriedBy::Split : CarriedBy::Submit;
         }
-        if (submitted_tick.load(std::memory_order_acquire) >= op.gpu_tick) {
-            return false; // a submit took it first
+        if (submitted_tick.load(std::memory_order_acquire) < op.gpu_tick) {
+            late = {};
+            submits_made.wait(made, std::memory_order_acquire);
+            continue;
         }
-        submits_made.wait(made, std::memory_order_acquire);
+        if (submits_made.load(std::memory_order_acquire) != made) continue; // made meanwhile
+        // The submit it was held for went without it: some earlier job of another owner was not recorded or
+        // not run yet. That job's list brings the next feed, or the command thread sees its mark move
+        // (FeedWhileIdle); where it may not cut the primary a run is asked for, after which it may. By the
+        // tick after 100 ms, counted: a label must come.
+        const auto now = Clock::now();
+        if (late == Clock::time_point{}) late = asked = now;
+        MergeFollow* const m = follow_requests;
+        if (now - late > std::chrono::milliseconds{100}) {
+            if (m) m->rides_late.fetch_add(1, std::memory_order_relaxed);
+            if (m && op.ride != 0) m->labels_given_up.store(op.ride, std::memory_order_release);
+            return CarriedBy::None;
+        }
+        if (m && m->ask_run && now - asked >= std::chrono::milliseconds{1}) {
+            asked = now;
+            m->ask_run();
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds{50});
     }
 }
 
 void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadGT:GpuSchedPriorityPendingOpsRunner");
-    const std::stop_callback wake{stoken, [this] { // out of WaitSplit
+    const std::stop_callback wake{stoken, [this] { // out of WaitCarried
                                       submits_made.fetch_add(1, std::memory_order_release);
                                       submits_made.notify_all();
                                   }};
@@ -2293,16 +2374,16 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
         // FEAT-SGT-079 (S4): a label held for the GPU rides the next submit, and between draws those are
         // the command thread's splits, which signal no tick: it waited for the full submit made when the
         // first recorder ran out of work, up to 12 ms later, and GT7's last batch of a frame with it.
-        const bool by_split = (op.ride != 0 || op.by_split) && WaitSplit(op, stoken);
-        if (!by_split && !stoken.stop_requested()) work_semaphore.Wait(op.gpu_tick);
+        const CarriedBy by = op.ride != 0 || op.by_split ? WaitCarried(op, stoken) : CarriedBy::None;
+        if (by == CarriedBy::None && !stoken.stop_requested()) work_semaphore.Wait(op.gpu_tick);
         if (stoken.stop_requested()) {
             break;
         }
         if (op.ride != 0 && follow_requests) {
-            (by_split ? follow_requests->rides_by_split : follow_requests->rides_by_submit)
+            (by == CarriedBy::Split ? follow_requests->rides_by_split : follow_requests->rides_by_submit)
                 .fetch_add(1, std::memory_order_relaxed);
         }
-        if (op.list != 0 && follow_stamps && !by_split) {
+        if (op.list != 0 && follow_stamps && by == CarriedBy::None) {
             // FEAT-SGT-079 (S3): keyed to a list: also once the submit that carried it is done
             // (in turn the one it was allotted, so this waits for nothing more).
             MergeFollow& m = *follow_stamps;

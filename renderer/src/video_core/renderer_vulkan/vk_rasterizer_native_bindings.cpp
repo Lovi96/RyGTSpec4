@@ -207,8 +207,8 @@ bool NativeRenderer::StampRecordMirror(Mirror& mirror, u64 at) {
 
 // The sequencer, replaying a recorder's list: its stamp records stored as a raise (an in-place
 // store made since, outside a job, is never moved back; counted as newer).
-void NativeRenderer::StampsApply(const std::vector<std::pair<Native::ImageEntry*, u64>>& textures,
-                                 const std::vector<std::pair<void*, u64>>& mirrors) {
+void NativeRenderer::StampsApply(std::span<const std::pair<Native::ImageEntry*, u64>> textures,
+                                 std::span<const std::pair<void*, u64>> mirrors) {
     const bool timed = Native::LockTime::Timed(); // FEAT-SGT-079 (free32): the ns for the HITS line only
     const u64 from = timed ? Native::LockTime::Ticks() : 0;
     u64 newer = 0, released = 0, below = 0;
@@ -245,7 +245,16 @@ bool NativeRenderer::StampsSend(std::vector<std::pair<Native::ImageEntry*, u64>>
     CommandRing* const ring = s && s->list ? s->cmd.Ring() : nullptr;
     if (!IsOwnRing(ring)) return false;
     const u64 before = ring->Recorded();
-    ring->RecordMarker([t = std::move(textures), m = std::move(mirrors)](Scheduler&) { StampsApply(t, m); });
+    // A few pictures (nearly always) go in the marker itself: the vectors were made here and freed on the
+    // command thread, one pair a draw.
+    constexpr size_t Few = 6;
+    if (mirrors.empty() && textures.size() <= Few) {
+        std::array<std::pair<Native::ImageEntry*, u64>, Few> few{};
+        std::ranges::copy(textures, few.begin());
+        ring->RecordMarker([few, n = textures.size()](Scheduler&) { StampsApply({few.data(), n}, {}); });
+    } else {
+        ring->RecordMarker([t = std::move(textures), m = std::move(mirrors)](Scheduler&) { StampsApply(t, m); });
+    }
     // PERF-SGT-447: a marker is no command; a full barrier right before it is still the last.
     if (s->full_barrier_ring == ring && s->full_barrier_mark == before) {
         s->full_barrier_mark = ring->Recorded();

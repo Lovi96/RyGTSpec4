@@ -934,12 +934,18 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> sa
     const bool uploads = std::ranges::any_of(sampled, stale) ||
                          std::ranges::any_of(stored, stale) || registry->HasPendingUploads();
     std::vector<std::shared_ptr<Native::UploadTicket>> s7_open; // FEAT-SGT-079 (S7)
+    // Whether one of these pictures has an open ticket (another recorder's upload, not run yet). Looked at
+    // after `uploads`, as the ticket is taken after the picture's stale mark is.
+    const auto ticket_on = [](const Native::ImageEntry* entry) {
+        return entry && entry->s7_open.load(std::memory_order_acquire);
+    };
+    const bool ticket_here = s5 && tickets_open() && (std::ranges::any_of(sampled, ticket_on) ||
+                                                      std::ranges::any_of(stored, ticket_on));
     if (s5 && S7()) [[unlikely]] {
-        S7Collect(Ctx().stream, tickets_open() ? all_bound() : std::span<const Native::ImageEntry* const>{},
-                  s7_open);
+        S7Collect(Ctx().stream, ticket_here ? all_bound() : std::span<const Native::ImageEntry* const>{}, s7_open);
     }
     if (!init && !uploads && s7_open.empty()) {
-        if (s5 && (tickets_open() || S5UseMarksOn())) [[unlikely]] S5Uses(Ctx().stream, all_bound());
+        if (s5 && (ticket_here || S5UseMarksOn())) [[unlikely]] S5Uses(Ctx().stream, all_bound());
         return;
     }
     Native::LockTime::NoteFreeRead(Native::LockTime::FreePrepareWork); // FEAT-SGT-079 (free1)
