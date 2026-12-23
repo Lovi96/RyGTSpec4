@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // FEAT-GT7-464: Gran Turismo Sophy drives the computer cars of the PS4 game (GT7 1.71).
 //
-// SHADGT_GT7_SOPHY=1 and SHADGT_GT7_SOPHY_PS5=<folder of the player's PS5 copy> turn it on. Nothing of the PS5
-// game is part of RyGT: its program and Sophy's network are read from that folder when the first race
-// starts (ryty_sophy_core.cpp runs them).
+// SHADGT_GT7_SOPHY_DIR=<folder> turns it on (SHADGT_GT7_SOPHY=0 turns it off again). The folder holds three
+// files of the player's own PS5 copy of GT7 1.71, laid out as there: eboot.bin, contents\0\8\PMRUT (the agent's
+// description) and contents\9\M\6JKA3 (its network). Nothing of the PS5 game is part of RyGT: the files are
+// read when the first race starts (ryty_sophy_core.cpp runs them).
 //
 // The PS4 game has what Sophy needs, left over from its development and unused in the shop version:
 //  - a record of every car's state and data, in the PS5 game's layout, and a function that fills them
@@ -29,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <immintrin.h>
 #include <mutex>
 #include <string>
@@ -483,12 +485,16 @@ u64 PS4_SYSV_ABI FrameHook(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, __m128 x0, 
 } // namespace
 
 void Install(u8* exe_base) {
-    const char* on = std::getenv("SHADGT_GT7_SOPHY");
-    if (!(on && on[0] == '1' && !on[1])) return;
-    const char* ps5 = std::getenv("SHADGT_GT7_SOPHY_PS5");
-    if (!ps5 || !*ps5) {
-        std::fprintf(stderr, "[sophy] FEAT-GT7-464: SHADGT_GT7_SOPHY_PS5 does not name the PS5 game's folder, Sophy is off\n");
-        return;
+    // The folder alone turns Sophy on; SHADGT_GT7_SOPHY=0 turns it off without forgetting the folder.
+    const char* ps5 = std::getenv("SHADGT_GT7_SOPHY_DIR");
+    if (!ps5 || !*ps5) return;
+    if (const char* on = std::getenv("SHADGT_GT7_SOPHY"); on && on[0] == '0' && !on[1]) return;
+    for (const char* file : {"eboot.bin", "contents/0/8/PMRUT", "contents/9/M/6JKA3"}) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(std::filesystem::path(ps5) / file, error)) {
+            std::fprintf(stderr, "[sophy] FEAT-GT7-464: %s is not in %s, Sophy is off\n", file, ps5);
+            return;
+        }
     }
     g_base = exe_base;
     g_ps5 = ps5;

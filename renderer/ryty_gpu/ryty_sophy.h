@@ -34,8 +34,9 @@ public:
     Core();
     ~Core();
 
-    /// `ps5` is the folder of the PS5 game: eboot.bin and contents\ in it. False with `error` set if it is
-    /// not there, not the version this was written for, or the description or the network cannot be read.
+    /// `ps5` is a folder with three files of the PS5 game, laid out as there: eboot.bin, contents\0\8\PMRUT and
+    /// contents\9\M\6JKA3. False with `error` set if one is missing, is not the version this was written for, or
+    /// cannot be read.
     bool Load(const std::filesystem::path& ps5, std::string& error);
 
     /// A new race: the track and a fresh agent.
