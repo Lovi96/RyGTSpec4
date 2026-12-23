@@ -521,6 +521,99 @@ bool RedirectCall(u8* base, u8* stub, u64 call_rva, u64 target_rva, void* hook, 
 
 #include "ryty_gpu/ryty_gt7_hdr_status.inl"
 
+// DIAG-GT7-808: SHADGT_RIVAL_CARS=<file> gives a race's rivals cars the game has not shown yet, so
+// that a run of races draws (and stores the shaders of) every car. The file lists the car codes
+// already given; each new one is added. GT7's BuildCarFromEntry (0x1aa0880) looks the entry's car
+// label up; the answer is swapped there, one new car for each car the game picked, and the entry's
+// colours are left to the new car's default. The player's own car (from the garage) goes another way.
+constexpr u64 kGt7EntryCarCall = 0x1aa090d;   // in BuildCarFromEntry: the car code of a label
+constexpr u64 kGt7CarOfLabel = 0x14dbce0;     // {bool, const s32*} (const std::string* label)
+constexpr u64 kGt7CarLabels = 0x14e91b0;      // const std::vector<std::string>* ()
+struct Gt7CarCode {
+    u64 known;
+    const s32* code;
+};
+using Gt7CarOfLabelFn = Gt7CarCode(PS4_SYSV_ABI*)(const void*);
+using Gt7CarLabelsFn = const u64*(PS4_SYSV_ABI*)();
+Gt7CarOfLabelFn g_gt7_car_of_label = nullptr;
+Gt7CarLabelsFn g_gt7_car_labels = nullptr;
+
+Gt7CarCode PS4_SYSV_ABI Gt7RivalCar(u8* entry) {
+    static std::mutex mutex;
+    static std::vector<s32> left;             // cars not given yet
+    static std::unordered_map<s32, s32*> given;       // the game's car -> the new one
+    static bool listed = false;
+    const Gt7CarCode own = g_gt7_car_of_label(entry);
+    if (!(own.known & 1) || !own.code) {
+        return own;
+    }
+    std::scoped_lock lock{mutex};
+    const char* const path = std::getenv("SHADGT_RIVAL_CARS");
+    if (!listed) {
+        listed = true;
+        std::unordered_set<s32> done;
+        if (std::FILE* file = std::fopen(path, "r")) {
+            s32 code = 0;
+            while (std::fscanf(file, "%d", &code) == 1) {
+                done.insert(code);
+            }
+            std::fclose(file);
+        }
+        constexpr u64 kStringSize = 0x28;
+        const u64* const labels = g_gt7_car_labels();
+        const u64* range = labels;
+        for (; labels && range < labels + 2; ++range) {
+            if (range[0] > 0x10000 && range[1] > range[0] && (range[1] - range[0]) % kStringSize == 0) {
+                break;
+            }
+        }
+        size_t all = 0;
+        if (labels && range < labels + 2) {
+            for (u64 at = range[0]; at < range[1]; at += kStringSize, ++all) {
+                const Gt7CarCode car = g_gt7_car_of_label(reinterpret_cast<const void*>(at));
+                if ((car.known & 1) && car.code && !done.contains(*car.code)) {
+                    left.push_back(*car.code);
+                }
+            }
+        }
+        std::fprintf(stderr, "[patch] DIAG-GT7-808: %zu cars, %zu not shown yet\n", all, left.size());
+    }
+    auto it = given.find(*own.code);
+    if (it == given.end()) {
+        if (left.empty()) {
+            return own;
+        }
+        it = given.emplace(*own.code, new s32{left.front()}).first;
+        left.erase(left.begin());
+        if (std::FILE* file = std::fopen(path, "a")) {
+            std::fprintf(file, "%d\n", *it->second);
+            std::fclose(file);
+        }
+        std::fprintf(stderr, "[patch] DIAG-GT7-808: rival car %d instead of %d, %zu left\n",
+                     *it->second, it->first, left.size());
+    }
+    const s32 none = -1;
+    std::memcpy(entry + 0x108, &none, 4);
+    std::memcpy(entry + 0x10c, &none, 4);
+    return {1, it->second};
+}
+
+void InstallGt7RivalCars(u8* base) {
+    const char* const path = std::getenv("SHADGT_RIVAL_CARS");
+    if (!path || !path[0]) {
+        return;
+    }
+    u8* const stub = AllocNear(base);
+    if (!stub) {
+        return;
+    }
+    g_gt7_car_of_label = reinterpret_cast<Gt7CarOfLabelFn>(base + kGt7CarOfLabel + kTextRvaShift);
+    g_gt7_car_labels = reinterpret_cast<Gt7CarLabelsFn>(base + kGt7CarLabels + kTextRvaShift);
+    RedirectCall(base, stub, kGt7EntryCarCall, kGt7CarOfLabel,
+                 reinterpret_cast<void*>(&Gt7RivalCar), "DIAG-GT7-808 rivals' cars");
+}
+
+
 void InstallLewisChallenge(u8* base) {
     const char* env = std::getenv("SHADGT_LEWIS");
     const char* paints = std::getenv("SHADGT_PAINTS");
@@ -9984,6 +10077,7 @@ void RytyApplyGamePatches() {
     InstallPrepareTour(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));   // FEAT-SGT-127
     InstallSceneCommandLog(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // DIAG-SGT-320
     InstallGt7RaceSignal(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-002
+    InstallGt7RivalCars(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));  // DIAG-GT7-808
     InstallGt7ShapePump(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));  // PERF-GT7-260
     InstallGtsRaceStartSignal(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-006
     InstallGt7CpuOcclusion(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-003
