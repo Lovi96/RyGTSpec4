@@ -47,6 +47,7 @@
 #include "ryty_gpu/ryty_vr_focus.h"
 #include "ryty_gpu/ryty_vr_in_place.h"
 #include "ryty_gpu/ryty_vr_times.h"
+#include "ryty_gpu/ryty_sophy.h"
 #include "core/memory.h"
 #include "video_core/renderer_vulkan/card_writes.h"
 #include "video_core/renderer_vulkan/shader_work.h"
@@ -1509,10 +1510,13 @@ private:
     vk::Buffer counter_buffer;
     u32* counter_pixels = nullptr;
 
-    bool MakeCounterBuffer() {
+    bool MakeCounterBuffer() { return MakeSmallBuffer(kCounterWidth * kCounterHeight, counter_buffer, counter_pixels); }
+
+    /// A buffer of `pixels` pixels that this process writes and a headset picture is filled from.
+    bool MakeSmallBuffer(u32 pixels, vk::Buffer& made, u32*& made_pixels) {
         const vk::Device device = g_vulkan->GetDevice();
         const auto [made_result, buffer] = device.createBuffer(
-            {.size = kCounterWidth * kCounterHeight * 4, .usage = vk::BufferUsageFlagBits::eTransferSrc});
+            {.size = pixels * 4, .usage = vk::BufferUsageFlagBits::eTransferSrc});
         if (made_result != vk::Result::eSuccess) {
             return false;
         }
@@ -1533,8 +1537,8 @@ private:
                 device.mapMemory(memory, 0, VK_WHOLE_SIZE, {}, &at) != vk::Result::eSuccess) {
                 return false;
             }
-            counter_buffer = buffer;
-            counter_pixels = static_cast<u32*>(at);
+            made = buffer;
+            made_pixels = static_cast<u32*>(at);
             return true;
         }
         return false;
@@ -1593,6 +1597,73 @@ private:
             counter_value = value;
         } else {
             counter_failed = true;
+        }
+    }
+
+    // --- The Sophy sign (FEAT-GT7-468) ---
+    // The tag the game shows over a car in VR has no driver's name, so "(Sophy)" (FEAT-GT7-467) is not seen in a
+    // VR race. While Sophy drives the computer cars, the word SOPHY stands low on the left, for the first
+    // seconds after it took them (at the start and after each restart). SHADGT_GT7_SOPHY_VR_SIGN: the seconds,
+    // 0 = never, always = as long as Sophy drives.
+    static constexpr u32 kSignWidth = 256, kSignHeight = 80;
+    double sign_seconds = [] {
+        const char* const env = std::getenv("SHADGT_GT7_SOPHY_VR_SIGN");
+        if (!env || !env[0]) {
+            return 20.0;
+        }
+        return std::strcmp(env, "always") == 0 ? -1.0 : std::max(0.0, std::atof(env));
+    }();
+    vk::Buffer sign_buffer;
+    u32* sign_pixels = nullptr;
+    double sign_since = 0.0;
+    bool sign_shown = false, sign_failed = false;
+
+    void UpdateSign() {
+        const bool driving = sign_seconds != 0.0 && !sign_failed && RytySophy::DrivenCars() > 0;
+        if (!driving) {
+            sign_since = 0.0;
+            sign_shown = false;
+            return;
+        }
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (sign_since == 0.0) {
+            sign_since = now;
+        }
+        sign_shown = sign_seconds < 0.0 || now - sign_since < sign_seconds;
+        if (!sign_shown || sign_chain.filled) {
+            return;
+        }
+        if (!MakeSmallBuffer(kSignWidth * kSignHeight, sign_buffer, sign_pixels)) {
+            sign_failed = true;
+            Log("no memory for the Sophy sign");
+            return;
+        }
+        static constexpr std::array<std::array<u8, 7>, 5> Letters{{{15, 16, 16, 14, 1, 1, 30},     // S
+                                                                   {14, 17, 17, 17, 17, 17, 14},  // O
+                                                                   {30, 17, 17, 30, 16, 16, 16},  // P
+                                                                   {17, 17, 17, 31, 17, 17, 17},  // H
+                                                                   {17, 17, 10, 4, 4, 4, 4}}};    // Y
+        std::fill_n(sign_pixels, kSignWidth * kSignHeight, 0x90000000u); // ABGR: dark, see-through
+        constexpr u32 dot = 8;
+        const u32 left = (kSignWidth - (u32(Letters.size()) * 6 - 1) * dot) / 2, top = (kSignHeight - 7 * dot) / 2;
+        for (u32 n = 0; n < Letters.size(); ++n) {
+            for (u32 y = 0; y < 7 * dot; ++y) {
+                for (u32 x = 0; x < 5 * dot; ++x) {
+                    if (Letters[n][y / dot] >> (4 - x / dot) & 1) {
+                        sign_pixels[(top + y) * kSignWidth + left + n * 6 * dot + x] = 0xfff0f0f0u;
+                    }
+                }
+            }
+        }
+        Picture picture;
+        picture.width = kSignWidth;
+        picture.height = kSignHeight;
+        picture.layers = 1;
+        picture.swapped = false;
+        if (Fill(sign_chain, picture, sign_buffer)) {
+            Log("FEAT-GT7-468: the Sophy sign is in the headset");
+        } else {
+            sign_failed = true;
         }
     }
 
@@ -2359,6 +2430,7 @@ private:
         }
 
         UpdateCounter();
+        UpdateSign(); // FEAT-GT7-468
         core_trial.Step(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(), counted,
                         show_eyes);
         Views seen = eye_views;
@@ -2377,8 +2449,9 @@ private:
         XrCompositionLayerProjection stereo{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         std::array<XrCompositionLayerProjectionView, 2> sharp_eyes{};
         XrCompositionLayerProjection sharp{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-        XrCompositionLayerQuad flat{XR_TYPE_COMPOSITION_LAYER_QUAD}, counter{XR_TYPE_COMPOSITION_LAYER_QUAD};
-        std::array<const XrCompositionLayerBaseHeader*, 3> layers{};
+        XrCompositionLayerQuad flat{XR_TYPE_COMPOSITION_LAYER_QUAD}, counter{XR_TYPE_COMPOSITION_LAYER_QUAD},
+            sign{XR_TYPE_COMPOSITION_LAYER_QUAD};
+        std::array<const XrCompositionLayerBaseHeader*, 4> layers{};
         u32 layer_count = 0;
         if (state.shouldRender && (show_eyes || panel_drawn) && wide_chain.filled && seen.valid) {
             for (u32 eye = 0; eye < 2; ++eye) {
@@ -2448,6 +2521,17 @@ private:
             counter.size = {0.07f, 0.035f};
             layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&counter);
         }
+        if (layer_count != 0 && sign_shown && sign_chain.filled && !sign_failed) { // FEAT-GT7-468
+            sign.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
+                              XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+            sign.space = head;
+            sign.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            sign.subImage.swapchain = sign_chain.handle;
+            sign.subImage.imageRect.extent = {s32(sign_chain.width), s32(sign_chain.height)};
+            sign.pose = {{0, 0, 0, 1}, {-0.26f, -0.19f, -1.0f}};
+            sign.size = {0.08f, 0.025f};
+            layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&sign);
+        }
         XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
         end.displayTime = state.predictedDisplayTime;
         end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -2506,7 +2590,7 @@ private:
     vk::CommandPool pool, copy_pool;
     vk::CommandBuffer commands, copy_commands;
     vk::Fence fence;
-    Chain eye_chain, flat_chain, sharp_chain, panel_chain, panel_sharp_chain, counter_chain;
+    Chain eye_chain, flat_chain, sharp_chain, panel_chain, panel_sharp_chain, counter_chain, sign_chain;
     Drawn panel, panel_wide, panel_sharp;
     bool panel_tried = false, panel_shown = false;
     vk::Sampler panel_sampler;
