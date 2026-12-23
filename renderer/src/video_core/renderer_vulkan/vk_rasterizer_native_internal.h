@@ -4,8 +4,6 @@
 // inline so every file uses one instance of each.
 #pragma once
 
-#include <set>
-#include <tuple>
 #include "common/read_once.h"
 #include "ryty_gpu/ryty_dlss_layout.h"
 #include "ryty_gpu/native/ordered_timing.h"
@@ -2056,14 +2054,6 @@ inline void NoteBindSplit(VAddr address, u64 size, u8 kind, u64 frame, u64 hash)
     static auto since = std::chrono::steady_clock::now();
     if (size == 0) return;
     std::scoped_lock lock{mutex};
-    // GT7 1.73 (test): who writes and reads the memory around the culling block, and how it is bound.
-    if (address < 0x1040000000 && address + size > 0x1010000000) {
-        static std::set<std::tuple<VAddr, u64, u8>> seen;
-        if (seen.size() < 600 && seen.emplace(address, hash, kind).second) {
-            LOG_WARNING(Render_Vulkan, "GT7 1.73 effects: {:#x}+{:#x} {} by shader {:#x} (frame {})",
-                        address, size, BindKinds(kind), hash, frame);
-        }
-    }
     const u64 first = address >> 16, last = (address + size - 1) >> 16;
     for (u64 g = first; g <= last && g - first < 4096; ++g) {
         Granule& e = granules[g];
@@ -2088,7 +2078,7 @@ inline void NoteBindSplit(VAddr address, u64 size, u8 kind, u64 frame, u64 hash)
         if (e.logged_frame != 0 && frame - e.logged_frame < 3600) continue;
         e.logged_frame = frame;
         if (logged++ < 400) {
-            LOG_WARNING(Render_Vulkan,
+            LOG_INFO(Render_Vulkan,
                      "DIAG-SGT-003: {:#x} (64 KiB) bound two ways in frames {}-{}: this frame {}; "
                      "frame before {}; region by shader {:#x}, other by shader {:#x}; this bind "
                      "{:#x}+{:#x}",
@@ -2099,7 +2089,7 @@ inline void NoteBindSplit(VAddr address, u64 size, u8 kind, u64 frame, u64 hash)
     const auto now = std::chrono::steady_clock::now();
     if (now - since >= std::chrono::seconds{5}) {
         if (splits) {
-            LOG_WARNING(Render_Vulkan, "DIAG-SGT-003: {} split binds of 64 KiB granules in 5 s",
+            LOG_INFO(Render_Vulkan, "DIAG-SGT-003: {} split binds of 64 KiB granules in 5 s",
                      splits);
         }
         splits = 0;

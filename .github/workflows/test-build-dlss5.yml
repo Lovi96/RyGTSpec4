@@ -1,0 +1,45 @@
+# Test build of the DLSS 5 neural rendering branch (not for upstream).
+name: DLSS 5 test build
+on:
+  push:
+    branches: [gt7-dlss5-test4]
+permissions:
+  contents: read
+concurrency:
+  group: dlss5-test4-build
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [Launcher, Renderer]
+    steps:
+      - name: Support long paths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./ci/setup-hosted-windows.ps1
+          & ./ci/build-windows.ps1 -Target ${{ matrix.target }}
+      - name: Launcher checks
+        if: matrix.target == 'Launcher'
+        shell: cmd
+        run: loader\test-launcher.cmd build\launcher-tests
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: rygt-dlss5-${{ matrix.target }}
+          path: artifacts/**
+          if-no-files-found: error
+          retention-days: 30
