@@ -12,8 +12,8 @@ release here and `Version.cs` disagree.
 * FEAT-RT-172: GT7's Graphics page has a DLSS 5 neural rendering section (experimental): on or off, the model's
   resolution, version, look and strength, and a line that says what keeps it from running. Its button downloads only the model
   this card needs out of a third-party archive (github.com/ShyVortex/dlss-unlocked) and checks its SHA-256: NVIDIA's
-  signed file on RTX 50, the unofficial openNR build on other RTX cards, after a warning. It is not used together with
-  NVIDIA DLSS frame generation.
+  signed file on RTX 50, the unofficial openNR build on other RTX cards, after a warning. It is used together with
+  NVIDIA DLSS frame generation only when that is allowed with its own option, as the two can hang the GPU.
 * FEAT-GT7-275, FIX-GT7-276: experimental setup for verified GT7 CUSA24769 1.73 dumps. Set up
   applies a local Offline mode profile to the converted executable and requires the MOZA placeholder.
   The Online play switch still controls how RyGT launches the game. The bundled profile remains for 1.71.

@@ -294,9 +294,12 @@ private:
             return Fail("its model is not installed (the launcher's Download DLSS 5 button)"), false;
         if (GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version"))
             return Fail("the openNR build runs on Windows only"), false;
-        // The two together are known to hang the GPU (VODKA #2435, #3756).
-        if (GetModuleHandleW(L"MFGUnlocker.dll"))
-            return Fail("does not run beside MFG-Unlocker; turn DLSS frame generation off"), false;
+        // The two together are known to hang the GPU (VODKA #2435, #3756). SHADGT_DLSS_NEURAL_WITH_FG=1,
+        // a choice in the launcher, runs them anyway.
+        char allowed[4]{};
+        GetEnvironmentVariableA("SHADGT_DLSS_NEURAL_WITH_FG", allowed, sizeof(allowed));
+        if (GetModuleHandleW(L"MFGUnlocker.dll") && std::strcmp(allowed, "1") != 0)
+            return Fail("does not run beside MFG-Unlocker unless the launcher allows it"), false;
         // openNR 310.9.16.0 (cdfa6c1e...), the build VODKA 0.9.1 pins.
         static constexpr std::array<uint8_t, 32> pinned{
             0xcd, 0xfa, 0x6c, 0x1e, 0xc7, 0x84, 0x86, 0x71, 0x82, 0x16, 0x4c, 0x78, 0x36, 0xf3, 0x24, 0xf0,
