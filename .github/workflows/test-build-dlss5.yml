@@ -2,11 +2,11 @@
 name: DLSS 5 test build
 on:
   push:
-    branches: [gt7-dlss5-test2]
+    branches: [gt7-dlss5-test4]
 permissions:
   contents: read
 concurrency:
-  group: dlss5-test-build
+  group: dlss5-test4-build
   cancel-in-progress: true
 jobs:
   build:
