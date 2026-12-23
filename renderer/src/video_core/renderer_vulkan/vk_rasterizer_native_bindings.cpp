@@ -826,6 +826,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                                     const auto set = [at](u32 index, float value) {
                                         std::memcpy(at + index * 4, &value, sizeof(value));
                                     };
+                                    if (RytyVr::FocusWanted()) set(7, RytyVr::GlintKnee());
                                     set(5, RytyVr::TaaMark()), set(10, falloff), set(22, share), set(23, RytyVr::SunAsGame());
                                 }
                                 break;

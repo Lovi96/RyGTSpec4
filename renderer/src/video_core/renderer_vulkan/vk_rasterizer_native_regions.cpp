@@ -58,10 +58,27 @@ u64 RegionGrowSlack() {
     }();
     return slack;
 }
+// FIX-GT7-794 (SHADGT_REGION_MAKE_SAFE=0: as before): while an area is made again, its old ones are out of the map and it is not in yet. A write
+// of the CPU then kept no copy of the page, one waiting to be sorted went nowhere, and a picture on its way back missed the area.
+bool RegionMakeSafe() {
+    static const bool safe = [] {
+        const char* env = std::getenv("SHADGT_REGION_MAKE_SAFE");
+        return !(env && env[0] == '0');
+    }();
+    return safe;
+}
 } // namespace
 
 NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool write) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::MakeRegion}; // DIAG-SGT-023
+    if (RegionMakeSafe()) { // what is on its way still finds the old areas
+        Begin();
+        if (!in_async && !writebacks.empty()) {
+            region_make_pictures += u32(writebacks.size());
+            GlobalBarrier();
+        }
+        SortRegionWrites();
+    }
     auto* direct = r.buffer_cache.GetDirectMemory();
     // The new region takes in every region it overlaps (their GPU-written contents kept).
     VAddr begin = Common::AlignDown(address, 4096);
@@ -116,6 +133,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
             }, [&](VAddr from, VAddr to) {
             region.begin = from;
             region.end = to;
+            if (RegionMakeSafe()) region_being_made = {from, to}; // FIX-GT7-794: the lock is still held
             // NativeRenderer::mutex serializes region map writers; only hold the
             // map lock for planning and the non-throwing removal pass.
             map_lock.unlock();
@@ -133,7 +151,10 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         }, RegionGrowSlack());
         NoteOwnedMapChange(); // PERF-GT7-133: regions may have been taken out
         RebuildRegionIndex(); // PERF-SGT-046
-        if (action == Native::RegionMergeDisposition::Preserve) return nullptr;
+        if (action == Native::RegionMergeDisposition::Preserve) {
+            region_being_made = {};
+            return nullptr;
+        }
     }
     ++buffer_generation; // OPT-003: regions are taken in or made
     buffer_log.Note(begin, end); // OPT-010
@@ -185,6 +206,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
                 });
         }
         if (!imported) {
+            if (RegionMakeSafe()) WatchPages(gap.begin, gap_size); // before the CPU reads it: a write from now on is noted
             // A mapping can disappear after EnsureImported. Order any partial copies
             // before the complete sparse fallback for this gap.
             s.list->Barrier(Native::Rhi::ScopeTransfer,Native::Rhi::ScopeTransfer);
@@ -238,11 +260,19 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     NoteOwnedMapChange(); // PERF-GT7-133
     auto [it, inserted] = regions.emplace(begin, std::move(region));
     RebuildRegionIndex(); // PERF-SGT-046
+    region_being_made = {};
+#ifdef RYGT_VR_DEV
+    if (static u32 made = 0; ++made % 500 == 0) {
+        std::fprintf(stderr, "[regions] %u made: %u pages kept meanwhile, %u pictures taken back before, %llu pages without a copy of before\n", made,
+                     region_make_snapshots.load(), region_make_pictures, static_cast<unsigned long long>(CardWrites::g_unknown));
+    }
+#endif
     return &it->second;
 }
 
 void NativeRenderer::SortRegionWrites() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::SortRegionWrites}; // DIAG-SGT-023
+    if (region_being_made.second != 0) return; // FIX-GT7-794: they wait until it is in the map
     // PERF-SGT-469
     if (!has_pending_region_writes.load(std::memory_order_acquire) ||
         !has_pending_region_writes.exchange(false, std::memory_order_acq_rel)) {

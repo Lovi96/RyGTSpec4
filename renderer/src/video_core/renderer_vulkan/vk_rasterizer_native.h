@@ -885,6 +885,9 @@ private:
     std::vector<VAddr> region_ends;
     std::vector<Region*> region_ptrs;
     void RebuildRegionIndex();
+    std::pair<VAddr, VAddr> region_being_made{}; ///< FIX-GT7-794: written with buffer_map_mutex held alone; second 0: none
+    std::atomic<u32> region_make_snapshots{};    ///< pages kept meanwhile
+    u32 region_make_pictures = 0;
     u64 regions_taken_in{}; ///< recorder: incremented whenever region storage is replaced
     std::mutex region_dirty_mutex;   ///< pending_region_writes (CPU write faults: any thread)
     std::vector<std::pair<VAddr, VAddr>> pending_region_writes;

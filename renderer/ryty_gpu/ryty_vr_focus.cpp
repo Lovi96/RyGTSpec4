@@ -1796,6 +1796,19 @@ void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info)
     }
     Real.vkCmdBeginRendering(cmd, info);
 #ifdef RYGT_VR_DEV
+    if (info->layerCount == 1 && info->colorAttachmentCount != 0) { // DIAG-GT7-800: the small picture spray is drawn into, and when its size changes
+        const u32 w = info->renderArea.extent.width, h = info->renderArea.extent.height;
+        if ((w == g_side * 3 / 8 && h == g_side / 2) || (w == g_side / 4 && h == g_side / 3) || (w == g_side * 3 / 16 && h == g_side / 4) || (w == g_side / 8 && h == g_side / 6) || (w == g_side * 5 / 16 && h == g_side * 5 / 12) || (w == g_side * 5 / 32 && h == g_side * 5 / 24)) {
+            static std::mutex mutex;
+            static u32 last = 0, told = 0;
+            static u64 since = 0;
+            std::scoped_lock lock{mutex};
+            if (w != last) {
+                if (++told < 400) std::fprintf(stderr, "[spray] %u -> %ux%u, picture %llu, %llu at the last size\n", last, w, h, static_cast<unsigned long long>(g_flips.load()), static_cast<unsigned long long>(g_flips.load() - since));
+                last = w, since = g_flips.load();
+            }
+        }
+    }
     ListOf(cmd).mirror = info->renderArea.extent.width == mirror_width && info->renderArea.extent.height == mirror_height && info->colorAttachmentCount != 0
                              ? info->pColorAttachments[0].imageView : VkImageView{};
     if (g_count.load(std::memory_order_relaxed)) {
@@ -2759,15 +2772,19 @@ bool InterfacePatch(std::span<const u32> code, std::vector<u32>& out) {
         const char* const env = std::getenv("SHADGT_VR_INTERFACE_AA"); // 0: as before
         return FocusWanted() && !(env && env[0] == '0');
     }();
+    static const bool mirrors_wanted = [] { // GFX-GT7-799
+        const char* const env = std::getenv("SHADGT_VR_MIRROR_AA"); // 0: as before
+        return FocusWanted() && !(env && env[0] == '0');
+    }();
     constexpr u32 kHeader = 5;
-    if (!wanted || code.size() <= kHeader || code.size() > 16384 || code[0] != 0x07230203) return false;
+    if ((!wanted && !mirrors_wanted) || code.size() <= kHeader || code.size() > 16384 || code[0] != 0x07230203) return false;
     std::vector<u32> made(code[3]); // value of the main function: where, if it can be made earlier too
     std::unordered_set<u32> fixed, plain, deep; // values from before the functions; types of plain pictures, of layered or multisampled ones
     std::unordered_map<u32, u32> points_to, area; // pointer type: to; pointer or its type: storage class
     u32 entry = 0, function = 0, glsl = 0, f32_type = 0, u32_type = 0, pair_type = 0, pair_whole = 0, four_type = 0;
     u32 pictures = 0, depths = 0, looks = 0, others = 0;
     size_t functions = 0, early = 0, look = 0;
-    bool asks_sizes = false, by_place = false;
+    bool asks_sizes = false, by_place = false, mirror = false;
     const auto is = [&](u32 value, u32 op) { return value < made.size() && made[value] != 0 && (code[made[value]] & 0xffff) == op; };
     for (size_t at = kHeader; at < code.size();) {
         const u32 words = code[at] >> 16, op = code[at] & 0xffff;
@@ -2780,6 +2797,7 @@ bool InterfacePatch(std::span<const u32> code, std::vector<u32>& out) {
             entry = w[2];
             break;
         case 17: asks_sizes |= w[1] == 50; break; // OpCapability ImageQuery
+        case 7: mirror |= words == 5 && w[2] == 0x34387830u && w[3] == 0x35656430u && w[4] == 0x3035u; break; // "0x840de550"
         case 71: by_place |= words == 4 && w[2] == 11 && w[3] == 15; break; // OpDecorate BuiltIn FragCoord
         case 21: if (w[2] == 32 && w[3] == 0) u32_type = w[1]; break;
         case 22: if (w[2] == 32 && words == 3) f32_type = w[1]; break;
@@ -2831,7 +2849,10 @@ bool InterfacePatch(std::span<const u32> code, std::vector<u32>& out) {
         at += words;
     }
     // One picture to look at, and the scene's depth (an eye's layer of it, or multisampled) at the pixel's place.
-    if (!by_place || looks != 1 || others != 1 || pictures != 1 || depths != 1 || glsl == 0 || u32_type == 0 || pair_type == 0 || early == 0) return false;
+    // Or the glass of the car's mirrors: 4 x 3 of its picture's pixels to one of the view's, so a lamp showed in one eye and not in the other.
+    if (mirror ? !mirrors_wanted || looks != 1 || others != 0 || pictures != 1 || depths != 0
+               : !wanted || !by_place || looks != 1 || others != 1 || pictures != 1 || depths != 1) return false;
+    if (glsl == 0 || u32_type == 0 || pair_type == 0 || early == 0) return false;
     early = std::min(early, look);
     u32 next = code[3];
     // What the look needs, made a second time at the end of the first block; 0 if that can't be done.

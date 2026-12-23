@@ -724,6 +724,10 @@ void NativeRenderer::OnCpuWrite(VAddr address, u64 size, u64 exact) {
         {
             std::shared_lock map_lock{buffer_map_mutex};
             in_region = RegionOver(begin, end - begin) != nullptr;
+            if (!in_region && begin < region_being_made.second && end > region_being_made.first) { // FIX-GT7-794
+                in_region = true;
+                region_make_snapshots.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         region_fault = in_region;
         if (in_region) {

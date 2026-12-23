@@ -84,6 +84,7 @@ namespace Vulkan::RytyVr {
 void UseOneCpuHalf(bool one); // PERF-GT7-307
 std::optional<FocusShown> AimSharpView();
 u32 EyePixels();
+void SetEffectsPicture(int steps); // GFX-GT7-795, below
 namespace {
 
 template <typename... Args>
@@ -527,7 +528,9 @@ u64 PS4_SYSV_ABI PoseHook(GamePoses* out, s32 index, u64 time) {
     // count read here can still lack it (GFX-GT7-368; it fits the camera's way in 2499 of 2500 pictures).
     static u64 steps = 0;
     const u64 now = g_steps_taken.load(std::memory_order_relaxed);
+    const u64 before = steps;
     steps = steps > now + 3 ? now : std::max(now, steps + 1);
+    if (steps > before) SetEffectsPicture(static_cast<int>(std::min<u64>(steps - before, 6))); // GFX-GT7-795
     g_drawn_with[index].steps = steps;
     const Views& views = g_views;
     if (!views.valid || Dev("nopose")) {
@@ -2567,6 +2570,21 @@ float TaaMark() { // vr_taa.frag's c[5]
     return Dev("nocount") ? 3.0f : 2.0f;
 }
 
+/// GFX-GT7-798 (SHADGT_VR_GLINT, 1 to 64): how bright a small light may be before vr_taa.frag's mean takes it for one picture's noise.
+/// It presses bright values below 1, so a glint of three pixels on paint or chrome weighs no more than the paint beside it and goes out.
+float GlintKnee() {
+    static const float wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_GLINT");
+        return env && *env ? std::clamp(std::strtof(env, nullptr), 1.0f, 64.0f) : 1.0f;
+    }();
+#ifdef RYGT_VR_DEV
+    if (Dev("noglint")) return 1.0f;
+    if (Dev("glint16")) return 16.0f;
+    if (Dev("glint32")) return 32.0f;
+#endif
+    return wanted;
+}
+
 /// GFX-GT7-445: 1: beside the sun vr_taa.frag blends as the game does; SHADGT_VR_SUN_TAA=0, word "suntaa": 0, not so.
 float SunAsGame() {
     static const float wanted = [] {
@@ -3284,6 +3302,34 @@ u64* g_since_tick{};                     // in 1/3 ms, as the game's ticks * 50;
 // mov dword ptr [reg + offset], 1.001f / 60: the same step for the race's other modules.
 constexpr std::array<u64, 3> kStepConstants{0x1e9a637, 0x1edc112, 0x1eedf68};
 
+/// GFX-GT7-795 (SHADGT_VR_EFFECTS_CLOCK=0: off): spray, smoke, dust, sparks and the drops on the windscreen take a picture for 1/60 s.
+/// At 90 steps a second they ran 1.5 times too fast: short lives, long steps. Four places give them their time: the race's steps since the
+/// last picture times 1.001/60 (0x1edc324), the refreshes times 1/60 or 1/120 (0x1ee764c), a fixed 1/60 (0x349ee9d) and a tenth of
+/// the first. The tyres' effects also leave a picture's amount out below 0.3, 0.1, 0.01 and 0.001: these shrink with the step.
+struct EffectsClock {
+    double rates[2]{60.0, 120.0};
+    float step = 0.016683333f, least = 0.3f, least_light = 0.1f, least_far = 0.01f, least_ground = 0.001f;
+    float fixed = 1.0f / 60.0f;
+};
+EffectsClock* g_effects_clock{}; // near the game's code, which reads it
+u32 g_effects_rate = 60;
+
+void SetEffectsRate(u32 rate) {
+    if (!g_effects_clock) return;
+    g_effects_rate = rate;
+    const float part = 60.0f / static_cast<float>(rate);
+    *g_effects_clock = {.rates = {double(rate), 2.0 * rate}, .step = 0.016683333f * part, .least = 0.3f * part, .least_light = 0.1f * part,
+                        .least_far = 0.01f * part, .least_ground = 0.001f * part, .fixed = 1.0f / static_cast<float>(rate)};
+}
+
+/// The clocks that count pictures: this one is as long as its steps, also where fewer than 90 are made.
+void SetEffectsPicture(int steps) {
+    if (!g_effects_clock || g_effects_rate == 60) return;
+    const int count = std::clamp(steps, 1, 6);
+    g_effects_clock->rates[0] = double(g_effects_rate) / count, g_effects_clock->rates[1] = 2.0 * g_effects_rate / count;
+    g_effects_clock->fixed = static_cast<float>(count) / static_cast<float>(g_effects_rate);
+}
+
 /// The refresh rate changed: the step's constants, and the number of refreshes in 1/60 s that most of
 /// the game's effects and cameras divide theirs by.
 void SetRaceRate(u32 rate) {
@@ -3301,6 +3347,7 @@ void SetRaceRate(u32 rate) {
     if (u8* const scale = *reinterpret_cast<u8**>(g_game + 0x58faaf0)) {
         *reinterpret_cast<float*>(scale + 0x20) = rate / 60.0f;
     }
+    SetEffectsRate(Dev("fxfast") ? 60 : rate);
     Log("the race steps at %u Hz", rate);
 }
 
@@ -3361,6 +3408,12 @@ void AutoDrive(u8* race) {
 /// 0x1ee71c0 sets up a frame's steps: their length (+0x10) and number.
 void PS4_SYSV_ABI RaceStepsHook(u8* race, int steps) {
     g_race_steps(race, steps);
+#ifdef RYGT_VR_DEV
+    if (static bool fast = false; g_effects_clock && Dev("fxfast") != fast) { // the effects as before, for a comparison within a run
+        fast = !fast, SetEffectsRate(fast ? 60 : g_race_rate);
+        Log("effects' clock: %s", fast ? "a picture is 1/60 s" : "real");
+    }
+#endif
 #ifdef RYGT_VR_DEV
     AutoDrive(race);
     if (g_race_runs) g_run_steps += u64(std::max(steps, 0));
@@ -3618,6 +3671,19 @@ MakeTarget g_make_target{};
 bool PS4_SYSV_ABI MakeTargetHook(u64* out, u32 width, u32 height, u32 format, u32 a4, u32 a5, u32 a6,
                                  u32 a7, u32 a8) {
     const bool made = g_make_target(out, width, height, format, a4, a5, a6, a7, a8);
+    static std::atomic<u32> small{};
+    if (((width == 480 && height == 640) || (width == 320 && height == 426) || (width == 240 && height == 320) || (width == 160 && height == 213)) && small.fetch_add(1) < 40) {
+        std::string from; // DIAG-GT7-800: who asks for the small picture of spray: what looks like a return address on the stack
+        const u64* const stack = static_cast<const u64*>(__builtin_frame_address(0));
+        for (u32 i = 0, found = 0; i < 700 && found < 14; ++i) {
+            const u8* const at = reinterpret_cast<const u8*>(stack[i]);
+            if (at < g_game + 0x400000 || at >= g_game + 0x3a00000 || (at[-5] != 0xe8 && at[-2] != 0xff && at[-3] != 0xff && at[-6] != 0xff)) continue;
+            char text[24];
+            std::snprintf(text, sizeof(text), " %llx", static_cast<unsigned long long>(at - g_game));
+            from += text, ++found;
+        }
+        Log("small target %ux%u format %#x, %u %u %#x %#x %u from%s", width, height, format, a4, a5, a6, a7, a8, from.c_str());
+    }
     static std::atomic<u32> logged{};
     if ((!made || width >= 1000) && logged.fetch_add(1) < 600) {
         Log("target %ux%u format %#x, %u %u %#x %#x %u: %s, from %#llx", width, height, format, a4, a5, a6,
@@ -3990,6 +4056,254 @@ bool MoreRaceRoom(u8* game, u32 mib, const char* what) {
     Log("%u MiB more for the race's pictures (%s): %u, on a Pro %u", mib, what, sizes[1] >> 20, sizes[0] >> 20);
     return true;
 }
+
+/// GFX-GT7-795: the places that give the effects their time read ours instead (see EffectsClock).
+void HookEffectsClock(Native::NearCode& code, u8* game) {
+    const char* const env = std::getenv("SHADGT_VR_EFFECTS_CLOCK");
+    if (env && env[0] == '0') return;
+    struct Place {
+        u64 at; // of the distance, the instruction's last 4 bytes
+        std::array<u8, 8> bytes;
+        size_t member;
+    };
+    static constexpr std::array<Place, 8> places{{
+        {0x1edc328, {0xc5, 0xfa, 0x59, 0x05, 0xc4, 0x28, 0x07, 0x02}, offsetof(EffectsClock, step)},
+        {0x1ee764f, {0x00, 0x48, 0x8d, 0x15, 0x9d, 0xee, 0x05, 0x02}, offsetof(EffectsClock, rates)},
+        {0x25fba54, {0xc5, 0xfa, 0x10, 0x05, 0xe8, 0x22, 0x8f, 0x01}, offsetof(EffectsClock, least)},
+        {0x25fb9da, {0xc5, 0xfa, 0x10, 0x15, 0x66, 0x7a, 0x76, 0x01}, offsetof(EffectsClock, least_far)},
+        {0x25fba1a, {0xc5, 0xf8, 0x2e, 0x05, 0xe2, 0x2f, 0x95, 0x01}, offsetof(EffectsClock, least_light)},
+        {0x26006cb, {0xc5, 0xfa, 0x10, 0x25, 0x75, 0x2d, 0x76, 0x01}, offsetof(EffectsClock, least_far)},
+        {0x25fbf67, {0xc5, 0xfa, 0x10, 0x0d, 0xd9, 0x1d, 0x8f, 0x01}, offsetof(EffectsClock, least_ground)},
+        {0x25fc123, {0xc5, 0xfa, 0x10, 0x0d, 0x1d, 0x1c, 0x8f, 0x01}, offsetof(EffectsClock, least_ground)},
+    }};
+    static constexpr u64 kFixed = 0x349ee9d;
+    static constexpr std::array<u8, 5> fixed{0xb8, 0x89, 0x88, 0x88, 0x3c}; // mov eax, 1/60
+    for (const Place& place : places) {
+        if (!Matches(game, place.at - 4, place.bytes, "the effects' clock")) return;
+    }
+    if (!Matches(game, kFixed, fixed, "the effects' clock")) return;
+    u8* const cave = code.Alloc(80);
+    if (!cave) return;
+    u8* const start = reinterpret_cast<u8*>((reinterpret_cast<u64>(cave) + 15) & ~u64{15});
+    static_assert(sizeof(EffectsClock) == 40);
+    g_effects_clock = new (start) EffectsClock{};
+    u8* const load = start + 48; // mov eax, [fixed]; ret
+    const s32 back = static_cast<s32>(start + offsetof(EffectsClock, fixed) - (load + 6)), there = static_cast<s32>(load - (game + kFixed + 5));
+    load[0] = 0x8b, load[1] = 0x05, load[6] = 0xc3;
+    std::memcpy(load + 2, &back, 4);
+    FlushInstructionCache(GetCurrentProcess(), load, 7);
+    std::array<u8, 5> call{0xe8};
+    std::memcpy(call.data() + 1, &there, 4);
+    if (!Overwrite(game + kFixed, call)) return;
+    for (const Place& place : places) {
+        const s32 distance = static_cast<s32>(start + place.member - (game + place.at + 4));
+        if (!Overwrite(game + place.at, std::bit_cast<std::array<u8, 4>>(distance))) return;
+    }
+    Log("spray, smoke and sparks go by real time");
+}
+
+/// GFX-GT7-796 (SHADGT_VR_PUDDLE_RATE, 30 or 60): a wheel in standing water throws one splash each 1/15 s, a sixth of the headset's
+/// pictures. The loads of that period (and of minus it) read the game's own 1/30 or 1/60 instead; others use the constant too.
+void PuddleRate(u8* game) {
+    const char* const env = std::getenv("SHADGT_VR_PUDDLE_RATE");
+    const int rate = env && *env ? std::atoi(env) : 0;
+    if (rate != 30 && rate != 60) return;
+    struct Load {
+        u64 at;
+        s32 was;
+        bool minus;
+    };
+    static constexpr std::array<Load, 6> loads{{{0x252f744, 0x019bc280, false}, {0x252f74c, 0x01a20458, true}, {0x2531d5b, 0x01a1de49, true},
+                                                {0x2531d63, 0x019b9c61, false}, {0x2531dc0, 0x01a1dde4, true}, {0x2531dc8, 0x019b9bfc, false}}};
+    const u64 plus = rate == 30 ? 0x3f49a68 : 0x3f4f468, minus = rate == 30 ? 0x3f4f450 : 0x3f4fbac;
+    const auto value = [&](u64 at) {
+        float f;
+        std::memcpy(&f, game + at, 4);
+        return f;
+    };
+    const float period = 1.0f / static_cast<float>(rate);
+    if (std::abs(value(plus) - period) > 1e-6f || std::abs(value(minus) + period) > 1e-6f) return;
+    for (const Load& load : loads) {
+        if (!Matches(game, load.at, std::bit_cast<std::array<u8, 4>>(load.was), "the splashes' period")) return;
+    }
+    for (const Load& load : loads) {
+        const s32 distance = static_cast<s32>((load.minus ? minus : plus) - (load.at + 4));
+        if (!Overwrite(game + load.at, std::bit_cast<std::array<u8, 4>>(distance))) return;
+    }
+    Log("a wheel in standing water throws %d splashes a second", rate);
+}
+
+/// GFX-GT7-802 (SHADGT_VR_CAR_CUBE_RANGE, metres): a rival within 30 m mirrors the live surroundings (256x256, with the other cars, the
+/// light of now), one beyond a fixed picture of 128x128 made for that part of the track: seen sharp in a headset, plastic. The game
+/// picks at 0x2598017, for each car; only its limit is changed.
+#ifdef RYGT_VR_DEV
+float* g_car_cube_range = nullptr;
+#endif
+constexpr float kCarCubeRange = 60.0f; // further, a rival still in a tunnel would shine with the light outside
+float CarCubeRangeWanted() {
+    static const float wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_CAR_CUBE_RANGE");
+        return env && *env ? std::clamp(std::strtof(env, nullptr), 30.0f, 300.0f) : kCarCubeRange;
+    }();
+    return wanted;
+}
+void CarCubeRange(Native::NearCode& code, u8* game) {
+    // vmovss xmm0, [0x63c5638]; vmovss xmm1, [rbp-0x210]; vmulss xmm0, xmm0, xmm0
+    static constexpr std::array<u8, 20> was{0xc5, 0xfa, 0x10, 0x05, 0x19, 0xd6, 0xe2, 0x03, 0xc5, 0xfa,
+                                            0x10, 0x8d, 0xf0, 0xfd, 0xff, 0xff, 0xc5, 0xfa, 0x59, 0xc0};
+    if (!Matches(game, 0x2598017, was, "the cars' reflections")) return;
+    u8* const cave = code.Alloc(16);
+    if (!cave) return;
+    const float metres = CarCubeRangeWanted();
+    std::memcpy(cave, &metres, 4);
+    if (Overwrite(game + 0x259801b, std::bit_cast<std::array<u8, 4>>(static_cast<s32>(cave - (game + 0x259801f))))) {
+        Log("cars mirror the live surroundings up to %g m", metres);
+    }
+#ifdef RYGT_VR_DEV
+    g_car_cube_range = reinterpret_cast<float*>(cave);
+#endif
+}
+
+/// GFX-GT7-797 (SHADGT_VR_CUBE_PIXELS, 256: as the game has it): the picture around the cars that paint, chrome and glass mirror, with sides of 512 pixels
+/// instead of 256. The size comes in as an argument (0: the default) at 0x27baae0; the filters behind it know 512.
+void FinerCube(u8* game) {
+    const char* const env = std::getenv("SHADGT_VR_CUBE_PIXELS");
+    if (env && *env && std::atoi(env) != 512) return;
+    if (const char* const neo = std::getenv("SHADGT_NEO"); !neo || neo[0] != '1') {
+        Log("SHADGT_VR_CUBE_PIXELS needs the PS4 Pro mode: the reflections keep their size"); // the filter's room is half as large without
+        return;
+    }
+    // test r14d, r14d; mov eax, 0x100; lea rsi, [rbp-0x4c]; cmovg eax, r14d
+    static constexpr std::array<u8, 16> size{0x45, 0x85, 0xf6, 0xb8, 0x00, 0x01, 0x00, 0x00, 0x48, 0x8d, 0x75, 0xb4, 0x41, 0x0f, 0x4f, 0xc6};
+    static constexpr std::array<u8, 16> finer{0xb8, 0x00, 0x02, 0x00, 0x00, 0x48, 0x8d, 0x75, 0xb4, 0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00};
+    if (!Matches(game, 0x27bab16, size, "the reflections' size") || !MoreRaceRoom(game, 40, "finer reflections")) return;
+    if (Overwrite(game + 0x27bab16, finer)) Log("reflection cube of 512x512");
+}
+
+/// GFX-GT7-801 (SHADGT_VR_SPRAY_SIZE): the game draws spray, smoke and dust into a small picture an eye and picks one of six sizes anew for each
+/// frame (0x34ae50a), so that what the particles cover stays below half an eye's pixels. Near a limit it went back and forth, 129 times in
+/// 2,800 frames: the spray jumped as if it had few pictures a second. Now a coarser size takes 6 frames in a row that ask for it, a finer
+/// one 60 with some room to spare. The sum it goes by (+0x298, made in 0x34ac050) is set to one that gives the size held.
+using SortParticles = u64(PS4_SYSV_ABI*)(u8*, void*, void*, void*);
+SortParticles g_sort_particles{};
+constexpr std::array<float, 6> kSprayAreas{0.1875f, 0.13020833f, 0.083333333f, 0.046875f, 0.032552083f, 0.020833333f}; // of the eye: 480x640 to 160x213 of 1280x1280
+int SpraySizeHeld() {                                                                                                  // 0 to 5; -1: slowly
+    static const int wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_SPRAY_SIZE");
+        return env && env[0] >= '0' && env[0] <= '5' ? env[0] - '0' : -1;
+    }();
+#ifdef RYGT_VR_DEV
+    static constexpr std::array<const char*, 6> words{"size0", "size1", "size2", "size3", "size4", "size5"};
+    for (int i = 0; i < 6; ++i) {
+        if (Dev(words[i])) return i;
+    }
+#endif
+    return wanted;
+}
+float SprayBudget() { // how much of an eye's pixels the particles may cover
+    static const float wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_SPRAY_BUDGET");
+        return env && *env ? std::clamp(std::strtof(env, nullptr), 0.1f, 16.0f) : 4.0f;
+    }();
+#ifdef RYGT_VR_DEV
+    if (Dev("budget05")) return 0.5f;
+    if (Dev("budget2")) return 2.0f;
+#endif
+    return wanted;
+}
+u64 PS4_SYSV_ABI SortParticlesHook(u8* self, void* a, void* b, void* c) {
+    const u64 result = g_sort_particles(self, a, b, c);
+    if (!g_game || g_game[kVrOn] != 1 || Dev("sizegame")) return result;
+    struct Held {
+        u8* self = nullptr;
+        int size = 0;
+        u32 coarser = 0, finer = 0;
+    };
+    static std::array<Held, 4> all{};
+    static std::mutex mutex;
+    float covered, budget;
+    std::memcpy(&covered, self + 0x298, 4);
+    std::memcpy(&budget, self + 0x2c4, 4);
+    if (!(budget > 0.0f) || !(covered >= 0.0f)) return result;
+    std::scoped_lock lock{mutex};
+    Held* held = nullptr;
+    for (Held& one : all) {
+        if (one.self == self || !one.self) {
+            held = &one;
+            break;
+        }
+    }
+    if (!held) held = &all[0];
+    if (held->self != self) *held = {.self = self};
+    if (const int fixed = SpraySizeHeld(); fixed >= 0) {
+        held->size = fixed;
+    } else {
+        const float room = SprayBudget();
+        const bool coarser = held->size < 5 && covered * kSprayAreas[held->size] > room;
+        const bool finer = held->size > 0 && covered * kSprayAreas[held->size - 1] <= 0.7f * room;
+        held->coarser = coarser ? held->coarser + 1 : 0, held->finer = finer ? held->finer + 1 : 0;
+        if (held->coarser >= 6) {
+            ++held->size, held->coarser = 0;
+        } else if (held->finer >= 60) {
+            --held->size, held->finer = 0;
+        }
+    }
+    const float says = 0.999f * budget / kSprayAreas[held->size];
+    std::memcpy(self + 0x298, &says, 4);
+#ifdef RYGT_VR_DEV
+    if (static u32 calls = 0; ++calls % 90 == 0) Log("[spray] covered %.2f eyes, size %d, budget %.2f", covered, held->size, budget);
+#endif
+    return result;
+}
+void HoldSpraySize(Native::NearCode& code, u8* exe_base, u8* game) {
+    const char* const env = std::getenv("SHADGT_VR_SPRAY_SIZE");
+    if (env && env[0] == 'g') return; // game
+    static constexpr std::array<u8, 13> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+    static constexpr std::array<u8, 24> sizes{0x08, 0x02, 0x03, 0x01, 0x10, 0x0c, 0x05, 0x05, 0x04, 0x03, 0x01, 0x01,
+                                              0x10, 0x04, 0x03, 0x01, 0x20, 0x18, 0x05, 0x05, 0x08, 0x06, 0x01, 0x01};
+    static constexpr std::array<u8, 9> reads{0xc4, 0xc1, 0x7a, 0x10, 0x85, 0x98, 0x02, 0x00, 0x00}; // vmovss xmm0, [r13+0x298]
+    if (!Matches(game, 0x5947c30, sizes, "the spray's sizes") || !Matches(game, 0x34ae3c2, reads, "the spray's size")) return;
+    g_sort_particles = reinterpret_cast<SortParticles>(
+        Native::HookEntry(code, exe_base, 0x34ac050, entry, reinterpret_cast<void*>(&SortParticlesHook), "GT7 particles' order"));
+    if (g_sort_particles) Log("the small picture of spray changes its size slowly");
+}
+
+#ifdef RYGT_VR_DEV
+/// DIAG-GT7-800: once a second: the effects' time a picture (least, most, sum of the race's, the real and the fixed clock) and
+/// how many puddle splashes and tyre puffs were asked for.
+using EffectsPrep = u64(PS4_SYSV_ABI*)(u8*, void*, void*, void*);
+EffectsPrep g_effects_prep{};
+std::atomic<u64>*g_puddle_splashes{}, *g_tyre_puffs{};
+u64 PS4_SYSV_ABI EffectsPrepHook(u8* self, void* a, void* b, void* c) {
+    const u64 result = g_effects_prep(self, a, b, c);
+    static float least = 1e9f, most = 0.0f, sums[3]{};
+    static u32 pictures = 0, none = 0;
+    const auto clock = [] { return static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count()); }; // ns
+    static u64 since = clock(), splashes = 0, puffs = 0;
+    if (const u8* const state = *reinterpret_cast<u8**>(self + 0x80)) {
+        const float* const steps = reinterpret_cast<const float*>(state + 0xdc);
+        least = std::min(least, steps[0]), most = std::max(most, steps[0]), none += steps[0] == 0.0f, ++pictures;
+        for (int i = 0; i < 3; ++i) sums[i] += steps[i];
+    }
+    if (const u64 now = clock(); now - since > 1'000'000'000) {
+        const float seconds = static_cast<float>(now - since) * 1e-9f;
+        const u64 all_splashes = g_puddle_splashes ? g_puddle_splashes->load() : 0, all_puffs = g_tyre_puffs ? g_tyre_puffs->load() : 0;
+        Log("[effects] %u pictures in %.2f s: race step %.1f to %.1f ms, %u of 0; a second: %.2f s race, %.2f real, %.2f fixed; splashes %llu, tyre calls %llu",
+            pictures, seconds, least * 1e3f, most * 1e3f, none, sums[0] / seconds, sums[1] / seconds, sums[2] / seconds,
+            static_cast<unsigned long long>(all_splashes - splashes), static_cast<unsigned long long>(all_puffs - puffs));
+        since = now, splashes = all_splashes, puffs = all_puffs, pictures = none = 0, least = 1e9f, most = 0.0f, sums[0] = sums[1] = sums[2] = 0.0f;
+    }
+    return result;
+}
+void WatchEffects(Native::NearCode& code, u8* exe_base) {
+    static constexpr std::array<u8, 13> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+    static constexpr std::array<u8, 6> splash{0x8b, 0x8e, 0x9c, 0x00, 0x00, 0x00};
+    g_puddle_splashes = Native::CountEntry(code, exe_base, 0x34c5c60, splash, "GT7 puddle splash");
+    g_tyre_puffs = Native::CountEntry(code, exe_base, 0x26221b0, entry, "GT7 tyre puffs");
+    g_effects_prep = reinterpret_cast<EffectsPrep>(
+        Native::HookEntry(code, exe_base, 0x349ebe0, entry, reinterpret_cast<void*>(&EffectsPrepHook), "GT7 effects' time"));
+}
+#endif
 
 /// GFX-GT7-733 (SHADGT_VR_MIRROR_SCALE, 1.5 or 2): the size of the car's mirrors in stereo, times 1024x256 an eye. The
 /// game has a factor for it, 1.0 at 0x5904e10, which only the mirrors read (0x25ac14d, 0x25af43c): pictures, view,
@@ -5262,6 +5576,7 @@ void InstallGamePatches(u8* exe_base) {
         HookRaceSteps(code, exe_base, game);
         LeanSideViews(code, game);
         FinerCars(code, game);
+        CarCubeRange(code, game);
 #if defined(RYGT_VR_DEV) || defined(RYGT_PGO_TRAIN)
         OpenTracks(game);
 #endif
@@ -5276,6 +5591,13 @@ void InstallGamePatches(u8* exe_base) {
         NoGameJitter(code, game);
         SmoothGlow(code, game);
         LargerMirrors(game); // GFX-GT7-733, after SetEyeSize
+        FinerCube(game);
+        HookEffectsClock(code, game);
+        PuddleRate(game);
+        HoldSpraySize(code, exe_base, game);
+#ifdef RYGT_VR_DEV
+        WatchEffects(code, exe_base);
+#endif
         FineBloom(code, game);
         FogSlices(code, exe_base, game);
         FullStands(game);
@@ -5754,6 +6076,9 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
                 if (g_no_game_jitter) *g_no_game_jitter = Dev("gamejit") ? 0 : 1;
                 if (g_glow_share) *g_glow_share = Dev("glownow") ? 1.0f : Dev("glow15") ? 0.15f : Dev("glow40") ? 0.4f : GlowShare();
                 if (g_eye_lod) *g_eye_lod = Dev("eyefine") ? 3.4f : Dev("eyemid") ? 2.27f : 1.0f;
+                if (g_car_cube_range) {
+                    *g_car_cube_range = Dev("carcube30") ? 30.0f : Dev("carcube60") ? 60.0f : Dev("carcube100") ? 100.0f : Dev("carcube300") ? 300.0f : CarCubeRangeWanted();
+                }
                 if (g_car_lod) {
                     // "carlow": only the rougher models' borders; "carmix": those, and the full model somewhat.
                     static const float set = [] { // the setting, when no word says otherwise

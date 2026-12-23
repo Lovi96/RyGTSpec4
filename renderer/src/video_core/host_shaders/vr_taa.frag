@@ -17,6 +17,8 @@
 // GFX-GT7-711: and how many pictures a pixel holds. What a glance or a passing car uncovers starts with one, and took 12 % of
 // each next one like all others: 16 pictures of grain. The second now counts half, the third a third, until the share is reached.
 // The count goes along in the same channel. c[5] > 2.5: not so (word "nocount").
+// GFX-GT7-798: c[7], the knee: where one of the nine is brighter than 12, all are pressed around the knee instead of 1, so a small
+// light on paint or chrome keeps a part of its weight. 1: as before.
 
 #version 450
 #extension GL_EXT_fragment_shader_barycentric : require
@@ -129,13 +131,21 @@ void main() {
     const bool own = C(5) > 1.0;
     const ivec2 texel = ivec2(place);
     const float falloff = own ? C(10) : 0.0;
+    vec3 raw[9];
+    float brightest = 0.0;
+    for (int i = 0; i < 9; ++i) {
+        raw[i] = texelFetch(now, clamp(texel + ivec2(i % 3 - 1, i / 3 - 1), ivec2(0), size - 1), 0).rgb;
+        brightest = max(brightest, raw[i].r + 2.0 * raw[i].g + raw[i].b);
+    }
+    const float sun = own ? C(23) * clamp((brightest / (1.0 + brightest) - 0.998) * 2000.0, 0.0, 1.0) : 0.0;
+    const float knee = own ? mix(1.0, max(C(7), 1.0), smoothstep(12.0, 48.0, brightest) * (1.0 - clamp(sun, 0.0, 1.0))) : 1.0;
     vec3 sum = vec3(0.0), middle = vec3(0.0), low = vec3(1e9), high = vec3(-1e9), low4 = low, high4 = high;
     float weights = 0.0, beside = 0.0;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
             const bool corner = x != 0 && y != 0;
             if (corner && !own) continue;
-            const vec3 c = Pressed(texelFetch(now, clamp(texel + ivec2(x, y), ivec2(0), size - 1), 0).rgb);
+            const vec3 c = Pressed(raw[(y + 1) * 3 + x + 1] / knee);
             low = min(low, c);
             high = max(high, c);
             if (!corner) {
@@ -161,7 +171,7 @@ void main() {
     const bool outside = any(greaterThanEqual(look, vec2(C(16), C(17)))) || min(look.x, look.y) < 0.0;
     const float speed = C(12) * length(moved);
     const vec4 plain = textureLod(sampler2D(before, smooth_sampler), look / before_size, 0.0);
-    const vec3 old = Pressed(own ? Sharp(look, before_size) : plain.rgb);
+    const vec3 old = Pressed((own ? Sharp(look, before_size) : plain.rgb) / knee);
     const float code = texelFetch(before, clamp(ivec2(look), ivec2(0), ivec2(before_size) - 1), 0).a, speed_before = SpeedOf(code);
     // Only from 1.5 to 130 metres away: what is seen through the glass of the own car's head-up display has the glass's motion.
     const bool steady = outside || !own || C(23) < 0.0 || nearest > 0.0026 || nearest < 0.00003;
@@ -210,16 +220,15 @@ void main() {
     float total = outside ? 1.0 : 1.0 - (1.0 - faster) * (1.0 - share);
     const float count = CountIn(code);
     if (own && C(5) < 2.5 && count < 8.0) total = max(total, 1.0 / (count * (1.0 - faster) + 1.0));
-    vec3 colour = Light(mix(held, fresh, total));
-    const float sun = own ? C(23) * clamp((high.x - 0.998) * 2000.0, 0.0, 1.0) : 0.0;
+    vec3 colour = min(Light(mix(held, fresh, total)) * knee, vec3(65000.0));
     if (sun > 0.0) {
-        const vec3 last = Pressed(plain.rgb), kept4 = mix(clamp(last, low4, high4), middle, faster);
-        colour = mix(colour, Light(outside ? middle : mix(kept4, middle, GameShare(last.x, low4.x, high4.x, 4.0))), sun);
+        const vec3 last = Pressed(plain.rgb / knee), kept4 = mix(clamp(last, low4, high4), middle, faster);
+        colour = mix(colour, min(Light(outside ? middle : mix(kept4, middle, GameShare(last.x, low4.x, high4.x, 4.0))) * knee, vec3(65000.0)), sun);
     }
     kept = vec4(Packed(speed, swing, side, clamp(round(1.0 / total), 1.0, 8.0)), colour.bgr);
     shown = vec4(colour, 1.0);
     if (C(23) > 3.5) { // word "taaold": the old picture as it was read
-        shown.rgb = Light(old);
+        shown.rgb = min(Light(old) * knee, vec3(65000.0));
     } else if (C(23) > 2.5) { // word "taaparts": share of the new picture, motion, the old picture's distance to the limits
         shown.rgb = 0.5 * vec3(total, clamp(length(moved) / 32.0, 0.0, 1.0), clamp(4.0 * off, 0.0, 1.0));
     } else if (C(23) > 1.5) { // word "turnpaint"

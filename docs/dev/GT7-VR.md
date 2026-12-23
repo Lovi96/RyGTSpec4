@@ -1223,6 +1223,20 @@ In 28,924 stored shaders two kinds of loops go round 2^32 times when a count rea
 particles (`328363fd`, `a9b05c52`, `6acda3e7`, `323618e9`), and `do ... while (count-- != 1)` over a patch's control points in 1,664 hull shaders. `LoopLimits` in `vk_shader_util.cpp` ends the first after 2^20 turns
 and the second at 0; every other count runs as before. `SHADGT_LOOP_LIMITS=0`: as the game has them. **Not proven** that it was one of them: no report named the shader. `SHADGT_VR_TRAIL=1` would, at the next loss.
 
+### Spray, reflections, mirrors (GFX-GT7-795 to 802, FIX-GT7-794, 2026-12-23)
+
+- **801** The game draws spray, smoke and dust into a small picture per eye and picks one of six sizes (480x640 down to 160x213 of 1280x1280) anew for each frame (`0x34ae50a`): what the particles cover stays below half an eye's pixels. In the rain
+  the size changed 129 times in 2,800 frames, 39 times for three frames or fewer; that is what looked like a low frame rate. The sum behind it (+0x298, filled in `0x34ac050`) is now set so that the size changes slowly: coarser after 6 frames,
+  finer after 60. The budget is 4 eyes instead of 0.5, so that thick spray is drawn finer: 0.13 ms a frame for both eyes measured with 6.7 eyes covered at the finest size. `SHADGT_VR_SPRAY_SIZE=0..5` holds one, `game`: as before; `SHADGT_VR_SPRAY_BUDGET`.
+- **795** The effects count each frame as 1/60 s, at 90 a second everything flew 1.5 times too fast. They now get the race's own step: 1.00 s a second measured, before 1.50. `SHADGT_VR_EFFECTS_CLOCK=0`: as before.
+- **796** `SHADGT_VR_PUDDLE_RATE=30|60`: splashes from puddles start more often than each 1/15 s. Off: almost none were asked for in the race measured.
+- **802** A rival within 30 m mirrors the live surroundings, one beyond a fixed picture of 128x128 made for that part of the track (`0x2598017`, one number for all, no blend). The limit is 60 m now: `SHADGT_VR_CAR_CUBE_RANGE`. Neither picture is
+  corrected for the place of the car; much further, a rival in a tunnel would shine with the light outside.
+- **797** The live surroundings are drawn with sides of 512 pixels, not 256 (+40 MiB). `SHADGT_VR_CUBE_PIXELS=256`: as before.
+- **798** `SHADGT_VR_GLINT=1..64`: small bright spots on paint survive the smoothing. Off (1): no clear gain in pictures of one race.
+- **799** The mirrors' glass takes 16 looks at its picture: the fence behind sparkles less, lamps keep their glow (Daytona at night). `SHADGT_VR_MIRROR_AA=0`: as before.
+- **794** While a region is made, the pages the CPU writes are kept and pictures in it are taken back first (`SHADGT_REGION_MAKE_SAFE=0`: as before). 1,200 regions remade on purpose in 150 s of rain: nothing broke, pictures a second the same.
+
 ### Switches to try, all off (GFX-GT7-731 to 735, PERF-GT7-734)
 
 Better: `SHADGT_VR_TREES`, `SHADGT_VR_GRASS` (does nothing on the six courses looked at: they ask for full grass already), `SHADGT_VR_MIRROR_GLARE`, `SHADGT_VR_FAR_HEADLIGHTS`, `SHADGT_VR_VIRTUAL_PROBES`,
