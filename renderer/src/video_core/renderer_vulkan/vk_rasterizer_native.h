@@ -1208,6 +1208,7 @@ private:
         std::unique_ptr<Native::Rhi::Buffer> buffer;
         std::vector<VAddr> dirty_pages; ///< written by the CPU (or written back) since copied
         u64 used_frame = 0;
+        u64 filled = 0; ///< FIX-GT7-778: the last list that copied into it
         std::vector<u64> hashes; ///< FIX-176: guest memory per 64 KB granule when last verified
     };
     static constexpr u64 MirrorGranule = u64{64} * 1024; ///< FIX-176

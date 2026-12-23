@@ -807,6 +807,7 @@ void NativeRenderer::DispatchDirect() {
     const ComputePipeline* pipeline = r.AcquireComputePipeline();
     if (!pipeline) {
         NATIVE_DIAGNOSTIC(++stats.no_pipeline);
+        RytyVr::Events::Note("dispatch left out", g_bind_hash); // DIAG-GT7-777
 #if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
         if (r.FrameDumpActive() && r.FrameDumpCollecting()) { // DIAG-SGT-313
             r.FrameDumpEvent(fmt::format("skipped dispatch (no pipeline): cs {:#x}",
@@ -1447,6 +1448,7 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     const ComputePipeline* pipeline = r.AcquireComputePipeline();
     if (!pipeline) {
         NATIVE_DIAGNOSTIC(++stats.no_pipeline);
+        RytyVr::Events::Note("dispatch left out", g_bind_hash); // DIAG-GT7-777
 #if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
         if (r.FrameDumpActive() && r.FrameDumpCollecting()) { // DIAG-SGT-313
             const auto& cs = r.liverpool->DrawCsRegs();

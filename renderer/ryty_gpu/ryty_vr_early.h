@@ -7,6 +7,8 @@
 #include <atomic>
 #include <cstdint>
 
+#include "ryty_gpu/ryty_vr_events.h"
+
 /// PERF-GT7-769: with SHADGT_VR_BUILD_EARLY the game builds a frame over the memory of the one before last as soon as
 /// that one is recorded. That is safe only when nothing of it is still to be read from guest memory by the card. What
 /// leaves such a read behind says so here (the recorder); such a frame counts as recorded only when the card is done with it.
@@ -29,6 +31,8 @@ inline void Note(Reads kind) noexcept {
 constexpr std::uint32_t Held = (1u << NewMirror) | (1u << Gather) | (1u << NoCopy); // ByDispatch: see how often
 /// Of the per-frame copy: pages due again that the last frame's draws may still read, and those that had changed (the recorder).
 inline std::uint64_t g_pages_due = 0, g_page_waits = 0;
+/// A list for the compute queue is being recorded (the recorder): a frame counts as recorded only when those are done.
+inline bool g_compute_list = false;
 /// A dispatch is being recorded, not a draw (the recorder).
 inline bool g_dispatch = false;
 struct DispatchScope {

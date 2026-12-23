@@ -447,7 +447,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
         const bool fresh =
             mirror_allowed && memo.generation == buffer_generation &&
             (!memo_r || (memo_r->dirty_pages.empty() && !memo_r->HeldOver(address, size))) && // PERF-GT7-720
-            (!memo_m || memo_m->dirty_pages.empty());
+            (!memo_m || (memo_m->dirty_pages.empty() && (!in_async || r.scheduler.IsFree(memo_m->filled)))); // FIX-GT7-778
         if (fresh) {
             if (memo_r) {
                 NATIVE_DIAGNOSTIC(++stats.region_binds);

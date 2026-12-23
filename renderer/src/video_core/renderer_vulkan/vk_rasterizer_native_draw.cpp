@@ -1702,6 +1702,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             occlusion->book.Uncounted(); // FIX-SGT-314: a guest query counting it is not known
         }
         NATIVE_DIAGNOSTIC(++stats.no_pipeline);
+        RytyVr::Events::Note("draw left out", regs.vs_program.Address<u64>(), regs.ps_program.Address<u64>()); // DIAG-GT7-777
 #if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
         if (r.FrameDumpActive() && r.FrameDumpCollecting()) {
             r.FrameDumpEvent(SkippedDrawText(regs)); // DIAG-SGT-313

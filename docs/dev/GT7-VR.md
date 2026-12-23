@@ -1147,6 +1147,16 @@ At High Speed Ring's start in the rain the recorder sets the pace: 12.3 to 13 ms
 - 765 and 768 together, sides alternating in one race: a job -7.2 % (+-0.7), pictures +-0; the recorder is busy 50 to 75 % of the time in the pack instead of 83.
 - A higher priority for the compute queue is refused by Windows.
 
+### A wrong surface for one picture (FIX-GT7-778, 779, DIAG-GT7-777, 2026-12-22)
+
+At Fuji a picture in two to three minutes had spikes across the sky or a huge wrong surface (both eyes, the next one right again). Not new: build 726 had it too, and it stays with `SHADGT_VR_BUILD_EARLY=0`. The word `flash` finds them
+(`flashkind.py`: "SURFACES"); at each one the log now lists what the renderer did in the 150 ms before (`ryty_vr_events.h`, "[events]"), and every 1500 pictures the same without a flash, to compare. Two gaps are closed:
+
+- **778** A mirror is filled by a copy in the graphics list, but the list for the compute queue goes to the card first: the culling could read a mirror not filled yet, or copy the CPU's pages into one the graphics were reading. A compute
+  list now takes a mirror only when it is clean and its last copy is done; else it reads the memory where it is. Seen to happen: 9 to 13 times in 150 ms after one mirror was made.
+- **779** The per-frame copy: a page due again that had not changed was still copied, later, by the command thread, when the game may have filled it for the next frame. It is left as it is now. Readers are remembered for two frames, and
+  dispatches in the graphics list count as readers. An open-ended read past the end of the mapped memory no longer refuses the whole read, which had held back up to 162 of 600 frames.
+
 ### Loops without an end (FIX-GT7-774, 2026-12-22)
 
 Six losses of the card from 12-20 to 12-22 have the same report: one running wave (once two), no wrong address (Goodwood, Tokyo Expressway twice, three not known). Two of them were without the compute queue and late completion.

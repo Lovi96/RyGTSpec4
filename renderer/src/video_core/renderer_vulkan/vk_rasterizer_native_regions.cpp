@@ -481,6 +481,13 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr add
         Begin(); // a new list makes the pending mirrors first (they can take this one in)
         mirror = MirrorHolding(address, size);
     }
+    if (mirror && in_async && (!mirror->dirty_pages.empty() || !r.scheduler.IsFree(mirror->filled))) {
+        // FIX-GT7-778: this list goes to the card before the graphics list that fills the mirror, and must not copy into
+        // it either (the graphics may be reading it): read where it is.
+        RytyVr::Events::Note("mirror not ready for compute", address, size);
+        g_mirror_miss = 2;
+        return std::nullopt;
+    }
     if (mirror) {
         if (!RefreshMirror(*mirror)) {
             g_mirror_miss = 2;
@@ -571,6 +578,8 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
         MirrorHolding(mirror_begin, mirror_end - mirror_begin) != original) return false;
     std::vector<VAddr> pages;
     pages.swap(mirror.dirty_pages);
+    mirror.filled = r.scheduler.CurrentTick(); // FIX-GT7-778
+    RytyVr::Events::Note("mirror refreshed", mirror.begin, pages.size());
     GlobalBarrier();
     const vk::Buffer dst{Handle<VkBuffer_T>(mirror.buffer->NativeHandle())};
     std::ranges::sort(pages);
@@ -959,7 +968,10 @@ void NativeRenderer::MakePendingMirrors() {
                                       .end = end,
                                       .buffer = std::move(buffer),
                                       .dirty_pages = std::move(unfilled),
-                                      .used_frame = frame});
+                                      .used_frame = frame,
+                                      .filled = r.scheduler.CurrentTick()});
+        RytyVr::Events::Note("mirror made", begin, end);
+        RytyVr::Events::Note("  taken in", begin, taken);
         RebuildMirrorIndex(); // PERF-SGT-046
         copied = true;
     }
@@ -977,6 +989,7 @@ void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason)
         ++buffer_generation; // OPT-003
         buffer_log.Note(it->second.begin, it->second.end, true); // OPT-010
         retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
+        RytyVr::Events::Note("mirror dropped", it->second.begin, it->second.end);
         std::unique_lock map_lock{buffer_map_mutex};
         NoteOwnedMapChange(); // PERF-GT7-133
         it = mirrors.erase(it); // freed once the GPU is done with it
@@ -1668,6 +1681,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         return;
     }
     std::vector<VAddr> pages(first, last);
+    RytyVr::Events::Note(in_async ? "region refreshed by compute" : "region refreshed", pages.front(), pages.size());
     NoteRegionCopy(pages.front(), pages.back() + 4096); // FEAT-GT7-300
 #if !defined(NDEBUG)
     const auto refresh_start = std::chrono::steady_clock::now();

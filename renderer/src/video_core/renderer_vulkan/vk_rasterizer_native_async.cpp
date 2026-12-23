@@ -378,6 +378,35 @@ NativeRenderer::AsyncScope::AsyncScope(NativeRenderer& native_, const Shader::In
         }
     }
     queue = CurrentAsyncQueue();
+#ifdef RYGT_VR_DEV
+    // DIAG-GT7-780: RYGT_VR_AB=x, m or g: what happens now and then done on purpose, on the new side only.
+    bool stress = false;
+    if (RytyVr::Ab::g_on && cs && cs->pgm_hash == kCullProgram && RytyVr::Ab::Side(RytyVr::Ab::g_what) &&
+        (RytyVr::Ab::g_what == 'x' || RytyVr::Ab::g_what == 'm' || RytyVr::Ab::g_what == 'g')) {
+        static u32 turn = 0, done = 0;
+        if (++turn % 60 == 0) {
+            if (RytyVr::Ab::g_what == 'x') {
+                stress = true, ++done;
+            } else if (RytyVr::Ab::g_what == 'm' && !native.mirrors.empty()) {
+                const Mirror& mirror = *native.mirror_ptrs[(turn / 60 * 7) % native.mirror_ptrs.size()];
+                native.DropMirrors(mirror.begin, mirror.end - mirror.begin), ++done;
+            } else if (RytyVr::Ab::g_what == 'g') {
+                std::vector<const Shader::BufferResource*> written;
+                for (const auto& buffer : cs->buffers) {
+                    if (buffer.is_written && !buffer.IsSpecial()) written.push_back(&buffer);
+                }
+                if (!written.empty()) {
+                    const auto sharp = written[(turn / 60) % written.size()]->GetSharp(*cs);
+                    const Region* const region = sharp.base_address ? native.RegionOver(sharp.base_address, sharp.GetSize()) : nullptr;
+                    if (region && native.MakeRegion(region->begin, region->end - region->begin, true)) ++done;
+                }
+            }
+            RytyVr::Events::Note("on purpose", turn);
+            if (done % 200 == 1) std::fprintf(stderr, "[stress] %c: %u of %u rounds\n", RytyVr::Ab::g_what, done, turn);
+        }
+    }
+    if (stress) return;
+#endif
     if (queue == 0 || !AsyncOn() || QueueRests(queue)) {
         return;
     }
@@ -444,6 +473,7 @@ void NativeRenderer::SwapAsync(bool to_async) {
     std::swap(c.stream, c.async_stream);
     std::swap(c.snapshot_upload_memo, c.async_snapshot_memo);
     in_async = to_async;
+    RytyVr::Early::g_compute_list = to_async; // FIX-GT7-779
     GpuMarkers::t_async = to_async;
 }
 

@@ -98,7 +98,7 @@ public:
     std::optional<std::pair<vk::Buffer, u64>> Read(VAddr address, u64 size, u64 frame) {
         const u64 offset = address - begin;
         if (!Usable(address, size) || !Refresh(offset, size, frame)) return std::nullopt;
-        if (!RytyVr::Early::g_dispatch) NoteDrawn(offset >> PageBits, (offset + size - 1) >> PageBits, frame);
+        if (!RytyVr::Early::g_compute_list) NoteDrawn(offset >> PageBits, (offset + size - 1) >> PageBits, frame);
         if (Page& page = pages[offset >> PageBits]; page.owned && page.kept != frame) KeepForNext(page, offset >> PageBits, frame);
         ++reads;
         return std::pair{buffer.Handle(), offset};
@@ -120,7 +120,7 @@ public:
         const u64 last = (std::min(offset + size, Capacity) - 1) >> PageBits;
         if (Mode() >= 2 && Usable(address, size) && Refresh(offset, size, frame)) {
             // PERF-GT7-769: over what the last frame's draws may still read.
-            if (DrawnBefore(offset >> PageBits, last, frame) && !Finished(frame - 1)) AwaitDrawn(frame);
+            if (const u64 of = LastDrawn(offset >> PageBits, last, frame)) AwaitDrawn(of, frame);
             owned.push_back({offset, offset + size, frame, frame, Hash(address, size)});
             for (u64 page = offset >> PageBits; page <= last; ++page) pages[page].owned = true;
             ++writes;
@@ -192,12 +192,11 @@ private:
     /// work for it is recorded before the frame between them: a page the last frame's draws read can be due again while
     /// they are still to come. One only its compute work read is not: the draws it belongs to are this frame's.
     void NoteDrawn(u64 first, u64 last, u64 frame) {
-        if (drawn_frame != frame) {
-            drawn[frame & 1].fill(0);
-            if (drawn_frame + 1 != frame) drawn[~frame & 1].fill(0);
-            drawn_frame = frame;
+        auto& [of, words] = drawn[frame % drawn.size()];
+        if (of != frame) {
+            words.fill(0);
+            of = frame;
         }
-        auto& words = drawn[frame & 1];
         for (u64 word = first / 64; word <= last / 64; ++word) {
             u64 bits = ~u64{0};
             if (word == first / 64) bits &= ~u64{0} << (first % 64);
@@ -206,15 +205,19 @@ private:
         }
     }
 
-    bool DrawnBefore(u64 first, u64 last, u64 frame) const {
-        const auto* const words = drawn_frame + 1 == frame ? &drawn[drawn_frame & 1]
-                                  : drawn_frame == frame   ? &drawn[~frame & 1]
-                                                           : nullptr;
-        if (!words) return false;
-        for (u64 page = first; page <= last; ++page) {
-            if (((*words)[page / 64] >> (page % 64)) & 1) return true;
+    /// The latest of the last two frames whose lists read one of these pages and are not done; 0: none.
+    u64 LastDrawn(u64 first, u64 last, u64 frame) {
+        for (u64 back = 1; back <= 2 && back < frame; ++back) {
+            const auto& [of, words] = drawn[(frame - back) % drawn.size()];
+            if (of != frame - back) continue;
+            for (u64 page = first; page <= last; ++page) {
+                if ((words[page / 64] >> (page % 64)) & 1) {
+                    if (!Finished(of)) return of;
+                    break;
+                }
+            }
         }
-        return false;
+        return 0;
     }
 
     /// Some 30 pages in 600 frames get here: read back over PCIe, some 10 us each. Bytes the card wrote are not compared:
@@ -227,14 +230,14 @@ private:
         return std::memcmp(now.data(), buffer.mapped_data.data() + from, PageBytes) != 0;
     }
 
-    void AwaitDrawn(u64 frame) {
+    void AwaitDrawn(u64 of, u64 frame) {
         static const bool wait = [] {
             const char* env = std::getenv("SHADGT_VR_BUILD_EARLY_WAIT");
             return !(env && env[0] == '0');
         }();
         if (!wait) return;
         ++RytyVr::Early::g_page_waits;
-        Await(frame - 1, frame);
+        Await(of, frame);
     }
 
     void Await(u64 of, u64 frame) {
@@ -266,10 +269,27 @@ private:
 #endif
             const u64 from = page << PageBits, to = from + PageBytes;
             AwaitReaders(at.frame, frame); // FIX-GT7-459
-            if (at.frame != ~u64{0} && DrawnBefore(page, page, frame) && !Finished(frame - 1) && Changed(page, at)) AwaitDrawn(frame);
+            if (const u64 of = at.frame != ~u64{0} ? LastDrawn(page, page, frame) : 0) {
+                if (Changed(page, at)) {
+                    AwaitDrawn(of, frame);
+                } else {
+                    // FIX-GT7-779: nothing to copy. The command thread would do it later, over bytes the card still reads,
+                    // and by then the game may have filled the page for the next frame. (at.frame stays.)
+                    at.epoch = epoch;
+                    if (fresh[page / 64] == 0) fresh_words.push_back(static_cast<u32>(page / 64));
+                    fresh[page / 64] |= u64{1} << (page % 64);
+                    continue;
+                }
+            }
             if (at.frame == ~u64{0}) { // its first copy is made here: is the memory there?
-                if (!CopyPart(run_from, run_to) || !CopyNow(from, to)) return false;
+                if (!CopyPart(run_from, run_to)) return false;
                 run_from = run_to = 0;
+                if (!CopyNow(from, to)) {
+                    // FIX-GT7-779: an open-ended read runs past the end of the mapped memory: what lies before it is there.
+                    if (page == offset >> PageBits) return false;
+                    at.epoch = epoch;
+                    break;
+                }
             } else if (at.owned) {
                 if (!CopyPart(run_from, run_to) || !CopyUnowned(from, to, at, frame)) return false;
                 run_from = run_to = 0;
@@ -407,8 +427,8 @@ private:
     std::vector<Page> pages;
     std::vector<u64> fresh; ///< A bit for each page copied in fresh_epoch and not refused.
     std::vector<u32> fresh_words;
-    std::array<std::array<u64, (Capacity >> PageBits) / 64>, 2> drawn{}; ///< PERF-GT7-769: a bit for each page a draw read, by frame
-    u64 drawn_frame = 0;
+    /// PERF-GT7-769: a bit for each page the graphics' lists read, by frame
+    std::array<std::pair<u64, std::array<u64, (Capacity >> PageBits) / 64>>, 3> drawn{};
     u32 fresh_epoch = 0;
     std::vector<Owned> owned;
     std::vector<std::pair<u64, u64>> kept;
