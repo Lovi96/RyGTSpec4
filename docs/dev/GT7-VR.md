@@ -926,6 +926,17 @@ Now a thread (`Guard`) asks 20 times a second whether the constant force plays (
 does not change just then. The search goes on until both are found. The launcher's wheel pages let go of the wheel while a game runs. On the wheel, forces of 0, taken four times by the
 probe and `wheel_share open` (`wheel_real.cpp`): 11 gaps, the longest 52 ms, playing at the end; before, silent for good. The log names each time ("another program had taken the wheel").
 
+**The grain that was left (FEAT-GT7-792, 2026-12-23).** The player: "still feels a little bit grainy", the same at 15 and 25 Nm. A race Porsche (dry, their car) shows two causes:
+
+- The game's force changes a little in every race step, nearly at random (the road). Between 15 and 45 Hz that is 5 to 10 times the small car's the first version was tuned with.
+  `Calm()` takes the quick part of the force, learns its usual size over seconds, and leaves a fifth of it while it stays below 3.5 times that; from 6 times on all of it passes.
+- Our own damping came 26 ms after the movement: from about 10 shakes a second it pushed along with them. Now 10 ms (a slope over 14 ms, one filter), and less than its share when the
+  wheel turns slowly: it brakes up to about 25 Hz.
+
+Replays, typical second of the Porsche, mNm at 25 Nm, old and new: 8-15 Hz 76 and 52, 15-25 Hz 53 and 27, 25-45 Hz 23 and 13. A kerb of 1.5 Nm passes as before, a 6 Nm slide and
+quick steering come no later; a gentle change of 1 Nm comes some 16 ms later. Both follow the smoothing slider (`FfbSmoothing`): 0 leaves the texture in. With the game's own driver the game
+sends no force, so a recording needs the made-up wheel (`wheelfast.sh`). Measures: `calm.py`, `damplag.py`.
+
 Tools: `renderer/tools/wheel/` (`wheel_replay.cpp`: a recording through both ways; `wheel_test.cpp`: the output without game or wheel); `wheeldrive.sh`, `wheelplayed.py`, `wtune.py`.
 
 ### Lamp covers, spinning rims, square shadows, ghosting signs (GFX-GT7-452 to 456, 2026-12-21)

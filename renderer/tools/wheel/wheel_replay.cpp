@@ -12,7 +12,7 @@ int main(int argc, char** argv) {
     long long hz; std::memcpy(&hz, r[0].b, 8);
     RytyWheel::ForceSettings s; s.detail = 0.1f;
     if (argc > 3) s.smoothing = float(atof(argv[3])); if (argc > 4) s.damping = float(atof(argv[4])); if (argc > 5) s.detail = float(atof(argv[5]));
-    if (argc > 6) s.corner = float(atof(argv[6])); if (argc > 7) s.kerb = float(atof(argv[7]));
+    if (argc > 6) s.corner = float(atof(argv[6])); if (argc > 7) s.kerb = float(atof(argv[7])); if (argc > 8) s.calm = float(atof(argv[8])); if (argc > 9) s.texture = float(atof(argv[9])); if (argc > 10) s.news = float(atof(argv[10])); if (argc > 11) s.whole = float(atof(argv[11]));
     RytyWheel::ForceShaper shaper{s};
     std::FILE* o = std::fopen(argv[2], "wb");
     float game = 0, steer = 0; double next = 0, nextOld = 0; const double start = r[1].time / double(hz);
