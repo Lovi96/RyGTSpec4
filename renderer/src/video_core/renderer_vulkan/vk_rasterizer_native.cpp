@@ -482,6 +482,103 @@ bool NativeRenderer::FinishNativeFsr(const Targets& targets) {
     return true;
 }
 
+// FIX-GT7-321: GT7 draws the labels over the cars into the display, against the scene's depth. With
+// DLSS or FSR 3.1 below native the display is larger than the depth: the draw was cut to the
+// depth's size and kept the scene's coordinates, so the labels were lost. The depth is stretched
+// to the display's size here (nearest) and the draw is placed as the rest of the HUD is.
+bool NativeRenderer::UseDisplayDepth(Targets& targets) {
+    auto& db = targets.state.depth_stencil_attachment;
+    const auto& layout = RytyUpscale::DlssLayout();
+    if (!Common::IsGt7() || !RytyUpscale::GuestOutputDlss() || !layout.scene.width ||
+        layout.scene.width >= layout.output.width || !targets.depth || !targets.colors[0] ||
+        targets.state.num_color_attachments != 1 || db.depth_clear || db.stencil_clear ||
+        !IsDisplayAddress(targets.colors[0]->info.guest_address) || RytyGt7NativeDlssMenu()) {
+        return false;
+    }
+    const auto& color = targets.colors[0]->image->Desc();
+    const auto source = targets.depth->image->Desc();
+    if (color.width != layout.output.width || color.height != layout.output.height ||
+        source.width != layout.scene.width || source.height != layout.scene.height ||
+        source.samples != 1 || source.layers != 1 || source.mips != 1) {
+        return false;
+    }
+    const auto format = targets.depth->info.pixel_format;
+    const vk::ImageAspectFlags stencil = targets.depth->info.props.has_stencil
+                                             ? vk::ImageAspectFlagBits::eStencil
+                                             : vk::ImageAspectFlags{};
+    if (display_depth && display_depth->image->Desc().format != source.format) {
+        return false; // Kept until teardown: earlier frames may still use it.
+    }
+    if (!display_depth) {
+        auto made = std::make_unique<DisplayDepth>();
+        auto desc = source;
+        desc.width = layout.output.width;
+        desc.height = layout.output.height;
+        desc.usage = Native::Rhi::ImageUsageDepthTarget | Native::Rhi::ImageUsageTransferDst;
+        desc.name = "GT7 scene depth at the display's size";
+        made->image = device->CreateImage(desc);
+        if (!made->image) return false;
+        auto [result, view] = r.instance.GetDevice().createImageViewUnique({
+            .image = vk::Image{Handle<VkImage_T>(made->image->NativeHandle())},
+            .viewType = vk::ImageViewType::e2D,
+            .format = static_cast<vk::Format>(desc.format),
+            .subresourceRange = {vk::ImageAspectFlagBits::eDepth | stencil, 0, 1, 0, 1}});
+        if (result != vk::Result::eSuccess) return false;
+        made->view = std::move(view);
+        const auto features = r.instance.GetPhysicalDevice().getFormatProperties(
+            static_cast<vk::Format>(desc.format)).optimalTilingFeatures;
+        made->blit = bool(features & vk::FormatFeatureFlagBits::eBlitSrc) &&
+                     bool(features & vk::FormatFeatureFlagBits::eBlitDst);
+        LOG_WARNING(Render_Vulkan, "FIX-GT7-321: scene depth {}x{} {} taken to {}x{} ({})",
+                    source.width, source.height, vk::to_string(format), desc.width, desc.height,
+                    made->blit ? "stretched" : "this GPU cannot: labels show through cars");
+        display_depth = std::move(made);
+    }
+    auto& scaled = *display_depth;
+    const u64 version = targets.depth->write_version.load(std::memory_order_relaxed);
+    if (scaled.frame != frame || scaled.source != targets.depth || scaled.version != version) {
+        EndRendering();
+        Splice();
+        auto& s = Begin();
+        PrepareImages();
+        GlobalBarrier();
+        const vk::Image from{Handle<VkImage_T>(targets.depth->image->NativeHandle())};
+        const vk::Image to{Handle<VkImage_T>(scaled.image->NativeHandle())};
+        const vk::Offset3D from_end{s32(source.width), s32(source.height), 1};
+        const vk::Offset3D to_end{s32(layout.output.width), s32(layout.output.height), 1};
+        s.cmd.Run([from, to, from_end, to_end, stencil, blit = scaled.blit](vk::CommandBuffer cmd) {
+            if (!blit) {
+                // GT7's depth has near at 1: 0 is the far end, which hides nothing.
+                const vk::ClearDepthStencilValue far_end{0.f, 0};
+                const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eDepth | stencil,
+                                                      0, 1, 0, 1};
+                cmd.clearDepthStencilImage(to, vk::ImageLayout::eGeneral, far_end, range);
+                return;
+            }
+            for (const vk::ImageAspectFlags aspect :
+                 {vk::ImageAspectFlags{vk::ImageAspectFlagBits::eDepth}, stencil}) {
+                if (!aspect) continue;
+                vk::ImageBlit region{};
+                region.srcSubresource = {aspect, 0, 0, 1};
+                region.dstSubresource = region.srcSubresource;
+                region.srcOffsets[1] = from_end;
+                region.dstOffsets[1] = to_end;
+                cmd.blitImage(from, vk::ImageLayout::eGeneral, to, vk::ImageLayout::eGeneral,
+                              region, vk::Filter::eNearest);
+            }
+        });
+        GlobalBarrier();
+        scaled.frame = frame;
+        scaled.source = targets.depth;
+        scaled.version = version;
+    }
+    db.image_view = *scaled.view;
+    targets.depth = nullptr; // The copy is this renderer's own, not a picture of the game's.
+    targets.state.width = static_cast<u16>(layout.output.width);
+    targets.state.height = static_cast<u16>(layout.output.height);
+    return true;
+}
+
 static bool InPlaceStorageWritesRequested() {
     const char* value = std::getenv("SHADGT_IN_PLACE_STORAGE_WRITES"); // PERF-SGT-211
     return !(value && std::strcmp(value, "0") == 0);

@@ -2653,6 +2653,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         NATIVE_DIAGNOSTIC(++stats.skipped);
         return;
     }
+    const bool display_depth_used = !native_fsr_composition && !indirect && !hud_black_state &&
+        !hud_batched && UseDisplayDepth(targets); // FIX-GT7-321
     // The race HUD uses scene coordinates. A native menu sub-viewport already
     // addresses its rectangle inside the UHD display.
     const auto& guest_vp = regs.viewports[0];
@@ -3232,7 +3234,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         parallel_bindings.ordinary_images=worker_result->ordinary_images;
     };
     // NAT-161 indirect draws and GT7-UW HUD draws stay on the serial recorder.
-    if(parallel && !parallel->closing && parallel->applied_mode.Enabled() && !indirect && !hud_black_state && !scale_guest_display) {
+    if(parallel && !parallel->closing && parallel->applied_mode.Enabled() && !indirect && !hud_black_state && !scale_guest_display && !display_depth_used) {
 #if !defined(NDEBUG)
         static const bool whole_enabled=[] {const char* p=std::getenv("SHADGT_PARALLEL_WHOLE_PREFLIGHT");return p && p[0]=='1' && p[1]=='\0';}();
         const bool whole_sample=whole_enabled && ((++parallel->whole_seq & 127u)==0);
@@ -5609,7 +5611,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             !world_hud && !quad_list && !use_game_taa && !prepared && !retained_tag && !retained_draw &&
             !hud_black_state && !hud_white_state && !hud_batched && !hud_layer && !raw_scene_state &&
             !kept_result_state && !jitter_shift && feedback.empty() && !depth_snapshot &&
-            !scale_composition && !native_fsr_composition && !scale_guest_display && !widen_flat &&
+            !scale_composition && !native_fsr_composition && !scale_guest_display && !display_depth_used && !widen_flat &&
             !widen_3d && !hud_spread && !own_rule && !every_barrier && !b.failed && b.stored.empty() && b.gpu_writes.empty() &&
             !b.writes_buffers && !b.region_writeback && !parallel && s.lds_readers.empty() && !s.fb_held &&
             pipeline->LdsEmulation() == 0 && !pipeline->UsesSampleTable() &&

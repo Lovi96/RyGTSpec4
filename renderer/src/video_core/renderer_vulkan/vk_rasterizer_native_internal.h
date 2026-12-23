@@ -1304,6 +1304,15 @@ inline bool SkipRedundantDescriptorWork() {
     return enabled;
 }
 
+struct NativeRenderer::DisplayDepth {
+    std::unique_ptr<Native::Rhi::Image> image;
+    vk::UniqueImageView view;
+    const Native::ImageEntry* source{};
+    u64 frame = ~u64{};
+    u64 version = ~u64{};
+    bool blit = false;
+};
+
 struct NativeRenderer::FsrComposition {
     std::unique_ptr<Native::Rhi::Image> image;
     vk::UniqueImageView view;

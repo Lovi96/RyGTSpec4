@@ -1436,6 +1436,10 @@ private:
     bool BeginNativeFsr(const GraphicsPipeline& pipeline, Targets& targets, DrawBindings& bindings,
                         GtsSceneBinding& scene_binding);
     bool FinishNativeFsr(const Targets& targets);
+    /// FIX-GT7-321: gives a draw into the full-size display the scene's depth at that size.
+    bool UseDisplayDepth(Targets& targets);
+    struct DisplayDepth;
+    std::unique_ptr<DisplayDepth> display_depth;
     void RecordDraw(bool is_indexed, u32 index_offset, const IndirectDraw* indirect, bool world_hud,
                     bool& use_game_taa);
     struct FsrComposition;
