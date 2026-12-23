@@ -478,7 +478,7 @@ namespace RyGT
             var spectators = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230, FlatStyle = FlatStyle.Flat };
             spectators.Items.AddRange(new object[] { "On (game default)", "Off (faster)" });
             graphics.Controls.Add(new SettingRow("Spectators", spectators) { NoLine = true });
-            var spectatorsHint = Hint("Off removes the crowds on every track, for a better frame rate near full stands.");
+            var spectatorsHint = Hint("Off removes all crowds. Improves the frame rate a lot on start/finish straights.");
             spectatorsHint.AutoSize = false;
             spectatorsHint.MaximumSize = Size.Empty;
             spectatorsHint.Dock = DockStyle.Fill;
