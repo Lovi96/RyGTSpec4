@@ -6170,6 +6170,13 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
                         return env && *env ? std::clamp(std::strtof(env, nullptr), 0.5f, 10.0f) : 1.0f;
                     }();
                     g_car_lod[0] = Dev("carfine") ? 3.4f : Dev("carmid") ? 2.27f : Dev("carmix") ? 1.7f : Dev("cargame") ? 1.0f : set;
+                    // DIAG-GT7-808 "carsweep": every model of every car in turn, whatever its distance, to collect shaders.
+                    if (Dev("carsweep")) {
+                        static constexpr std::array<float, 5> turns{0.1f, 0.6f, 2.0f, 6.0f, 100.0f};
+                        g_car_lod[0] = g_car_lod[1] = turns[GetTickCount64() / 800 % turns.size()];
+                    } else {
+                        g_car_lod[1] = 1.0f;
+                    }
                     const float low = Dev("carlow") ? 3.4f : Dev("carmix") ? 2.0f : 1.0f;
                     auto* const borders = reinterpret_cast<volatile float*>(g_late.game + 0x63c5680);
                     static bool told = false;
