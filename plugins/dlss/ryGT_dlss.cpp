@@ -648,12 +648,19 @@ __declspec(dllexport) int VKAPI_CALL RygtDlss_EvaluateTemporal(VkCommandBuffer c
             return 1;
         }
         FeatureSlot& fresh = FreeSlot();
+        // Test build only: SHADGT_DLSS_PRESET=K (or J, L...) takes another of NVIDIA's models than M.
+        int preset = NVSDK_NGX_DLSS_Hint_Render_Preset_M;
+        char wanted[4]{};
+        if (GetEnvironmentVariableA("SHADGT_DLSS_PRESET", wanted, sizeof(wanted)) == 1 &&
+            wanted[0] >= 'J' && wanted[0] <= 'M') {
+            preset = NVSDK_NGX_DLSS_Hint_Render_Preset_M - ('M' - wanted[0]);
+        }
         for (const char* key : {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA,
                                NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
                                NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced,
                                NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
                                NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance}) {
-            NVSDK_NGX_Parameter_SetUI(g_params, key, NVSDK_NGX_DLSS_Hint_Render_Preset_M);
+            NVSDK_NGX_Parameter_SetUI(g_params, key, static_cast<unsigned>(preset));
         }
         NVSDK_NGX_DLSS_Create_Params create{};
         create.Feature.InWidth = input.width;

@@ -595,6 +595,8 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_ORDER_COMPACT|flag|AMD|on|0 = off (locations 30/31, as before), any other value = on|Puts the vertex order check's position copies right after the game's outputs (PERF-SGT-126), so AMD's older compiler links pipelines without compiling them again. Changes translated shaders.",
     // NVIDIA
     "RYGTSW1|SHADGT_DLSSG_FRAMES|choice|NVIDIA|1|1 = 2x; 2 = 3x; 3 = 4x; 4 = 5x; 5 = 6x|NVIDIA DLSS frame generation: how many frames are generated between game frames (GT-MFG). Multi-frame needs an RTX 50; falls back to 1 if refused.",
+    "RYGTSW1|SHADGT_DLSS_PRESET|choice|NVIDIA|M|J, K, L or M|Test: the NVIDIA DLSS upscaling model.",
+    "RYGTSW1|SHADGT_LABEL_DEPTH|choice|NVIDIA|1|1 = hidden by what is in front; 2 = never hidden|GT7: how the labels over the cars use the scene's depth with DLSS or FSR below native.",
     "RYGTSW1|SHADGT_DLSSG_FLAT|flag|NVIDIA|off|1 = on|Test: NVIDIA DLSS frame generation works without the scene's depth and motion, as it does without DLSS.",
     "RYGTSW1|SHADGT_DLSSG_DEPTH_SEPARATION|float|NVIDIA|40|1-1000|Test: how far apart in depth two things must be for NVIDIA DLSS frame generation to keep their motion apart.",
     "RYGTSW1|SHADGT_HYBRID_HDR|flag|Frame pacing & present|on for GT7|0 = off, 1 = on|Allows DXGI HDR10 on Windows when native Vulkan HDR10 is unavailable.",
