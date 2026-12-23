@@ -17,6 +17,14 @@ namespace RyGT
         static void Check(bool value, string message)
         { checks++; if (!value) throw new Exception(message); }
 
+        // FEAT-RT-172: NVIDIA's signed DLSS 5 model only for GeForce RTX 50.
+        static void NeuralChecks(string root)
+        {
+            Check(DlssDownload.NeuralSignedRuns("NVIDIA GeForce RTX 5070 Ti") && !DlssDownload.NeuralSignedRuns("NVIDIA GeForce RTX 3090") &&
+                  !DlssDownload.NeuralSignedRuns("NVIDIA RTX 5000 Ada Generation") && !DlssDownload.NeuralSignedRuns(null), "The DLSS 5 model for each card");
+            Check(!DlssDownload.NeuralInstalled(Path.Combine(root, "no-dlss"), false), "No DLSS 5 model without its folder");
+        }
+
         static string Folder(string root, string name)
         {
             string path = Path.Combine(root, name);
@@ -1542,6 +1550,7 @@ namespace RyGT
             try
             {
                 StateChecks(root);
+                NeuralChecks(root);
                 SettingsChecks(root);
                 WheelSettingsChecks(root);
                 WheelBindingChecks(root);

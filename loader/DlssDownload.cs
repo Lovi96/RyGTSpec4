@@ -163,6 +163,45 @@ namespace RyGT
 
         internal const string NoticeName = "NVIDIA-NOTICE.txt";
 
+        // FEAT-RT-172: the DLSS 5 neural rendering model, 310.9.16, both ways from the archive VODKA 0.9.1
+        // pins. NVIDIA's own file only runs on RTX 50. The openNR build is that file patched by third
+        // parties for RTX 20/30/40: unofficial and unsigned, so only its SHA-256 vouches for it. It has a
+        // folder of its own, where NGX never looks (plugins/dlss/NeuralRendering.hpp).
+        const string NeuralZip =
+            "https://github.com/ShyVortex/dlss-unlocked/releases/download/NR-v0.10.11/dlss-unlocked-standalone-NR-v0.10.11.zip";
+        static readonly Pinned NeuralSigned = new Pinned {
+            Name = "nvngx_dlssnr.dll", ZipEntry = "OptiScaler/streamline/nvngx_dlssnr.dll", Size = 266424944,
+            Sha256 = "2bc19bc09a7b89dd44f73e2ac0108fcc586e2154bdd0830f242f4f040e28789f" };
+        static readonly Pinned NeuralPatched = new Pinned {
+            Name = "nvngx_dlssnr.dll", ZipEntry = "nvngx_dlssnr.dll", Size = 276162560,
+            Sha256 = "cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed" };
+
+        /// NVIDIA's own model runs on GeForce RTX 50 ("RTX 5000 Ada" is not one).
+        internal static bool NeuralSignedRuns(string gpu)
+        {
+            return System.Text.RegularExpressions.Regex.IsMatch(gpu ?? "", @"RTX 50[5-9]0\b");
+        }
+
+        static string NeuralDir(string dir, bool signed) { return signed ? dir : Path.Combine(dir, "nr-compat"); }
+
+        /// Whether the model is there (the plugin checks the hash before it loads the patched one).
+        internal static bool NeuralInstalled(string dir, bool signed)
+        {
+            var file = new FileInfo(Path.Combine(NeuralDir(dir, signed), NeuralSigned.Name));
+            return file.Exists && file.Length == (signed ? NeuralSigned : NeuralPatched).Size;
+        }
+
+        /// Downloads the model for this card. Throws with a readable message on failure.
+        internal static void InstallNeural(string dir, bool signed)
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            var file = signed ? NeuralSigned : NeuralPatched;
+            dir = NeuralDir(dir, signed);
+            Directory.CreateDirectory(dir);
+            if (!Matches(Path.Combine(dir, file.Name), file))
+                Put(dir, file, ZipIndex.Read(NeuralZip).Extract(file.ZipEntry), signed);
+        }
+
         /// Whether every pinned file in dir is present and matches its hash.
         internal static bool Installed(string dir)
         {
@@ -204,31 +243,37 @@ namespace RyGT
                     if (zip == null) zip = ZipIndex.Read(StreamlineZip);
                     data = zip.Extract(file.ZipEntry);
                 }
-                if (data.LongLength != file.Size)
-                    throw new InvalidDataException(file.Name + ": unexpected size " + data.LongLength + ".");
-                using (var sha = SHA256.Create())
-                    if (Hex(sha.ComputeHash(data)) != file.Sha256)
-                        throw new InvalidDataException(file.Name + ": SHA-256 does not match the pinned NVIDIA file.");
-                string temporary = Path.Combine(dir, file.Name + ".download-" + Guid.NewGuid().ToString("N"));
-                try
-                {
-                    File.WriteAllBytes(temporary, data);
-                    CheckNvidiaSignature(temporary, file.Name);
-                    string destination = Path.Combine(dir, file.Name);
-                    if (File.Exists(destination))
-                        File.Replace(temporary, destination,
-                                     destination + "." + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + ".bak");
-                    else
-                        File.Move(temporary, destination);
-                }
-                finally
-                {
-                    if (File.Exists(temporary)) File.Delete(temporary);
-                }
+                Put(dir, file, data, true);
                 ++done;
             }
             File.WriteAllText(Path.Combine(dir, NoticeName), Notice, Encoding.UTF8);
             return done;
+        }
+
+        /// Checks a downloaded file (size, SHA-256, NVIDIA's signature when signed) and puts it in place.
+        static void Put(string dir, Pinned file, byte[] data, bool signed)
+        {
+            if (data.LongLength != file.Size)
+                throw new InvalidDataException(file.Name + ": unexpected size " + data.LongLength + ".");
+            using (var sha = SHA256.Create())
+                if (Hex(sha.ComputeHash(data)) != file.Sha256)
+                    throw new InvalidDataException(file.Name + ": SHA-256 does not match the pinned file.");
+            string temporary = Path.Combine(dir, file.Name + ".download-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                File.WriteAllBytes(temporary, data);
+                if (signed) CheckNvidiaSignature(temporary, file.Name);
+                string destination = Path.Combine(dir, file.Name);
+                if (File.Exists(destination))
+                    File.Replace(temporary, destination,
+                                 destination + "." + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + ".bak");
+                else
+                    File.Move(temporary, destination);
+            }
+            finally
+            {
+                if (File.Exists(temporary)) File.Delete(temporary);
+            }
         }
 
         static byte[] Get(string url, long start, long end)
@@ -242,7 +287,7 @@ namespace RyGT
             using (var response = (HttpWebResponse)request.GetResponse())
             {
                 if (!response.ResponseUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException("NVIDIA's download was redirected away from https.");
+                    throw new InvalidDataException("The download was redirected away from https.");
                 if (start >= 0 && response.StatusCode != HttpStatusCode.PartialContent)
                     throw new InvalidDataException("The download server does not support partial downloads.");
                 using (var stream = response.GetResponseStream())
@@ -266,7 +311,7 @@ namespace RyGT
                 long total = Length(url);
                 byte[] tail = Get(url, Math.Max(0, total - 65536), total - 1);
                 int eocd = LastIndex(tail, new byte[] { 0x50, 0x4b, 0x05, 0x06 });
-                if (eocd < 0) throw new InvalidDataException("Streamline's zip has no directory.");
+                if (eocd < 0) throw new InvalidDataException("The downloaded zip has no directory.");
                 long cdSize = BitConverter.ToUInt32(tail, eocd + 12);
                 long cdOffset = BitConverter.ToUInt32(tail, eocd + 16);
                 if (cdOffset == 0xFFFFFFFF)
@@ -308,8 +353,9 @@ namespace RyGT
 
             internal byte[] Extract(string suffix)
             {
-                var match = entries.Keys.FirstOrDefault(k => k.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
-                if (match == null) throw new InvalidDataException("Streamline's zip lacks " + suffix + ".");
+                var match = entries.Keys.FirstOrDefault(k => k.Equals(suffix, StringComparison.OrdinalIgnoreCase)) ??
+                            entries.Keys.FirstOrDefault(k => k.EndsWith("/" + suffix, StringComparison.OrdinalIgnoreCase));
+                if (match == null) throw new InvalidDataException("The downloaded zip lacks " + suffix + ".");
                 long[] e = entries[match];
                 byte[] header = Get(url, e[3], e[3] + 29);
                 long start = e[3] + 30 + BitConverter.ToUInt16(header, 26) + BitConverter.ToUInt16(header, 28);
@@ -334,7 +380,7 @@ namespace RyGT
                     string range = response.Headers["Content-Range"];
                     long total;
                     if (range == null || !long.TryParse(range.Substring(range.LastIndexOf('/') + 1), out total))
-                        throw new InvalidDataException("Could not read the size of Streamline's zip.");
+                        throw new InvalidDataException("Could not read the size of the zip.");
                     return total;
                 }
             }

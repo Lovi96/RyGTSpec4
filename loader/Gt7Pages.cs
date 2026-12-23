@@ -27,6 +27,7 @@ namespace RyGT
         Action BuildGt7Pages(TableLayoutPanel graphicsPage, TableLayoutPanel pro, TableLayoutPanel upscaling, TableLayoutPanel frameGen)
         {
             // ---- Graphics
+            var neural = Section(graphicsPage, "DLSS 5 neural rendering (experimental)");
             var graphics = Section(graphicsPage, "Rendering");
             // Sparks, tire smoke and other effects are always on; an older launcher could have
             // turned them off in the config.
@@ -148,6 +149,38 @@ namespace RyGT
             frameGen.Controls.Add(multRow);
             frameGen.Controls.Add(fgNote);
 
+            // FEAT-RT-172: DLSS 5 neural rendering (renderer FEAT-SGT-493): NVIDIA's model repaints the lighting
+            // and materials of the scene DLSS rebuilt, before the HUD. Settings: GPU.dlss_neural, _scale, _style
+            // and _strength, which the renderer gets as SHADGT_DLSS_NEURAL*.
+            var neuralOn = AddOption(neural, "Neural rendering", "GPU", "dlss_neural", false);
+            Func<string, string, string[], string[], string, DarkComboBox> neuralList = (text, key, values, labels, fallback) =>
+            {
+                var list = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 210, FlatStyle = FlatStyle.Flat };
+                list.Items.AddRange(labels);
+                int saved = Array.IndexOf(values, ReadStringSetting("GPU", key, fallback));
+                list.SelectedIndex = saved >= 0 ? saved : Array.IndexOf(values, fallback);
+                list.SelectedIndexChanged += delegate
+                {
+                    try { WriteSetting("GPU", key, values[list.SelectedIndex]); }
+                    catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
+                };
+                neural.Controls.Add(comboRow(text, list, null));
+                return list;
+            };
+            neuralList("Model resolution", "dlss_neural_scale", new[] { "1", "0.75", "0.5", "0.25" },
+                       new[] { "100% (slowest)", "75%", "50% (recommended)", "25% (fastest)" }, "0.5");
+            neuralList("Look", "dlss_neural_style", new[] { "1", "0", "2" },
+                       new[] { "Natural (recommended)", "Standard", "Cinematic" }, "1");
+            neuralList("Strength", "dlss_neural_strength", new[] { "1", "0.75", "0.5", "0.25" },
+                       new[] { "100%", "75%", "50%", "25%" }, "1");
+            bool neuralSigned = false; // which of the two models this PC's card takes
+            try { neuralSigned = VulkanDevices.Enumerate().Any(gpu => DlssDownload.NeuralSignedRuns(gpu.Name)); }
+            catch (Exception) { }
+            var neuralNote = noteLabel();
+            neural.Controls.Add(neuralNote);
+            downloadNeural = new Button { Text = "Download the DLSS 5 model", AutoSize = true, Margin = new Padding(0, 8, 0, 4) };
+            neural.Controls.Add(downloadNeural);
+
             Action proDlssRefresh;
             var checkerboard = AddProSettings(pro, () => method.SelectedIndex == 3, methodProWarning, out proDlssRefresh);
 
@@ -171,8 +204,24 @@ namespace RyGT
                 }
                 catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
             };
+            Action refreshNeural = delegate
+            {
+                // What keeps it from running, the first thing to change first.
+                string proMode = SavedProMode();
+                neuralNote.Text =
+                    !RendererReads("SHADGT_DLSS_NEURAL") ? "This renderer does not have it."
+                    : !DlssDownload.NeuralInstalled(dlssDir, neuralSigned) ? "RTX cards only, driver 610.88 or newer. Download the model below first."
+                    : method.SelectedIndex != 3 ? "Needs NVIDIA DLSS as the upscaling method."
+                    : fg.SelectedIndex == 2 ? "Does not run together with NVIDIA DLSS frame generation: turn that off first."
+                    : ReadSetting("GPU", "hdr_allowed", false) ? "Needs HDR output off (Display page)."
+                    : proMode != "off" && proMode != "1080p" ? "Needs PS4 Pro mode off, or on a 1080p TV."
+                    : "Ready. It repaints light and materials in the race picture, not the HUD. It costs many frames and a lot of " +
+                      "video memory; if the game slows down or stops, lower the model resolution or turn it off.";
+            };
+            neuralNote.VisibleChanged += delegate { if (neuralNote.Visible) refreshNeural(); };
             Action refresh = delegate
             {
+                refreshNeural();
                 bool dlssOk = dlssReady(), dlssgOk = dlssgReady();
                 int m = method.SelectedIndex;
                 bool fsrScene = m == 2 && guestFsrKnown && fsr3Installed;
@@ -394,6 +443,45 @@ namespace RyGT
                         busy = false;
                         RefreshState();
                         refreshDlss();
+                        MessageBox.Show(this, message);
+                    }));
+                }) { IsBackground = true };
+                worker.Start();
+            };
+            downloadNeural.Click += delegate
+            {
+                var games = GameInfo.GT7.Running();
+                bool gameRunning = games.Length != 0;
+                foreach (var process in games) process.Dispose();
+                if (gameRunning)
+                {
+                    MessageBox.Show(this, "Close GT7 before downloading the DLSS 5 model.");
+                    return;
+                }
+                if (MessageBox.Show(this,
+                        (neuralSigned
+                            ? "Download NVIDIA's DLSS 5 model (about 185 MB) into the dlss folder?\n\n" +
+                              "It must match a pinned SHA-256 hash and carry NVIDIA Corporation's digital signature, or it is not used."
+                            : "Download the unofficial DLSS 5 model for RTX 20, 30 and 40 cards (about 195 MB) into dlss\\nr-compat?\n\n" +
+                              "NVIDIA's own model only runs on RTX 50. This is NVIDIA's file changed by third parties (openNR) so that " +
+                              "it runs on older cards. NVIDIA did not make, sign or approve this version, and its licence does not " +
+                              "allow changed files. It runs inside the game, at your own risk. It must match a pinned SHA-256 hash, or it is not used.") +
+                        "\n\nFrom: github.com/ShyVortex/dlss-unlocked, not NVIDIA and not RyGT. RyGT does not ship this file.",
+                        "Download the DLSS 5 model", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
+                busy = true;
+                RefreshState();
+                status.Text = "Downloading the DLSS 5 model...";
+                neuralNote.Text = "Downloading the model. This can take a few minutes...";
+                var worker = new Thread(() =>
+                {
+                    string message = "Downloaded and checked the DLSS 5 model.";
+                    try { DlssDownload.InstallNeural(dlssDir, neuralSigned); }
+                    catch (Exception e) { message = "Could not download the DLSS 5 model: " + e.Message; }
+                    BeginInvoke((Action)(() =>
+                    {
+                        busy = false;
+                        RefreshState();
+                        refreshNeural();
                         MessageBox.Show(this, message);
                     }));
                 }) { IsBackground = true };
@@ -783,6 +871,7 @@ namespace RyGT
             if (setup != null) setup.Enabled = !busy && !running;
             if (addDlss != null) addDlss.Enabled = !busy && !running;
             if (downloadDlss != null) downloadDlss.Enabled = !busy && !running;
+            if (downloadNeural != null) downloadNeural.Enabled = !busy && !running;
             if (!busy) status.Text = ready ? "Ready. Press Play." : "Not set up yet: open the settings (the gear), pick your game's folders and press Set up.";
             if (running) status.Text = "GT7 is running. Close the game before running Set up.";
         }
@@ -1370,6 +1459,15 @@ namespace RyGT
                         start.EnvironmentVariables["SHADGT_DLSSG_FRAMES"] = DlssgFrames(root).ToString();
                     if (!start.EnvironmentVariables.ContainsKey("SHADGT_UPSCALE_QUALITY"))
                         start.EnvironmentVariables["SHADGT_UPSCALE_QUALITY"] = GpuSetting(root, "upscale_quality") as string ?? "auto";
+                    // FEAT-RT-172: DLSS 5 neural rendering. Never beside DLSS frame generation: with MFG-Unlocker
+                    // the two can hang the GPU.
+                    if (Equals(GpuSetting(root, "dlss_neural"), true) && !Equals(GpuSetting(root, "dlssg_enabled"), true))
+                    {
+                        start.EnvironmentVariables["SHADGT_DLSS_NEURAL"] = "1";
+                        start.EnvironmentVariables["SHADGT_DLSS_NEURAL_SCALE"] = GpuSetting(root, "dlss_neural_scale") as string ?? "0.5";
+                        start.EnvironmentVariables["SHADGT_DLSS_NEURAL_STYLE"] = GpuSetting(root, "dlss_neural_style") as string ?? "1";
+                        start.EnvironmentVariables["SHADGT_DLSS_NEURAL_STRENGTH"] = GpuSetting(root, "dlss_neural_strength") as string ?? "1";
+                    }
                     // Texture sharpness from the Graphics page (detail levels added to every sampler's bias).
                     start.EnvironmentVariables["RYGT_TEXTURE_LOD_BIAS"] = GpuSetting(root, "texture_lod_bias") as string ?? "0";
                     // FEAT-SGT-476: shadow distance from the Graphics page; the game default sets nothing.
