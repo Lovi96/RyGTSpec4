@@ -1259,6 +1259,7 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/vk_rasterizer_ahead.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_seen.cpp
                src/video_core/renderer_vulkan/seen_plan.h
+               src/video_core/renderer_vulkan/stage_contents.h
                src/video_core/renderer_vulkan/vk_rasterizer_pipelines.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_diagnostics.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_draw.cpp

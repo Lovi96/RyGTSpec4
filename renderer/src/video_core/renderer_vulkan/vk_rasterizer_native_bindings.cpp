@@ -1158,6 +1158,10 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                 info.guest_size > Native::ImageRegistry::MaxIndexedSize) {
                 note->unfit = Native::MemoSetUnfitRange;
             }
+            if (m.entry->id.value == 0) [[unlikely]] { // PERF-GTS-535: recorded from the next bind on
+                Native::PictureIds::Give(m.entry->id.value, registry->Generation());
+                note->unfit = Native::MemoSetUnfitSlot;
+            }
         };
         // DIAG-213 (diagnosis, SHADGT_WATCH_SHADERS with SHADGT_DIAG_IMAGE_SLOTS=1): every 30th
         // frame, each image slot of a watched shader: its T# and what it was bound to.
@@ -2613,6 +2617,7 @@ NativeRenderer::PicturePlan& NativeRenderer::PicturePlanOf(PictureSets& sets, co
     plan.usable = true;
     if (const auto it = sets.watches.find(plan.identity); it != sets.watches.end()) {
         plan.moving = it->second->moving;
+        stage.moving_pictures->store(plan.moving, std::memory_order_relaxed); // PERF-SGT-490
     }
     return plan;
 }
@@ -2842,12 +2847,12 @@ void NativeRenderer::NotePictureSetUse(PictureSet& set) const {
     Native::MemoCount(Native::MemoSetBytes, sizeof(set) + PictureSet::Bytes(set.Count(), set.entries));
 }
 
-bool NativeRenderer::FindMoves(PictureSets& sets, const PicturePlan& plan, const Shader::Info& stage,
+bool NativeRenderer::FindMoves(PictureSets& sets, u64 moving, const Shader::Info& stage,
                                const DrawBindings& b, bool keep) {
     const u64 generation = registry->Generation();
     const u64 unmapped = unmap_generation.load(std::memory_order_acquire);
     sets.moves_generation = generation;
-    for (u64 left = plan.moving; left; left &= left - 1) {
+    for (u64 left = moving; left; left &= left - 1) {
         Native::MemoCount(Native::MemoSetMoves);
         PictureMove move{.at = u32(std::countr_zero(left))};
         const auto& image = stage.images[move.at];
@@ -2891,6 +2896,38 @@ bool NativeRenderer::FindMoves(PictureSets& sets, const PicturePlan& plan, const
             return false;
         }
         sets.move_list[sets.move_count++] = move;
+    }
+    return true;
+}
+
+bool NativeRenderer::KnownMoves(PictureSets& sets, const StageContents& contents, const Shader::Info& stage,
+                                const DrawBindings& b) {
+    sets.move_count = 0;
+    if (contents.moving == 0) return true;
+    CountStage(StageCount::Moves);
+    const u32 count = u32(std::popcount(contents.moving)), slots = u32(b.slot_sequence);
+    const u64 unmapped = unmap_generation.load(std::memory_order_acquire);
+    auto& at = sets.known_moves[contents.moves >> (64 - PictureSets::KnownMovesBits)];
+    if (const u64 generation = registry->Generation();
+        at.moves == contents.moves && at.count == count && at.generation == generation && at.unmapped == unmapped &&
+        at.slot_sequence == slots) {
+        CountStage(StageCount::MovesKnown);
+        sets.moves_generation = generation;
+        for (u64 left = contents.moving; left; left &= left - 1) {
+            PictureMove& move = sets.move_list[sets.move_count];
+            move = at.list[sets.move_count++];
+            move.at = u32(std::countr_zero(left));
+        }
+        return true;
+    }
+    if (!FindMoves(sets, contents.moving, stage, b, true)) return false;
+    if (count <= PictureSets::MaxKnownMoves) {
+        at.moves = contents.moves;
+        at.generation = sets.moves_generation;
+        at.unmapped = unmapped;
+        at.slot_sequence = slots;
+        at.count = count;
+        std::ranges::copy(sets.Moves(), at.list.begin());
     }
     return true;
 }
@@ -2940,15 +2977,17 @@ bool NativeRenderer::UsePictureSet(PictureSet& set, const PictureSets& sets, con
     const size_t first_word = table.size(), first_image = b.images.size(), first_place = b.image_places.size();
     const u32 place = u32(first_word) | table_set << 16;
     const u64* const handles = set.Handles();
+    b.images.resize(first_image + set.Count()); // (PERF-SGT-490: in one go, not picture by picture)
+    b.image_places.resize(first_place + set.Count(), boost::container::default_init);
+    auto* const images = b.images.data() + first_image;
+    auto* const places = b.image_places.data() + first_place;
     for (u32 i = 0; i < set.images; ++i) {
-        b.images.push_back({VK_NULL_HANDLE, vk::ImageView{Handle<VkImageView_T>(handles[i])},
-                            vk::ImageLayout::eGeneral});
-        b.image_places.push_back({handles[i], (place + i) | u32(BindlessHeap::Sampled) << 24});
+        images[i] = {VK_NULL_HANDLE, vk::ImageView{Handle<VkImageView_T>(handles[i])}, vk::ImageLayout::eGeneral};
+        places[i] = {handles[i], (place + i) | u32(BindlessHeap::Sampled) << 24};
     }
     for (u32 i = set.images; i < set.Count(); ++i) {
-        b.images.push_back({vk::Sampler{Handle<VkSampler_T>(handles[i])}, VK_NULL_HANDLE,
-                            vk::ImageLayout::eGeneral});
-        b.image_places.push_back({handles[i], (place + i) | u32(BindlessHeap::Sampler) << 24});
+        images[i] = {vk::Sampler{Handle<VkSampler_T>(handles[i])}, VK_NULL_HANDLE, vk::ImageLayout::eGeneral};
+        places[i] = {handles[i], (place + i) | u32(BindlessHeap::Sampler) << 24};
     }
     table.insert(table.end(), set.Slots(), set.Slots() + set.Count());
     u32 done = 0;
@@ -2973,6 +3012,7 @@ bool NativeRenderer::LearnMoves(PictureSets& sets, PicturePlan& plan, const Pict
     PictureWatch& watch = *owned;
     if (plan.moving != watch.moving) { // (learnt by another copy of the plan)
         plan.moving = watch.moving;
+        plan.stage->moving_pictures->store(plan.moving, std::memory_order_relaxed); // PERF-SGT-490
         return true;
     }
     if (b.sampled.size() - from.sampled != size_t(std::popcount(note.bound))) return false;
@@ -3008,6 +3048,7 @@ bool NativeRenderer::LearnMoves(PictureSets& sets, PicturePlan& plan, const Pict
     Native::MemoCount(Native::MemoSetMoveTurned, std::popcount(turned));
     watch.moving ^= turned;
     plan.moving = watch.moving;
+    plan.stage->moving_pictures->store(plan.moving, std::memory_order_relaxed); // PERF-SGT-490
     return true;
 }
 
@@ -3150,7 +3191,38 @@ bool NativeRenderer::BindPictureSet(const Shader::Info& stage, const AmdGpu::Reg
     auto& owned = Ctx().picture_sets;
     if (!owned) owned = std::make_unique<PictureSets>();
     PictureSets& sets = *owned;
-    if (stage.images.empty() && stage.samplers.empty()) return false;
+    const bool verify = Native::g_picture_sets_verify.load(std::memory_order_relaxed);
+    // PERF-SGT-490: the command thread has the stage's T#s and S#s in one number: the record that number was bound from
+    // the last time. Without the plan, the words and their hash, and for the pictures that move without their T#s.
+    const StageContents contents = verify ? StageContents{} : r.Rec().contents[u32(stage.sw_stage)];
+    if (contents.pictures == 0 && stage.images.empty() && stage.samplers.empty()) return false;
+    PictureSets::Known* known = nullptr;
+    const PictureSet* claimed = nullptr;
+    boost::container::static_vector<PictureMove, PicturePlan::MaxParts> claimed_moves;
+    if (contents.pictures != 0) {
+        CountStage(StageCount::Stages);
+        known = &sets.known[contents.pictures >> (64 - PictureSets::KnownBits)];
+        if (known->pictures == contents.pictures) {
+            PictureSet* at = &sets.sets[(known->key & ((1u << PictureSets::PlaceBits) - 1)) * PictureSets::Ways];
+            if (PictureSets::Word(at->key) != known->key) ++at;
+            if (PictureSets::Word(at->key) == known->key && at->data) {
+                const char* const data = reinterpret_cast<const char*>(at->data);
+                for (size_t from = 0; from < PictureSet::Bytes(at->Count(), at->entries); from += 64) {
+                    _mm_prefetch(data + from, _MM_HINT_T0);
+                }
+                if (KnownMoves(sets, contents, stage, b)) {
+                    if (g_check_lookups && (++sets.known_turn & 255) == 0) {
+                        claimed = at;
+                        claimed_moves.assign(sets.Moves().begin(), sets.Moves().end());
+                    } else if (UsePictureSet(*at, sets, stage, regs, b)) {
+                        CountStage(StageCount::Known);
+                        binding.unified += at->Count();
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     PicturePlan& plan = PicturePlanOf(sets, stage);
     const u32 read = plan.usable ? PictureWords(sets, plan, stage) : 0;
     if (read == 0) {
@@ -3165,7 +3237,6 @@ bool NativeRenderer::BindPictureSet(const Shader::Info& stage, const AmdGpu::Reg
         return s.key.lo == key.lo && s.key.hi == key.hi && s.data;
     };
     if (!is(*set) && !is(*++set)) set = nullptr;
-    const bool verify = Native::g_picture_sets_verify.load(std::memory_order_relaxed);
     if (verify) NoteMissedSet(sets, plan, stage, read - 1, !set);
     sets.move_count = 0;
     bool found = true; // the pictures that move, each in its memo
@@ -3176,8 +3247,25 @@ bool NativeRenderer::BindPictureSet(const Shader::Info& stage, const AmdGpu::Reg
         for (size_t at = 0; at < PictureSet::Bytes(set->Count(), set->entries); at += 64) {
             _mm_prefetch(data + at, _MM_HINT_T0);
         }
-        found = plan.moving == 0 || FindMoves(sets, plan, stage, b, !verify);
+        found = plan.moving == 0 || FindMoves(sets, plan.moving, stage, b, !verify);
+        if (claimed && found && plan.moving == contents.moving) {
+            CountStage(StageCount::Checked);
+            const auto same = [](const PictureMove& a, const PictureMove& c) {
+                return a.entry == c.entry && a.view == c.view && a.slot == c.slot && a.at == c.at;
+            };
+            if (claimed != set || !std::ranges::equal(claimed_moves, sets.Moves(), same)) {
+                CountStage(StageCount::Differed);
+                known->pictures = 0;
+                static std::atomic<u32> logged{};
+                if (logged.fetch_add(1) < 20) {
+                    LOG_WARNING(Render_Vulkan, "PERF-SGT-490: program {:#x}: the number of its pictures led to another "
+                                "record ({}) or other pictures that move ({}) than their words", stage.pgm_hash,
+                                claimed != set, sets.move_count);
+                }
+            }
+        }
         if (found && !verify && UsePictureSet(*set, sets, stage, regs, b)) {
+            if (known && plan.moving == contents.moving) *known = {contents.pictures, PictureSets::Word(set->key)};
             binding.unified += set->Count();
             return true;
         }
@@ -3210,8 +3298,11 @@ bool NativeRenderer::BindPictureSet(const Shader::Info& stage, const AmdGpu::Reg
 
 bool NativeRenderer::BindPictures(const Shader::Info& stage, const AmdGpu::Regs& regs,
                                   Shader::Backend::Bindings& binding, DrawBindings& b) {
+    // PERF-SGT-490: the command thread knows of a stage that binds none (its lists lie in two lines of their own).
+    if (r.Rec().contents[u32(stage.sw_stage)].moving == StageContents::None) return true;
     const u64 start = Native::MemoCountsOn() ? __rdtsc() : 0;
     const bool from_record = BindPictureSet(stage, regs, binding, b);
+    if (from_record && !start) return true;
     if (stage.images.empty() && stage.samplers.empty()) return true;
     if (!start) return from_record;
     const u64 ticks = __rdtsc() - start;

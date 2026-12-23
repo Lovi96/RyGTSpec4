@@ -14,8 +14,24 @@ namespace VideoCore {
 // read where the default is used still overrides it. A row leaves this table when one value is
 // proven on both games.
 struct TitleDefaults {
+    // SHADGT_BINDLESS: shaders read buffers through a table and pictures through one heap, not through descriptor sets
+    // (FEAT-SGT-082). On in both games (PERF-GTS-533, PERF-GT7-318). This row and the next stay until the PGO profile is
+    // recorded again: what reads them is inlined into the functions that run for every draw, and those were compiled
+    // without their profile when it was taken out.
+    bool bindless;
+    // SHADGT_SEEN_SELECT: a draw that comes again every frame is recognised and its pipeline is not looked up anew
+    // (FEAT-SGT-080). On in both games where bindless is (PERF-GTS-534: GT Sport 17.8 ms a frame to 17.1 in motion;
+    // PERF-GT7-318: GT7 17.4 to 16.7, the 60 fps limit).
+    bool recognise_draws;
+    // SHADGT_JOINED_MAD: the PS4's multiply-add as one operation (PERF-SGT-479). GT7: on, on NVIDIA with bindless
+    // (PERF-GT7-318). GT Sport: off, not tried there.
+    bool joined_mad;
+    // SHADGT_DRAW_TAG_SEND: draws carry the engine's identity of them, by which one that comes again is known
+    // (FEAT-SGT-079). GT7: on where its draw calls are the known ones (PERF-GT7-318). GT Sport has no such place, and a
+    // draw is known by what it draws (PERF-GTS-534).
+    bool draw_markers;
     // SHADGT_NATIVE_PREPARE: game job threads prepare the draws for the recorder. GT Sport:
-    // on with the native renderer (PERF-316). GT7: off (FIX-229).
+    // on with the native renderer (PERF-316) where bindless is off. GT7: off (FIX-229).
     bool prepared_draws;
     // FIX-229 (GT7): prepared draws are refused while the hull-shader LDS emulation is on
     // (FIX-227, on by default) unless SHADGT_NATIVE_PREPARE_FORCE=1: with eight prepare workers
@@ -48,6 +64,10 @@ constexpr TitleDefaults TitleDefaultsOf(Common::GameTitle title) {
     switch (title) {
     case Common::GameTitle::Gt7:
         return {
+            .bindless = true,
+            .recognise_draws = true,
+            .joined_mad = true,
+            .draw_markers = true,
             .prepared_draws = false,
             .prepared_draws_refused_with_lds = true,
             .native_chunk_mb = 1,
@@ -60,6 +80,10 @@ constexpr TitleDefaults TitleDefaultsOf(Common::GameTitle title) {
     case Common::GameTitle::GtSport:
     default:
         return {
+            .bindless = true,
+            .recognise_draws = true,
+            .joined_mad = false,
+            .draw_markers = false,
             .prepared_draws = true,
             .prepared_draws_refused_with_lds = false,
             .native_chunk_mb = 64,

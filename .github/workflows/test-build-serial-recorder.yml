@@ -41,7 +41,7 @@ jobs:
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: rygt-serial-recorder-${{ matrix.target }}
+          name: rygt-dev-serial-recorder-b2-${{ matrix.target }}
           path: artifacts/**
           if-no-files-found: error
           retention-days: 30

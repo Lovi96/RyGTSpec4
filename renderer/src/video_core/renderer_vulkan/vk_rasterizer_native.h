@@ -16,6 +16,7 @@
 #include "video_core/renderer_vulkan/native_mode.h"
 #include "video_core/renderer_vulkan/occlusion_predication.h"
 #include "video_core/renderer_vulkan/pipeline_owner.h"
+#include "video_core/renderer_vulkan/stage_contents.h"
 #include "common/fast_hash.h"
 #include "common/mapping_writeback_gate.h"
 #include <tsl/robin_map.h>
@@ -329,8 +330,8 @@ private:
         /// row has none) and by `images` index, there with the handle the slot is of: a picture
         /// swapped after the bind gets its own slot at the push.
         struct ImagePlace {
-            u64 handle = 0;
-            u32 place = 0;
+            u64 handle; ///< (no value of their own: UsePictureSet makes room for a set's and then fills it)
+            u32 place;
         };
         boost::container::static_vector<u32, Shader::NUM_BUFFERS> buffer_places;
         boost::container::static_vector<ImagePlace, Shader::NUM_IMAGES> image_places;
@@ -1594,10 +1595,12 @@ private:
     u64 SamplerState() const; ///< what SamplerFor's answers depend on besides the S#
     bool PicturesHold(PictureSet& set);
     bool PictureSetHolds(PictureSet& set, const AmdGpu::Regs& regs, const DrawBindings& b);
-    /// The stage's pictures that move, each from its memo, into sets.moves (keep: what was found of
-    /// a memo is noted in it): false when one can't be had so.
-    bool FindMoves(PictureSets& sets, const PicturePlan& plan, const Shader::Info& stage,
-                   const DrawBindings& b, bool keep);
+    /// The stage's pictures that move (`moving`, a bit each), each from its memo, into sets.moves (keep: what was
+    /// found of a memo is noted in it): false when one can't be had so.
+    bool FindMoves(PictureSets& sets, u64 moving, const Shader::Info& stage, const DrawBindings& b, bool keep);
+    /// PERF-SGT-490: the same by the command thread's number of them, which most stages of a frame share.
+    bool KnownMoves(PictureSets& sets, const StageContents& contents, const Shader::Info& stage,
+                    const DrawBindings& b);
     bool UsePictureSet(PictureSet& set, const PictureSets& sets, const Shader::Info& stage,
                        const AmdGpu::Regs& regs, DrawBindings& b);
     void NotePictureSetUse(PictureSet& set) const;
@@ -1738,8 +1741,11 @@ private:
         u32 made = 0, hand = 0;
         std::vector<std::unique_ptr<VertexLayout>> layouts; ///< number - 1
         tsl::robin_map<u64, u32> layout_numbers;            ///< by hash
-        /// The draw being recorded: its V#s, their addresses (on a match), its key.
+        /// The draw being recorded: its V#s (read here into raw, or the command thread's), their addresses (on a match),
+        /// its key.
         std::array<AmdGpu::Buffer, 32> raw{};
+        const AmdGpu::Buffer* sharps = raw.data(); ///< PERF-SGT-491
+        u32 given_turn = 0; ///< one draw of 256 has the given ones compared
         std::array<VAddr, 32> bases{};
         VertexKey key{};
         u64 mixed = 0;        ///< the key's hash: tag << 32 | slot of index
@@ -2687,6 +2693,26 @@ private:
         std::span<const PictureMove> Moves() const {
             return {move_list.data(), move_count};
         }
+        /// PERF-SGT-490: the record a stage's pictures and samplers were bound from the last time they had this number
+        /// (StageContents::pictures): its key in one word, by which it is found in one line and known again.
+        struct Known {
+            u64 pictures = 0, key = 0;
+        };
+        static u64 Word(const PictureKey& key) {
+            return KeyInOneWord(key.lo, key.hi, PlaceBits);
+        }
+        static constexpr u32 KnownBits = 13;
+        std::array<Known, 1u << KnownBits> known{};
+        /// And the pictures that move, by theirs (StageContents::moves): as FindMoves found them, good while nothing it
+        /// asks has changed.
+        static constexpr u32 KnownMovesBits = 6, MaxKnownMoves = 4;
+        struct KnownMove {
+            u64 moves = 0, generation = 0, unmapped = 0;
+            u32 slot_sequence = 0, count = 0;
+            std::array<PictureMove, MaxKnownMoves> list{};
+        };
+        std::array<KnownMove, 1u << KnownMovesBits> known_moves{};
+        u32 known_turn = 0; ///< one answer of 256 is looked up the old way as well
         tsl::robin_map<u64, std::unique_ptr<PictureWatch>> watches;
         std::array<PicturePlan, (1u << PlanBits) * Ways> plans{};
         std::array<PictureSet, (1u << PlaceBits) * Ways> sets{};

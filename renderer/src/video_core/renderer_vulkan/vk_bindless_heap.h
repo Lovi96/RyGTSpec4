@@ -43,6 +43,57 @@ public:
     /// The device's heap, made at the first call (null when bindless mode is off).
     static BindlessHeap* Get(vk::Device device);
 
+    /// What the GPU lacks for the heap and the shaders that read it; null when nothing (PERF-GTS-533).
+    static const char* Lacks(const vk::PhysicalDeviceFeatures& features,
+                             const vk::PhysicalDeviceVulkan12Features& vk12,
+                             const vk::PhysicalDeviceLimits& limits,
+                             const vk::PhysicalDeviceVulkan12Properties& most) {
+        if (!features.shaderInt64 || !vk12.bufferDeviceAddress) {
+            return "buffers read by a 64-bit address";
+        }
+        if (!features.shaderUniformBufferArrayDynamicIndexing ||
+            !features.shaderSampledImageArrayDynamicIndexing ||
+            !features.shaderStorageBufferArrayDynamicIndexing ||
+            !features.shaderStorageImageArrayDynamicIndexing) {
+            return "descriptor arrays indexed by a value";
+        }
+        if (!vk12.runtimeDescriptorArray || !vk12.descriptorBindingPartiallyBound ||
+            !vk12.descriptorBindingUpdateUnusedWhilePending) {
+            return "descriptor arrays filled while in use";
+        }
+        if (!vk12.descriptorBindingUniformBufferUpdateAfterBind) {
+            return "uniform buffers written after their set is bound";
+        }
+        if (!vk12.descriptorBindingSampledImageUpdateAfterBind ||
+            !vk12.descriptorBindingStorageImageUpdateAfterBind ||
+            !vk12.descriptorBindingStorageBufferUpdateAfterBind) {
+            return "pictures and buffers written after their set is bound";
+        }
+        if (most.maxPerStageDescriptorUpdateAfterBindSampledImages < SampledSlots ||
+            most.maxDescriptorSetUpdateAfterBindSampledImages < SampledSlots ||
+            most.maxPerStageDescriptorUpdateAfterBindStorageImages < StorageSlots ||
+            most.maxDescriptorSetUpdateAfterBindStorageImages < StorageSlots) {
+            return "room for the pictures";
+        }
+        if (most.maxPerStageDescriptorUpdateAfterBindSamplers < SamplerSlots ||
+            most.maxDescriptorSetUpdateAfterBindSamplers < SamplerSlots) {
+            return "room for the samplers";
+        }
+        if (most.maxPerStageDescriptorUpdateAfterBindStorageBuffers < BufferSlots ||
+            most.maxDescriptorSetUpdateAfterBindStorageBuffers < BufferSlots ||
+            most.maxPerStageDescriptorUpdateAfterBindUniformBuffers < WindowSlots ||
+            most.maxDescriptorSetUpdateAfterBindUniformBuffers < WindowSlots ||
+            limits.maxUniformBufferRange < WindowBytes) {
+            return "room for the buffers";
+        }
+        constexpr u32 Resources = SampledSlots + StorageSlots + BufferSlots + WindowSlots;
+        if (most.maxPerStageUpdateAfterBindResources < Resources ||
+            most.maxUpdateAfterBindDescriptorsInAllPools < Resources + SamplerSlots) {
+            return "room for the whole heap";
+        }
+        return nullptr;
+    }
+
     explicit BindlessHeap(vk::Device device);
     ~BindlessHeap();
     BindlessHeap(const BindlessHeap&) = delete;

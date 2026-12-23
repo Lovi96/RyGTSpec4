@@ -133,6 +133,7 @@ void Rasterizer::CopySelectedStages(std::array<SelectedStage, Shader::MaxStageTy
         selected.seed.reset();
         selected.run = 0;
         selected.same_run = false;
+        selected.contents = {}; // PERF-SGT-490
         if (!info) {
             continue;
         }
@@ -180,6 +181,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     selected.quad_tess_pipeline = nullptr;
     selected.seen_tag = 0; // FEAT-SGT-083
     selected.retained_verify = false;
+    selected.vertices.number = 0; // PERF-SGT-491
     std::unique_lock lk{pipeline_cache.LookupMutex()};
     selected.pipeline = pipeline_cache.GetGraphicsPipelineUnlocked(indirect ? *indirect : DrawIndirectParams{
         .vertex_sgpr_offset = 0,
@@ -189,7 +191,13 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     selected.keepalive[0] = pipeline_cache.KeepAlive(selected.pipeline);
     if (selected.pipeline) {
         CopySelectedStages(selected.stages);
-        if (capture) TakeSeenCapture(*capture); // PERF-SGT-484
+        if (capture) {
+            TakeSeenCapture(*capture); // PERF-SGT-484
+            if (capture->compare && capture->compare != selected.pipeline) {
+                capture->also_fits = pipeline_cache.AlsoFits(selected.pipeline->GetGraphicsKey(),
+                                                             capture->compare->GetGraphicsKey());
+            }
+        }
     }
     if (quad_list) {
         selected.quad_tess_pipeline = pipeline_cache.GetGraphicsPipelineUnlocked({
@@ -211,6 +219,7 @@ void Rasterizer::CopyComputeStage(std::array<SelectedStage, Shader::MaxStageType
     const auto& infos = pipeline_cache.SelectedInfos();
     for (auto& stage : out) {
         stage.present = false;
+        stage.contents = {}; // PERF-SGT-490
     }
     const Shader::Info* info = infos[0];
     auto& selected = out[u32(Shader::SwStage::Compute)];
@@ -338,7 +347,7 @@ const ComputePipeline* Rasterizer::AcquireComputePipeline() {
 #endif
             return nullptr;
         }
-        if (InstallDrawStages(pipeline, selected_pipeline->stages, true)) {
+        if (InstallDrawStages(pipeline, selected_pipeline->stages, true, selected_pipeline->present)) {
 #ifndef NDEBUG
             ++select_stats.compute_ahead;
 #endif
@@ -1017,7 +1026,7 @@ Rasterizer::ShadowInfo& Rasterizer::ShadowOf(const Shader::Info* canonical,
 
 bool Rasterizer::InstallDrawStages(const Pipeline* pipeline,
                                    std::array<SelectedStage, Shader::MaxStageTypes>& stages,
-                                   bool validate) {
+                                   bool validate, u32 present) {
     const auto& canonical = pipeline->CanonicalStages();
     std::array<const Shader::Info*, Shader::MaxStageTypes> draw_stages{};
     // PERF-061: the flattened user data the command thread read is used as is; the
@@ -1026,14 +1035,19 @@ bool Rasterizer::InstallDrawStages(const Pipeline* pipeline,
     static constinit Common::ReadOnce<bool> trust_selection_once;
     const bool trust_selection = trust_selection_once([&] { return Common::PerfFeatureEnabled(69); });
     Rec().pixel_run = 0;
+    Rec().vertices = nullptr; // PERF-SGT-491: whoever installs a selection's own stages sets it
     for (u32 stage = 0; stage < Shader::MaxStageTypes; ++stage) {
         auto& selected = stages[stage];
-        if (!canonical[stage] || !selected.present) {
-            if (canonical[stage] || selected.present) {
+        const bool here =
+            present == SelectedPipeline::AllStages ? selected.present : ((present >> stage) & 1) != 0;
+        if (!canonical[stage] || !here) {
+            if (canonical[stage] || here) {
                 return false;
             }
             continue;
         }
+        // PERF-SGT-490: numbers of the very words installed below (not of ones read again here).
+        Rec().contents[stage] = validate && trust_selection ? selected.contents : StageContents{};
         // PERF-SGT-458 (SHADGT_STAGE_SHADOW_SLOT=0: off): the recorder's copy of the stage's
         // info is kept in the pipeline's own line beside the pointers installed below. ShadowOf
         // finds it through a 512-slot table by the canonical info's address and then reads the

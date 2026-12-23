@@ -99,10 +99,24 @@ public:
     /// and viewports follow the camera, so hashing them made thousands of draw states a second
     /// new ones (Special Stage Route X: 16,000 to 26,000 evaluated in 2 s for a handful of
     /// builds, a quarter of the command thread's time).
-    static constexpr std::array<Range, 9> DynamicRanges{{
-        {0xA008, 6}, {0xA080, 3}, {0xA090, 2}, {0xA094, 64}, {0xA102, 1},
-        {0xA105, 4}, {0xA10C, 2}, {0xA10F, 96}, {0xA2DF, 5},
+    /// PERF-GTS-534: so do the hardware screen offset, the user clip planes (bound as a buffer) and the guard band.
+    static constexpr std::array<Range, 12> DynamicRanges{{
+        {0xA008, 6}, {0xA080, 3}, {0xA08D, 1}, {0xA090, 2}, {0xA094, 64}, {0xA102, 1},
+        {0xA105, 4}, {0xA10C, 2}, {0xA10F, 96}, {0xA16F, 24}, {0xA2DF, 5}, {0xA2FA, 4},
     }};
+    /// DB_ALPHA_TO_MASK: a pipeline has of it only whether it is on. The rest is a dither pattern, of which GT Sport
+    /// writes another every frame, for all draws and with it off: none of them was seen before.
+    static constexpr u32 AlphaToMask = 0xA2DC;
+    static constexpr u32 AlphaToMaskCounts = 1;
+    /// VGT_SHADER_STAGES_EN: the stages a draw has. The programs and settings of the others are what an earlier draw
+    /// left in the registers (in GT Sport the hull programs of another place every frame). No pipeline is chosen by
+    /// them, and they count only with their stages.
+    static constexpr u32 StageEnable = 0xA2D5;
+    static constexpr u32 HullBits = 0x07;                             ///< LS_EN, HS_EN
+    static constexpr u32 GeometryBits = 0x38;                         ///< ES_EN, GS_EN
+    static constexpr Range HullPrograms{0x2D00, 0x80};                ///< HS, LS
+    static constexpr Range GeometryPrograms{0x2C80, 0x80};            ///< GS, ES
+    static constexpr std::array<u32, 2> HullSettings{0xA2D6, 0xA2DB}; ///< VGT_LS_HS_CONFIG, VGT_TF_PARAM
     static constexpr bool IsDynamic(u32 reg) {
         for (const auto& range : DynamicRanges) {
             if (reg >= range.first && reg < range.first + range.count) {

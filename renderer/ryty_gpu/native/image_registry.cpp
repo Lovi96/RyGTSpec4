@@ -756,35 +756,6 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
 }
 
 // FEAT-SGT-087
-namespace {
-struct FreeIds {
-    std::mutex mutex;
-    std::vector<u16> free;
-    u32 next = 1;
-};
-FreeIds& PictureIdPool() {
-    static FreeIds* const pool = new FreeIds; // (pictures may be freed as the process ends)
-    return *pool;
-}
-} // namespace
-
-u16 PictureIds::Take() {
-    auto& pool = PictureIdPool();
-    std::scoped_lock lock{pool.mutex};
-    if (!pool.free.empty()) {
-        const u16 id = pool.free.back();
-        pool.free.pop_back();
-        return id;
-    }
-    return pool.next < Max ? u16(pool.next++) : u16{0};
-}
-
-void PictureIds::Return(u16 id) {
-    auto& pool = PictureIdPool();
-    std::scoped_lock lock{pool.mutex};
-    pool.free.push_back(id);
-}
-
 u64 ImageRegistry::NoteTouched() {
     std::scoped_lock noting{note_mutex};
     std::vector<Change> fresh;

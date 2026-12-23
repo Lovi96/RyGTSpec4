@@ -22,12 +22,12 @@ namespace Common {
 /// This class can be moved but not copied.
 template <typename ResultType, typename... Args>
 class UniqueFunction {
-    static constexpr std::size_t MaxHints = 4;
+    static constexpr std::size_t MaxHints = 6;
     class CallableBase {
     public:
         virtual ~CallableBase() = default;
         /// PERF-GT7-126: memory the callable will read that lies behind its captures' pointers.
-        /// (FEAT-SGT-091: four, for a draw's user data)
+        /// (FEAT-SGT-091, PERF-SGT-491: six, for a draw's stages, their user data and its vertex V#s)
         const void* hint_at[MaxHints]{};
         std::uint32_t hint_bytes[MaxHints]{};
         virtual ResultType operator()(Args&&...) = 0;
@@ -108,7 +108,7 @@ public:
 #endif
     }
 
-    /// PERF-GT7-126: names up to four blocks the callable reads through its captures' pointers.
+    /// PERF-GT7-126: names up to six blocks the callable reads through its captures' pointers.
     /// The blocks must stay valid until the callable has run. Called by who made the callable.
     void SetPrefetchHint(std::size_t slot, const void* at, std::size_t bytes) noexcept {
         if (callable && slot < MaxHints) {
@@ -125,9 +125,11 @@ public:
             return;
         }
         for (std::size_t slot = 0; slot < MaxHints; ++slot) {
-            const char* const at = static_cast<const char*>(callable->hint_at[slot]);
-            for (std::size_t offset = 0; at && offset < callable->hint_bytes[slot]; offset += 64) {
-                _mm_prefetch(at + offset, _MM_HINT_T0);
+            // Every line the block touches: one that does not begin a line ends in one more.
+            const std::uintptr_t at = reinterpret_cast<std::uintptr_t>(callable->hint_at[slot]);
+            const std::uintptr_t end = at + (at != 0 ? callable->hint_bytes[slot] : 0);
+            for (std::uintptr_t line = at & ~std::uintptr_t{63}; line < end; line += 64) {
+                _mm_prefetch(reinterpret_cast<const char*>(line), _MM_HINT_T0);
             }
         }
 #endif

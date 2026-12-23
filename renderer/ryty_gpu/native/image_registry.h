@@ -12,6 +12,7 @@
 #include "common/read_once.h"
 #include "ryty_gpu/native/layer_hash.h"
 #include "ryty_gpu/native/pending_image_work.h"
+#include "ryty_gpu/native/picture_ids.h"
 
 #include <array>
 #include <atomic>
@@ -93,16 +94,6 @@ struct SourceLink {
     SourcePlace place;
 };
 
-/// FEAT-SGT-087: a small number for each picture of the registry, and by it the last generation
-/// that made, dropped or reused a picture over its memory (~0: it was dropped itself). A record
-/// that names pictures asks here first, before it reads any of them: a dropped one is freed.
-struct PictureIds {
-    static constexpr u32 Max = 16384;
-    static inline std::array<std::atomic<u64>, Max> touched{};
-    static u16 Take(); ///< 0: none left (such a picture is in no record)
-    static void Return(u16 id);
-};
-
 class ImageEntry {
 public:
     enum class Rewrite : u8 { None, Upload, Clear }; ///< see rewrite below
@@ -135,9 +126,9 @@ public:
     bool large_layers = false;
     // (end of that line)
 
-    /// FEAT-SGT-087: its number in PictureIds, given back as it is freed.
+    /// FEAT-SGT-087: its number in PictureIds, given back as it is freed (0: none was left).
     struct Id {
-        u16 value = 0;
+        std::atomic<u16> value{0};
         Id() = default;
         Id(const Id&) = delete;
         Id& operator=(const Id&) = delete;

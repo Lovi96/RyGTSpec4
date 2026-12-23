@@ -258,6 +258,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         !(instance.GetVendorID() == 0x10DE && ((instance.GetDriverVersion() >> 22) & 0x3ff) >= 600),
         std::memory_order_relaxed);
     LOG_INFO(Render_Vulkan, "FIX-SGT-289: relaxed float {}", Shader::RelaxedFloat() ? "on" : "off");
+    Shader::joined_mad_default.store(VideoCore::CurrentTitleDefaults().joined_mad &&
+                                         instance.GetVendorID() == 0x10DE && Common::BindlessOn(),
+                                     std::memory_order_relaxed);
+    LOG_INFO(Render_Vulkan, "PERF-GT7-318: bindless {}, joined multiply-adds {}", Common::BindlessOn() ? "on" : "off",
+             Shader::JoinedMad() ? "on" : "off");
     const auto& vk12_props = instance.GetVk12Properties();
     profile = Shader::Profile{
         .max_viewport_width = instance.GetMaxViewportWidth(),

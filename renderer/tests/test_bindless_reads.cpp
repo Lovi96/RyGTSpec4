@@ -21,6 +21,77 @@
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/recompiler.h"
+#include "video_core/renderer_vulkan/vk_bindless_heap.h"
+
+// PERF-GTS-533: a GPU that lacks one thing the heap needs keeps descriptor sets.
+TEST(BindlessHeap, RefusesAGpuThatLacksOneThing) {
+    using Vulkan::BindlessHeap;
+    constexpr u32 Whole = BindlessHeap::SampledSlots + BindlessHeap::StorageSlots +
+                          BindlessHeap::SamplerSlots + BindlessHeap::BufferSlots +
+                          BindlessHeap::WindowSlots;
+    vk::PhysicalDeviceFeatures features{};
+    features.shaderInt64 = features.shaderUniformBufferArrayDynamicIndexing =
+        features.shaderSampledImageArrayDynamicIndexing =
+            features.shaderStorageBufferArrayDynamicIndexing =
+                features.shaderStorageImageArrayDynamicIndexing = true;
+    vk::PhysicalDeviceVulkan12Features vk12{};
+    vk12.bufferDeviceAddress = vk12.runtimeDescriptorArray = vk12.descriptorBindingPartiallyBound =
+        vk12.descriptorBindingUpdateUnusedWhilePending =
+            vk12.descriptorBindingUniformBufferUpdateAfterBind =
+                vk12.descriptorBindingSampledImageUpdateAfterBind =
+                    vk12.descriptorBindingStorageImageUpdateAfterBind =
+                        vk12.descriptorBindingStorageBufferUpdateAfterBind = true;
+    vk::PhysicalDeviceLimits limits{};
+    limits.maxUniformBufferRange = u32(BindlessHeap::WindowBytes);
+    vk::PhysicalDeviceVulkan12Properties most{};
+    most.maxPerStageDescriptorUpdateAfterBindSampledImages =
+        most.maxDescriptorSetUpdateAfterBindSampledImages = BindlessHeap::SampledSlots;
+    most.maxPerStageDescriptorUpdateAfterBindStorageImages =
+        most.maxDescriptorSetUpdateAfterBindStorageImages = BindlessHeap::StorageSlots;
+    most.maxPerStageDescriptorUpdateAfterBindSamplers =
+        most.maxDescriptorSetUpdateAfterBindSamplers = BindlessHeap::SamplerSlots;
+    most.maxPerStageDescriptorUpdateAfterBindStorageBuffers =
+        most.maxDescriptorSetUpdateAfterBindStorageBuffers = BindlessHeap::BufferSlots;
+    most.maxPerStageDescriptorUpdateAfterBindUniformBuffers =
+        most.maxDescriptorSetUpdateAfterBindUniformBuffers = BindlessHeap::WindowSlots;
+    most.maxPerStageUpdateAfterBindResources = Whole - BindlessHeap::SamplerSlots;
+    most.maxUpdateAfterBindDescriptorsInAllPools = Whole;
+    const auto lacks = [&] { return BindlessHeap::Lacks(features, vk12, limits, most); };
+    EXPECT_EQ(lacks(), nullptr);
+    const auto without = [&](auto& value) {
+        const auto was = value;
+        value = std::remove_reference_t<decltype(value)>(was - 1);
+        EXPECT_NE(lacks(), nullptr);
+        value = was;
+        EXPECT_EQ(lacks(), nullptr);
+    };
+    without(features.shaderInt64);
+    without(features.shaderUniformBufferArrayDynamicIndexing);
+    without(features.shaderSampledImageArrayDynamicIndexing);
+    without(features.shaderStorageBufferArrayDynamicIndexing);
+    without(features.shaderStorageImageArrayDynamicIndexing);
+    without(vk12.bufferDeviceAddress);
+    without(vk12.runtimeDescriptorArray);
+    without(vk12.descriptorBindingPartiallyBound);
+    without(vk12.descriptorBindingUpdateUnusedWhilePending);
+    without(vk12.descriptorBindingUniformBufferUpdateAfterBind);
+    without(vk12.descriptorBindingSampledImageUpdateAfterBind);
+    without(vk12.descriptorBindingStorageImageUpdateAfterBind);
+    without(vk12.descriptorBindingStorageBufferUpdateAfterBind);
+    without(limits.maxUniformBufferRange);
+    without(most.maxPerStageDescriptorUpdateAfterBindSampledImages);
+    without(most.maxDescriptorSetUpdateAfterBindSampledImages);
+    without(most.maxPerStageDescriptorUpdateAfterBindStorageImages);
+    without(most.maxDescriptorSetUpdateAfterBindStorageImages);
+    without(most.maxPerStageDescriptorUpdateAfterBindSamplers);
+    without(most.maxDescriptorSetUpdateAfterBindSamplers);
+    without(most.maxPerStageDescriptorUpdateAfterBindStorageBuffers);
+    without(most.maxDescriptorSetUpdateAfterBindStorageBuffers);
+    without(most.maxPerStageDescriptorUpdateAfterBindUniformBuffers);
+    without(most.maxDescriptorSetUpdateAfterBindUniformBuffers);
+    without(most.maxPerStageUpdateAfterBindResources);
+    without(most.maxUpdateAfterBindDescriptorsInAllPools);
+}
 
 namespace {
 using namespace Shader;

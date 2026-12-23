@@ -24,6 +24,7 @@
 #include "common/read_capture.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "video_core/renderer_vulkan/stage_contents.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/texture_cache.h"
 #ifdef RYTY_GPU
@@ -94,32 +95,53 @@ public:
         /// as its program, registers and flattened user data stay the same from draw to draw.
         u64 run{};
         bool same_run{}; ///< the draw before's
+        StageContents contents; ///< PERF-SGT-490
+    };
+    /// PERF-SGT-491: the vertex attributes' V#s as the game has them in memory, read by the command thread.
+    struct SelectedVertices {
+        u64 number{}; ///< of them all, addresses and sizes too (0: not read)
+        u32 count{};
+        std::array<AmdGpu::Buffer, 24> sharps;
     };
     struct SelectedPipeline {
         SelectedPipeline() = default;
         SelectedPipeline(const SelectedPipeline&) = delete;
         SelectedPipeline& operator=(const SelectedPipeline&) = delete;
+        // PERF-SGT-491: what the recorder reads of every draw comes first, in two cache lines; it lay spread over the
+        // whole 2 KB, and each line comes from the command thread's core.
         std::array<std::shared_ptr<const void>, 3> keepalive;
         const GraphicsPipeline* pipeline{};
-        /// PERF-055: a direct dispatch's compute pipeline (then `pipeline` is unused).
-        bool is_compute{};
-        const ComputePipeline* compute{};
-        std::array<SelectedStage, Shader::MaxStageTypes> stages{};
-        /// PERF-068: a quad list's pipeline when the recorder tessellates its quads (the
-        /// triangle one is `pipeline`); the recorder decides which it draws with.
-        bool is_quad_list{};
-        const GraphicsPipeline* quad_tess_pipeline{};
-        std::array<SelectedStage, Shader::MaxStageTypes> quad_tess_stages{};
-        /// PERF-GT7-031: selected for an indirect draw with these base vertex and instance
-        /// SGPRs; the recorder takes it only for the same ones.
-        bool indirect{};
-        u16 vertex_sgpr_offset{};
-        u32 instance_sgpr_offset{};
         /// FEAT-SGT-083: the draw's identity tag as SelectSeenAhead saw it (0: none), for the
         /// recorder's retained draws.
         u64 seen_tag{};
+        /// PERF-055: a direct dispatch's compute pipeline (then `pipeline` is unused).
+        bool is_compute{};
+        /// PERF-068: a quad list's pipeline when the recorder tessellates its quads (the
+        /// triangle one is `pipeline`); the recorder decides which it draws with.
+        bool is_quad_list{};
+        /// PERF-GT7-031: selected for an indirect draw with these base vertex and instance
+        /// SGPRs; the recorder takes it only for the same ones.
+        bool indirect{};
         /// FEAT-SGT-083: SHADGT_RETAINED_AB's verify phase (the recorder checks its hits).
         bool retained_verify{};
+        u16 vertex_sgpr_offset{};
+        bool has_vertices{}; ///< `vertices` was read (NoteContents)
+        u32 instance_sgpr_offset{};
+        /// Which of `stages` are there, a bit each (NoteContents; AllStages: not said). The recorder asks this first:
+        /// the places of the others lie in cache lines of their own on the command thread's core.
+        u32 present{AllStages};
+        static constexpr u32 AllStages = ~0u;
+        const ComputePipeline* compute{};
+        const GraphicsPipeline* quad_tess_pipeline{};
+        std::array<SelectedStage, Shader::MaxStageTypes> stages{};
+        SelectedVertices vertices; ///< PERF-SGT-491
+        std::array<SelectedStage, Shader::MaxStageTypes> quad_tess_stages{};
+        /// By the command thread, before the recorder gets it.
+        void NoteContents() {
+            present = 0;
+            for (u32 i = 0; i < stages.size(); ++i) present |= u32(stages[i].present) << i;
+            has_vertices = vertices.number != 0;
+        }
     };
     /// PERF-GT7-125: a selection stays where it was made (about 1.4 KB of stage arrays); the
     /// command thread, the draw's job and the recycler pass its pointer. By value it was moved
@@ -138,6 +160,10 @@ public:
         std::array<std::shared_ptr<const Shader::Gcn::FetchShaderData>, Shader::MaxStageTypes> fetch{};
         bool legacy{};
         bool taken{};
+        /// The comparisons of recognised draws (SHADGT_SEEN_VERIFY=1, SHADGT_SEEN_SELECT=2): the pipeline the record
+        /// has, and whether the draw fits that one's shader variants too when the lookup chose another.
+        const GraphicsPipeline* compare{};
+        bool also_fits{};
     };
     SelectedPipelinePtr SelectPipelineAhead(
         const DrawIndirectParams* indirect = nullptr, SeenCapture* capture = nullptr);
@@ -600,6 +626,9 @@ private:
         SelectedPipeline* selected_pipeline{}; ///< PERF-047
         BufferPlan* buffer_plan{};             ///< PERF-067
         u64 pixel_run{}; ///< FEAT-SGT-094: SelectedStage::run of the draw's pixel stage
+        /// PERF-SGT-490, 491: of the stages installed last, by SwStage, and the draw's vertex V#s (none: read here).
+        std::array<StageContents, Shader::MaxStageTypes> contents{};
+        const SelectedVertices* vertices{};
     };
     RecorderStages main_recorder_stages;
     RecorderStages& Rec() {
@@ -682,9 +711,11 @@ private:
     /// Points the pipeline's stages at copies holding the given user data; with `validate`,
     /// false if a stage's flattened user data now differs from what selection used.
     /// PERF-065: the selection's flattened user data is moved into the stage (swapped).
+    /// present: SelectedPipeline's, when `stages` are its own.
     bool InstallDrawStages(const Pipeline* pipeline,
                            std::array<SelectedStage, Shader::MaxStageTypes>& stages,
-                           bool validate);
+                           bool validate,
+                           u32 present = SelectedPipeline::AllStages);
     ShadowInfo& ShadowOf(const Shader::Info* canonical, const Shader::Info* seed);
     /// The user data of the infos the pipeline cache just selected (under its lock).
     /// PERF-055: the compute stage of the pipeline just looked up, in its pipeline slot.

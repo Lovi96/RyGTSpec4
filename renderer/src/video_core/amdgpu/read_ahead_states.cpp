@@ -30,6 +30,15 @@ u64 ReadAheadStates::PipelineStateHash(std::span<const u32> regs) {
     for (const auto& range : DynamicRanges) { // PERF-GTS-413
         std::fill_n(context.begin() + (range.first - ContextFirst), range.count, 0u);
     }
+    context[AlphaToMask - ContextFirst] &= AlphaToMaskCounts; // PERF-GTS-534, and the stages the draw does not have
+    const u32 stages = context[StageEnable - ContextFirst];
+    if ((stages & HullBits) == 0) {
+        std::fill_n(sh.begin() + (HullPrograms.first - ShGfxFirst), HullPrograms.count, 0u);
+        for (const u32 reg : HullSettings) context[reg - ContextFirst] = 0;
+    }
+    if ((stages & GeometryBits) == 0) {
+        std::fill_n(sh.begin() + (GeometryPrograms.first - ShGfxFirst), GeometryPrograms.count, 0u);
+    }
     u64 hash = XXH3_64bits(sh.data(), sizeof(sh));
     hash = XXH3_64bits_withSeed(context.data(), sizeof(context), hash);
     return XXH3_64bits_withSeed(primitive.data(), sizeof(primitive), hash);

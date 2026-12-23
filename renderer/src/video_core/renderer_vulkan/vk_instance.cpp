@@ -29,6 +29,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/native_mode.h"
 #include "video_core/renderer_vulkan/sample_locations.h"
+#include "video_core/renderer_vulkan/vk_bindless_heap.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/image_allocation.h"
@@ -1254,6 +1255,15 @@ bool Instance::CreateDevice() {
     const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
     vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
     vk13_features = feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
+    if (Common::BindlessOn()) { // PERF-GTS-533: a game's default now, so any GPU may get here
+        if (const char* const lacks =
+                BindlessHeap::Lacks(features, vk12_features, properties.limits, vk12_props)) {
+            LOG_WARNING(Render_Vulkan,
+                        "FEAT-SGT-082: bindless is off, this GPU lacks {}: descriptor sets are used",
+                        lacks);
+            Common::RefuseBindless();
+        }
+    }
     vk::StructureChain device_chain = {
         vk::DeviceCreateInfo{
             .queueCreateInfoCount = 1u,

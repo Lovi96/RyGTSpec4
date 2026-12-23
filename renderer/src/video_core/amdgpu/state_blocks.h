@@ -19,7 +19,8 @@ enum SeenLean : u32 {
     LeanTables = 1, ///< a stage's words and descriptors by its plan (seen_plan.h)
     LeanBlocks = 2, ///< the registers' number by the blocks written (StateBlocks)
     LeanMarks = 4,  ///< a register packet with the values that are there marks nothing
-    LeanAll = 7,
+    LeanNumbers = 8, ///< PERF-SGT-490, 491: a stage's pictures by a number, the vertex V#s sent along
+    LeanAll = 15,
 };
 
 /// What the command thread knows of its registers since the last seen draw's selection, which clears it.
@@ -27,6 +28,8 @@ struct SeenRegs {
     bool written{true};  ///< a pipeline register was written
     u64 blocks{~u64{0}}; ///< in which of StateBlocks' blocks
     u32 lean{};          ///< the SeenLean parts in use for the draws of this frame
+    u32 frame{};         ///< the frame being decoded
+    bool off{};          ///< this frame's draws are all selected in full (SHADGT_SEEN_SELECT=2)
 };
 
 /// PERF-SGT-485: the registers a pipeline is chosen by, as one number: the same registers as
@@ -69,10 +72,13 @@ public:
         for (written &= All; written != 0; written &= written - 1) {
             const u32 block = std::countr_zero(written);
             const u64 now = HashBlock(regs.data() + size_t(Place[block]) * BlockDwords, Counted[block], block);
-            sum += now - hashes[block];
+            sums[PartOf[block]] += now - hashes[block];
             hashes[block] = now;
         }
-        return sum;
+        // (The number says by itself which stages these are: their register is in one of the blocks for every draw.)
+        const u32 stages = regs[Ranges::StageEnable];
+        return sums[EveryDraw] + ((stages & Ranges::HullBits) != 0 ? sums[WithHull] : 0) +
+               ((stages & Ranges::GeometryBits) != 0 ? sums[WithGeometry] : 0);
     }
     /// Reads every block again at the next Update.
     void Forget() {
@@ -103,6 +109,27 @@ private:
         return counted;
     }();
 
+    /// PERF-GTS-534: the blocks that count only for draws with these stages are summed up on their own.
+    enum Part : u8 { EveryDraw, WithHull, WithGeometry, Parts };
+    static constexpr std::array<Part, Blocks> PartOf = [] {
+        std::array<Part, Blocks> part{};
+        const auto within = [](u32 reg, const Ranges::Range& r) { return reg >= r.first && reg < r.first + r.count; };
+        for (u32 block = 0; block < Blocks; ++block) {
+            const u32 reg = Place[block] * BlockDwords;
+            part[block] = within(reg, Ranges::HullPrograms)       ? WithHull
+                          : within(reg, Ranges::GeometryPrograms) ? WithGeometry
+                                                                  : EveryDraw;
+        }
+        return part;
+    }();
+    static_assert(Ranges::HullPrograms.first % BlockDwords == 0 && Ranges::HullPrograms.count % BlockDwords == 0 &&
+                  Ranges::GeometryPrograms.first % BlockDwords == 0 && Ranges::GeometryPrograms.count % BlockDwords == 0);
+    /// The block with the stages, and with what is counted in part or for some stages only.
+    static constexpr u32 StagesBlock = Count[0] + (Ranges::StageEnable - Ranges::ContextFirst) / BlockDwords;
+    static_assert(Ranges::AlphaToMask / BlockDwords == Ranges::StageEnable / BlockDwords &&
+                  Ranges::HullSettings[0] / BlockDwords == Ranges::StageEnable / BlockDwords &&
+                  Ranges::HullSettings[1] / BlockDwords == Ranges::StageEnable / BlockDwords);
+
     static u64 HashBlock(const u32* regs, u32 counted, u32 block) {
         if (counted == 0) return 0;
         alignas(32) std::array<u32, BlockDwords> words;
@@ -113,11 +140,17 @@ private:
             _mm256_store_si256(reinterpret_cast<__m256i*>(words.data() + i),
                                _mm256_and_si256(mask, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(regs + i))));
         }
+        if (block == StagesBlock) {
+            words[Ranges::AlphaToMask % BlockDwords] &= Ranges::AlphaToMaskCounts;
+            if ((words[Ranges::StageEnable % BlockDwords] & Ranges::HullBits) == 0) {
+                for (const u32 reg : Ranges::HullSettings) words[reg % BlockDwords] = 0;
+            }
+        }
         return XXH3_64bits_withSeed(words.data(), sizeof(words), block + 1);
     }
 
     bool fresh{true};
-    u64 sum{};
+    std::array<u64, Parts> sums{};
     std::array<u64, Blocks> hashes{};
 };
 

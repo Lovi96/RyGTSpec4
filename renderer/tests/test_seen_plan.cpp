@@ -3,10 +3,15 @@
 // PERF-SGT-484: a stage's plan against what it takes the place of: the generated walker it is made from, and the
 // full check's hash of the descriptors (vk_rasterizer_seen.cpp: MixBuffer, MixImage, StageInputs).
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <random>
+#include <ranges>
+#include <set>
+#include <utility>
 #include <vector>
 #include <gtest/gtest.h>
 
@@ -15,6 +20,7 @@
 #include "shader_recompiler/ir/passes/srt.h"
 #include "shader_recompiler/ir/passes/srt_walk.h"
 #include "shader_recompiler/recompiler.h"
+#include "video_core/amdgpu/draw_identity.h"
 #include "video_core/renderer_vulkan/seen_plan.h"
 
 namespace {
@@ -488,6 +494,215 @@ TEST(SeenPlan, PiecesCountAsTheWholeDescriptor) {
         };
         ASSERT_EQ(key(whole), key(pieces)) << step;
     }
+}
+
+// PERF-SGT-490: the number of a stage's pictures and samplers.
+struct PictureStage {
+    std::vector<Shader::ImageResource> images{4};
+    std::vector<Shader::SamplerResource> samplers{2};
+    std::vector<u32> flat = std::vector<u32>(Registers + 48);
+    StagePlan::Ptr plan;
+
+    template <typename T>
+    static void Whole(Shader::SharpFetch<T>& fetch, u16 at) {
+        fetch.summary = Shader::SharpFetch<T>::Summary::SingleLoad;
+        fetch.offsets = {};
+        fetch.immediates = {};
+        fetch.offsets[0] = at;
+    }
+    PictureStage() {
+        for (u32 i = 0; i < 4; ++i) Whole(images[i].sharp_fetch, u16(16 + i * 8));
+        images[1].is_depth = true;
+        images[2].post_op = Shader::SharpFetchPostOp::ConvertCubeTo2DArray;
+        Whole(samplers[0].sharp_fetch, 48);
+        Whole(samplers[1].sharp_fetch, 52);
+        samplers[1].post_op = Shader::SharpFetchPostOp::DisableAnisoIfSingleLod;
+        samplers[1].post_op_tsharp_dw3_off = 16 + 3 * 8 + 3; // the last T#'s
+        Make();
+        for (u32 i = 0; i < flat.size(); ++i) flat[i] = i * 0x9E3779B9u;
+    }
+    void Make() {
+        Shader::SrtWalk walk;
+        walk.tables.push_back({0, 0});
+        for (u32 to = Registers; to < flat.size(); ++to) walk.reads.push_back({1, u16(to - Registers), u16(to)});
+        plan = StagePlan::Make({.walk = &walk, .flat_dwords = u32(flat.size()), .user_dwords = Registers,
+                                .images = images, .samplers = samplers});
+    }
+    Vulkan::StageContents Of(u64 moving, u64 identity = 7) const {
+        return plan->Pictures(flat.data(), identity, moving);
+    }
+};
+
+TEST(SeenPlan, PicturesNumberTellsEveryWordApart) {
+    PictureStage stage;
+    ASSERT_TRUE(stage.plan && stage.plan->HasPictures());
+    for (const u64 moving : {u64{0}, u64{1} << 3, u64{1} << 1 | u64{1} << 2}) {
+        const auto was = stage.Of(moving);
+        EXPECT_EQ(was.moving, moving);
+        EXPECT_NE(was.pictures, 0u);
+        EXPECT_EQ(was.moves != 0, moving != 0);
+        for (u32 word = 0; word < stage.flat.size(); ++word) {
+            for (const u32 bit : {0u, 13u, 31u}) {
+                stage.flat[word] ^= 1u << bit;
+                const auto now = stage.Of(moving);
+                stage.flat[word] ^= 1u << bit;
+                const bool picture = word >= 16 && word < 48, sampler = word >= 48 && word < 56;
+                const bool moves = picture && (moving >> ((word - 16) / 8) & 1) != 0;
+                // (The word that says how many levels the last T# has counts for a sampler too, if it moves.)
+                const bool level = word == 43 && (now.pictures != was.pictures);
+                EXPECT_EQ(now.pictures != was.pictures, (picture && !moves) || sampler || (moves && level)) << word;
+                EXPECT_EQ(now.moves != was.moves, moves) << word;
+            }
+        }
+        EXPECT_NE(stage.Of(moving, 8).pictures, was.pictures); // another stage
+    }
+    EXPECT_NE(stage.Of(0).pictures, stage.Of(8).pictures);
+}
+
+TEST(SeenPlan, MovesNumberIsTheSameInEveryStageThatReadsThemSo) {
+    PictureStage one, other;
+    // The T# that moves is the first of another stage's pictures, at other words.
+    PictureStage::Whole(other.images[0].sharp_fetch, 24);
+    PictureStage::Whole(other.images[1].sharp_fetch, 16);
+    other.images[0].is_depth = true;
+    other.images[1].is_depth = false;
+    other.Make();
+    EXPECT_EQ(one.Of(1 << 1, 7).moves, other.Of(1 << 0, 9).moves); // the depth T# at 24 in both
+    EXPECT_NE(one.Of(1 << 0, 7).moves, one.Of(1 << 1, 7).moves);
+    other.images[0].is_depth = false; // read in another way
+    other.Make();
+    EXPECT_NE(one.Of(1 << 1, 7).moves, other.Of(1 << 0, 9).moves);
+    // Two that move, in the other order: the recorder would put them in each other's place.
+    EXPECT_NE(one.Of(1 << 0 | 1 << 3).moves, [&] {
+        PictureStage swapped;
+        std::swap(swapped.images[0], swapped.images[3]);
+        swapped.Make();
+        return swapped.Of(1 << 0 | 1 << 3).moves;
+    }());
+    // One of the program's own among them: known for this stage only.
+    PictureStage given;
+    Descriptors::Given(given.images[0].sharp_fetch);
+    given.Make();
+    ASSERT_TRUE(given.plan->HasPictures());
+    EXPECT_NE(given.Of(1, 7).moves, given.Of(1, 9).moves);
+}
+
+// PERF-GTS-534: a draw without a marker keeps its identity while the draws of the same thing keep their order.
+TEST(SeenPlan, KnowsADrawByWhatItDraws) {
+    constexpr u64 Car = 0x1230000000000001, Tree = 0x4560000000000001, Sign = 0x7890000000000001;
+    constexpr u64 Beside = Tree ^ 0x55; // shares the tree's place in the table
+    auto ordinals = std::make_unique<DrawIdentity::Ordinals>();
+    auto frame = [&, n = 0u](std::vector<u64> things) mutable {
+        std::vector<std::pair<u64, u64>> tags; // what, tag
+        for (const u64 what : things) tags.emplace_back(what, ordinals->TagOf(what, n));
+        ++n;
+        return tags;
+    };
+    const auto of = [](const std::vector<std::pair<u64, u64>>& tags, u64 what) {
+        std::vector<u64> all;
+        for (const auto& [thing, tag] : tags) {
+            if (thing == what) all.push_back(tag);
+        }
+        return all;
+    };
+    const auto first = frame({Car, Tree, Tree, Car, Sign, Tree});
+    std::set<u64> distinct;
+    for (const auto& [what, tag] : first) {
+        distinct.insert(tag);
+        EXPECT_NE(tag, 0u);
+        EXPECT_EQ(tag >> 44, 0xEu); // 48 bits, a kind of its own
+    }
+    EXPECT_EQ(distinct.size(), 6u);
+    EXPECT_EQ(frame({Car, Tree, Tree, Car, Sign, Tree}), first);
+    // Others come, go or change places: the rest keep theirs.
+    const auto more = frame({Sign, Car, Sign, Tree, Car, Tree, Car, Tree});
+    EXPECT_EQ(of(more, Tree), of(first, Tree));
+    EXPECT_TRUE(std::ranges::equal(of(first, Car), of(more, Car) | std::views::take(2)));
+    EXPECT_EQ(of(more, Sign).front(), of(first, Sign).front());
+    const auto fewer = frame({Tree, Car, Tree});
+    EXPECT_TRUE(std::ranges::equal(of(fewer, Tree), of(first, Tree) | std::views::take(2)));
+    // Two at one place count together: still told apart, and the same again in the same order.
+    const auto both = frame({Tree, Beside, Tree, Beside});
+    EXPECT_EQ(std::set<u64>({both[0].second, both[1].second, both[2].second, both[3].second}).size(), 4u);
+    EXPECT_EQ(frame({Tree, Beside, Tree, Beside}), both);
+}
+
+// PERF-SGT-491: only the stages a draw has are asked for. (Pixel 0, hull 1, domain 2, vertex 3, geometry 4, compute 5.)
+TEST(SeenPlan, AsksAheadForTheStagesADrawHas) {
+    using Vulkan::SpansOf, Vulkan::StageSpans;
+    static_assert(u32(Shader::SwStage::Fragment) == 0 && u32(Shader::SwStage::Vertex) == 3 &&
+                  u32(Shader::SwStage::Compute) == 5);
+    EXPECT_EQ(SpansOf(0b001001), (StageSpans{1, 3, 1})); // pixel, vertex
+    EXPECT_EQ(SpansOf(0b001000), (StageSpans{0, 3, 1})); // vertex alone
+    EXPECT_EQ(SpansOf(0b001111), (StageSpans{4, 0, 0})); // tessellated
+    EXPECT_EQ(SpansOf(0b001110), (StageSpans{0, 1, 3})); // the same without a pixel stage
+    EXPECT_EQ(SpansOf(0b011001), (StageSpans{1, 3, 2})); // with a geometry stage
+    EXPECT_EQ(SpansOf(0b100000), (StageSpans{0, 5, 1})); // a dispatch
+    EXPECT_EQ(SpansOf(0), (StageSpans{0, 0, 0}));
+    EXPECT_EQ(SpansOf(~0u), (StageSpans{32, 0, 0}));
+}
+
+// Two stages that read the same pictures but for one that moves, each at another place in its list (or one stage whose
+// empty places took turns at being left out): the words of the others and so the first half of the key are the same.
+TEST(SeenPlan, RecordsThatLeaveOutOtherPicturesHaveOtherKeys) {
+    constexpr u32 Place = 13;
+    const auto key = [](u64 moving) { // as BindPictureSet makes it, of the same words
+        return std::pair{u64{0x40a022d021274994}, u64{0x9c20d549d2fbe7d1} ^ (moving * 0x9E3779B97F4A7C15ull)};
+    };
+    const auto word = [&](u64 moving) {
+        const auto [lo, hi] = key(moving);
+        return Vulkan::KeyInOneWord(lo, hi, Place);
+    };
+    EXPECT_EQ(key(0b10010100).first, key(0b100010100).first); // the crash of 2026-12-22: pictures 2, 4, 7 and 2, 4, 8
+    EXPECT_NE(word(0b10010100), word(0b100010100));
+    std::set<u64> words;
+    u32 count = 0;
+    for (u32 a = 0; a < 44; ++a) {
+        for (u32 b = a; b < 44; ++b, ++count) words.insert(word(u64{1} << a | u64{1} << b));
+    }
+    EXPECT_EQ(words.size(), count);
+    for (const u64 w : words) EXPECT_EQ(w & ((1u << Place) - 1), key(0).first & ((1u << Place) - 1)); // one place
+    // And two of other words are told apart as before, whichever half differs.
+    EXPECT_NE(Vulkan::KeyInOneWord(1ull << 40, 0, Place), Vulkan::KeyInOneWord(1ull << 41, 0, Place));
+    EXPECT_NE(Vulkan::KeyInOneWord(5, 1ull << 40, Place), Vulkan::KeyInOneWord(5, 1ull << 41, Place));
+    EXPECT_NE(Vulkan::KeyInOneWord(5, 0, Place), Vulkan::KeyInOneWord(6, 0, Place));
+}
+
+TEST(SeenPlan, PicturesNeedEveryDescriptorInTheBlock) {
+    PictureStage stage;
+    stage.images[1].is_r128 = true; // four words of T#: kept beside the block
+    stage.Make();
+    ASSERT_TRUE(stage.plan);
+    EXPECT_FALSE(stage.plan->HasPictures());
+    // Of the program's own alone: one number for the stage, whatever the words are.
+    std::vector<Shader::ImageResource> images(1);
+    Descriptors::Given(images[0].sharp_fetch);
+    const auto own = StagePlan::Make({.flat_dwords = 16, .user_dwords = 16, .images = images});
+    std::array<u32, 16> flat{};
+    const auto was = own->Pictures(flat.data(), 7, 0);
+    flat.fill(5);
+    EXPECT_EQ(own->Pictures(flat.data(), 7, 0).pictures, was.pictures);
+    EXPECT_NE(own->Pictures(flat.data(), 8, 0).pictures, was.pictures);
+}
+
+// PERF-SGT-491: the vertex attributes' V#s, when they lie behind one another.
+TEST(SeenPlan, FindsTheVertexTable) {
+    std::array<u32, 40> table{};
+    std::array<u32, Registers> user{};
+    const u64 address = reinterpret_cast<u64>(table.data()) | u64{0xABCD} << 48;
+    std::memcpy(&user[6], &address, sizeof(address));
+    const auto made = [&](std::vector<StagePlan::Attribute> attributes) {
+        return StagePlan::Make({.flat_dwords = 16, .user_dwords = 16, .attributes = attributes});
+    };
+    const auto row = made({{6, 4}, {6, 8}, {6, 12}});
+    ASSERT_TRUE(row);
+    EXPECT_EQ(row->VertexRun(), 3u);
+    EXPECT_EQ(row->VertexTable(user.data()), table.data() + 4);
+    EXPECT_EQ(made({{6, 4}})->VertexRun(), 1u);
+    EXPECT_EQ(made({{6, 4}, {6, 12}})->VertexRun(), 0u);         // a gap
+    EXPECT_EQ(made({{6, 8}, {6, 4}})->VertexRun(), 0u);          // backwards
+    EXPECT_EQ(made({{6, 4}, {8, 8}})->VertexRun(), 0u);          // two tables
+    EXPECT_EQ(made({})->VertexRun(), 0u);
 }
 
 TEST(SeenPlan, RefusesWhatItCannotHold) {

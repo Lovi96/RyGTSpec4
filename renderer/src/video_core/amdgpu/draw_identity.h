@@ -5,11 +5,13 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #ifdef _WIN32
 #include <intrin.h>
 #endif
+#include "video_core/title_defaults.h"
 
-/// FEAT-SGT-079 (free80, SHADGT_DRAW_TAG_SEND=4; off by default): the engine's identity of a draw. RyGT's stubs at
+/// FEAT-SGT-079 (free80, SHADGT_DRAW_TAG_SEND=4, the default in GT7): the engine's identity of a draw. RyGT's stubs at
 /// three of GT7's draw call sites (ryty_game_patch.cpp, Gt7DrawIdentity) store what identifies the draw there into
 /// four per-thread slots and the site's number into a fifth, then go on to the game's own call. The game's draw goes
 /// on, on the same thread, to RyGT's sceGnm draw writer, which takes the slots (Take: the site slot is cleared, so a
@@ -18,8 +20,17 @@
 namespace DrawIdentity {
 
 /// TEB offsets of the slots: [0] the site (0: none), [1..5] its values (free100: a fifth). All 0 until the stubs are
-/// installed.
+/// installed, and for good where none of the calls is the expected one.
 inline std::array<std::uint32_t, 6> g_slot{};
+
+/// How the draw writer tags draws (gnmdriver.cpp): what AskedForm says, set before the game's first draw.
+inline int g_form = 0;
+
+/// SHADGT_DRAW_TAG_SEND; unset: 4 where the game has such places (PERF-GT7-318), else 0.
+inline int AskedForm() {
+    if (const char* v = std::getenv("SHADGT_DRAW_TAG_SEND"); v && *v) return std::atoi(v);
+    return VideoCore::CurrentTitleDefaults().draw_markers ? 4 : 0;
+}
 
 struct Taken {
     std::uint64_t site;
@@ -111,6 +122,28 @@ inline std::uint64_t TagOf(const Taken& t, std::uint64_t packet, Run& s, bool wi
     const std::uint64_t hash = (run ? Mix(h ^ (std::uint64_t(run) * 0xD6E8FEB86659FD93ull)) : h) & kHash;
     return (t.site & 0xf) << 44 | std::uint64_t(run ? 1 : 0) << 43 | (hash ? hash : 1);
 }
+
+/// PERF-GTS-534: the identity of a draw in a game whose draw calls carry no marker (GT Sport): what is drawn, a number,
+/// and the how manieth draw of that it is in its frame. It stays from frame to frame while the draws of that very
+/// thing come in the same order, whatever others come or go between them. A wrong one only misses: a draw seen before
+/// is still checked by its state, its programs and what they read. For one thread.
+class Ordinals {
+public:
+    static constexpr std::uint32_t kPlaceBits = 12; ///< 16 KB; two things at one place share its count
+    std::uint64_t TagOf(std::uint64_t what, std::uint32_t frame) noexcept {
+        Place& at = places[what >> (64 - kPlaceBits)];
+        const auto now = static_cast<std::uint16_t>(frame);
+        if (at.frame != now) at = {now, 0};
+        const std::uint64_t nth = at.count++;
+        return 0xEull << 44 | (Mix(what ^ nth * 0xD6E8FEB86659FD93ull) & ((1ull << 44) - 1)) | 1;
+    }
+
+private:
+    struct Place {
+        std::uint16_t frame = 0xffff, count = 0;
+    };
+    std::array<Place, 1u << kPlaceBits> places{};
+};
 
 /// The draw replay's tag table (ReplayState::tags; GC thread only). free81: set-associative, so that one identity can
 /// hold several answers (draws of one shape record with other register state: passes, or state that alternates from

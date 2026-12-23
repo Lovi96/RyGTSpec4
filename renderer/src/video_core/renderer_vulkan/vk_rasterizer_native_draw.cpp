@@ -1922,8 +1922,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         return false;
 #endif
     };
-    if (map_stage && map_stage->pgm_hash == Shader::Gt7Map::Variant &&
-        hud_layer && hud_layer->pq_display && hud_black_state && hud_white_state &&
+    // (The layer first, which few draws have: no draw has read its pixel stage yet, and asking every one for the
+    // hash here waited 0.2 ms a frame for that line.)
+    if (hud_layer && hud_layer->pq_display && hud_black_state && hud_white_state &&
+        map_stage && map_stage->pgm_hash == Shader::Gt7Map::Variant &&
         !raw_scene_state && !kept_result_state && !indirect && !targets.depth && supported_map() &&
         !temporal.mirror && hud_scale == 1 && regs.blend_control[0].enable &&
         u32(regs.blend_control[0].color_src_factor) == 1 &&

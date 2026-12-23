@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
@@ -17,6 +18,7 @@
 #include "common/types.h"
 #include "shader_recompiler/ir/passes/srt_walk.h"
 #include "shader_recompiler/resource.h"
+#include "video_core/renderer_vulkan/stage_contents.h"
 
 namespace Vulkan {
 
@@ -137,21 +139,25 @@ public:
                                                                    : OddBuffer);
             }
         }
-        for (const auto& desc : stage.images) {
+        bool pictures = stage.images.size() <= 64; // (nor without any: the block is then one for all such stages)
+        for (u32 i = 0; i < stage.images.size(); ++i) {
+            const auto& desc = stage.images[i];
             if (!desc.sharp_fetch.FitsIn(flat_dwords)) return {};
             if (IsGiven(desc.sharp_fetch, desc.is_r128 ? 4 : 8)) continue;
             if (InOnePiece(desc.sharp_fetch) && !desc.is_r128) {
                 // (A cube map read as an array gets its type from GetSharp: whatever it has counts as a T#.)
-                put(desc.post_op == PostOp::ConvertCubeTo2DArray ? PlainImages : Images, {desc.sharp_fetch.offsets[0]});
+                put(desc.post_op == PostOp::ConvertCubeTo2DArray ? PlainImages : Images,
+                    {desc.sharp_fetch.offsets[0], i, HowRead(desc)});
             } else {
                 keep(odd->images, desc, desc.is_r128 ? OddShortImage : OddImage);
+                pictures = false;
             }
         }
         for (const auto& desc : stage.fmasks) {
             if (!desc.sharp_fetch.FitsIn(flat_dwords)) return {};
             if (IsGiven(desc.sharp_fetch, desc.is_r128 ? 4 : 8)) continue;
             if (InOnePiece(desc.sharp_fetch) && !desc.is_r128) {
-                put(PlainImages, {desc.sharp_fetch.offsets[0]});
+                put(PlainImages, {desc.sharp_fetch.offsets[0], NoPicture, 0});
             } else {
                 keep(odd->fmasks, desc, OddFMask);
             }
@@ -168,12 +174,18 @@ public:
                 put(Samplers, {desc.sharp_fetch.offsets[0]});
             } else {
                 keep(odd->samplers, desc, OddSampler);
+                pictures = false;
             }
         }
         if (stage.fetch_sgpr >= 0 && u32(stage.fetch_sgpr) + 1 >= stage.user_dwords) return {};
         for (const auto& attribute : stage.attributes) {
             if (attribute.sgpr + 1u >= stage.user_dwords) return {};
             put(Attributes, {attribute.sgpr, attribute.dword});
+        }
+        bool in_a_row = !stage.attributes.empty() && stage.attributes.size() <= MaxVertexRun;
+        for (size_t i = 1; in_a_row && i < stage.attributes.size(); ++i) {
+            in_a_row = stage.attributes[i].sgpr == stage.attributes[0].sgpr &&
+                       stage.attributes[i].dword == stage.attributes[0].dword + i * 4;
         }
         size_t words = 0;
         for (const auto& list : lists) words += list.size();
@@ -189,6 +201,8 @@ public:
         plan->user_dwords = static_cast<u8>(stage.user_dwords);
         plan->fetch_sgpr = static_cast<s8>(stage.fetch_sgpr);
         plan->odd_kinds = static_cast<u8>(kinds);
+        plan->has_pictures = pictures;
+        plan->vertex_run = in_a_row ? static_cast<u8>(stage.attributes.size()) : u8{0};
         if (kinds != 0) plan->odd = std::move(odd);
         return plan;
     }
@@ -271,8 +285,8 @@ public:
             }
             k = FoldBuffer<true>(k, words.data());
         }
-        for (u32 i = counts[Images]; i != 0; --i, ++at) k = FoldImage<true>(k, flat + *at);
-        for (u32 i = counts[PlainImages]; i != 0; --i, ++at) k = FoldImage<false>(k, flat + *at);
+        for (u32 i = counts[Images]; i != 0; --i, at += 3) k = FoldImage<true>(k, flat + at[0]);
+        for (u32 i = counts[PlainImages]; i != 0; --i, at += 3) k = FoldImage<false>(k, flat + at[0]);
         for (u32 i = counts[Samplers]; i != 0; --i, ++at) k = FoldSampler(k, flat + *at, 0);
         for (u32 i = counts[LevelSamplers]; i != 0; --i, at += 2) {
             k = FoldSampler(k, flat + at[0], ((flat[at[1]] >> 12) & 0xFF) == 0 ? 1 : 2);
@@ -291,10 +305,57 @@ public:
         return true;
     }
 
+    /// PERF-SGT-490: whether every T# and S# of the stage is in the block, so that Pictures() tells them all.
+    bool HasPictures() const {
+        return has_pictures;
+    }
+    /// What the stage's T#s and S#s are in these flattened words, addresses and all. `identity`: the stage's
+    /// (Shader::Info); `moving`: see StageContents.
+    StageContents Pictures(const u32* flat, u64 identity, u64 moving) const {
+        const u16* at = Words() + size_t(counts[Tables]) * 2 +
+                        (size_t(counts[Eights]) + counts[Fours] + counts[Twos] + counts[Ones]) * 3 + counts[Buffers] +
+                        size_t(counts[Pointers]) * 2 + size_t(counts[Pieces]) * 12;
+        u64 all = FoldWords(identity, moving, 11), moves = 12;
+        u32 moved = 0;
+        for (u32 i = u32(counts[Images]) + counts[PlainImages]; i != 0; --i, at += 3) {
+            const u32* const words = flat + at[0];
+            if (at[1] < 64 && (moving >> at[1] & 1) != 0) [[unlikely]] {
+                // (With its place among those that move: the recorder finds them in that order.)
+                const u32 before = static_cast<u32>(std::popcount(moving & ((u64{1} << at[1]) - 1)));
+                moves = FoldWords(FoldWords(moves, Pair(words), Pair(words + 2)), Pair(words + 4), Pair(words + 6));
+                moves = FoldWords(moves, u64(at[2]) | u64(before) << 16, 13);
+                ++moved;
+            } else {
+                all = FoldWords(FoldWords(all, Pair(words), Pair(words + 2)), Pair(words + 4), Pair(words + 6));
+            }
+        }
+        for (u32 i = counts[Samplers]; i != 0; --i, ++at) all = FoldWords(all, Pair(flat + *at), Pair(flat + *at + 2));
+        for (u32 i = counts[LevelSamplers]; i != 0; --i, at += 2) {
+            all = FoldSampler(all, flat + at[0], ((flat[at[1]] >> 12) & 0xFF) == 0 ? 1 : 2);
+        }
+        for (u32 i = counts[Levels]; i != 0; --i, ++at) all = FoldWords(all, ((flat[*at] >> 12) & 0xFF) == 0, 4);
+        if (moved != static_cast<u32>(std::popcount(moving))) { // one of them is the program's own: known for this stage
+            moves = FoldWords(moves, identity, 14);
+        }
+        return {.pictures = all != 0 ? all : 1, .moves = moving == 0 ? 0 : moves != 0 ? moves : 1, .moving = moving};
+    }
+
+    /// PERF-SGT-491: how many vertex attributes the stage has if their V#s lie behind one another in one table (0: not
+    /// so), and where the first is. Guest memory: in a guarded read.
+    static constexpr u32 MaxVertexRun = 24;
+    u32 VertexRun() const {
+        return vertex_run;
+    }
+    const u32* VertexTable(const u32* user_data) const {
+        const u16* const at = Words() + words - size_t(counts[Attributes]) * 2; // the last list
+        return reinterpret_cast<const u32*>(Pair(user_data + at[0]) & 0xFFFFFFFFFFFFull) + at[1];
+    }
+
     /// The same block for the same work, whichever program it was made from.
     bool SameAs(const StagePlan& other) const {
         return !odd && !other.odd && words == other.words && flat_dwords == other.flat_dwords &&
                user_dwords == other.user_dwords && fetch_sgpr == other.fetch_sgpr && counts == other.counts &&
+               has_pictures == other.has_pictures &&
                std::memcmp(Words(), other.Words(), words * sizeof(u16)) == 0;
     }
     u64 ContentHash() const {
@@ -313,15 +374,16 @@ private:
         Buffers,       ///< a V#'s place
         Pointers,      ///< a scalar memory pointer's two words' places
         Pieces,        ///< a V#'s four words' places (NoPlace: the program holds it), those the program holds
-        Images,        ///< a T#'s place
-        PlainImages,   ///< a T#'s place, taken as it is (an FMask's, a cube map's)
+        Images,        ///< a T#'s place, its number among the stage's pictures, how it is read (HowRead)
+        PlainImages,   ///< the same for a T# taken as it is (an FMask's: no picture; a cube map's)
         Samplers,      ///< an S#'s place
         LevelSamplers, ///< an S#'s place and that of the T# word that says how many levels there are
         Levels,        ///< that word's place, for an S# the program holds itself
         Attributes,    ///< the register of the table's address, the word there
         Lists
     };
-    static constexpr std::array<u32, Lists> EntryWords{2, 3, 3, 3, 3, 1, 2, 12, 1, 1, 1, 2, 1, 2};
+    static constexpr std::array<u32, Lists> EntryWords{2, 3, 3, 3, 3, 1, 2, 12, 3, 3, 1, 2, 1, 2};
+    static constexpr u32 NoPicture = 0xFFFF;
     static constexpr u32 NoPlace = 0xFFFF; ///< (past every flattened word: FlatDwords() is no more than that)
 
     StagePlan() = default;
@@ -346,6 +408,13 @@ private:
     static bool IsGiven(const Shader::SharpFetch<T>& fetch, u32 words) {
         return fetch.summary == Shader::SharpFetch<T>::Summary::Invalid ||
                (InPieces(fetch) && (fetch.load_mask & ((1u << words) - 1)) == 0);
+    }
+    /// All that a picture's memo depends on besides its T# (TextureMemoFlags, ImageResource::GetSharp).
+    static u32 HowRead(const Shader::ImageResource& desc) {
+        using PostOp = Shader::SharpFetchPostOp;
+        return u32(desc.is_array) | u32(desc.is_depth) << 1 | (u32(desc.mip_fallback_mode) & 7) << 2 |
+               u32(desc.constant_mip_index) << 5 | u32(desc.post_op == PostOp::NativeCubeSampling) << 13 |
+               u32(desc.post_op == PostOp::ConvertCubeTo2DArray) << 14 | u32(desc.is_written) << 15;
     }
     static u64 Pair(const u32* words) {
         u64 pair;
@@ -420,6 +489,8 @@ private:
     u8 user_dwords{};
     s8 fetch_sgpr{-1};
     u8 odd_kinds{};
+    bool has_pictures{};
+    u8 vertex_run{};
     std::unique_ptr<const Odd> odd;
     // The lists' words follow.
 };

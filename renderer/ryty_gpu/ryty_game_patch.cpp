@@ -5782,7 +5782,7 @@ void Install(u8* base) {
 }
 } // namespace Gt7ShadowMapSize
 namespace Gt7DrawIdentity {
-// FEAT-SGT-079 (free80, SHADGT_DRAW_TAG_SEND=4; off by default): the engine's identity of a draw, for the draw
+// FEAT-SGT-079 (free80, SHADGT_DRAW_TAG_SEND=4, the default since PERF-GT7-318): the engine's identity of a draw, for the draw
 // replay's tag (see video_core/amdgpu/draw_identity.h). Two of GT7's draw call sites (eboot addresses; runtime =
 // 0x140010000 + eboot) are sent through a stub of RyGT's that stores what identifies the draw there into the calling
 // thread's slots and then jumps on to the game's own target; nothing of the game's code is moved or copied. Each call
@@ -5833,10 +5833,9 @@ bool Matches(const u8* base, const Site& site) {
 }
 
 void Install(u8* base) {
-    const char* send = std::getenv("SHADGT_DRAW_TAG_SEND");
+    const int form = DrawIdentity::g_form = DrawIdentity::AskedForm();
     // free81: 5-7 the variants; free100: 8 and 9 (r12)
-    if (!Common::IsGt7() || !send || std::atoi(send) < 4 || std::atoi(send) > 9) return;
-    const int form = std::atoi(send);
+    if (!Common::IsGt7() || form < 4 || form > 9) return;
     std::array<u32, 6> slot{};
     for (auto& s : slot) {
         const DWORD index = TlsAlloc();
@@ -5852,8 +5851,7 @@ void Install(u8* base) {
         std::fprintf(stderr, "[patch] FEAT-SGT-079 free80: no memory near the game's code: draw identity off\n");
         return;
     }
-    DrawIdentity::g_slot = slot;
-    u32 used = 0;
+    u32 used = 0, applied = 0;
     const bool is_173 = std::ranges::all_of(kSites173, [&](const Site& site) { return Matches(base, site); });
     // SHADGT_DRAW_TAG_MODEL=0 (1.73, test): the model instance is left out, in case it is another object every frame.
     const char* model = std::getenv("SHADGT_DRAW_TAG_MODEL");
@@ -5884,9 +5882,13 @@ void Install(u8* base) {
         DWORD ignored = 0;
         VirtualProtect(call, 5, old_protect, &ignored);
         FlushInstructionCache(GetCurrentProcess(), call, 5);
+        ++applied;
         std::fprintf(stderr, "[patch] FEAT-SGT-079 free80: draw identity site %u at %#llx (%s) applied\n", site.site,
                      static_cast<unsigned long long>(site.call), site.name);
     }
+    // PERF-GT7-318: in an update of the game whose calls are others no draw has an identity, and the renderer knows
+    // them by what they draw (DrawIdentity::Installed).
+    if (applied != 0) DrawIdentity::g_slot = slot;
 }
 } // namespace Gt7DrawIdentity
 

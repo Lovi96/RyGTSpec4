@@ -614,7 +614,7 @@ bool NativeRenderer::OwnsSource(VertexSource& source) {
 
 const AmdGpu::Buffer* NativeRenderer::RawVertexSharps() {
     const auto& records = Ctx().vertex_records;
-    return records && records->key_known ? records->raw.data() : nullptr;
+    return records && records->key_known ? records->sharps : nullptr;
 }
 
 const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
@@ -643,7 +643,35 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
     if (GpuMarkers::On() || InPlaceSampled()) {
         return no(Native::MemoVertexNotPlain);
     }
-    const int count = pipeline.ReadRawVertexSharps(c.raw);
+    // PERF-SGT-491: the V#s as the command thread read them for this draw, with their number; else read here.
+    const auto* given = r.Rec().vertices;
+    if (given && (Shader::t_replay || Common::t_read_capture || Common::t_guest_read_log ||
+                  given->count != pipeline.GetFetchShader().attributes.size())) {
+        given = nullptr;
+    }
+    int count = -1;
+    if (given && g_check_lookups && (++c.given_turn & 255) == 0) {
+        CountStage(StageCount::VerticesChecked);
+        count = pipeline.ReadRawVertexSharps(c.raw);
+        if (count >= 0 && (count != int(given->count) ||
+                           std::memcmp(c.raw.data(), given->sharps.data(), size_t(count) * sizeof(AmdGpu::Buffer)) != 0)) {
+            CountStage(StageCount::VerticesDiffered);
+            static std::atomic<u32> logged{};
+            if (logged.fetch_add(1) < 20) {
+                LOG_WARNING(Render_Vulkan, "PERF-SGT-491: a draw's vertex V#s ({} and {}) are not those the command thread "
+                            "read", count, given->count);
+            }
+            given = nullptr;
+        }
+    }
+    if (given) {
+        CountStage(StageCount::Vertices);
+        count = int(given->count);
+        c.sharps = given->sharps.data();
+    } else {
+        if (count < 0) count = pipeline.ReadRawVertexSharps(c.raw);
+        c.sharps = c.raw.data();
+    }
     if (count < 0 || count > int(VertexRecord::MaxAttributes)) {
         return no(Native::MemoVertexNotPlain);
     }
@@ -654,8 +682,9 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
                          u64(index_offset) * (is_index16 ? sizeof(u16) : sizeof(u32))
                    : 0;
     const XXH128_hash_t hash =
-        count != 0 ? XXH3_128bits(c.raw.data(), size_t(count) * sizeof(AmdGpu::Buffer))
-                   : XXH128_hash_t{};
+        given        ? XXH128_hash_t{.low64 = given->number, .high64 = ~u64{0}}
+        : count != 0 ? XXH3_128bits(c.raw.data(), size_t(count) * sizeof(AmdGpu::Buffer))
+                     : XXH128_hash_t{};
     const u64 rates = u64(regs.vgt_instance_step_rate_0) | u64(regs.vgt_instance_step_rate_1) << 32;
     c.key = VertexKey{
         .lo = hash.low64 ^ (rates * 0xC2B2AE3D27D4EB4Full),
@@ -733,7 +762,7 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
     }
     // It does: the addresses to bind and the indices.
     for (u32 i = 0; i < c.count; ++i) {
-        c.bases[i] = c.raw[i].base_address;
+        c.bases[i] = c.sharps[i].base_address;
     }
     if (record.fetch_offsets) {
         const auto& attributes = pipeline.GetFetchShader().attributes;
@@ -753,7 +782,7 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
         kept = v;
         FillVertexState(record, kept);
         full = {};
-        ResolveVertexBuffers(pipeline, regs, full, c.raw.data());
+        ResolveVertexBuffers(pipeline, regs, full, c.sharps);
         const bool found = ResolveIndices(regs, is_indexed, index_offset, false, full);
         const bool same_layout = std::ranges::equal(kept.attributes, full.attributes) &&
                                  std::ranges::equal(kept.input_bindings, full.input_bindings);
@@ -851,7 +880,7 @@ void NativeRenderer::MakeVertexRecord(const GraphicsPipeline& pipeline, const Ve
     };
     const auto& attributes = pipeline.GetFetchShader().attributes;
     for (u32 i = 0; i < c.count; ++i) {
-        const auto& raw = c.raw[i];
+        const auto& raw = c.sharps[i];
         const VAddr base = raw.base_address + attributes[i].inst_offset;
         made.fetch_offsets |= attributes[i].inst_offset != 0;
         u32 source = VertexRecord::NullSource;

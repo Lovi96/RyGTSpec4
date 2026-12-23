@@ -306,6 +306,10 @@ public:
     bool LastKeyUsedLegacy() const {
         return S().key_uses_legacy;
     }
+    /// The comparisons of recognised draws: whether the draw whose lookup just made `found` fits the shader variants of
+    /// `other` as well. A draw can fit several (an unbound resource is not compared, see Program::ahead_memo), and the
+    /// lookup takes the one it found last. Lookup lock held, right after the lookup.
+    bool AlsoFits(const GraphicsPipelineKey& found, const GraphicsPipelineKey& other);
     /// FEAT-SGT-080: what GetGraphicsPipeline does at every draw besides the lookup (the catch-up,
     /// the read-ahead's queued builds, stored pipelines), for draws the command thread selected
     /// from their stored selection. Takes the lookup lock.

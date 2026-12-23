@@ -60,9 +60,9 @@ constexpr bool g_compare = false;
 // OPT-010: native mode prepares each draw's bindings on the job's thread (no comparisons).
 // PERF-316: on whenever the native renderer is (launcher or SHADGT_NATIVE); SHADGT_NATIVE_PREPARE=0
 // turns it off. Decided at first use: the game's settings are not readable at load time.
+// PERF-GTS-533: not kept here, for it turns on when the device refuses bindless.
 bool PrepareOn() {
-    static const bool on = Vulkan::NativeRenderer::PrepareEnabled();
-    return on;
+    return Vulkan::NativeRenderer::PrepareEnabled();
 }
 
 // The state compared at each draw (dword indices into Regs::reg_array): the graphics stages' SH

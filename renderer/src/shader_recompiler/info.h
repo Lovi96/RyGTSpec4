@@ -203,6 +203,12 @@ struct Info : InfoPersistent {
 
     std::array<Interpolation, IR::NumParams> fs_interpolation{};
 
+    /// PERF-SGT-490: the pictures, a bit each, that the game puts at a new address every frame, as the recorder
+    /// learnt them (NativeRenderer::LearnMoves). One for all copies of an info: the command thread reads it through
+    /// the cache's own. (Down here on purpose: every bind reads the hash, the identity and the user data, which
+    /// lie together above.)
+    std::shared_ptr<std::atomic<u64>> moving_pictures = std::make_shared<std::atomic<u64>>(0);
+
     Info() = default;
     Info(HwStage stage_, SwStage l_stage_, ShaderParams params)
         : InfoPersistent(stage_, l_stage_, params.hash), pgm_base{params.Base()},

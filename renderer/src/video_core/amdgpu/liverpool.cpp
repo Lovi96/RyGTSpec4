@@ -11,11 +11,13 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <filesystem>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <boost/preprocessor/stringize.hpp>
 #include <fmt/ranges.h>
@@ -52,6 +54,7 @@
 #include "video_core/amdgpu/pm4_type0.h"
 #include "video_core/buffer_cache/region_definitions.h"
 #include "video_core/renderdoc.h"
+#include "video_core/renderer_vulkan/stage_contents.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "core/libraries/system/systemservice.h"
 #include "ryty_gpu/ryty_diag.h"
@@ -462,10 +465,19 @@ void Liverpool::StartDrawPipe() {
     seen_regs = {};
     plan_mode = seen_select ? Vulkan::Rasterizer::SeenPlanMode() : 0; // PERF-SGT-484
     plan_parts = plan_mode != 0 ? Vulkan::Rasterizer::SeenPlanParts() : 0;
+    const auto asked = [](const char* name) {
+        const char* env = std::getenv(name);
+        return env && env[0] == '1';
+    };
+    Vulkan::g_check_lookups = plan_mode >= 2 || asked("SHADGT_SEEN_STATS") || asked("SHADGT_SEEN_PLAN_VERIFY");
     if (plan_mode != 0) {
         LOG_WARNING(Render, "PERF-SGT-484, 485 (SHADGT_SEEN_PLAN={}): a seen draw is checked by its stages' plans, its "
                             "registers by the blocks written (parts {}){}",
-                    plan_mode, plan_parts, plan_mode == 2 ? ", on and off in turns of 16 frames" : "");
+                    plan_mode, plan_parts,
+                    plan_mode == 2   ? ", on and off in turns of 16 frames"
+                    : plan_mode == 3 ? ", the numbers for the recorder (part 8) on and off in turns of 16 frames"
+                    : plan_mode == 4 ? "; recognising draws seen before on and off in turns of 16 frames"
+                                     : "");
     }
     InitLead(); // PERF-SGT-488
     // PERF-034: the pipeline read-ahead goes on with the draw pipe; -DisablePerf 49 (or 19)
@@ -884,24 +896,38 @@ void Liverpool::SeenPlanFrame() {
     turns.frame = frames_decoded;
     turns.on = plan_mode == 1 || (frames_decoded / Turn) % 2 != 0;
     ++turns.arm_frames[turns.on];
-    seen_regs.lean = turns.on ? plan_parts : 0;
+    seen_regs.off = plan_mode == 4 && !turns.on;
+    seen_regs.lean = turns.on || plan_mode == 4 ? plan_parts : plan_mode == 3 ? plan_parts & ~u32(LeanNumbers) : 0;
     if (now - turns.since < std::chrono::seconds{10}) {
         return;
     }
-    static const bool lines = plan_mode == 2 || [] {
-        const char* env = std::getenv("SHADGT_SEEN_STATS");
-        return env && env[0] == '1';
-    }();
-    if (lines && turns.since != std::chrono::steady_clock::time_point{}) {
+    if (Vulkan::g_check_lookups && turns.since != std::chrono::steady_clock::time_point{}) {
         const auto s = rasterizer->TakeSeenPlanStats();
         const auto us = [&](u32 arm) { return s.hits[arm] ? s.hit_ticks[arm] / s.ticks_per_us / s.hits[arm] : 0.0; };
         const double on_frames = std::max<double>(1.0, double(turns.arm_frames[1]));
         if (turns.frames[0] != 0 && turns.frames[1] != 0) {
             const double off = turns.ms[0] / double(turns.frames[0]), on = turns.ms[1] / double(turns.frames[1]);
-            LOG_WARNING(Render, "PERF-SGT-484 turns in 10 s: seen draws checked in full {:.2f} ms a frame ({} frames), by "
-                                "their stages' plans {:.2f} ({}): {:+.3f} ms; a hit {:.2f} us and {:.2f} us",
-                        off, turns.frames[0], on, turns.frames[1], on - off, us(0), us(1));
+            if (plan_mode == 3) {
+                LOG_WARNING(Render, "PERF-SGT-490 turns in 10 s: pictures and vertex V#s looked up from their words {:.3f} ms a "
+                                    "frame ({} frames), by the command thread's numbers {:.3f} ({}): {:+.3f} ms",
+                            off, turns.frames[0], on, turns.frames[1], on - off);
+            } else if (plan_mode == 4) {
+                LOG_WARNING(Render, "FEAT-SGT-080 turns in 10 s: every draw's pipeline selected in full {:.3f} ms a frame ({} "
+                                    "frames), draws seen before recognised {:.3f} ({}): {:+.3f} ms",
+                            off, turns.frames[0], on, turns.frames[1], on - off);
+            } else {
+                LOG_WARNING(Render, "PERF-SGT-484 turns in 10 s: seen draws checked in full {:.2f} ms a frame ({} frames), by "
+                                    "their stages' plans {:.2f} ({}): {:+.3f} ms; a hit {:.2f} us and {:.2f} us",
+                            off, turns.frames[0], on, turns.frames[1], on - off, us(0), us(1));
+            }
         }
+        std::array<u64, size_t(Vulkan::StageCount::Counts)> n{}; // PERF-SGT-490, 491
+        for (size_t i = 0; i < n.size(); ++i) n[i] = Vulkan::g_stage_counts[i].exchange(0, std::memory_order_relaxed);
+        LOG_WARNING(Render, "PERF-SGT-490, 491 in 10 s: a frame {:.0f} stages with a number, {:.0f} bound by it; {:.0f} with "
+                            "pictures that move, {:.0f} of them known; {} looked up the old way too, {} differed (must be 0); "
+                            "{:.0f} draws' vertex V#s sent along; {} read here too, {} differed (must be 0)",
+                    n[0] / on_frames, n[1] / on_frames, n[2] / on_frames, n[3] / on_frames, n[4], n[5], n[6] / on_frames, n[7],
+                    n[8]);
         LOG_WARNING(Render, "PERF-SGT-484 in 10 s: a frame {:.0f} hits by the plans of {:.0f} ({:.2f} us each), {:.1f} held in "
                             "full with another key; in all {} records given up, {} reads faulted; {} hits checked in full, "
                             "{} differed (must be 0), {} with another word copied; so far {} plans ({} KB) for {} stages, "
@@ -921,10 +947,11 @@ void Liverpool::SeenPlanFrame() {
 }
 
 // PERF-SGT-488 (SHADGT_DRAW_PIPE_LEAD): how many jobs the command thread may be ahead of the recorder. "a": so many (0: any);
-// "a,b,c": in turns of 16 frames, with a line comparing them every 10 s. In GT7 128 when it is not set: measured there.
+// "a,b,c": in turns of 16 frames, with a line comparing them every 10 s. Unset: 128, measured in GT7 (1.4 ms less at paused
+// 0:00) and, with the draws recognised, in GT Sport (0.25 ms paused, nothing in motion).
 void Liverpool::InitLead() {
     lead = {};
-    lead.most[0] = Common::IsGt7() ? 128 : 0;
+    lead.most[0] = 128;
     if (const char* at = std::getenv("SHADGT_DRAW_PIPE_LEAD"); at && *at) {
         u32 count = 0;
         while (*at && count < lead.most.size()) {
@@ -936,9 +963,10 @@ void Liverpool::InitLead() {
         }
         lead.count = std::max(count, 1u);
         LOG_WARNING(Render, "PERF-SGT-488 (SHADGT_DRAW_PIPE_LEAD): jobs the command thread may be ahead of the recorder: {}{}",
-                    fmt::join(std::span{lead.most}.first(lead.count), ", "), lead.count > 1 ? ", in turns of 16 frames" : "");
+                    fmt::join(std::span{lead.most}.first(lead.count), ", "), lead.count > 1 ? ", in turns" : "");
     }
-    lead.turns = FrameTurns{lead.count, 16};
+    // Twice as long beside the turns of the seen draws' check: then each has both of the other's alike.
+    lead.turns = FrameTurns{lead.count, plan_mode >= 2 ? 32u : 16u};
     lead.now = lead.most[0];
 }
 
@@ -1030,6 +1058,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
 #endif
     const u64 draw_tag = std::exchange(decode_draw_tag, 0); // FEAT-SGT-080
     if (direct_draw && rasterizer->SelectsPipelinesAhead() && !prepared_draw) {
+        seen_regs.frame = u32(frames_decoded);
         selected = compute       ? rasterizer->SelectComputePipelineAhead()
                    : seen_select ? rasterizer->SelectSeenAhead(draw_tag, seen_regs)
                                  : rasterizer->SelectPipelineAhead();
@@ -1159,8 +1188,22 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     }
     // PERF-GT7-126: what the job reads first through its pointers, for the recorder to ask for
     // one job ahead: the selection's stages and the register delta.
-    const void* const selection_hint = staged ? static_cast<const void*>(staged->selected.get())
-                                              : static_cast<const void*>(selected.get());
+    // PERF-SGT-491: of a selection its front, the stages the draw has (the first ones with the front, then the next
+    // that lie together: the vertex stage's, as a rule) and its vertex V#s.
+    std::pair<const void*, size_t> front_hint{}, stages_hint{}, vertices_hint{};
+    if (auto* const chosen = staged ? staged->selected.get() : selected.get()) {
+        using Selected = Vulkan::Rasterizer::SelectedPipeline;
+        chosen->NoteContents();
+        const auto spans = Vulkan::SpansOf(chosen->present);
+        front_hint = {chosen, offsetof(Selected, stages) + spans.front * sizeof(chosen->stages[0])};
+        if (spans.count != 0) {
+            stages_hint = {&chosen->stages[spans.from], spans.count * sizeof(chosen->stages[0])};
+        }
+        if (chosen->has_vertices) {
+            vertices_hint = {&chosen->vertices, offsetof(Vulkan::Rasterizer::SelectedVertices, sharps) +
+                                                    chosen->vertices.count * sizeof(AmdGpu::Buffer)};
+        }
+    }
     const void* const delta_hint = delta.data();
     const size_t delta_hint_bytes = std::min<size_t>(delta.size() * sizeof(u32), 512);
     // FEAT-SGT-091: and the first two stages' user data. The job itself asks for it as it installs the
@@ -1238,7 +1281,9 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             rasterizer->RecycleSelectedPipeline(std::move(sel));
         }
     }};
-    job.SetPrefetchHint(0, selection_hint, selection_hint ? 960 : 0);
+    job.SetPrefetchHint(0, front_hint.first, front_hint.second);
+    job.SetPrefetchHint(5, stages_hint.first, stages_hint.second);
+    job.SetPrefetchHint(4, vertices_hint.first, vertices_hint.second);
     job.SetPrefetchHint(1, delta_hint, delta_hint_bytes);
     for (u32 i = 0; i < data_hints.size(); ++i) {
         job.SetPrefetchHint(2 + i, data_hints[i].first, data_hints[i].second);

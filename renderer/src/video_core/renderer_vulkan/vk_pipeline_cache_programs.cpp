@@ -238,6 +238,33 @@ static std::optional<Shader::StageSpecialization> TryMatchingSpecialization(
     }
 }
 
+bool PipelineCache::AlsoFits(const GraphicsPipelineKey& found, const GraphicsPipelineKey& other) {
+    constexpr size_t Rest = offsetof(GraphicsPipelineKey, vertex_buffer_formats);
+    static_assert(offsetof(GraphicsPipelineKey, stage_hashes) == 0);
+    if (std::memcmp(reinterpret_cast<const char*>(&found) + Rest, reinterpret_cast<const char*>(&other) + Rest,
+                    sizeof(GraphicsPipelineKey) - Rest) != 0) {
+        return false; // more than a shader's variant
+    }
+    for (u32 sw = 0; sw < MaxShaderStages; ++sw) {
+        if (found.stage_hashes[sw] == other.stage_hashes[sw]) continue;
+        const Shader::Info* const matched = S().infos[sw];
+        if (!matched) return false;
+        const auto it = program_cache.find(matched->pgm_hash);
+        if (it == program_cache.end()) return false;
+        const auto& modules = it->second->modules;
+        size_t perm = 0;
+        while (perm < modules.size() && HashCombine(u64{matched->pgm_hash}, u64{perm}) != other.stage_hashes[sw]) ++perm;
+        if (perm == modules.size() || !modules[perm].info) return false;
+        auto& info = MatchInfo(*modules[perm].info); // (this thread's copy)
+        info.pgm_base = matched->pgm_base;
+        info.user_data = matched->user_data;
+        info.RefreshFlatBuf();
+        const auto spec = TryMatchingSpecialization(info, S().runtime_infos[sw], profile, Shader::Backend::StageStart(sw));
+        if (!spec || !(modules[perm].spec == *spec)) return false;
+    }
+    return true;
+}
+
 static bool MatchesLastSpecialization(const Shader::StageSpecialization& stored,
                                       const Shader::Info& info, const Shader::RuntimeInfo& runtime,
                                       const Shader::Profile& profile, Shader::Backend::Bindings binding) {

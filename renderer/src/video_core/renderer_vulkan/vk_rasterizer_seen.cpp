@@ -1,4 +1,4 @@
-// FEAT-SGT-080: the seen-draw selection (SHADGT_SEEN_SELECT=1; off by default).
+// FEAT-SGT-080: the seen-draw selection (SHADGT_SEEN_SELECT=1 or 0; unset: on where bindless is on).
 //
 // A draw GT7 issued last frame with the same identity tag (FEAT-SGT-079, SHADGT_DRAW_TAG_SEND), the
 // same pipeline registers and the same resource descriptors but for their addresses takes the
@@ -16,18 +16,22 @@
 // descriptors are of the same kinds as when the record last held; a key that is another says nothing, the
 // check goes on in full as before. The registers' number is made again only of the blocks written since the
 // last draw (state_blocks.h). SHADGT_SEEN_PLAN_VERIFY=1: every hit by the plans is checked in full too
-// (otherwise one of 256).
+// (with SHADGT_SEEN_STATS=1 or a comparison in turns one of 256, otherwise none).
 //
 // SHADGT_SEEN_VERIFY=1: every hit also runs the full selection and counts differences (it draws
 // with the full one). SHADGT_SEEN_STATS=1: a line every 5 s. SHADGT_SEEN_AB=<s>: phases of <s>
 // seconds in cycles of off, on, off, on, verify for the whole run, with a line at each phase's end.
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
+#include "common/bindless_switch.h"
 #include "common/buffer_parts.h"
 #include "common/lean_switch.h"
+#include "video_core/amdgpu/draw_identity.h"
 #include "video_core/amdgpu/read_ahead_states.h"
 #include "video_core/amdgpu/state_blocks.h"
 #include "video_core/renderer_vulkan/seen_plan.h"
+#include "video_core/renderer_vulkan/stage_contents.h"
+#include "video_core/title_defaults.h"
 #include "ryty_gpu/ryty_hdr_ui.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/ir/passes/srt.h"
@@ -79,8 +83,13 @@ struct alignas(64) SeenRecord {
     std::array<VAddr, SeenStagesMax> pgm_base{}; ///< the info's when it was selected
     std::array<const Shader::Info*, SeenStagesMax> infos{};
     std::array<u64, SeenStagesMax> identities{}; ///< the infos' own when the plans were made
+    /// PERF-SGT-490: of the pipeline's own infos, which the recorder binds through (a draw may match another info of the
+    /// same translation): their identities and which of their pictures move.
+    std::array<u64, SeenStagesMax> own_identities{};
+    std::array<const std::atomic<u64>*, SeenStagesMax> own_moving{}; ///< (null: it binds none)
     u64 inputs{};
     SeenParts parts{}; ///< read only when the inputs differ
+    std::array<std::shared_ptr<const std::atomic<u64>>, SeenStagesMax> own_moving_keep{};
 };
 static_assert(offsetof(SeenRecord, pgm) == 64);
 
@@ -131,6 +140,7 @@ struct SeenStats {
     u64 not_canonical{}; ///< stored with infos other than the pipeline's own (counted only)
     u64 stand_in{};      ///< untagged draws given a stand-in tag
     std::array<u64, 3> excluded{}; ///< quad list, hull stage, not a plain draw
+    u64 verify_other{};  ///< compared: another variant of a shader that fits the draw as well
 };
 
 /// The descriptors a stage reads, as GetSharp reads them from a flattened user data buffer.
@@ -343,6 +353,7 @@ struct PlanWork {
     const SeenRecord& rec;
     Rasterizer::SelectedPipeline& selected;
     bool walk; ///< copies the stages' words first (else they are there)
+    bool numbers; ///< PERF-SGT-490, 491: the stages' pictures and the vertex V#s for the recorder
     bool keyed{};
     u64 key{};
 };
@@ -356,14 +367,34 @@ __declspec(noinline) void RunPlans(void* context) {
         auto& stage = work.selected.stages[rec.sw[i]];
         if (work.walk) plan.Walk(stage.user_data.data(), stage.flattened.data());
         keyed = plan.Key(stage.user_data.data(), stage.flattened.data(), rec.pgm_base[i], key);
+        if (!work.numbers || !keyed) continue;
+        if (!rec.own_moving[i]) {
+            stage.contents.moving = StageContents::None;
+        } else if (plan.HasPictures()) {
+            stage.contents = plan.Pictures(stage.flattened.data(), rec.own_identities[i],
+                                           rec.own_moving[i]->load(std::memory_order_relaxed));
+        }
+        if (const u32 run = plan.VertexRun(); run != 0 && rec.sw[i] == u8(Shader::SwStage::Vertex)) {
+            auto& vertices = work.selected.vertices;
+            std::memcpy(vertices.sharps.data(), plan.VertexTable(stage.user_data.data()), run * sizeof(AmdGpu::Buffer));
+            u64 number = run;
+            for (u32 v = 0; v < run; ++v) {
+                u64 words[2];
+                std::memcpy(words, &vertices.sharps[v], sizeof(words));
+                number = FoldWords(number, words[0], words[1]);
+            }
+            vertices.count = run;
+            vertices.number = number != 0 ? number : 1;
+        }
     }
     work.key = key;
     work.keyed = keyed;
 }
 
 /// What the plans of the record's stages make of the draw in `selected`; nothing when some of it cannot be read.
-std::optional<u64> PlanKey(const SeenRecord& rec, Rasterizer::SelectedPipeline& selected, bool walk) {
-    PlanWork work{rec, selected, walk};
+std::optional<u64> PlanKey(const SeenRecord& rec, Rasterizer::SelectedPipeline& selected, bool walk,
+                           bool numbers = false) {
+    PlanWork work{rec, selected, walk, numbers};
 #ifdef RYTY_GPU
     if (!Core::RytyMemory::GuardedCall(&RunPlans, &work)) return std::nullopt;
 #else
@@ -395,7 +426,13 @@ void PlanRecord(StagePlans& plans, SeenRecord& rec,
     rec.plan_strikes = 0;
     rec.tess_stages = 0;
     rec.plan_patches = Shader::SrtWalkerPatches();
+    const auto& canonical = (rec.pipeline ? rec.pipeline : full.pipeline)->CanonicalStages();
     for (u32 i = 0; i < rec.num_stages; ++i) {
+        const Shader::Info* const own = canonical[rec.sw[i]];
+        if (!own) return;
+        rec.own_identities[i] = own->identity;
+        rec.own_moving_keep[i] = own->moving_pictures;
+        rec.own_moving[i] = own->images.empty() && own->samplers.empty() ? nullptr : own->moving_pictures.get();
         const Shader::Info& info = *rec.infos[i];
         const auto& stage = full.stages[rec.sw[i]];
         rec.plans[i] = plans.Of(info, layouts[i], stage.num_user_data);
@@ -416,7 +453,7 @@ enum class PlanAnswer {
 
 /// The draw against a record by the plans of its stages.
 PlanAnswer CheckByPlans(const SeenRecord& rec, const AmdGpu::Regs& regs, Rasterizer::SelectedPipeline& selected,
-                        u64& key) {
+                        u64& key, bool numbers) {
     if (rec.plan_patches != Shader::SrtWalkerPatches()) return PlanAnswer::Stale;
     for (u32 i = 0; i < rec.num_stages; ++i) { // three lines a stage, most of them seen last a frame ago
         _mm_prefetch(reinterpret_cast<const char*>(rec.plans[i]), _MM_HINT_T0);
@@ -426,7 +463,9 @@ PlanAnswer CheckByPlans(const SeenRecord& rec, const AmdGpu::Regs& regs, Rasteri
     for (auto& stage : selected.stages) {
         stage.present = false;
         stage.seed.reset();
+        stage.contents = {};
     }
+    selected.vertices.number = 0;
     for (u32 i = 0; i < rec.num_stages; ++i) {
         const auto* pgm = regs.ProgramForStage(rec.hw[i]);
         if (!pgm || pgm->Address<VAddr>() != rec.pgm[i]) return PlanAnswer::OtherProgram;
@@ -442,12 +481,22 @@ PlanAnswer CheckByPlans(const SeenRecord& rec, const AmdGpu::Regs& regs, Rasteri
         out.flattened.resize(plan.FlatDwords());
         std::memcpy(out.flattened.data(), out.user_data.data(), sizeof(out.user_data));
     }
-    const auto made = PlanKey(rec, selected, true);
+    const auto made = PlanKey(rec, selected, true, numbers);
     if (!made) return PlanAnswer::Unreadable;
     key = *made;
     return key == rec.plan_key ? PlanAnswer::Same : PlanAnswer::Unlike;
 }
 
+} // namespace
+
+namespace {
+/// PERF-GTS-534: what a draw draws, as one number: its programs and its indices (without any: how many vertices).
+u64 DrawnThing(const AmdGpu::Regs& regs) {
+    constexpr u32 AutoIndex = 2; // VGT_DRAW_INITIATOR's SOURCE_SELECT; the index registers are an earlier draw's then
+    const u64 indices =
+        (regs.draw_initiator & 3) == AutoIndex ? 0 : regs.index_base_address.Address<VAddr>();
+    return Mix(Mix(regs.vs_program.address, regs.ps_program.address), indices ^ u64(regs.num_indices) << 40);
+}
 } // namespace
 
 struct Rasterizer::SeenTable {
@@ -462,6 +511,8 @@ struct Rasterizer::SeenTable {
     u64 fetch_unmaps{};
     u32 draws_since_tick{};
     u32 hits_unscanned{}; ///< hits the cache's scan cadence has not counted (NoteDrawsWithoutLookup)
+    DrawIdentity::Ordinals ordinals; ///< PERF-GTS-534: draws without a marker, by what they draw
+    u32 verify_turn{};
     u64 last_tag{};       ///< the last tagged draw's tag (stand-in tags count from it)
     u32 since_tag{};
     std::chrono::steady_clock::time_point coarse_now{std::chrono::steady_clock::now()};
@@ -815,12 +866,22 @@ void Rasterizer::ForgetPixelRun() {
 }
 
 bool Rasterizer::SeenSelectOn() {
-    static const bool on = EnvOn("SHADGT_SEEN_SELECT");
+    static const bool on = [] {
+        if (const char* value = std::getenv("SHADGT_SEEN_SELECT"); value && *value) {
+            return value[0] == '1' || value[0] == '2';
+        }
+#ifdef RYTY_GPU
+        // PERF-GTS-534, PERF-GT7-318: a game's default, measured with bindless only.
+        return VideoCore::CurrentTitleDefaults().recognise_draws && Common::BindlessOn();
+#else
+        return false;
+#endif
+    }();
     return on;
 }
 
 void Rasterizer::SeenWindow(SeenTable& t, bool force_line) {
-    static const bool stats_on = EnvOn("SHADGT_SEEN_STATS");
+    static const bool stats_on = EnvOn("SHADGT_SEEN_STATS") || SeenPlanMode() == 4;
     static const u32 ab_seconds = [] {
         const char* value = std::getenv("SHADGT_SEEN_AB");
         return value ? u32(std::strtoul(value, nullptr, 10)) : 0u;
@@ -877,9 +938,9 @@ void Rasterizer::SeenWindow(SeenTable& t, bool force_line) {
                 refused.empty() ? "" : refused.substr(1), s.not_canonical * per_frame);
     LOG_WARNING(Render_Vulkan,
                 "FEAT-SGT-080: seen phase {} more, a frame: stand-in tags {:.0f}; excluded quad {:.0f} "
-                "hull {:.0f} not plain {:.0f}; verify other program copy {}",
+                "hull {:.0f} not plain {:.0f}; verify other program copy {}, another variant that fits too {}",
                 t.phase_index, s.stand_in * per_frame, s.excluded[0] * per_frame,
-                s.excluded[1] * per_frame, s.excluded[2] * per_frame, s.verify_copy);
+                s.excluded[1] * per_frame, s.excluded[2] * per_frame, s.verify_copy, s.verify_other);
     MemoLine(t.phase_index, frames, ticks_per_us); // FEAT-SGT-084
     t.stats = {};
     t.window_start = now;
@@ -998,7 +1059,10 @@ u32 Rasterizer::SeenPlanMode() {
     static const u32 mode = [] {
         const char* value = std::getenv("SHADGT_SEEN_PLAN");
         if (!SeenSelectOn() || std::getenv("SHADGT_SEEN_AB")) return 0u; // (that one has phases of its own)
-        return value && (value[0] == '0' || value[0] == '2') ? u32(value[0] - '0') : 1u;
+        if (const char* select = std::getenv("SHADGT_SEEN_SELECT"); select && select[0] == '2') {
+            return 4u; // seen-select itself on and off in turns
+        }
+        return value && (value[0] == '0' || value[0] == '2' || value[0] == '3') ? u32(value[0] - '0') : 1u;
     }();
     return mode;
 }
@@ -1041,9 +1105,11 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
         const auto it = t.fetch_layouts.find(FetchAddress(info, user_data));
         return it != t.fetch_layouts.end() ? &it->second : nullptr;
     };
-    static const bool stats_on = EnvOn("SHADGT_SEEN_STATS") || std::getenv("SHADGT_SEEN_AB") || SeenPlanMode() == 2;
+    static const bool stats_on = EnvOn("SHADGT_SEEN_STATS") || std::getenv("SHADGT_SEEN_AB") || SeenPlanMode() >= 2;
     static const bool verify_env = EnvOn("SHADGT_SEEN_VERIFY");
-    const bool verify = verify_env || t.verify_phase;
+    // (In turns, one draw of 256 is selected in full as well, and compared.)
+    static const bool verify_some = SeenPlanMode() == 4;
+    const bool verify = verify_env || t.verify_phase || (verify_some && (++t.verify_turn & 255) == 0);
     const u64 start = stats_on ? __rdtsc() : 0;
     const auto& regs = liverpool->DrawRegs();
     const auto miss = [&](SeenReason reason) {
@@ -1052,7 +1118,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
     };
     if (++t.draws_since_tick >= 64) SeenTick(t);
     if (stats_on) ++t.stats.draws;
-    if (!t.phase_on) {
+    if (!t.phase_on || written.off) {
         auto full = SelectPipelineAhead();
         if (stats_on) t.stats.miss_ticks += __rdtsc() - start;
         return full;
@@ -1066,9 +1132,20 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
         const char* v = std::getenv("SHADGT_SEEN_STAND_IN");
         return !(v && v[0] == '0');
     });
+    // PERF-GTS-534: where the game has no markers at all (GT Sport; an update of GT7 whose draw calls are others), such a count
+    // never comes back, and a draw is known by what it draws. SHADGT_SEEN_CONTENT=1: every draw without a marker,
+    // 0: none.
+    static constinit Common::ReadOnce<bool> by_content_once;
+    const bool by_content = by_content_once([] {
+        const char* v = std::getenv("SHADGT_SEEN_CONTENT");
+        return v && *v ? v[0] == '1' : !DrawIdentity::Installed();
+    });
     if (tag != 0) {
         t.last_tag = tag;
         t.since_tag = 0;
+    } else if (by_content) {
+        tag = t.ordinals.TagOf(DrawnThing(regs), written.frame);
+        if (stats_on) ++t.stats.stand_in;
     } else if (stand_in) {
         tag = 0xFull << 44 | (Mix(t.last_tag, ++t.since_tag) & ((1ull << 44) - 1)) | 1;
         if (stats_on) ++t.stats.stand_in;
@@ -1141,7 +1218,9 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
         for (auto& stage : selected.stages) {
             stage.present = false;
             stage.seed.reset();
+            stage.contents = {}; // PERF-SGT-490
         }
+        selected.vertices.number = 0;
         SeenParts parts{};
         for (u32 i = 0; i < rec.num_stages; ++i) {
             const Shader::Info& info = *rec.infos[i];
@@ -1222,7 +1301,8 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
         if (bucket.tag[w] != tag || states[w] != state) continue;
         auto& rec = t.records[b * SeenWays + w];
         if (rec.epoch != epoch || !rec.planned) continue;
-        const PlanAnswer answer = CheckByPlans(rec, regs, selected, plan_keys[w]);
+        const PlanAnswer answer =
+            CheckByPlans(rec, regs, selected, plan_keys[w], (written.lean & AmdGpu::LeanNumbers) != 0);
         if (answer == PlanAnswer::Same) {
             plan_way = w;
             break;
@@ -1237,7 +1317,8 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
     }
     static constinit Common::ReadOnce<bool> check_all_once;
     const bool checked = plan_way != SeenWays &&
-                         (check_all_once([] { return EnvOn("SHADGT_SEEN_PLAN_VERIFY"); }) || (++t.plan_hits & 255) == 0);
+                         (check_all_once([] { return EnvOn("SHADGT_SEEN_PLAN_VERIFY"); }) ||
+                          (g_check_lookups && (++t.plan_hits & 255) == 0));
     for (u32 w = plan_way != SeenWays ? plan_way : 0; w < SeenWays; ++w) {
         if (bucket.tag[w] != tag) continue;
         if (states[w] != state) {
@@ -1324,15 +1405,21 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
         }
         if (verify) {
             ++t.stats.verified;
-            auto full = SelectPipelineAhead();
-            const bool same = full && full->pipeline == selected.pipeline &&
-                              std::ranges::all_of(std::views::iota(0u, u32(Shader::MaxStageTypes)),
+            SeenCapture compared;
+            compared.compare = rec.pipeline;
+            auto full = SelectPipelineAhead(nullptr, &compared);
+            const bool alike = full && std::ranges::all_of(std::views::iota(0u, u32(Shader::MaxStageTypes)),
                                                   [&](u32 s) {
                                                       const auto& a = full->stages[s];
                                                       const auto& c = selected.stages[s];
                                                       return a.present == c.present &&
                                                              (!a.present || a.num_user_data == c.num_user_data);
                                                   });
+            const bool same = alike && full->pipeline == selected.pipeline;
+            // Two variants of a shader can fit a draw, and the lookup takes the one it found last (which draws came
+            // before decides): the record's is as good.
+            const bool fits = alike && !same && compared.also_fits;
+            t.stats.verify_other += fits;
             // Same pipeline and stages, but another copy of a stage's program (the full path
             // binds whichever copy its lookup matched): counted apart from real failures.
             if (same) {
@@ -1354,7 +1441,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
                     }
                 }
             }
-            if (!same) {
+            if (!same && !fits) {
                 static std::atomic<u32> logged{};
                 if (++t.stats.verify_failed, logged.fetch_add(1) < 20) {
                     LOG_WARNING(Render_Vulkan,
