@@ -25,6 +25,7 @@ struct Track {
     TrackLine centre;
     float length = 0.0f;
     int course = -1;  ///< the game's number for this track (and layout), -1 if it could not be read
+    int course_other = -1; ///< the same number from the race's second place (FIX-GT7-466)
 };
 
 /// The part that knows nothing of the running PS4 game: the PS5 program's Sophy code, loaded from the

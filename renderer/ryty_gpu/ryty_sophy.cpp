@@ -153,12 +153,20 @@ bool ReadLine(u64 object, TrackLine& line, u8& side) {
 }
 
 // The game's number for the track and layout of this race (11 = High Speed Ring, 16 = Fuji, 896 = Autopolis),
-// kept in two of the race's objects: -1 unless both are there and agree.
-int CourseNumber(u64 race) {
+// kept in two of the race's objects. FIX-GT7-466: each place is read on its own (-1 if it is not there): in some
+// races they are not both there, or not yet, and "not read" was taken for "a track Sophy does not know".
+struct CourseNumbers {
+    int a = -1, b = -1;
+    bool Any() const { return a > 0 || b > 0; }
+};
+CourseNumbers ReadCourseNumbers(u64 race) {
+    CourseNumbers n;
     const u64 a = Ptr(race + 0x60), b = Ptr(Ptr(race + 0x30) + 0x4b8);
-    if (!a || !b || !Readable(a + 0x48, 4) || !Readable(b + 0x40, 4)) return -1;
-    const std::int32_t number = At<std::int32_t>(a + 0x48);
-    return number > 0 && number == At<std::int32_t>(b + 0x40) ? number : -1;
+    if (a && Readable(a + 0x48, 4)) n.a = At<std::int32_t>(a + 0x48);
+    if (b && Readable(b + 0x40, 4)) n.b = At<std::int32_t>(b + 0x40);
+    if (n.a <= 0 || n.a > 100000) n.a = -1;
+    if (n.b <= 0 || n.b > 100000) n.b = -1;
+    return n;
 }
 
 // The race's track: a centre line and two edges, each point with its distance along the track.
@@ -276,9 +284,13 @@ DWORD WINAPI Thread(void*) {
                 }
                 std::fprintf(stderr, "[sophy] FEAT-GT7-464: the PS5 program and the network are loaded (%.2f s)\n", Seconds() - t);
             }
-            if (!g_all_tracks && !core.Knows(track.course)) {
-                std::fprintf(stderr, "[sophy] FEAT-GT7-464: Sophy was not trained on this track (number %d): the game's own drivers\n",
-                             track.course);
+            if (!g_all_tracks && !core.Knows(track.course) && !core.Knows(track.course_other)) {
+                if (track.course < 0 && track.course_other < 0) {
+                    std::fprintf(stderr, "[sophy] FIX-GT7-466: this race's track number could not be read: the game's own drivers\n");
+                } else {
+                    std::fprintf(stderr, "[sophy] FEAT-GT7-464: Sophy was not trained on this track (number %d or %d): the game's own drivers\n",
+                                 track.course, track.course_other);
+                }
                 std::lock_guard lock(g.mutex);
                 g.race_failed = true;
                 continue;
@@ -336,6 +348,7 @@ struct Racing {
     double last_frame = 0.0, since_decision = 0.0, last_answer = 0.0;
     float last_position[3] = {};
     bool told_no_track = false;
+    double number_asked = 0.0;   // FIX-GT7-466: since when the track's number is waited for
     bool specs_there = false;    // the cars' data was filled with the cars in place
 };
 Racing r;
@@ -372,6 +385,7 @@ void NewRace(u64 race, u64 course, u64 records) {
     r.records = records;
     r.asked_for_race = false;
     r.told_no_track = false;
+    r.number_asked = 0.0;
     r.specs_there = false;
     r.since_decision = 0.0;
     std::lock_guard lock(g.mutex);
@@ -452,12 +466,20 @@ void OnFrame() {
         Track track;
         if (!ReadTrack(course, track)) {
             if (!r.told_no_track) {
-                std::fprintf(stderr, "[sophy] FEAT-GT7-464: this track's lines are not there yet (number %d)\n", CourseNumber(race));
+                const CourseNumbers n = ReadCourseNumbers(race);
+                std::fprintf(stderr, "[sophy] FEAT-GT7-464: this track's lines are not there yet (number %d or %d)\n", n.a, n.b);
             }
             r.told_no_track = true;
             return;
         }
-        track.course = CourseNumber(race);
+        // FIX-GT7-466: the track's number may come a little after its lines: up to 10 s are waited for it.
+        const CourseNumbers numbers = ReadCourseNumbers(race);
+        if (!numbers.Any() && !g_all_tracks) {
+            if (r.number_asked == 0.0) r.number_asked = now;
+            if (now - r.number_asked < 10.0) return;
+        }
+        track.course = numbers.a;
+        track.course_other = numbers.b;
         r.asked_for_race = true;
         std::lock_guard lock(g.mutex);
         g.track = std::move(track);
