@@ -30,6 +30,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_wheel.h"
 #include "ryty_gpu/ryty_wheel_force.h"
 
@@ -167,24 +168,63 @@ void Read(u8* data) {
     std::scoped_lock lock{g_shaper_mutex};
     g_shaper.Steering(Seconds(), (float(steering) - 32768.0f) / 65536.0f * g_range);
 }
+
+/// FEAT-GT7-789: Options held for 0.7 s, on a controller or a wheel, makes where the head is the middle of the headset's view.
+/// The game opens its pause menu as soon as the button goes down, so it gets a short press only once that is over, and a long one
+/// not at all. Without a headset nothing changes.
+void HoldOptions(int handle, u8* data) {
+    constexpr u32 Options = 0x8; // PadData::buttons, the first word
+    constexpr double Hold = 0.7, Tap = 0.1;
+    struct Button {
+        bool down = false, done = false;
+        double since = 0.0, tap_until = 0.0;
+    };
+    static std::mutex mutex;
+    static std::array<Button, 64> buttons;
+    std::scoped_lock lock{mutex};
+    Button& b = buttons[u32(handle) % buttons.size()];
+    if (!Vulkan::RytyVr::HeadsetRuns()) {
+        b = {};
+        return;
+    }
+    u32 pressed;
+    std::memcpy(&pressed, data, sizeof(pressed));
+    const bool down = (pressed & Options) != 0;
+    const double now = Seconds();
+    if (down && !b.down) b.since = now, b.done = false;
+    if (down && !b.done && now - b.since >= Hold) {
+        b.done = true;
+        Vulkan::RytyVr::AskRecentre();
+        std::fprintf(stderr, "[wheel] Options held: the headset's view gets a new middle\n");
+    }
+    if (!down && b.down && !b.done) b.tap_until = now + Tap;
+    b.down = down;
+    pressed = now < b.tap_until ? pressed | Options : pressed & ~Options;
+    std::memcpy(data, &pressed, sizeof(pressed));
+}
+
 int PS4_SYSV_ABI ReadHook(int handle, u8* data) {
     const int result = g_read(handle, data);
     if (handle == WheelHandle && result == 0 && data) Read(data + UniqueData);
+    if (result == 0 && data) HoldOptions(handle, data);
     return result;
 }
 int PS4_SYSV_ABI ReadsHook(int handle, u8* data, int count) {
     const int result = g_reads(handle, data, count);
     if (handle == WheelHandle && result > 0 && data) Read(data + UniqueData);
+    if (result > 0 && data) HoldOptions(handle, data);
     return result;
 }
 int PS4_SYSV_ABI PadReadHook(int handle, u8* data) {
     const int result = g_pad_read(handle, data);
     if (handle == WheelHandle && result == 0 && data) Read(data + UniqueData);
+    if (result == 0 && data) HoldOptions(handle, data);
     return result;
 }
 int PS4_SYSV_ABI PadReadsHook(int handle, u8* data, int count) {
     const int result = g_pad_reads(handle, data, count);
     if (handle == WheelHandle && result > 0 && data) Read(data + UniqueData);
+    if (result > 0 && data) HoldOptions(handle, data);
     return result;
 }
 

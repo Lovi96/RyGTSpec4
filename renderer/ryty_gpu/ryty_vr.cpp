@@ -178,6 +178,7 @@ bool EvenMotion() {
 
 u8* g_game{};                  // the game's address 0, once its code was checked
 std::atomic<bool> g_running{}; // the session shows frames
+std::atomic<bool> g_recentre_asked{}; // FEAT-GT7-789
 
 std::mutex g_views_mutex;
 Views g_views;                     // the newest from the headset
@@ -2329,7 +2330,7 @@ private:
             lost = true;
             return;
         }
-        if (KeyPressed(VK_HOME, home_down)) {
+        if (KeyPressed(VK_HOME, home_down) || g_recentre_asked.exchange(false, std::memory_order_relaxed)) {
             recentre = true;
         }
         if (recentre) {
@@ -5371,6 +5372,14 @@ void Start(const Instance& instance, u32 queue_family, u32 queue_index, u32 copy
     std::thread{[=] {
         Headset{queue_family, queue_index, copy_family, copy_index}.Run();
     }}.detach();
+}
+
+bool HeadsetRuns() {
+    return g_running.load(std::memory_order_relaxed);
+}
+
+void AskRecentre() {
+    g_recentre_asked.store(true, std::memory_order_relaxed);
 }
 
 bool InStereo() {

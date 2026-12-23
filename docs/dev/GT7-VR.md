@@ -87,7 +87,9 @@ The second eye's interface surface is gone too: the interface's drawing context 
   (invalid read at `0x5b8e000`, like the one below 2026-12-18), so a pause keeps stereo. Cause not found.
   The second eye's interface surface is patched at start.
 - **Elsewhere** the game's flat picture is shown on a 2.4 m wide screen, 2 m away.
-- **Recentre**: when the headset is first in use, when stereo goes on, and with Home.
+- **Recentre**: when the headset is first in use, when stereo goes on, with Home, and with Options held for 0.7 s on a
+  controller or a wheel (FEAT-GT7-789, `HoldOptions` in `ryty_wheel.cpp`). The game opens its pause menu when the button goes
+  down, so in the headset it gets a short press only once that is over, and a long one not at all.
 
 Lines starting `[vr]` in stderr.log tell what it did, with the frame rates every ten seconds.
 
@@ -260,6 +262,16 @@ for the binding and the fixed 12 ms, for a margin above 45.
 - Foveated rendering and the sharp view with a real gaze: tested with a pretended one and the middle only.
 - The sharp view at night, in rain, in other cars and on other tracks.
 - HDR output on the flat screen, frame generation, and what DLSS does to two views.
+
+## Spray and smoke in squares (GFX-GT7-787)
+
+The game draws spray, smoke and dust into 160 x 213 texels an eye and lays them over the picture with ps df9189f9: four texels
+at random places up to four texels away, by a tile of noise, weighed by depth, evened out by its smoothing over time. In the
+sharp view a texel is some 25 pixels wide and a number of the noise three: squares behind every wheel. `vr_spray.frag` takes
+its place (`SprayPatch`): nine texels, a quadratic B-spline, the depth counting in proportion to the distance. The step is in
+`kSteps` as one that looks the depth up by pixel, so the sharp view uses its own. `SHADGT_VR_SPRAY=0`: the game's.
+Pictures, High Speed Ring in rain (reldev-769, 22 December): the game's has blocks over the wiper and bands behind cars, ours
+neither; the wiper's jagged pieces in rain were these blocks. Fine specks beside wheels are in both.
 
 ## Black when the head is far from the driver's place
 

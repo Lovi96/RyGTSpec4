@@ -79,6 +79,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_REPEAT_PICTURES|flag|Native recorder & sync|on|0 = off|A repeated draw with only other vertices or tables keeps the pictures of the one before it (PERF-GT7-768).",
     "RYGTSW1|SHADGT_TWIN_MEMO|flag|Native recorder & sync|on|0 = off|The depth and colour pictures at one address remember each other instead of being looked up at each use (PERF-GT7-765).",
     "RYGTSW1|SHADGT_DEPTH_READ_RUNS|flag|Native recorder & sync|on in GT7|0 = off|Draws in a row that sample the depth they are tested against stay in one pass (PERF-GT7-426).",
+    "RYGTSW1|SHADGT_VR_SPRAY|flag|VR|on with SHADGT_VR_FOCUS=1|0 = the game's own way|GT7 in the headset: spray, smoke and dust are laid over the picture smoothly, not in squares (GFX-GT7-787).",
     "RYGTSW1|SHADGT_VR_NOISE|flag|VR|on|0 = off|GT7 in the headset: in the sharp view the noise that softens shadows and lights goes by the view's own pixels, so it evens out (GFX-GT7-429).",
     "RYGTSW1|SHADGT_VR_MIRROR_SCALE|choice|VR|1|1 = the game's own size; 1.5; 2|GT7 in the headset: the size of the pictures in the car's mirrors, times 1024x256 an eye (GFX-GT7-733).",
     "RYGTSW1|SHADGT_VR_BLOOM_FINE|flag|VR|off|1 = on|GT7 in the headset: the glow round bright lights is made from a picture as fine as on a monitor, not from one of half the sides (GFX-GT7-733).",

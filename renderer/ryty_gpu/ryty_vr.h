@@ -55,6 +55,10 @@ struct StarBoxScope {
 /// SHADGT_VR=1.
 bool Requested();
 
+/// FEAT-GT7-789: whether the headset shows the game, and: where the head is now becomes the middle, as with Home.
+bool HeadsetRuns();
+void AskRecentre();
+
 /// The hooks and patches in the game's code (DllMain, before the game runs).
 void InstallGamePatches(u8* exe_base);
 
@@ -141,6 +145,10 @@ std::optional<vk::RenderingFragmentShadingRateAttachmentInfoKHR> PassRates(u32 w
 inline bool Requested() {
     return false;
 }
+inline bool HeadsetRuns() {
+    return false;
+}
+inline void AskRecentre() {}
 inline void InstallGamePatches(u8*) {}
 inline float MonitorAspect() {
     return 0.0f;

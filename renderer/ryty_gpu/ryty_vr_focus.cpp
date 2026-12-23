@@ -39,6 +39,7 @@
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_focus.h"
 #include "ryty_gpu/native/card_trail.h"
+#include "video_core/host_shaders/vr_spray_frag.h"
 #include "video_core/host_shaders/vr_taa_frag.h"
 
 namespace Vulkan::RytyVr {
@@ -140,7 +141,7 @@ enum class Step : u8 { None, Fog, Smooth, Final, Sky, Depth };
 // GFX-GT7-367: cfa125dd is the game's full TAA (SHADGT_VR_GAME_TAA=3), with 5ab75ff4's constants; unknown
 // here, the sharp view read the wide view's TAA result, enlarged: no sharper than the rest.
 // FIX-GT7-736: without 86833379 all of Road Atlanta was the wide view, enlarged, up to the letters.
-constexpr std::array<std::pair<u32, Step>, 13> kSteps{{{0xfe46fd51, Step::Fog},
+constexpr std::array<std::pair<u32, Step>, 14> kSteps{{{0xfe46fd51, Step::Fog},
                                                        {0x86833379, Step::Sky},
                                                        {0x5ab75ff4, Step::Smooth},
                                                        {0xcfa125dd, Step::Smooth},
@@ -152,6 +153,7 @@ constexpr std::array<std::pair<u32, Step>, 13> kSteps{{{0xfe46fd51, Step::Fog},
                                                        {0xf74903c8, Step::Depth},
                                                        {0x05ba82c6, Step::Depth},
                                                        {0xeaba226d, Step::Depth},
+                                                       {0xdf9189f9, Step::Depth},   // GFX-GT7-787
                                                        {0xe21aace6, Step::Depth}}}; // GFX-GT7-735
 /// A descriptor push with what it points to.
 struct Kept {
@@ -2207,6 +2209,29 @@ bool TaaPatch(std::span<const u32> code, std::vector<u32>& out) {
     }
     if (seen != 15) return false;
     out.assign(std::begin(::VR_TAA_FRAG), std::end(::VR_TAA_FRAG));
+    return true;
+}
+
+// GFX-GT7-787: known by its numbers too. Not the one for a depth with several samples a pixel, which the headset's has not.
+bool SprayPatch(std::span<const u32> code, std::vector<u32>& out) {
+    static const bool wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_SPRAY");
+        return FocusWanted() && !(env && env[0] == '0');
+    }();
+    if (!wanted || code.size() <= 5 || code[0] != 0x07230203) return false;
+    constexpr std::array<u32, 3> kNumbers{0x410028f6u, 0xc080a9a0u, 0x3a03126fu}; // 8.01, -4.0207, 0.0005
+    u32 seen = 0;
+    for (size_t at = 5; at < code.size();) {
+        const u32 words = code[at] >> 16, op = code[at] & 0xffff;
+        if (words == 0 || words > code.size() - at || op == 54) break;
+        if (op == 25 && words > 6 && code[at + 6] != 0) return false;
+        for (u32 i = 0; op == 43 && words == 4 && i < 3; ++i) {
+            if (code[at + 3] == kNumbers[i]) seen |= 1u << i;
+        }
+        at += words;
+    }
+    if (seen != 7) return false;
+    out.assign(std::begin(::VR_SPRAY_FRAG), std::end(::VR_SPRAY_FRAG));
     return true;
 }
 
