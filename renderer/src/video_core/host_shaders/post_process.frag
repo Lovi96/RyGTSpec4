@@ -203,6 +203,13 @@ bool continue_edge(vec2 p) {
     return p.x < 370.0 / 1920.0 && dot(d, d) <= radius * radius;
 }
 
+// FIX-GT7-852: keep Settings with the pause buttons where the list crosses
+// the dashboard. Exclude its moved copy and retain the original pixels.
+bool pause_control(vec2 p, float list_end) {
+    return continue_edge(p) || (p.x >= 940.0 / 1920.0 && p.x < 1265.0 / 1920.0 &&
+                                p.y >= 0.55 && p.y < list_end);
+}
+
 void main() {
     uv = frag_uv;
     bool bar = false;
@@ -254,7 +261,11 @@ void main() {
         // The selected Retry/Exit button distinguishes it from tyre selection.
         const bool result_hud = (pp.hud & 2u) != 0u && (pp.hud & 4u) == 0u &&
                                 hud_bar_state.z != 0.0;
-        const bool letterboxed = (pp.hud & 2u) != 0u && (hud_bar.y != 0.0 || result_hud);
+        // FIX-GT7-852: a nested window replaces the HUD with a 16:9 picture.
+        // Its top centre can contain scenery, not the plain pause dimmer.
+        const bool pause_panel = (pp.hud & 4u) != 0u && hud_bar_state.w == -1.0;
+        const bool letterboxed = (pp.hud & 2u) != 0u &&
+                                 (hud_bar.y != 0.0 || result_hud || pause_panel);
         const bool matte_extension = letterboxed && !result_hud &&
                                      (uv.y < pp.hud_y0 || uv.y > pp.hud_y1);
         const bool letterbox_content = letterboxed && !matte_extension;
@@ -292,6 +303,8 @@ void main() {
         const bool overlay = !letterboxed && (layout_.count.y == 0u || layout_.count.x == 0u) &&
                              cover_top < 0.9 && cover_bottom < 0.9;
         const bool paused_hud = (pp.hud & 4u) != 0u && !letterboxed;
+        const bool pause_footer = paused_hud && hud_bar_state.w == -2.0;
+        const float footer_start = 860.0 / 1080.0; // In the gap above the adjustment strip.
         // FIX-GT7-281: A-9's title shadow spans the lap timer and track map. Move
         // the upper strip as one, ending above the countdown circle (row 420).
         // FIX-GT7-289: early pause can leave the title visible. Its shadow must
@@ -338,8 +351,12 @@ void main() {
             const HudWidget w = layout_.widgets[i];
             if (inside(uv, w.dst)) {
                 hud_uv = w.src.xy + (uv - w.dst.xy) / w.dst.zw * w.src.zw;
+                // FIX-GT7-852: a moved dashboard must not take part of the footer.
+                if (pause_footer && hud_uv.y >= footer_start) {
+                    continue;
+                }
                 // FIX-GT7-290: suppress the lifted copy of Continue.
-                if (paused_hud && continue_edge(hud_uv)) {
+                if (paused_hud && pause_control(hud_uv, hud_bar_state.w)) {
                     break;
                 }
                 shown = true;
@@ -350,7 +367,10 @@ void main() {
         // Give its centred pixels priority over the destination widget.
         const vec2 centered = vec2((uv.x - pp.hud_x0) / (pp.hud_x1 - pp.hud_x0),
                                    (uv.y - pp.hud_y0) / band_height);
-        if (paused_hud && continue_edge(centered)) {
+        if (pause_footer && uv.y >= 1.0 - (1.0 - footer_start) * band_height) {
+            hud_uv = vec2(uv.x, 1.0 - (1.0 - uv.y) / band_height);
+            shown = true;
+        } else if (paused_hud && pause_control(centered, hud_bar_state.w)) {
             hud_uv = centered;
             shown = true;
         } else if (menu_bar_hud && uv.x >= pp.hud_x0 && uv.x <= pp.hud_x1) {
@@ -380,7 +400,7 @@ void main() {
             hud_uv = vec2(uv.x, 1.0 - (1.0 - uv.y) / band_height);
             shown = true;
         } else if (!shown && !title_area && uv.x >= pp.hud_x0 && uv.x <= pp.hud_x1 && uv.y >= pp.hud_y0 &&
-            uv.y <= pp.hud_y1) {
+            uv.y <= pp.hud_y1 && !(pause_footer && centered.y >= footer_start)) {
             hud_uv = centered;
             shown = true;
             for (uint i = 0u; i < count; ++i) {

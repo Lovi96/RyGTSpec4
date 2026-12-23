@@ -15,7 +15,9 @@ layout (binding = 1) uniform sampler2D hudWhite;
 // z = strongest coverage shared across both sides of the Lap time widget,
 // w = opacity of a uniform black fade in the race picture.
 // state: x = the last frames' answer, y = how many frames in a row gave it,
-// z = the Retry/Exit pair on a license or mission result.
+// z = the Retry/Exit pair on a license or mission result,
+// w = FIX-GT7-852 pause layout: -2 for a footer, -1 for a window, 0 for buttons,
+// or the bottom of the Settings list in HUD coordinates.
 layout (std430, binding = 2) buffer HudBar {
     vec4 result;
     vec4 state;
@@ -67,6 +69,28 @@ bool ResultButton(float x) {
     return c.r > 0.05 && c.r > ratio * max(c.g, c.b);
 }
 
+// FIX-GT7-852: image and camera adjustments cover the full width from row
+// 880 down. Check both margins across that edge, away from the gauges.
+bool AdjustmentEdge(float x) {
+    return Coverage(vec2(x, 900.0 * Row)) - Coverage(vec2(x, 850.0 * Row)) > 0.25;
+}
+
+// The Settings list extends below the pause buttons, above the
+// gauges. A nested window covers the left probe too, or replaces the screen.
+float PauseLayout(bool full) {
+    if (full) {
+        return -1.0;
+    }
+    if (min(Coverage(vec2(0.51, 0.61)), Coverage(vec2(0.64, 0.61))) < 0.9) {
+        return AdjustmentEdge(0.05) && AdjustmentEdge(0.95) ? -2.0 : 0.0;
+    }
+    if (Coverage(vec2(0.40, 0.61)) >= 0.9) {
+        return -1.0;
+    }
+    // Licenses have an extra Ghost Settings row.
+    return (Coverage(vec2(0.64, 0.77)) >= 0.9 ? 860.0 : 800.0) * Row;
+}
+
 void main() {
     const uint id = gl_LocalInvocationID.x;
     if (id == 0u) {
@@ -93,6 +117,7 @@ void main() {
         s.z = (ResultButton(0.40) || ResultButton(0.60)) &&
               Coverage(vec2(0.50, 0.03)) > 0.1 &&
               Coverage(vec2(0.75, 0.95)) > 0.1 ? 1.0 : 0.0;
+        s.w = PauseLayout(found != 0.0);
         state = s;
         result.y = matte_columns >= 14u ? 1.0 : 0.0;
         float fade = FadeOpacity(vec2(0.32, 0.33));
