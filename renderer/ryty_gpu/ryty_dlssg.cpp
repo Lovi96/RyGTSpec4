@@ -1196,6 +1196,13 @@ void Prepare(vk::Device device, VmaAllocator allocator, vk::CommandBuffer cmdbuf
         CreateAuxImages(g_sl.fg, device, allocator, cmdbuf, size);
     }
     const bool inputs_ready = scene_valid || (flat_inputs && g_sl.fg.Ready(size));
+    // Test build only (FIX-GT7-320): which inputs generation works from, each time that changes.
+    static int last_scene_valid = -1;
+    if (last_scene_valid != int(scene_valid)) {
+        last_scene_valid = int(scene_valid);
+        LOG_WARNING(Render_Vulkan, "FIX-GT7-320: frame generation uses {} depth and motion",
+                    scene_valid ? "the scene's" : "flat");
+    }
 #ifdef SHADGT_DIAGNOSTICS
     {
         bool gameplay_ready, telemetry_valid;
