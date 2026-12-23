@@ -95,7 +95,8 @@ and how to start it were learned from VODKA 0.9.1 and openNR. No code of theirs 
   by third parties. NVIDIA's licence does not allow changed files. RyGT does not ship it; the launcher
   downloads it after a warning. The plugin loads only the build whose SHA-256 it knows, calls its Vulkan
   functions directly, and answers its question for the calling module's name with `nvngx.dll`, as it
-  expects NVIDIA's NGX core. Not under Wine, and not beside MFG-Unlocker (the two can hang the GPU).
+  expects NVIDIA's NGX core. Not under Wine, and beside MFG-Unlocker only with
+  `SHADGT_DLSS_NEURAL_WITH_FG=1` (the two can hang the GPU).
 
 ## Tests
 

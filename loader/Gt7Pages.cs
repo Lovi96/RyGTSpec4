@@ -175,6 +175,7 @@ namespace RyGT
                        new[] { "Natural (recommended)", "Standard", "Cinematic" }, "1");
             neuralList("Strength", "dlss_neural_strength", new[] { "1", "0.75", "0.5", "0.25" },
                        new[] { "100%", "75%", "50%", "25%" }, "1");
+            var neuralWithFg = AddOption(neural, "Allow with NVIDIA DLSS frame generation (can hang the GPU)", "GPU", "dlss_neural_with_fg", false);
             bool neuralSigned = false; // which of the two models this PC's card takes
             try { neuralSigned = VulkanDevices.Enumerate().Any(gpu => DlssDownload.NeuralSignedRuns(gpu.Name)); }
             catch (Exception) { }
@@ -214,12 +215,14 @@ namespace RyGT
                     !RendererReads("SHADGT_DLSS_NEURAL") ? "This renderer does not have it."
                     : !DlssDownload.NeuralInstalled(dlssDir, neuralSigned) ? "RTX cards only, driver 610.88 or newer. Download the model below first."
                     : method.SelectedIndex != 3 ? "Needs NVIDIA DLSS as the upscaling method."
-                    : fg.SelectedIndex == 2 ? "Does not run together with NVIDIA DLSS frame generation: turn that off first."
+                    : fg.SelectedIndex == 2 && !neuralWithFg.Checked ? "Off while NVIDIA DLSS frame generation is on: turn that off, or allow both above."
                     : ReadSetting("GPU", "hdr_allowed", false) ? "Needs HDR output off (Display page)."
                     : proMode != "off" && proMode != "1080p" ? "Needs PS4 Pro mode off, or on a 1080p TV."
-                    : "Ready. It repaints light and materials in the race picture, not the HUD. It costs many frames and a lot of " +
+                    : (fg.SelectedIndex == 2 ? "Ready, together with frame generation. On RTX 20, 30 and 40 this pair can hang the GPU and close the game. " : "Ready. ") +
+                      "It repaints light and materials in the race picture, not the HUD. It costs many frames and a lot of " +
                       "video memory; if the game slows down or stops, lower the model resolution or turn it off.";
             };
+            neuralWithFg.CheckedChanged += delegate { refreshNeural(); };
             neuralNote.VisibleChanged += delegate { if (neuralNote.Visible) refreshNeural(); };
             Action refresh = delegate
             {
@@ -1461,10 +1464,12 @@ namespace RyGT
                         start.EnvironmentVariables["SHADGT_DLSSG_FRAMES"] = DlssgFrames(root).ToString();
                     if (!start.EnvironmentVariables.ContainsKey("SHADGT_UPSCALE_QUALITY"))
                         start.EnvironmentVariables["SHADGT_UPSCALE_QUALITY"] = GpuSetting(root, "upscale_quality") as string ?? "auto";
-                    // FEAT-RT-172: DLSS 5 neural rendering. Never beside DLSS frame generation: with MFG-Unlocker
-                    // the two can hang the GPU.
-                    if (Equals(GpuSetting(root, "dlss_neural"), true) && !Equals(GpuSetting(root, "dlssg_enabled"), true))
+                    // FEAT-RT-172: DLSS 5 neural rendering. Beside DLSS frame generation only when allowed: with
+                    // MFG-Unlocker the two can hang the GPU.
+                    bool neuralWithFg = Equals(GpuSetting(root, "dlss_neural_with_fg"), true);
+                    if (Equals(GpuSetting(root, "dlss_neural"), true) && (neuralWithFg || !Equals(GpuSetting(root, "dlssg_enabled"), true)))
                     {
+                        start.EnvironmentVariables["SHADGT_DLSS_NEURAL_WITH_FG"] = neuralWithFg ? "1" : "0";
                         start.EnvironmentVariables["SHADGT_DLSS_NEURAL"] = "1";
                         start.EnvironmentVariables["SHADGT_DLSS_NEURAL_SCALE"] = GpuSetting(root, "dlss_neural_scale") as string ?? "0.5";
                         start.EnvironmentVariables["SHADGT_DLSS_NEURAL_PRESET"] = GpuSetting(root, "dlss_neural_preset") as string ?? "2";
