@@ -910,6 +910,23 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             } // PERF-SGT-457
         }
         if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-buffer id={} stage={} program={:#x} binding={} descriptor={} special={} written={} handle={:#x} offset={} range={} direct={}",SceneTrace::Id(),u32(stage.sw_stage),stage.pgm_hash,binding.unified,buffer_index,desc.IsSpecial(),desc.is_written,reinterpret_cast<u64>(static_cast<VkBuffer>(info.buffer)),info.offset,info.range,stage.uses_direct));
+#ifdef RYGT_VR_DEV
+        // DIAG-GT7-804: where the rain's lists lie, whichever way they were bound
+        if (stage.pgm_hash == 0x9dec127e || stage.pgm_hash == 0x11dde19e || stage.pgm_hash == 0xf1badc8e || stage.pgm_hash == 0xf13d135c) {
+            static std::unordered_map<u64, u32> seen;
+            static std::mutex seen_mutex;
+            std::scoped_lock lock{seen_mutex};
+            if (u32& n = seen[stage.pgm_hash * 64 + binding.unified]; n++ % 600 == 5) {
+                const auto is = [&](const auto& held) { return held && vk::Buffer{Handle<VkBuffer_T>(held->NativeHandle())} == info.buffer; };
+                const char* how = "IN PLACE";
+                for (const auto& [at, region] : regions) if (is(region.buffer)) how = "region";
+                for (const auto& [at, mirror] : mirrors) if (is(mirror.buffer)) how = "mirror";
+                for (const auto& chunk : Ctx().stream.chunks) if (is(chunk.buffer)) how = "copied";
+                std::fprintf(stderr, "[rain] %llx slot %u offset %llx size %llx %s\n", static_cast<unsigned long long>(stage.pgm_hash), u32(binding.unified),
+                             static_cast<unsigned long long>(info.offset), static_cast<unsigned long long>(info.range), how);
+            }
+        }
+#endif
         b.buffers.push_back(info);
         b.write_sets.push_back(u8(Shader::Backend::StageSet(u32(stage.sw_stage)))); // SHD-002
         b.AppendStorageWrite(binding.unified++, in_place_storage_writes);

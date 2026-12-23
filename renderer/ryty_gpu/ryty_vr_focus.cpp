@@ -36,6 +36,7 @@
 #include <bit>
 #include <vector>
 
+#include "ryty_vr_rain_patch.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_focus.h"
 #include "ryty_gpu/native/card_trail.h"
@@ -1640,7 +1641,9 @@ void CountFrame(bool wanted) {
 struct Measured {
     std::string name;
     u32 draws{};
+    std::string shader; ///< the last draw's
 };
+std::string ShaderOfLast(VkCommandBuffer cmd);
 constexpr u32 MeasuredMost = 1024;
 std::atomic<bool> g_measure{};
 std::mutex g_measure_mutex;
@@ -1663,21 +1666,53 @@ u32 MeasureBegin(VkCommandBuffer cmd, std::string name) {
     Real.vkCmdBeginQuery(cmd, g_measure_stats, at, 0);
     return at;
 }
-void MeasureEnd(VkCommandBuffer cmd, u32 at, u32 draws) {
+void MeasureEnd(VkCommandBuffer cmd, u32 at, u32 draws, std::string shader = {}) {
     if (at == ~0u) return;
     Real.vkCmdEndQuery(cmd, g_measure_stats, at);
     Real.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_measure_times, at * 2 + 1);
     std::scoped_lock lock{g_measure_mutex};
     g_measured[at].draws = draws;
+    if (shader.empty() && g_measured[at].name.starts_with("sharp-of ")) shader = g_measured[std::stoul(g_measured[at].name.substr(9))].shader;
+    g_measured[at].shader = std::move(shader);
 }
-void MeasureFrame(bool wanted) {
-    static bool before = false;
-    const bool start = wanted && !std::exchange(before, wanted);
+/// Word "passavg": a frame in ten measured again and again; every 12 of them the mean of each shader's passes (its last draw's), dearest first.
+void MeasureAverage(const Measured& one, double us, u64 pixels, bool end) {
+    struct Sum {
+        double us{}, most{};
+        u64 pixels{};
+        u32 passes{};
+    };
+    static std::map<std::string, Sum> sums;
+    static u32 frames = 0;
+    if (!end) {
+        Sum& sum = sums[(one.name.starts_with("sharp") ? "sharp " : one.name == "between" ? "between " : "wide  ") + one.shader];
+        sum.us += us, sum.most = std::max(sum.most, us), sum.pixels += pixels, ++sum.passes;
+        return;
+    }
+    if (++frames < 12) return;
+    std::vector<std::pair<std::string, Sum>> all(sums.begin(), sums.end());
+    std::ranges::sort(all, [](const auto& a, const auto& b) { return a.second.us > b.second.us; });
+    double total = 0;
+    for (const auto& [name, sum] : all) total += sum.us;
+    std::fprintf(stderr, "[passavg] %u frames, %.0f us a frame in passes and between\n", frames, total / frames);
+    for (size_t i = 0; i < std::min<size_t>(all.size(), 40); ++i) {
+        const Sum& sum = all[i].second;
+        std::fprintf(stderr, "[passavg] %7.1f us %5.1f passes, dearest %6.0f, %8.2f M pixels  %s\n", sum.us / frames, double(sum.passes) / frames, sum.most,
+                     double(sum.pixels) / frames / 1e6, all[i].first.c_str());
+    }
+    sums.clear(), frames = 0;
+}
+void MeasureFrame(bool wanted, bool average) {
+    static bool before = false, averaging = false;
+    const bool start = (wanted && !before) || average;
+    before = wanted;
     if (g_measure) {
         g_measure = false;
-        g_measure_wait = 60; // until the card is surely done with it
+        g_measure_wait = averaging ? 9 : 60; // until the card is surely done with it
     } else if (g_measure_wait > 0 && --g_measure_wait == 0) {
         std::scoped_lock lock{g_measure_mutex};
+        u64 ended = 0;
+        std::string last;
         for (u32 i = 0; i < g_measured.size(); ++i) {
             u64 s[8]{}, t[2]{};
             if (Real.vkGetQueryPoolResults(g_device, g_measure_stats, i, 1, sizeof(s), s, sizeof(s),
@@ -1686,15 +1721,23 @@ void MeasureFrame(bool wanted) {
                                            VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
                 continue;
             }
+            if (averaging) {
+                MeasureAverage(g_measured[i], double(t[1] - t[0]) / 1000.0, s[5], false);
+                if (i == 0) ended = t[0];
+                if (t[0] > ended) MeasureAverage({.name = "between", .shader = last + " > " + g_measured[i].shader}, double(t[0] - ended) / 1000.0, 0, false);
+                ended = std::max(ended, t[1]), last = g_measured[i].shader;
+                continue;
+            }
             std::fprintf(stderr,
                          "[pass] %u %s draws %u us %.1f prims %llu vs %llu gs %llu clipin %llu clipout %llu fs %llu "
                          "patches %llu tes %llu\n",
                          i, g_measured[i].name.c_str(), g_measured[i].draws, double(t[1] - t[0]) / 1000.0, s[0], s[1],
                          s[2], s[3], s[4], s[5], s[6], s[7]);
         }
-        std::fprintf(stderr, "[pass] end %zu\n", g_measured.size());
+        if (averaging) MeasureAverage({}, 0, 0, true);
+        else std::fprintf(stderr, "[pass] end %zu\n", g_measured.size());
         g_measured.clear();
-    } else if (start) {
+    } else if (start && g_measure_wait == 0) {
         if (!g_measure_stats) {
             VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             info.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
@@ -1713,8 +1756,15 @@ void MeasureFrame(bool wanted) {
             info.pipelineStatistics = 0;
             if (Real.vkCreateQueryPool(g_device, &info, nullptr, &g_measure_times) != VK_SUCCESS) return;
         }
+        averaging = average;
         g_measure = true;
     }
+}
+std::string ShaderOfLast(VkCommandBuffer cmd) {
+    std::scoped_lock lock{g_trace_mutex};
+    const std::string& name = g_traces[cmd].bound[0].pipeline;
+    const size_t at = name.find("fs_0x");
+    return at == std::string::npos ? (name.empty() ? "?" : name.substr(0, 40)) : name.substr(at + 13, 8);
 }
 #endif
 template <auto Member>
@@ -1881,7 +1931,7 @@ void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
     u32 number_wide = ~0u;
     if (List& list = ListOf(cmd); list.measured != ~0u) {
         number_wide = std::exchange(list.measured, ~0u);
-        MeasureEnd(cmd, number_wide, list.measured_draws);
+        MeasureEnd(cmd, number_wide, list.measured_draws, ShaderOfLast(cmd));
     }
 #endif
     if (!Tracked(cmd)) return;
@@ -2222,6 +2272,44 @@ bool TaaPatch(std::span<const u32> code, std::vector<u32>& out) {
     }
     if (seen != 15) return false;
     out.assign(std::begin(::VR_TAA_FRAG), std::end(::VR_TAA_FRAG));
+    return true;
+}
+
+// PERF-GT7-803: falling rain (hull 11dde19e, ps 1448492e) is up to 23,500 streaks an eye, each cut into 8 triangles wherever it is, and
+// lit at all four corners. Now a streak too faint for the pixel shader's own limit, or outside the view (the sharp view's window when
+// that is drawn), gets level 0 and no lamps, and only corner 0, the one that is read, is lit. SHADGT_VR_RAIN_CULL=1 turns it on: all falling rain together costs
+// about 2 pictures/s at High Speed Ring (+2.1 +-3.7 without any), so the gain is small, and heavy rain has not been compared yet.
+// With it, SHADGT_VR_RAIN_FINE=1 to 5: streaks at the game's least width are that much narrower in the sharp view, with the same light in all.
+bool RainPatch(std::span<const u32> code, std::vector<u32>& out) {
+    static const bool wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_RAIN_CULL");
+        return FocusWanted() && env && env[0] == '1';
+    }();
+    if (!wanted || g_side == 0 || code.size() != kRainWords || code[0] != 0x07230203 || code[3] != kRainBound) return false;
+    for (const auto& change : kRainChanges) {
+        if (code[change.at] != change.was) return false;
+    }
+    static const float fine = [] {
+        const char* const env = std::getenv("SHADGT_VR_RAIN_FINE");
+        return env && *env ? std::clamp(std::strtof(env, nullptr), 1.0f, 5.0f) : 1.0f;
+    }();
+    std::vector<u32> changed(code.begin(), code.end());
+    for (const auto& change : kRainChanges) changed[change.at] = change.now;
+    changed[3] = kRainNewBound;
+    const float side = static_cast<float>(g_side), sharp = static_cast<float>(g_sharp);
+    out.clear();
+    out.reserve(code.size() + kRainAdded.size());
+    size_t from = 0;
+    for (const auto& insert : kRainInserts) {
+        out.insert(out.end(), changed.begin() + from, changed.begin() + insert.before);
+        for (u32 i = 0; i < insert.count; ++i) {
+            const u32 word = kRainAdded[insert.first + i];
+            out.push_back(word == kRainSide ? std::bit_cast<u32>(2.0f / side) : word == kRainSharp ? std::bit_cast<u32>(2.0f * sharp / side) : word == kRainFine ? std::bit_cast<u32>(1.0f / fine) : word);
+        }
+        from = insert.before;
+    }
+    out.insert(out.end(), changed.begin() + from, changed.end());
+    std::fprintf(stderr, "[vr] rain that cannot be seen is left out (%zu words more)\n", out.size() - code.size());
     return true;
 }
 
@@ -3041,7 +3129,7 @@ void FocusFlip(bool eyes) {
     static bool told_trail = false; // word "trail"
     if (const bool asked = g_word("trail"); asked != told_trail && (told_trail = asked)) CardTrail::Report("asked");
     CountFrame(g_word("passcount"));
-    MeasureFrame(g_word("passstats"));
+    MeasureFrame(g_word("passstats"), g_word("passavg"));
 #endif
     if (on && !g_on) g_since = g_flips.load();
     g_on = on;

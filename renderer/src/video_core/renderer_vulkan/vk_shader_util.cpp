@@ -329,7 +329,7 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool k
     }
 #ifdef RYTY_GPU
     std::vector<u32> placed; // GFX-GT7-371
-    if (RytyVr::TaaPatch(code, placed) || RytyVr::SprayPatch(code, placed) || RytyVr::FocusPatch(code, placed)) code = placed;
+    if (RytyVr::TaaPatch(code, placed) || RytyVr::SprayPatch(code, placed) || RytyVr::RainPatch(code, placed) || RytyVr::FocusPatch(code, placed)) code = placed;
     std::vector<u32> letters; // FEAT-GT7-730
     if (RytyVr::InterfacePatch(code, letters)) {
         code = letters;

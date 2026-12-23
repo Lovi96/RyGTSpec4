@@ -1237,6 +1237,12 @@ and the second at 0; every other count runs as before. `SHADGT_LOOP_LIMITS=0`: a
 - **799** The mirrors' glass takes 16 looks at its picture: the fence behind sparkles less, lamps keep their glow (Daytona at night). `SHADGT_VR_MIRROR_AA=0`: as before.
 - **794** While a region is made, the pages the CPU writes are kept and pictures in it are taken back first (`SHADGT_REGION_MAKE_SAFE=0`: as before). 1,200 regions remade on purpose in 150 s of rain: nothing broke, pictures a second the same.
 
+- **803** `SHADGT_VR_RAIN_CULL=1` (off): falling rain (hull 11dde19e, ps 1448492e) too faint for the pixel shader's own limit or outside the view is left out in the hull shader. Off because heavy rain has not been compared yet
+  and the gain is small. `SHADGT_VR_RAIN_FINE=1..5` with it: narrower streaks in the sharp view (another look).
+- **804** Dev word `passavg`: a frame in ten is timed again and again, every 12 the mean of each step (named by its last draw's pixel shader) and of the gaps between steps. **A step's time holds what it waited for**: the drops on the windscreen
+  (f13d135c) showed 1.8 ms a frame, but a race with them hidden every other turn (`abw.sh`, word `hide=`) gained 1.5 to 2.6 pictures/s; the falling rain showed up to 1.2 ms and gave 2.1 +-3.7. Only believe a cost after that test.
+- The game picks other rivals and another sky for each start of the same race, so two launches of High Speed Ring in rain differ by up to 20 pictures/s with the same build. Compare inside one race.
+
 ### Switches to try, all off (GFX-GT7-731 to 735, PERF-GT7-734)
 
 Better: `SHADGT_VR_TREES`, `SHADGT_VR_GRASS` (does nothing on the six courses looked at: they ask for full grass already), `SHADGT_VR_MIRROR_GLARE`, `SHADGT_VR_FAR_HEADLIGHTS`, `SHADGT_VR_VIRTUAL_PROBES`,

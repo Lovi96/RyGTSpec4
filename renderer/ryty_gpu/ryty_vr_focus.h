@@ -70,6 +70,7 @@ bool FocusPatch(std::span<const u32> code, std::vector<u32>& out);
 /// GFX-GT7-430: vr_taa.frag for the game's TAA (ps cfa125dd); false for any other shader.
 bool TaaPatch(std::span<const u32> code, std::vector<u32>& out);
 bool SprayPatch(std::span<const u32> code, std::vector<u32>& out); ///< GFX-GT7-787
+bool RainPatch(std::span<const u32> code, std::vector<u32>& out);  ///< PERF-GT7-803
 /// FEAT-GT7-730: the interface's lettering and icons with 16 looks a pixel; false for any other shader.
 bool InterfacePatch(std::span<const u32> code, std::vector<u32>& out);
 void FocusFlip(bool eyes); ///< at each flip; whether the game draws the eyes' pictures
@@ -116,6 +117,9 @@ inline u32 EyesWordsOf(VkShaderModule) {
 inline constexpr u32 kBothEyes = 1u << 30;
 inline void GlassNext(VkImageView, VkImageLayout) {}
 inline bool FocusPatch(std::span<const u32>, std::vector<u32>&) {
+    return false;
+}
+inline bool RainPatch(std::span<const u32>, std::vector<u32>&) {
     return false;
 }
 inline bool SprayPatch(std::span<const u32>, std::vector<u32>&) {
