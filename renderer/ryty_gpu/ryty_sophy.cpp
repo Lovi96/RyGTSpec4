@@ -78,6 +78,7 @@ u8* g_base = nullptr;
 FrameFn g_frame_original = nullptr;
 std::string g_ps5;
 bool g_all_tracks = false;
+bool g_sign = true; // FEAT-GT7-467
 std::FILE* g_log = nullptr;
 
 bool Readable(u64 address, u64 size) {
@@ -365,10 +366,49 @@ void ClearEntry(u64 records, int car) {
     entry[kEntryPending] = 0;
 }
 
+// FEAT-GT7-467: a car Sophy drives shows it wherever the game shows its driver: "(Sophy)" after the name
+// ("T. Reyes (Sophy)": the standings of a race on a screen, the results) and Polyphony's own flag in place of the
+// country's (also in the tag over a car, which is all the headset shows). Both are in the engine's list of the race's
+// drivers, one entry a car, which the game's displays read again and again. They go back when Sophy lets the car go.
+constexpr u64 kEngineDrivers = 0x364e8, kDriverStride = 0x238, kDriverSlot = 0x11, kDriverName = 0x1c, kDriverCountry = 0x3c;
+constexpr std::size_t kDriverNameSize = 32;
+constexpr char kNameMark[] = " (Sophy)";
+constexpr std::size_t kNameMarkSize = sizeof(kNameMark) - 1;
+constexpr char kSophyFlag[4] = {'P', 'D', 'I', 0}; // the game's code for Polyphony's flag; no driver of its own has it
+char g_countries[kMaxCars][4] = {};                // the codes the flag replaced
+
+void MarkName(int car, bool on) {
+    if (!g_sign || car < 0 || car >= kMaxCars) return;
+    const u64 list = Ptr(Ptr(Ptr(Game(kEngine))) + kEngineDrivers);
+    if (!list) return;
+    const u64 entry = list + car * kDriverStride;
+    if (!Readable(entry, kDriverCountry + 4) || At<u8>(entry + kDriverSlot) != car) return;
+    char* name = reinterpret_cast<char*>(entry + kDriverName);
+    const std::size_t length = strnlen(name, kDriverNameSize);
+    if (length == 0 || length >= kDriverNameSize) return;
+    const bool marked = length > kNameMarkSize && !std::memcmp(name + length - kNameMarkSize, kNameMark, kNameMarkSize);
+    if (on && !marked && length + kNameMarkSize < kDriverNameSize) {
+        // The game may read the name at any moment: the new end is written first, the old end goes last.
+        std::memcpy(name + length + 1, kNameMark + 1, kNameMarkSize); // with its closing zero
+        name[length] = kNameMark[0];
+    } else if (!on && marked) {
+        name[length - kNameMarkSize] = 0;
+    }
+    char* country = reinterpret_cast<char*>(entry + kDriverCountry);
+    const bool flagged = !std::memcmp(country, kSophyFlag, 4);
+    if (on && !flagged) {
+        std::memcpy(g_countries[car], country, 4);
+        std::memcpy(country, kSophyFlag, 4);
+    } else if (!on && flagged) {
+        std::memcpy(country, g_countries[car], 4);
+    }
+}
+
 // Gives the cars back to the game's own drivers.
 void Release() {
     if (!r.driving) return;
     r.driving = false;
+    for (int car : r.driven) MarkName(car, false);
     if (!Readable(r.records, kCommandsOn + 1)) return;
     for (int car : r.driven) {
         ClearEntry(r.records, car);
@@ -444,6 +484,7 @@ void OnFrame() {
         if (entry[kEntryOn] || entry[kEntryPending]) {
             ClearEntry(records, player);
             std::erase(r.driven, player);
+            MarkName(player, false);
             std::fprintf(stderr, "[sophy] FIX-GT7-791: an old command for the player's car (%d) was taken away\n", player);
         }
     }
@@ -504,6 +545,7 @@ void OnFrame() {
             entry[kEntryKeep] = 1;
             entry[kEntryPending] = 1;
             if (std::find(r.driven.begin(), r.driven.end(), car) == r.driven.end()) r.driven.push_back(car);
+            MarkName(car, true); // again with every answer: a restart of the race writes the names anew
         }
         *reinterpret_cast<u8*>(records + kCommandsOn) = 1;
         r.driving = true;
@@ -571,6 +613,7 @@ void Install(u8* exe_base) {
     g_base = exe_base;
     g_ps5 = ps5;
     if (const char* all = std::getenv("SHADGT_GT7_SOPHY_ALL_TRACKS")) g_all_tracks = all[0] == '1' && !all[1];
+    if (const char* sign = std::getenv("SHADGT_GT7_SOPHY_SIGN")) g_sign = !(sign[0] == '0' && !sign[1]);
     const auto matches = [&](u64 va, const auto& bytes) {
         return Readable(Game(va), sizeof(bytes)) && std::memcmp(reinterpret_cast<const void*>(Game(va)), bytes, sizeof(bytes)) == 0;
     };
