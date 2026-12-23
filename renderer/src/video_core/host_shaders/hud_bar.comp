@@ -133,7 +133,12 @@ void main() {
               Coverage(vec2(0.75, 0.95)) > 0.1 ? 1.0 : 0.0;
         s.w = PauseLayout(found != 0.0);
         state = s;
-        result.y = matte_columns >= 14u ? 1.0 : 0.0;
+        // FIX-GT7-856: the song toast covers the upper right of the black
+        // intro. Keep the cover and its reflection on a single canvas.
+        const bool song_intro = covered == 16u && matte_columns >= 10u &&
+            Matte(vec2(0.15, 0.50)) && Matte(vec2(0.85, 0.50)) &&
+            Matte(vec2(0.50, 0.15)) && Matte(vec2(0.50, 0.85));
+        result.y = (matte_columns >= 14u || song_intro) ? 1.0 : 0.0;
         float fade = FadeOpacity(vec2(0.32, 0.33));
         result.w = fade > 0.01 && abs(FadeOpacity(vec2(0.68, 0.33)) - fade) < 0.01 &&
                    abs(FadeOpacity(vec2(0.32, 0.67)) - fade) < 0.01 &&
@@ -143,7 +148,7 @@ void main() {
                        max(LapTimeCoverage(0.225), LapTimeCoverage(0.25)));
         if (MusicPlayer()) {
             result.z = -1.0;
-        } else if (MusicGrid()) {
+        } else if (result.z <= 0.30 && MusicGrid()) {
             result.z = -2.0;
         }
         if (s.y >= 8.0) {
