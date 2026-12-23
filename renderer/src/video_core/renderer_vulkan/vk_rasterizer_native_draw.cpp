@@ -873,6 +873,57 @@ void NativeRenderer::Draw(bool is_indexed, u32 index_offset, const IndirectDraw*
     }
 }
 
+// Test build only (FIX-GT7-321): what GT7's draws of the labels over the cars are given, and why
+// the display's depth was not used for them. Once per kind of draw, 80 lines at most.
+static bool LabelTraceWanted(const auto& targets, bool world_hud) {
+    return Common::IsGt7() && RytyUpscale::GuestOutputDlss() && RytyGtsInRace() &&
+           !RytyGt7NativeDlssMenu() &&
+           (world_hud || (targets.depth && targets.colors[0] &&
+                          IsDisplayAddress(targets.colors[0]->info.guest_address)));
+}
+
+static void TraceLabelDraw(const auto& targets, const auto& sampled,
+                           const GraphicsPipeline& pipeline, const AmdGpu::Regs& regs,
+                           bool world_hud, bool used, const char* refused, bool scaled,
+                           const auto& db_extent) {
+    const auto* vs = pipeline.GetStages()[u32(Shader::SwStage::Vertex)];
+    const auto* fs = pipeline.GetStages()[u32(Shader::SwStage::Fragment)];
+    const auto* color = targets.colors[0];
+    const auto* depth = targets.depth;
+    const auto& vp = regs.viewports[0];
+    const auto& clip = regs.viewport_scissors[0];
+    const auto& dc = regs.depth_control;
+    const auto& db = targets.state.depth_stencil_attachment;
+    std::string line = fmt::format(
+        "{} vs {:#x} fs {:#x}; colour {}{}x{} {}, {} attachments; depth {}x{} at {:#x} (extent {}x{}, "
+        "clear {}); area {}x{}; viewport {:.0f}x{:.0f}+{:.0f}+{:.0f}; clip {},{}-{},{}; test {} "
+        "write {} func {} stencil {}; display depth {}; scaled {}",
+        world_hud ? "label" : "other", vs ? vs->pgm_hash : 0, fs ? fs->pgm_hash : 0,
+        color && IsDisplayAddress(color->info.guest_address) ? "display " : "",
+        color ? color->info.size.width : 0, color ? color->info.size.height : 0,
+        color ? vk::to_string(color->info.pixel_format) : "none",
+        u32(targets.state.num_color_attachments), depth ? depth->info.size.width : 0,
+        depth ? depth->info.size.height : 0, depth ? depth->info.guest_address : 0,
+        u32(db_extent.width), u32(db_extent.height), bool(db.depth_clear),
+        u32(targets.state.width), u32(targets.state.height), 2.f * float(vp.xscale),
+        2.f * float(vp.yscale), float(vp.xoffset), float(vp.yoffset), s32(clip.top_left_x),
+        s32(clip.top_left_y), s32(clip.bottom_right_x), s32(clip.bottom_right_y),
+        u32(dc.depth_enable), u32(dc.depth_write_enable), u32(dc.depth_func),
+        u32(dc.stencil_enable), used ? "used" : refused, scaled);
+    for (const auto* picture : sampled) {
+        if (picture && picture->info.props.is_depth) {
+            line += fmt::format("; reads depth {}x{} at {:#x}", picture->info.size.width,
+                                picture->info.size.height, picture->info.guest_address);
+        }
+    }
+    static std::mutex mutex;
+    static std::unordered_set<std::string> seen;
+    std::scoped_lock lock{mutex};
+    if (seen.size() < 80 && seen.insert(line).second) {
+        LOG_WARNING(Render_Vulkan, "FIX-GT7-321 trace: {}", line);
+    }
+}
+
 void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const IndirectDraw* indirect,
                                 bool world_hud, bool& use_game_taa) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DrawTotal}; // DIAG-SGT-023
@@ -2653,8 +2704,12 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         NATIVE_DIAGNOSTIC(++stats.skipped);
         return;
     }
+    // FIX-GT7-321
+    const char* depth_refused = "hud pictures, composition or indirect";
+    std::optional<Targets> targets_before;
+    if (LabelTraceWanted(targets, world_hud)) targets_before = targets;
     const bool display_depth_used = !native_fsr_composition && !indirect && !hud_black_state &&
-        !hud_batched && UseDisplayDepth(targets); // FIX-GT7-321
+        !hud_batched && UseDisplayDepth(targets, world_hud, depth_refused);
     // The race HUD uses scene coordinates. A native menu sub-viewport already
     // addresses its rectangle inside the UHD display.
     const auto& guest_vp = regs.viewports[0];
@@ -2669,6 +2724,12 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         std::abs(guest_vp.xscale) <= hud_scene.width * .5f &&
         std::abs(guest_vp.yscale) <= hud_scene.height * .5f &&
         IsDisplayAddress(targets.colors[0]->info.guest_address) && !RytyGt7NativeDlssMenu();
+    if (targets_before) {
+        TraceLabelDraw(*targets_before, b.sampled, *pipeline, regs, world_hud, display_depth_used,
+                       depth_refused, scale_guest_display, r.liverpool->DrawDbExtent());
+    }
+    // The labels' clip is cut to the scene's size also when their viewport is the display's.
+    const bool unclip_label = world_hud && display_depth_used && !scale_guest_display;
     if (scale_guest_display) {
         auto& ui = UiHires::Get();
         ui.scale = float(hud_output.width) / hud_scene.width;
@@ -4505,6 +4566,11 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
 #endif
         if (check_repeat) repeat_state = !s.dynamic.Pending(); // FEAT-SGT-095
         hud_view_state(); // DLSS-GT7-001
+        if (unclip_label) { // FIX-GT7-321
+            auto scissors = s.dynamic.scissors;
+            for (auto& scissor : scissors) scissor = vk::Rect2D{{0, 0}, hud_output};
+            s.dynamic.SetScissors(scissors);
+        }
         if (scale_composition) {
             auto viewports = s.dynamic.viewports;
             auto scissors = s.dynamic.scissors;

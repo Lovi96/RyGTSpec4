@@ -486,28 +486,51 @@ bool NativeRenderer::FinishNativeFsr(const Targets& targets) {
 // DLSS or FSR 3.1 below native the display is larger than the depth: the draw was cut to the
 // depth's size and kept the scene's coordinates, so the labels were lost. The depth is stretched
 // to the display's size here (nearest) and the draw is placed as the rest of the HUD is.
-bool NativeRenderer::UseDisplayDepth(Targets& targets) {
+bool NativeRenderer::UseDisplayDepth(Targets& targets, bool label, const char*& refused) {
+    const auto no = [&](const char* why) {
+        refused = why;
+        return false;
+    };
     auto& db = targets.state.depth_stencil_attachment;
     const auto& layout = RytyUpscale::DlssLayout();
     if (!Common::IsGt7() || !RytyUpscale::GuestOutputDlss() || !layout.scene.width ||
-        layout.scene.width >= layout.output.width || !targets.depth || !targets.colors[0] ||
-        targets.state.num_color_attachments != 1 || db.depth_clear || db.stencil_clear ||
-        !IsDisplayAddress(targets.colors[0]->info.guest_address) || RytyGt7NativeDlssMenu()) {
-        return false;
-    }
+        layout.scene.width >= layout.output.width) return no("no smaller scene");
+    if (!targets.depth) return no("no depth");
+    if (!targets.colors[0] || targets.state.num_color_attachments != 1) return no("colours");
+    if (!label && !IsDisplayAddress(targets.colors[0]->info.guest_address)) return no("not a display");
+    if (RytyGt7NativeDlssMenu()) return no("menu layout");
     const auto& color = targets.colors[0]->image->Desc();
-    const auto source = targets.depth->image->Desc();
-    if (color.width != layout.output.width || color.height != layout.output.height ||
-        source.width != layout.scene.width || source.height != layout.scene.height ||
-        source.samples != 1 || source.layers != 1 || source.mips != 1) {
-        return false;
+    if (color.width != layout.output.width || color.height != layout.output.height)
+        return no("display size");
+    // The labels may describe the scene's depth with the display's size, which gives a picture of
+    // its own: the scene-sized one at that address is the real one. Sizes taken from the pitch are
+    // rounded up. Without one, the scene is in the top left corner of the larger picture.
+    const Native::ImageEntry* depth = targets.depth;
+    const auto scene_sized = [&](const Native::ImageEntry& e) {
+        return e.image && e.info.size.width >= layout.scene.width &&
+               e.info.size.width < layout.scene.width + 128 &&
+               e.info.size.height >= layout.scene.height &&
+               e.info.size.height < layout.scene.height + 64;
+    };
+    if (!scene_sized(*depth)) {
+        depth = registry->FindExisting(depth->info.guest_address, [&](const Native::ImageEntry& e) {
+            return scene_sized(e) && e.info.props.is_depth && !e.from_cpu &&
+                   e.info.pixel_format == targets.depth->info.pixel_format;
+        }, true);
+        if (!depth && label) depth = targets.depth;
+        if (!depth) return no("no scene depth at its address");
     }
-    const auto format = targets.depth->info.pixel_format;
-    const vk::ImageAspectFlags stencil = targets.depth->info.props.has_stencil
+    if (depth == targets.depth && (db.depth_clear || db.stencil_clear)) return no("clears");
+    const auto source = depth->image->Desc();
+    if (source.width < layout.scene.width || source.height < layout.scene.height)
+        return no("depth smaller than the scene");
+    if (source.samples != 1 || source.layers != 1 || source.mips != 1) return no("depth layout");
+    const auto format = depth->info.pixel_format;
+    const vk::ImageAspectFlags stencil = depth->info.props.has_stencil
                                              ? vk::ImageAspectFlagBits::eStencil
                                              : vk::ImageAspectFlags{};
     if (display_depth && display_depth->image->Desc().format != source.format) {
-        return false; // Kept until teardown: earlier frames may still use it.
+        return no("format"); // Kept until teardown: earlier frames may still use it.
     }
     if (!display_depth) {
         auto made = std::make_unique<DisplayDepth>();
@@ -517,34 +540,35 @@ bool NativeRenderer::UseDisplayDepth(Targets& targets) {
         desc.usage = Native::Rhi::ImageUsageDepthTarget | Native::Rhi::ImageUsageTransferDst;
         desc.name = "GT7 scene depth at the display's size";
         made->image = device->CreateImage(desc);
-        if (!made->image) return false;
+        if (!made->image) return no("image");
         auto [result, view] = r.instance.GetDevice().createImageViewUnique({
             .image = vk::Image{Handle<VkImage_T>(made->image->NativeHandle())},
             .viewType = vk::ImageViewType::e2D,
             .format = static_cast<vk::Format>(desc.format),
             .subresourceRange = {vk::ImageAspectFlagBits::eDepth | stencil, 0, 1, 0, 1}});
-        if (result != vk::Result::eSuccess) return false;
+        if (result != vk::Result::eSuccess) return no("view");
         made->view = std::move(view);
         const auto features = r.instance.GetPhysicalDevice().getFormatProperties(
             static_cast<vk::Format>(desc.format)).optimalTilingFeatures;
         made->blit = bool(features & vk::FormatFeatureFlagBits::eBlitSrc) &&
                      bool(features & vk::FormatFeatureFlagBits::eBlitDst);
-        LOG_WARNING(Render_Vulkan, "FIX-GT7-321: scene depth {}x{} {} taken to {}x{} ({})",
+        LOG_WARNING(Render_Vulkan, "FIX-GT7-321: scene depth {}x{} {} taken to {}x{} {}({})",
                     source.width, source.height, vk::to_string(format), desc.width, desc.height,
+                    depth == targets.depth ? "" : "(described as another size) ",
                     made->blit ? "stretched" : "this GPU cannot: labels show through cars");
         display_depth = std::move(made);
     }
     auto& scaled = *display_depth;
-    const u64 version = targets.depth->write_version.load(std::memory_order_relaxed);
-    if (scaled.frame != frame || scaled.source != targets.depth || scaled.version != version) {
+    const u64 version = depth->write_version.load(std::memory_order_relaxed);
+    if (scaled.frame != frame || scaled.source != depth || scaled.version != version) {
         EndRendering();
         Splice();
         auto& s = Begin();
         PrepareImages();
         GlobalBarrier();
-        const vk::Image from{Handle<VkImage_T>(targets.depth->image->NativeHandle())};
+        const vk::Image from{Handle<VkImage_T>(depth->image->NativeHandle())};
         const vk::Image to{Handle<VkImage_T>(scaled.image->NativeHandle())};
-        const vk::Offset3D from_end{s32(source.width), s32(source.height), 1};
+        const vk::Offset3D from_end{s32(layout.scene.width), s32(layout.scene.height), 1};
         const vk::Offset3D to_end{s32(layout.output.width), s32(layout.output.height), 1};
         s.cmd.Run([from, to, from_end, to_end, stencil, blit = scaled.blit](vk::CommandBuffer cmd) {
             if (!blit) {
@@ -569,10 +593,11 @@ bool NativeRenderer::UseDisplayDepth(Targets& targets) {
         });
         GlobalBarrier();
         scaled.frame = frame;
-        scaled.source = targets.depth;
+        scaled.source = depth;
         scaled.version = version;
     }
     db.image_view = *scaled.view;
+    db.depth_clear = db.stencil_clear = false;
     targets.depth = nullptr; // The copy is this renderer's own, not a picture of the game's.
     targets.state.width = static_cast<u16>(layout.output.width);
     targets.state.height = static_cast<u16>(layout.output.height);

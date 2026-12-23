@@ -4974,14 +4974,25 @@ static void PS4_SYSV_ABI RenderLabel(void* widget, void* context) {
     render_original(widget, context);
 }
 
+// The scene setup of 1.73 (its width immediate moved by the launcher, the opcode stays).
+static bool Scene173(const u8* base) {
+    return ReadableRange(base + 0x1640e86, 21) && base[0x1640e86] == 0xbb &&
+           base[0x1640e8b] == 0x41 && base[0x1640e8c] == 0xbf && base[0x1640e91] == 0xb9 &&
+           base[0x1640e96] == 0xba;
+}
+
 static void Install(u8* base) {
     // FIX-SGT-236: also on a screen taller than 16:9. There the HUD's picture is laid in the
     // centred 16:9 band (FIX-SGT-200), so a competitor's label left in it sat off its car, was
     // flattened with a native taller scene, and was cut where a HUD piece moved to an edge.
     const char* enabled = std::getenv("RYGT_ULTRAWIDE_CAR_SIGNS");
     const float aspect = Vulkan::RytyDisplayAspect();
-    if (!Common::IsGt7() || (enabled && enabled[0] == '0') || aspect <= 0.0f ||
-        std::abs(aspect - 16.0f / 9.0f) <= 0.01f) {
+    // FIX-GT7-321: on a 16:9 screen too when DLSS or FSR 3.1 rebuilds a smaller scene.
+    const auto& dlss = Vulkan::RytyUpscale::DlssLayout();
+    const bool upscaled = Vulkan::RytyUpscale::GuestOutputDlss() && dlss.scene.width &&
+                          dlss.scene.width < dlss.output.width;
+    if (!Common::IsGt7() || (enabled && enabled[0] == '0') ||
+        (!upscaled && (aspect <= 0.0f || std::abs(aspect - 16.0f / 9.0f) <= 0.01f))) {
         return;
     }
 
@@ -4990,7 +5001,10 @@ static void Install(u8* base) {
     static constexpr std::array<u8, 12> adapter{
         0x48, 0x81, 0xc7, 0x60, 0xff, 0xff, 0xff, 0xe9, 0xf4, 0xe9, 0xff, 0xff};
     const auto* thunk = base + 0x371b990;
-    if (!ReadableRange(thunk, adapter.size()) || std::memcmp(thunk, adapter.data(), adapter.size()) != 0) {
+    // GT7 1.73 has the render method at another place; HookEntry checks its first bytes.
+    const u64 render = Scene173(base) ? 0x3898420 : 0x370a390;
+    if (render == 0x370a390 && (!ReadableRange(thunk, adapter.size()) ||
+                                std::memcmp(thunk, adapter.data(), adapter.size()) != 0)) {
         std::fputs("[native] GT7 CarSign: unrecognized render method\n", stderr);
         return;
     }
@@ -4998,7 +5012,7 @@ static void Install(u8* base) {
         0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
     static Native::NearCode code{base};
     render_original = reinterpret_cast<Render>(Native::HookEntry(
-        code, base, 0x370a390, prologue, reinterpret_cast<void*>(&RenderLabel), "GT7 CarSign"));
+        code, base, render, prologue, reinterpret_cast<void*>(&RenderLabel), "GT7 CarSign"));
 }
 } // namespace Gt7CarSign
 
