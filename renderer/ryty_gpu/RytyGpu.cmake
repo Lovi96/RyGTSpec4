@@ -184,6 +184,9 @@ ryty_add_library(ryty_gpu libSceVideoOut
         ryty_gpu/ryty_vr.cpp
         ryty_gpu/ryty_vr_focus.cpp
         ryty_gpu/ryty_wheel.cpp
+        # FEAT-GT7-464: Gran Turismo Sophy for the PS4 game's computer cars (ryty_sophy.h).
+        ryty_gpu/ryty_sophy.cpp
+        ryty_gpu/ryty_sophy_core.cpp
         ryty_gpu/ryty_vr_watch.cpp
         # AMD FSR 3.1 frame generation (ryty_framegen.h).
         ryty_gpu/ryty_framegen.cpp
