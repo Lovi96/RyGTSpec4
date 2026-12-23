@@ -68,6 +68,7 @@
 #include "ryty_gpu/prepare_tour.h"
 #include "video_core/renderer_vulkan/shader_capture.h"
 #include "video_core/renderer_vulkan/build_queue.h" // FEAT-SGT-388
+#include "video_core/renderer_vulkan/race_preload.h" // PERF-GT7-810
 #include "ryty_gpu/gt7_menu_layout.h"
 #include "ryty_gpu/gt7_mirror_size.h"
 #include "ryty_gpu/ryty_dlss_layout.h"
@@ -6299,6 +6300,7 @@ void NoteGt7Race(bool race, const char* why) {
     if (g_in_race.exchange(race) == race) {
         return;
     }
+    Vulkan::RacePreload::Race(race); // PERF-GT7-810
     if (race) {
         const bool demo = !g_tour_race_app.load(std::memory_order_relaxed) &&
                           RaceAppWritten() <= g_race_app_seen.load(std::memory_order_relaxed);

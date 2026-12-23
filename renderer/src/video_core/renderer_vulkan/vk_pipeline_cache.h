@@ -67,6 +67,10 @@ namespace Storage {
 class DataBase;
 }
 
+namespace Vulkan::RacePreload {
+class Programs; // race_programs.h
+}
+
 namespace Vulkan {
 /// FIX-GTS-361: counts guest unmaps (Rasterizer::UnmapMemory), so addresses checked as mapped
 /// before one are checked again.
@@ -147,6 +151,9 @@ public:
     }
     void unlock() {
         mutex.unlock();
+    }
+    bool Contended() const { // PERF-GT7-810: a thread waits to write
+        return writers_waiting.load(std::memory_order_acquire) != 0;
     }
     void lock_shared() {
         for (;;) {
@@ -385,6 +392,30 @@ private:
     struct PrewarmRecord;
     bool InstallPrewarmRecord(PrewarmRecord& record);
     void PrewarmRead(std::stop_token stop);
+    /// PERF-GT7-810: a race's stored pipelines, loaded while the race loads (race_preload.h).
+    static bool RacePreloadOn();
+    void RacePreloadThread(std::stop_token stop);
+    void PreloadRace(std::stop_token stop, u64 session, RacePreload::Programs& programs);
+    void LoadRaceSet(std::stop_token stop, u64 session, std::span<const u64> wanted,
+                     std::chrono::steady_clock::time_point since, std::string_view what);
+    void QueueRacePreload(const std::shared_ptr<PipelineBuild>& build);
+    void ReleaseRacePreload();
+    bool WaitForStored(const std::shared_ptr<PipelineBuild>& build);
+    static bool StoredBackstopOn();
+    void NoteStoredWait(std::chrono::steady_clock::duration took, bool built);
+    struct RacePreloadState {
+        std::unordered_set<u64> pinned; ///< key hashes the race's trim leaves alone (lookup mutex)
+        std::unordered_set<u64> live;   ///< in memory when the race's code began (lookup mutex)
+        std::vector<std::pair<u64, size_t>> modules; ///< as prewarm_loaded (lookup mutex)
+        std::vector<u64> programs;                   ///< as prewarm_programs (lookup mutex)
+        size_t loaded{}, in_memory{};                ///< the preload's thread only, as the next two lines
+        double held_ms{}, longest_ms{};
+        std::chrono::steady_clock::time_point last{};
+        std::atomic<u32> in_flight{};
+        std::atomic<u64> build_us{}, waited{}, waited_us{}, left_out{};
+        std::atomic<u64> lists_waited{}, lists_left_out{}; ///< draws, for a program's stored list
+    } race_preload;
+    std::jthread race_preload_thread;
     /// FIX-SGT-255: what a finished splash precompile built, so a later start with the same
     /// driver, store and switches builds only what is new; a new renderer alone doesn't count
     /// (PERF-SGT-307; see the .cpp).
@@ -764,6 +795,7 @@ private:
     struct PrewarmUnclaimed {
         GraphicsPipeline::SerializationSupport sdata;
         u64 order{};
+        bool race{}; ///< PERF-GT7-810: stays until the race's session ends
     };
     tsl::robin_map<GraphicsPipelineKey, PrewarmUnclaimed> prewarm_unclaimed;
     /// FIX-GTS-498: keys of graphics pipelines this session built and then released (the

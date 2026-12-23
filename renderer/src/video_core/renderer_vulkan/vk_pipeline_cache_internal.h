@@ -1109,6 +1109,21 @@ public:
     void PushBackground(std::function<void()>&& job, bool heavy = false) {
         queue.Push(ShaderCapture::WithTourStep(std::move(job)), BuildQueue::Kind::Background, heavy);
     }
+    /// PERF-GT7-810: a race's stored pipelines (never one of the tour's jobs).
+    void PushPreload(std::function<void()>&& job) {
+        queue.Push(std::move(job), BuildQueue::Kind::Preload);
+    }
+    /// At most `width` of them at once, beside the usual workers (catch_up_mutex held to grow; after
+    /// the splash there are threads enough and only the limit changes).
+    bool SetPreload(u32 width) {
+        if (!TryGrowCompileWorkers(threads, std::min(NumWorkers() + width, std::max(NumWorkers(), StartupWorkers())), [this] {
+                threads.emplace_back([this](std::stop_token stop) { Work(stop); });
+            })) {
+            return false;
+        }
+        queue.SetPreloadLimit(width);
+        return true;
+    }
     void PauseBackground(BuildQueue::Clock::time_point until) {
         queue.PauseBackground(until);
     }
@@ -1256,8 +1271,8 @@ private:
         static const bool backlog_cores = Common::PerfFeatureEnabled(160);
         while (true) {
             BuildQueue::Job job;
-            bool background = false, heavy = false, read_ahead = false, stored = false;
-            if (!queue.Pop(job, background, stop, &heavy, &read_ahead, &stored)) {
+            bool background = false, heavy = false, read_ahead = false, stored = false, preload = false;
+            if (!queue.Pop(job, background, stop, &heavy, &read_ahead, &stored, &preload)) {
                 return;
             }
             if (backlog_cores) {
@@ -1265,13 +1280,14 @@ private:
                 if (pending >= 16) backlog = true;
                 else if (pending <= 2) backlog = false;
             }
-            const bool want_all = (backlog && Common::HybridCpu()) || Common::CompileCoresWide();
+            const bool want_all = (backlog && Common::HybridCpu()) || Common::CompileCoresWide() ||
+                                  (preload && !g_game_in_play.load(std::memory_order_relaxed)); // PERF-GT7-810
             if (want_all != all_cores) {
                 all_cores = want_all;
                 if (all_cores) Common::ReleaseCompileCores();
                 else Common::PreferCompileCores();
             }
-            const bool want_low = backlog || Common::CompileThreadsLow();
+            const bool want_low = preload || backlog || Common::CompileThreadsLow();
             if (want_low != low_priority) {
                 low_priority = want_low;
                 Common::SetCurrentThreadPriority(want_low ? Common::ThreadPriority::Low
@@ -1282,7 +1298,9 @@ private:
                 SCOPE_EXIT { memory_gate.Leave(); };
                 job();
             }
-            if (stored) {
+            if (preload) {
+                queue.FinishedPreload(); // PERF-GT7-810
+            } else if (stored) {
                 queue.FinishedStored(); // PERF-GT7-806
             } else if (background) {
                 queue.FinishedBackground(heavy);
@@ -1320,6 +1338,8 @@ struct PipelineCache::PipelineBuild {
     std::atomic<bool> urgent{};
     // PERF-038: a stored pipeline built in the background (no runtime shader state needed).
     bool preloading{};
+    bool race{}; ///< PERF-GT7-810: preloaded for a race
+    std::atomic<bool> stored_first{}; ///< PERF-GT7-810: moved to the stored lane once (WaitForStored)
     // FEAT-GTS-470: a precompile build of only the stage libraries (PrecompileLibrariesOnly).
     bool libraries_only{};
     bool try_whole_binary{}; // PERF-SGT-471: a released RDNA2 pipeline, checked before queueing.
@@ -1521,6 +1541,7 @@ inline size_t UnoccupiedShaderSlot(u64 pgm_hash, size_t candidate) {
 // PERF-038: one stored pipeline, read and parsed by the reader thread.
 struct PipelineCache::PrewarmRecord {
     std::string name; // FIX-SGT-440: the stored key's name (g_<hash>)
+    bool race{};      // PERF-GT7-810
     GraphicsPipelineKey key{};
     GraphicsPipeline::SerializationSupport sdata{};
     std::array<u64, MaxShaderStages> pgm{};

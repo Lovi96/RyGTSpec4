@@ -636,6 +636,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                     // FIX-SGT-440: the record of the builds finished so far, while they run.
                     precompiled_saver = std::jthread{
                         [this](std::stop_token stop) { PrecompiledProgressSaver(stop); }};
+                    if (AsyncPipelines()) { // PERF-GT7-810 (switched off it only counts)
+                        race_preload_thread = std::jthread{[this](std::stop_token stop) { RacePreloadThread(stop); }};
+                    }
                     prewarm_reader = std::jthread{[this](std::stop_token stop) {
                         PrewarmRead(stop);
                         // FIX-SGT-255: once every queued build is done (the hold's limit may let
@@ -709,7 +712,7 @@ PipelineCache::~PipelineCache() {
         compile_pack_thread.join();
     }
     // PERF-GT7-111/117: they read the cache's tables, the store and the device.
-    for (std::jthread* thread : {&pretranslate_thread, &verify_thread}) {
+    for (std::jthread* thread : {&race_preload_thread, &pretranslate_thread, &verify_thread}) { // PERF-GT7-810
         if (thread->joinable()) {
             thread->request_stop();
             thread->join();

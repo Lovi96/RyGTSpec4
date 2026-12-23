@@ -1233,6 +1233,7 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/vk_pipeline_cache_keys.cpp
                src/video_core/renderer_vulkan/vk_pipeline_cache_stored.cpp
                src/video_core/renderer_vulkan/vk_pipeline_cache_prewarm.cpp
+               src/video_core/renderer_vulkan/vk_pipeline_cache_race_preload.cpp
                src/video_core/renderer_vulkan/vk_pipeline_cache_modules.cpp
                src/video_core/renderer_vulkan/vk_pipeline_cache_translation.cpp
                src/video_core/renderer_vulkan/vk_pipeline_cache_programs.cpp

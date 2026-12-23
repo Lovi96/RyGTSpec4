@@ -229,7 +229,10 @@ void PipelineCache::TrimUnusedPipelines() {
             u32 uses = 0;
             if constexpr (std::is_same_v<Key, GraphicsPipelineKey>) {
                 if (!pipeline->CanRetire()) continue;
-                uses = PipelineUses::Count(std::hash<GraphicsPipelineKey>{}(key));
+                const u64 hash = std::hash<GraphicsPipelineKey>{}(key);
+                // PERF-GT7-810: the race's own stay, unless an allocation is about to fail.
+                if (!commit_pressure && race_preload.pinned.contains(hash)) continue;
+                uses = PipelineUses::Count(hash);
             }
             const auto found = pipeline_last_use.find(pipeline.get());
             if (found != pipeline_last_use.end()) {
@@ -470,7 +473,7 @@ void PipelineCache::RetireUnclaimedPrewarm(std::vector<std::shared_ptr<const voi
         prewarm_settle_dirty = false;
         prewarm_settle_queue.clear();
         for (const auto& [key, unclaimed] : prewarm_unclaimed) {
-            if (unclaimed.order >= keep) prewarm_settle_queue.push_back(key);
+            if (unclaimed.order >= keep && !unclaimed.race) prewarm_settle_queue.push_back(key);
         }
     }
     constexpr size_t batch = 256;

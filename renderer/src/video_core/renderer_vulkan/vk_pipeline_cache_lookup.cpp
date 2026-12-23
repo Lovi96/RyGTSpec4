@@ -337,7 +337,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
             pending->second->done.wait_for(std::chrono::microseconds{0}) !=
                 std::future_status::ready &&
             !LegacyWaits() && !WritesMemory(S().infos) && !NeverSkipped(S().infos) &&
-            !MenusWait()) {
+            !MenusWait() && !WaitForStored(pending->second)) { // PERF-GT7-810
 #ifndef NDEBUG
             ++async_stats.skipped_draws;
 #endif
@@ -474,6 +474,8 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
         if (pending != pending_builds.end() &&
             (pending->second->preloading || pending->second->async)) {
             auto stored = pending->second;
+            // PERF-GT7-810: a preload not finished yet; one a draw queued was waited for above.
+            if (stored->preloading && !stored->async && CompileMode() == 2) WaitForStored(stored);
             if (stored->done.wait_for(stored->async ? QuickWait() : std::chrono::microseconds{0}) ==
                 std::future_status::ready) {
                 stored->done.get();
@@ -577,7 +579,9 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                 }
                 const auto start = std::chrono::steady_clock::now();
                 const auto status = build->done.wait_for(ReleasedRebuildWait());
-                NoteRebuildWaited(std::chrono::steady_clock::now() - start); // PERF-GT7-807
+                const auto took = std::chrono::steady_clock::now() - start;
+                NoteRebuildWaited(took); // PERF-GT7-807
+                NoteStoredWait(took, status == std::future_status::ready); // PERF-GT7-810
                 return status;
             }() != std::future_status::ready) {
             build->async = true;

@@ -762,6 +762,16 @@ void PipelineCache::AdoptPrewarmed() {
         if (!build->libraries_only && !build->stored_name.empty()) {
             built_names.push_back(std::move(build->stored_name));
         }
+        if (build->race) { // PERF-GT7-810: kept for the race, whatever PrecompileKeep says
+            const auto [at, added] = graphics_pipelines.try_emplace(build->key);
+            if (added || !at->second) {
+                at.value() = std::move(build->pipeline);
+                pipeline_last_use[at->second.get()] = now;
+                prewarm_unclaimed.insert_or_assign(build->key, PrewarmUnclaimed{build->sdata, 0, true});
+            }
+            pending_builds.erase(pending);
+            continue;
+        }
         if (build->libraries_only ||
             (prewarm_adopted >= PrecompileKeep() && !graphics_pipelines.contains(build->key))) {
             prewarm_adopted += build->libraries_only ? 0 : 1;
@@ -868,7 +878,7 @@ bool PipelineCache::InstallPrewarmRecord(PrewarmRecord& record) {
         auto [it, is_new] = program_cache.try_emplace(listing->pgm_hash);
         if (is_new) {
             it.value() = std::make_unique<Program>();
-            prewarm_programs.push_back(listing->pgm_hash); // FIX-GTS-468
+            (record.race ? race_preload.programs : prewarm_programs).push_back(listing->pgm_hash); // FIX-GTS-468
             // Installation consumes metadata; make one private copy per program,
             // rather than mutating bytes still shared with reader threads.
             ApplyStoredListing(StoredListing{*listing}, *it.value());
@@ -918,7 +928,7 @@ bool PipelineCache::InstallPrewarmRecord(PrewarmRecord& record) {
             }
             permutation.module = CompileSPV(*record.spv[stage], instance.GetDevice(), instance.IsShaderObjectEnabled());
             permutation.stored = false;
-            prewarm_loaded.emplace_back(record.pgm[stage], record.perm[stage]); // FIX-GTS-468
+            (record.race ? race_preload.modules : prewarm_loaded).emplace_back(record.pgm[stage], record.perm[stage]); // FIX-GTS-468
         }
         if (!permutation.module) {
             return false;
@@ -946,6 +956,13 @@ bool PipelineCache::InstallPrewarmRecord(PrewarmRecord& record) {
     S().graphics_key = record.key;
     auto build = MakePipelineBuild();
     build->preloading = true;
+    build->race = record.race;
+    if (record.race) { // PERF-GT7-810: its own workers; not in the splash's counts or record
+        build->sdata = record.sdata;
+        pending_builds.emplace(record.key, build);
+        QueueRacePreload(build);
+        return true;
+    }
     // FEAT-GTS-470: past the pipelines the precompile keeps, only the stage libraries (AMD).
     build->libraries_only = PrecompileLibrariesOnly() && ++prewarm_installed > PrecompileKeep();
     build->sdata = record.sdata;

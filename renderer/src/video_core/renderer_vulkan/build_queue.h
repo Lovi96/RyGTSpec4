@@ -108,7 +108,7 @@ class BuildQueue {
 public:
     using Job = std::function<void()>;
     using Clock = std::chrono::steady_clock;
-    enum class Kind { Urgent, Screen, Soon, Tessellated, Normal, Background, Stored };
+    enum class Kind { Urgent, Screen, Soon, Tessellated, Normal, Background, Stored, Preload };
 
     explicit BuildQueue(u32 max_foreground_, u32 max_background_, u32 max_boost_ = 0)
         : max_foreground{max_foreground_}, max_background{max_background_},
@@ -154,6 +154,9 @@ public:
             case Kind::Stored: // PERF-GT7-806
                 stored.push_back({std::move(job), false, false});
                 break;
+            case Kind::Preload: // PERF-GT7-810
+                preload.push_back({std::move(job), false, false});
+                break;
             }
         }
         g_build_jobs.fetch_add(1, std::memory_order_relaxed); // FIX-GT7-100
@@ -171,8 +174,9 @@ public:
     /// FinishedForeground, or with `is_stored` set by FinishedStored (a caller that doesn't ask gets
     /// no Stored job).
     bool Pop(Job& job, bool& is_background, std::stop_token stop, bool* is_heavy = nullptr, bool* is_read_ahead = nullptr,
-             bool* is_stored = nullptr) {
+             bool* is_stored = nullptr, bool* is_preload = nullptr) {
         if (is_stored) *is_stored = false;
+        if (is_preload) *is_preload = false;
         std::unique_lock lk{mutex};
         while (true) {
             if (stop.stop_requested()) {
@@ -203,6 +207,17 @@ public:
                 ++running_foreground;
                 return true;
             }
+            // PERF-GT7-810: a race's stored pipelines, after what draws ask for, on workers of their own.
+            if (is_preload && PreloadReady()) {
+                job = std::move(preload.front().job);
+                preload.pop_front();
+                ++running_preload;
+                *is_preload = true;
+                is_background = false;
+                if (is_heavy) *is_heavy = false;
+                if (is_read_ahead) *is_read_ahead = false;
+                return true;
+            }
             const auto now = Clock::now();
             const bool boosted = boost.load(std::memory_order_relaxed);
             const bool paused = !boosted && now < pause_until;
@@ -221,14 +236,14 @@ public:
             }
             if (!background.empty() && paused) {
                 cv.wait_until(lk, stop, pause_until, [&] {
-                    return (is_stored && StoredReady()) || (RunnableForeground() && HasCapacity(running_foreground, ForegroundLimit())) ||
+                    return (is_stored && StoredReady()) || (is_preload && PreloadReady()) || (RunnableForeground() && HasCapacity(running_foreground, ForegroundLimit())) ||
                            boost.load(std::memory_order_relaxed) || Clock::now() >= pause_until;
                 });
             } else {
                 cv.wait(lk, stop, [&] {
                     const u32 limit = boost.load(std::memory_order_relaxed) ? max_boost
                                                                             : max_background;
-                    return (is_stored && StoredReady()) || (RunnableForeground() && HasCapacity(running_foreground, ForegroundLimit())) ||
+                    return (is_stored && StoredReady()) || (is_preload && PreloadReady()) || (RunnableForeground() && HasCapacity(running_foreground, ForegroundLimit())) ||
                            (Runnable(background) != background.end() && ReadAheadAvailable() && HasCapacity(running_background, limit));
                 });
             }
@@ -252,6 +267,20 @@ public:
             --running_stored;
         }
         g_build_jobs.fetch_sub(1, std::memory_order_relaxed);
+        cv.notify_all();
+    }
+
+    void FinishedPreload() { // PERF-GT7-810
+        {
+            std::scoped_lock lk{mutex};
+            --running_preload;
+        }
+        g_build_jobs.fetch_sub(1, std::memory_order_relaxed);
+        cv.notify_all();
+    }
+
+    void SetPreloadLimit(u32 limit) {
+        { std::scoped_lock lk{mutex}; preload_limit = std::max(1u, limit); }
         cv.notify_all();
     }
 
@@ -293,12 +322,12 @@ public:
     size_t Pending() {
         std::scoped_lock lk{mutex};
         return urgent.size() + screen.size() + soon.size() + tessellated.size() + normal.size() +
-               background.size() + stored.size();
+               background.size() + stored.size(); // not the preload (PERF-GT7-810): it has its own priority
     }
 
     bool Busy() {
         std::scoped_lock lk{mutex};
-        return running_foreground || running_background || running_stored || !stored.empty() || !urgent.empty() || !screen.empty() ||
+        return running_foreground || running_background || running_stored || !stored.empty() || running_preload || !preload.empty() || !urgent.empty() || !screen.empty() ||
                !soon.empty() || !tessellated.empty() || !normal.empty() || !background.empty();
     }
 
@@ -367,6 +396,10 @@ private:
     std::deque<Entry> stored; ///< PERF-GT7-806
     u32 running_stored{};
     u32 stored_limit{4};
+    bool PreloadReady() const { return !preload.empty() && running_preload < preload_limit; }
+    std::deque<Entry> preload; ///< PERF-GT7-810
+    u32 running_preload{};
+    u32 preload_limit{1};
     std::deque<Entry> urgent;
     std::deque<Entry> screen;      ///< FIX-GT7-009
     std::deque<Entry> soon;        ///< PERF-GT7-025
