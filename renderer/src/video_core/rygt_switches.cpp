@@ -204,7 +204,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_RACE_PRELOAD_WORKERS|int|Shader compiling|half the logical CPUs|1..32|How many of them load at once before the race's start (PERF-GT7-810).",
     "RYGTSW1|SHADGT_RACE_PRELOAD_PLAY_WORKERS|int|Shader compiling|2|1..the workers before the start|How many load at once after the start, if some are left (PERF-GT7-810).",
     "RYGTSW1|SHADGT_RACE_PRELOAD_SCANNERS|int|Shader compiling|4|1..16|How many threads look through the game's memory for the race's programs while it loads (PERF-GT7-810).",
-    "RYGTSW1|SHADGT_RACE_PRELOAD_MAX|int|Shader compiling|8000|number of pipelines|The most pipelines kept for one race (PERF-GT7-810).",
+    "RYGTSW1|SHADGT_RACE_PRELOAD_MAX|int|Shader compiling|12000|number of pipelines|The most pipelines kept for one race (PERF-GT7-810).",
     "RYGTSW1|SHADGT_STORED_BACKSTOP|flag|Shader compiling|on|0 = off|A draw waits a moment for a pipeline the driver's cache has, also when it was queued before (PERF-GT7-810); SHADGT_RACE_REBUILD_WAIT_US limits it.",
     "RYGTSW1|SHADGT_STORED_BUILDS|int|Shader compiling|4|number of worker threads|How many pipelines load from the driver's cache at once with SHADGT_STORED_LANE (PERF-GT7-806).",
     "RYGTSW1|SHADGT_COMPILE_PLAY_WIDTH|int|Shader compiling|2|pipeline builds at once in a race, clamped 1..the usual compile width; 0 = never narrow|How many pipelines build at once during a race (FIX-GT7-109; both games: PERF-GTS-489); more made the game's submits wait behind compiles. With 'Pause the game' a race is not narrowed unless this is set (FIX-SGT-125).",

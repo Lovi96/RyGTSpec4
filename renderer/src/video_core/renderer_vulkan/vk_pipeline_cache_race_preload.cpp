@@ -60,7 +60,7 @@ void PipelineCache::LoadRaceSet(std::stop_token stop, u64 session, std::span<con
     auto& store = Storage::DataBase::Instance();
     auto& race = race_preload;
     const auto over = [&] { return stop.stop_requested() || RacePreload::Over(session); };
-    static const u32 most = EnvU32("SHADGT_RACE_PRELOAD_MAX", 8000);
+    static const u32 most = EnvU32("SHADGT_RACE_PRELOAD_MAX", 12000);
     static const u32 width = std::clamp(EnvU32("SHADGT_RACE_PRELOAD_WORKERS",
         std::max(2u, std::thread::hardware_concurrency() / 2)), 1u, 32u);
     static const u32 width_in_play = std::clamp(EnvU32("SHADGT_RACE_PRELOAD_PLAY_WORKERS", 2), 1u, width);
@@ -334,6 +334,9 @@ void PipelineCache::PreloadRace(std::stop_token stop, u64 session, RacePreload::
         race.pinned.clear();
         race.live.clear();
         race.live.reserve(graphics_pipelines.size());
+        // Grown once here, not by a rehash in the middle of the loads (18 ms of the lookup lock).
+        graphics_pipelines.reserve(graphics_pipelines.size() + 12000);
+        prewarm_unclaimed.reserve(prewarm_unclaimed.size() + 12000);
         for (const auto& [key, pipeline] : graphics_pipelines) {
             if (pipeline) race.live.insert(std::hash<GraphicsPipelineKey>{}(key));
         }
