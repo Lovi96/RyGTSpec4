@@ -82,12 +82,12 @@ namespace RyGT
             upscaling.Controls.Add(methodProWarning);
 
             // Quality: the size the upscaler scales to. The game always draws 1920x1080, so a mode
-            // picks the output (the picture times 1.5, 1.72, 2 or 3), which is then fitted to the
+            // picks the output (the picture times 1.3, 1.5, 1.72, 2 or 3), which is then fitted to the
             // window; Auto scales straight to the window (ryty_upscale.h in the renderer).
             var qualityKeys = RenderResolution.DlssModes;
-            var qualityScales = new[] { 0.0, 1.0, 1.5, 1.0 / 0.58, 2.0, 3.0 };
+            var qualityScales = new[] { 0.0, 1.0, 1.0 / 0.77, 1.5, 1.0 / 0.58, 2.0, 3.0 };
             var quality = new DarkComboBox { Name = "UpscalingQuality", DropDownStyle = ComboBoxStyle.DropDownList, Width = 210, FlatStyle = FlatStyle.Flat };
-            quality.Items.AddRange(new object[] { "Auto (window size)", "Native (anti-aliasing only)", "Quality", "Balanced", "Performance", "Ultra Performance" });
+            quality.Items.AddRange(new object[] { "Auto (window size)", "Native (anti-aliasing only)", "Ultra Quality", "Quality", "Balanced", "Performance", "Ultra Performance" });
             quality.SelectedIndex = Math.Max(0, Array.IndexOf(qualityKeys, ReadStringSetting("GPU", "upscale_quality", "auto")));
             var qualityNote = noteLabel();
             upscaling.Controls.Add(comboRow("Quality", quality, qualityNote));

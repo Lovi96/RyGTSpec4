@@ -28,8 +28,8 @@ namespace RyGT
             catch (Exception) { return false; }
         }
 
-        internal static readonly string[] DlssModes = { "auto", "native", "quality", "balanced", "performance", "ultra_performance" };
-        internal static readonly string[] DlssLabels = { "Auto", "DLAA (native resolution)", "Quality", "Balanced", "Performance", "Ultra Performance" };
+        internal static readonly string[] DlssModes = { "auto", "native", "ultra_quality", "quality", "balanced", "performance", "ultra_performance" };
+        internal static readonly string[] DlssLabels = { "Auto", "DLAA (native resolution)", "Ultra Quality", "Quality", "Balanced", "Performance", "Ultra Performance" };
 
         internal static string SavedDlssMode(bool gts, Func<string, object> setting)
         {
@@ -64,6 +64,7 @@ namespace RyGT
             double fraction;
             switch (mode) {
                 case "native": return output;
+                case "ultra_quality": fraction = 0.77; break; // FEAT-RT-173
                 case "quality": fraction = 2.0 / 3; break;
                 case "balanced": fraction = 0.58; break;
                 case "performance": fraction = 0.5; break;

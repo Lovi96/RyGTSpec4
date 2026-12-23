@@ -585,6 +585,7 @@
       "choices": [
         {"label": "Auto", "set": {"GPU/dlss_preset": "\"auto\""}},
         {"label": "DLAA (native resolution)", "set": {"GPU/dlss_preset": "\"native\""}},
+        {"label": "Ultra Quality", "set": {"GPU/dlss_preset": "\"ultra_quality\""}},
         {"label": "Quality", "set": {"GPU/dlss_preset": "\"quality\""}},
         {"label": "Balanced", "set": {"GPU/dlss_preset": "\"balanced\""}},
         {"label": "Performance", "set": {"GPU/dlss_preset": "\"performance\""}},
@@ -1284,6 +1285,7 @@
       "choices": [
         {"label": "Auto (window size)", "set": {"GPU/upscale_quality": "\"auto\""}},
         {"label": "Native (anti-aliasing only)", "set": {"GPU/upscale_quality": "\"native\""}},
+        {"label": "Ultra Quality", "set": {"GPU/upscale_quality": "\"ultra_quality\""}},
         {"label": "Quality", "set": {"GPU/upscale_quality": "\"quality\""}},
         {"label": "Balanced", "set": {"GPU/upscale_quality": "\"balanced\""}},
         {"label": "Performance", "set": {"GPU/upscale_quality": "\"performance\""}},

@@ -1455,6 +1455,7 @@ sl::DLSSMode PreferredMode() {
     switch (RytyUpscale::GetQuality()) {
     case RytyUpscale::Quality::Native:
         return sl::DLSSMode::eDLAA;
+    case RytyUpscale::Quality::UltraQuality: // NGX refuses its own Ultra Quality mode
     case RytyUpscale::Quality::Quality:
         return sl::DLSSMode::eMaxQuality;
     case RytyUpscale::Quality::Balanced:

@@ -40,7 +40,7 @@ inline bool GuestOutputDlss() {
     return on;
 }
 
-enum class Quality { Auto, Native, Quality, Balanced, Performance, UltraPerformance };
+enum class Quality { Auto, Native, UltraQuality, Quality, Balanced, Performance, UltraPerformance };
 
 inline Quality GetQuality() {
     static const Quality quality = [] {
@@ -50,6 +50,9 @@ inline Quality GetQuality() {
         }
         if (std::strcmp(env, "native") == 0) {
             return Quality::Native;
+        }
+        if (std::strcmp(env, "ultra_quality") == 0) { // FEAT-RT-173
+            return Quality::UltraQuality;
         }
         if (std::strcmp(env, "quality") == 0) {
             return Quality::Quality;
@@ -72,6 +75,8 @@ inline double Scale(Quality quality) {
     switch (quality) {
     case Quality::Native:
         return 1.0;
+    case Quality::UltraQuality:
+        return 1.0 / 0.77;
     case Quality::Quality:
         return 1.5;
     case Quality::Balanced:
