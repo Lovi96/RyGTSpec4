@@ -4,9 +4,9 @@
 #pragma once
 
 #include "common/types.h"
-#include "ryty_gpu/rygt_dlss_api.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/texture_cache/image.h"
+#include "ryty_gpu/rygt_dlss_api.h"
 
 /// FEAT-SGT-493: NVIDIA DLSS 5 neural rendering (SHADGT_DLSS_NEURAL=1), as VODKA 0.9.1 does it: the
 /// model gets an 8-bit copy of the picture with the frame's depth and motion vectors, and its change
