@@ -2,7 +2,7 @@
 name: DLSS 5 test build
 on:
   push:
-    branches: [gt7-dlss5-neural-rendering]
+    branches: [gt7-dlss5-test2]
 permissions:
   contents: read
 concurrency:
