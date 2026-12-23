@@ -85,6 +85,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_VR_CUBE_PIXELS|choice|VR|512|256 = as the game has it|GT7: the sides of the picture around the cars that their paint, chrome and glass mirror (GFX-GT7-797).",
     "RYGTSW1|SHADGT_VR_GLINT|float|VR|1|1-64; 16 or 32 to try|GT7 in the headset: small bright lights on paint and chrome keep more of their light in the anti-aliasing; higher is brighter and less steady (GFX-GT7-798).",
     "RYGTSW1|SHADGT_VR_MIRROR_AA|flag|VR|on with SHADGT_VR_FOCUS=1|0 = off|GT7 in the headset: the glass of the car's mirrors takes 16 looks a pixel, so small lamps show in both eyes (GFX-GT7-799).",
+    "RYGTSW1|SHADGT_REGION_GROW_FRONT_MB|int|Memory & VRAM|8|MB, 0-1024; 0 = none|A GPU copy of guest memory that has to grow towards lower addresses gets this much room before what was asked, so the next mesh there needs no new copy (PERF-GT7-805).",
     "RYGTSW1|SHADGT_REGION_MAKE_SAFE|flag|Memory & VRAM|on|0 = off|While a memory area in video memory is made again, writes of the processor to it are kept in full (FIX-GT7-794).",
     "RYGTSW1|SHADGT_VR_RAIN_CULL|flag|VR|off|1 = on|GT7 in the headset: falling rain that is too faint to see or outside the view is left out before it costs the card time (PERF-GT7-803).",
     "RYGTSW1|SHADGT_VR_RAIN_FINE|float|VR|1 (the game's)|1-5|GT7 in the headset: thin streaks of rain are this much narrower in the sharp view, with as much light in all; needs SHADGT_VR_RAIN_CULL=1 (PERF-GT7-803).",

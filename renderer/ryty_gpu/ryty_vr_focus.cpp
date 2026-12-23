@@ -34,6 +34,7 @@
 #include <unordered_set>
 #include <span>
 #include <bit>
+#include <chrono>
 #include <vector>
 
 #include "ryty_vr_rain_patch.h"
@@ -3130,6 +3131,12 @@ void FocusFlip(bool eyes) {
     if (const bool asked = g_word("trail"); asked != told_trail && (told_trail = asked)) CardTrail::Report("asked");
     CountFrame(g_word("passcount"));
     MeasureFrame(g_word("passstats"), g_word("passavg"));
+    { // DIAG-GT7-805: pictures that came late, by the clock [made] uses
+        const u64 now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        static u64 before = now;
+        if (now - before > 60) std::fprintf(stderr, "[late] at %llu: a picture after %llu ms\n", static_cast<unsigned long long>(now), static_cast<unsigned long long>(now - before));
+        before = now;
+    }
 #endif
     if (on && !g_on) g_since = g_flips.load();
     g_on = on;

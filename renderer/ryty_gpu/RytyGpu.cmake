@@ -223,6 +223,7 @@ ryty_add_library(ryty_gpu libSceVideoOut
         src/video_core/renderer_vulkan/vk_rasterizer_native_regions.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_one_offs.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_guest_buffers.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_regions.cpp ryty_gpu/native/rhi/rhi_vulkan.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_targets.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_probes.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_async.cpp
@@ -288,6 +289,7 @@ if (RYGT_OPENXR_SDK)
             src/video_core/renderer_vulkan/vk_rasterizer_fences.cpp
             src/video_core/renderer_vulkan/vk_async_compute.cpp src/video_core/buffer_cache/direct_memory.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_native_guest_buffers.cpp
+            src/video_core/renderer_vulkan/vk_rasterizer_native_regions.cpp ryty_gpu/native/rhi/rhi_vulkan.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_native_async.cpp APPEND PROPERTY COMPILE_DEFINITIONS RYGT_VR_DEV)
     endif()
 endif()

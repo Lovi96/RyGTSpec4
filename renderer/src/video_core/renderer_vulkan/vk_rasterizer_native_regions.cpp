@@ -58,6 +58,14 @@ u64 RegionGrowSlack() {
     }();
     return slack;
 }
+// PERF-GT7-805: room before the asked begin; SHADGT_REGION_GROW_FRONT_MB (default 8, 0: none, as before).
+u64 RegionFrontSlack() {
+    static const u64 slack = [] {
+        const char* env = std::getenv("SHADGT_REGION_GROW_FRONT_MB");
+        return u64(env && *env ? std::strtoull(env, nullptr, 10) : 8) * 1_MB;
+    }();
+    return slack;
+}
 // FIX-GT7-794 (SHADGT_REGION_MAKE_SAFE=0: as before): while an area is made again, its old ones are out of the map and it is not in yet. A write
 // of the CPU then kept no copy of the page, one waiting to be sorted went nowhere, and a picture on its way back missed the area.
 bool RegionMakeSafe() {
@@ -148,7 +156,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
                 retired_watch_ranges.emplace_back(old.begin, old.end);
                 merged.push_back(std::move(old));
                 ++regions_taken_in;
-        }, RegionGrowSlack());
+        }, RegionGrowSlack(), RegionFrontSlack());
         NoteOwnedMapChange(); // PERF-GT7-133: regions may have been taken out
         RebuildRegionIndex(); // PERF-SGT-046
         if (action == Native::RegionMergeDisposition::Preserve) {
@@ -158,6 +166,14 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     }
     ++buffer_generation; // OPT-003: regions are taken in or made
     buffer_log.Note(begin, end); // OPT-010
+#ifdef RYGT_VR_DEV
+    if (end - begin >= 64_MB) { // DIAG-GT7-805
+        std::string from;
+        for (const auto& old : merged) if (from.size() < 300) from += fmt::format(" {:x}-{:x}", old.begin, old.end);
+        std::fprintf(stderr, "[grown] %llx-%llx for %llx+%llx %s by %llx, from %zu:%s\n", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end), static_cast<unsigned long long>(address),
+                     static_cast<unsigned long long>(size), write ? "written" : "read", static_cast<unsigned long long>(g_bind_hash), merged.size(), from.c_str());
+    }
+#endif
     // DIAG-SGT-013: a region that covers part of a listed in-place range, and what asked for it.
     static std::atomic<u32> listed_regions_logged{0};
     if (listed_regions_logged.load(std::memory_order_relaxed) < 24 &&

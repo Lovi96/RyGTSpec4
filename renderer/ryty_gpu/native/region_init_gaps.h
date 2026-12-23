@@ -16,10 +16,11 @@ inline RegionMergeDisposition RegionMergePolicy(bool valid, bool, std::uint64_t,
 template <class Map, class Validate, class Allocate, class Removed>
 RegionMergeDisposition ReplaceOverlappingRegions(Map& regions, std::uint64_t& begin,
     std::uint64_t& end, bool write, std::uint64_t write_size, std::uint64_t max_size,
-    Validate validate, Allocate allocate, Removed removed, std::uint64_t grow_slack = 0) {
-    bool grows = false;
+    Validate validate, Allocate allocate, Removed removed, std::uint64_t grow_slack = 0, std::uint64_t front_slack = 0) {
+    bool grows = false, grows_front = false;
     for (const auto& [base, region] : regions) {
         if (region.begin < end && region.end > begin) {
+            grows_front |= begin < region.begin;
             begin = std::min(begin, region.begin);
             end = std::max(end, region.end);
             grows = true;
@@ -37,6 +38,21 @@ RegionMergeDisposition ReplaceOverlappingRegions(Map& regions, std::uint64_t& be
             if (region.begin >= end && region.begin < padded) padded = region.begin;
         }
         if (padded > end && validate(begin, padded)) end = padded;
+    }
+    // PERF-GT7-805: and room before the asked begin when it grew that way. A track's meshes lie one after the other: each one drawn for the
+    // first time shared a page with the region behind it, and Watkins Glen's 879 MB were made again for a few KB, up to 17 times in a
+    // quarter of a second. Never more than an eighth of what is left to max_size: a region at that size can grow no more.
+    if (valid && grows_front && front_slack != 0 && end - begin < max_size) {
+        std::uint64_t room = std::min({front_slack, end - begin, begin, (max_size - (end - begin)) / 8}) & ~std::uint64_t{0xffff};
+        for (const auto& [base, region] : regions) {
+            if (region.end <= begin && region.end > begin - room) room = begin - region.end;
+        }
+        for (; room >= 0x10000; room = room / 2 & ~std::uint64_t{0xfff}) {
+            if (validate(begin - room, end)) {
+                begin -= room;
+                break;
+            }
+        }
     }
     const auto action = RegionMergePolicy(valid, write, write_size, max_size);
     if (action == RegionMergeDisposition::Preserve) return action;

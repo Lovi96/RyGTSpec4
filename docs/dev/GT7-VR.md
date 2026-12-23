@@ -1237,6 +1237,9 @@ and the second at 0; every other count runs as before. `SHADGT_LOOP_LIMITS=0`: a
 - **799** The mirrors' glass takes 16 looks at its picture: the fence behind sparkles less, lamps keep their glow (Daytona at night). `SHADGT_VR_MIRROR_AA=0`: as before.
 - **794** While a region is made, the pages the CPU writes are kept and pictures in it are taken back first (`SHADGT_REGION_MAKE_SAFE=0`: as before). 1,200 regions remade on purpose in 150 s of rain: nothing broke, pictures a second the same.
 
+- **805** Watkins Glen fell to 5-45 pictures/s about every ten seconds, and the headset missed refreshes too. A track's meshes lie one after the other in memory; each one drawn for the first time shared a page with the region
+  behind it, so the region grew by a few KB at its front, and all 879 MB were made and copied again, up to 17 times in a quarter of a second. A region that grows towards the front gets 8 MB of room there now
+  (`SHADGT_REGION_GROW_FRONT_MB`, 0: as before). Three races before: least 5 to 41, 55 to 62 big regions made; after: least 82, none. Test builds print `[made]` (large or slow allocations), `[grown]` (regions from 64 MB) and `[late]` (pictures after 60 ms).
 - **803** `SHADGT_VR_RAIN_CULL=1` (off): falling rain (hull 11dde19e, ps 1448492e) too faint for the pixel shader's own limit or outside the view is left out in the hull shader. Off because heavy rain has not been compared yet
   and the gain is small. `SHADGT_VR_RAIN_FINE=1..5` with it: narrower streaks in the sharp view (another look).
 - **804** Dev word `passavg`: a frame in ten is timed again and again, every 12 the mean of each step (named by its last draw's pixel shader) and of the gaps between steps. **A step's time holds what it waited for**: the drops on the windscreen

@@ -47,6 +47,21 @@
 #endif
 
 namespace Native::Rhi {
+#ifdef RYGT_VR_DEV
+namespace {
+/// DIAG-GT7-805: what was made on the card that is large or was slow to make
+struct BigMade {
+    u64 size;
+    std::string name;
+    std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
+    u64 tick = std::chrono::duration_cast<std::chrono::milliseconds>(from.time_since_epoch()).count();
+    ~BigMade() {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+        if (size >= (u64{48} << 20) || ms > 5) std::fprintf(stderr, "[made] at %llu: %llu MiB in %.1f ms, %s\n", static_cast<unsigned long long>(tick), static_cast<unsigned long long>(size >> 20), ms, name.c_str());
+    }
+};
+} // namespace
+#endif
 namespace {
 
 #ifndef NDEBUG
@@ -1028,6 +1043,9 @@ static void LogHeapsOnFailure(VmaAllocator allocator, const char* what, u64 size
 }
 
 std::unique_ptr<Buffer> VulkanDevice::CreateBuffer(const BufferDesc& desc) {
+#ifdef RYGT_VR_DEV
+    const BigMade big{desc.size, std::string(desc.name)}; // DIAG-GT7-805
+#endif
 #ifndef NDEBUG
     const auto allocation_start = std::chrono::steady_clock::now();
 #endif
@@ -1489,6 +1507,9 @@ std::unique_ptr<Image> VulkanDevice::CreateImageFrom(const VkImageCreateInfo& im
     struct AllocationResult {
       VkResult result;
     };
+#ifdef RYGT_VR_DEV
+    const BigMade big{u64(desc.width) * desc.height * 4, std::string("image ") + std::to_string(desc.width) + "x" + std::to_string(desc.height)};
+#endif
     const auto result = Common::AllocateWithPressureRetry(
         [&] {
           image = VK_NULL_HANDLE;
