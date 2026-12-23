@@ -46,28 +46,50 @@ void main() {
     if (any(greaterThanEqual(at, size))) {
         return;
     }
-    // Four taps over the texel's footprint, averaged in linear light (the pixel itself at 1:1).
+    // Every pixel under the texel, averaged in linear light (16 at a quarter of the size, the pixel
+    // itself at 1:1). Fewer taps let fine detail blink in and out as the picture moves, and the model
+    // makes flicker of it.
     const vec2 span = vec2(scene_size) / vec2(size);
+    const ivec2 taps = clamp(ivec2(ceil(span - 0.01)), ivec2(1), ivec2(4));
     vec3 sum = vec3(0.0);
-    for (int i = 0; i < 4; ++i) {
-        const vec2 tap = vec2((i & 1) != 0 ? 0.25 : -0.25, (i & 2) != 0 ? 0.25 : -0.25);
-        const ivec2 from = clamp(ivec2((vec2(at) + 0.5 + tap) * span), ivec2(0), scene_size - 1);
-        sum += ToLinear(Order(imageLoad(scene, from).rgb));
+    for (int y = 0; y < taps.y; ++y) {
+        for (int x = 0; x < taps.x; ++x) {
+            const vec2 tap = (vec2(x, y) + 0.5) / vec2(taps);
+            const ivec2 from = clamp(ivec2((vec2(at) + tap) * span), ivec2(0), scene_size - 1);
+            sum += ToLinear(Order(imageLoad(scene, from).rgb));
+        }
     }
-    imageStore(seen_out, at, vec4(ToDisplay(sum * 0.25), 1.0));
+    sum /= float(taps.x * taps.y);
+    imageStore(seen_out, at, vec4(ToDisplay(sum), 1.0));
 #else
     if (any(greaterThanEqual(at, scene_size))) {
         return;
     }
     // A ratio above this light, a plain difference near black (8-bit steps would blow a ratio up).
     const float floor_light = 0.05;
-    const vec2 uv = (vec2(at) + 0.5) / vec2(scene_size);
     const vec4 stored = imageLoad(scene, at);
     const vec3 before = ToLinear(Order(stored.rgb));
-    const vec3 shown = ToLinear(textureLod(seen, uv, 0.0).rgb);
-    const vec3 given = ToLinear(textureLod(answer, uv, 0.0).rgb);
-    const vec3 after =
-        (before + floor_light) * (given + floor_light) / (shown + floor_light) - floor_light;
+    // The model's change around this pixel, from the texels that looked like the pixel: a plain
+    // bilinear read smears a car's change over the road beside it when the model works smaller.
+    const ivec2 size = textureSize(seen, 0);
+    const vec2 place = (vec2(at) + 0.5) * vec2(size) / vec2(scene_size) - 0.5;
+    const ivec2 corner = ivec2(floor(place));
+    const vec2 part = place - vec2(corner);
+    const vec3 look = ToDisplay(before);
+    vec3 ratio = vec3(0.0);
+    float total = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        const ivec2 side = ivec2(i & 1, i >> 1);
+        const ivec2 texel = clamp(corner + side, ivec2(0), size - 1);
+        const vec3 shown = texelFetch(seen, texel, 0).rgb;
+        const vec3 given = texelFetch(answer, texel, 0).rgb;
+        const vec2 near = mix(1.0 - part, part, vec2(side));
+        const vec3 apart = shown - look;
+        const float weight = (near.x * near.y + 1e-4) / (0.01 + dot(apart, apart));
+        ratio += weight * (ToLinear(given) + floor_light) / (ToLinear(shown) + floor_light);
+        total += weight;
+    }
+    const vec3 after = (before + floor_light) * (ratio / total) - floor_light;
     const vec3 light = mix(before, after, constants.strength);
     imageStore(scene, at, vec4(Order(ToDisplay(light)), stored.a));
 #endif
