@@ -321,7 +321,12 @@ void main() {
             hud_uv = vec2(uv.x, uv.y / band_height);
             shown = true;
         }
-        const uint count = (overlay || letterboxed || title_area) ? 0u : min(layout_.count.x, 16u);
+        // FIX-GT7-856: the Music Rally player and speedometer span several
+        // standard widgets. Leave the pause controls in the middle.
+        const bool music_race = (pp.hud & 2u) != 0u && !letterboxed && hud_bar.z == -1.0;
+        const bool music_grid = (pp.hud & 8u) != 0u && hud_bar.z == -2.0;
+        const uint count = (overlay || letterboxed || title_area || music_race) ?
+                           0u : min(layout_.count.x, 16u);
         // FEAT-SGT-235: a HUD that starts with GT7's menu bar on a taller screen (the pre-race
         // page; hud_bar.comp): the bar goes to the screen's top edge and the rest of the HUD to
         // the bottom edge, as both touch the edges at 16:9. The rows between take the HUD's row
@@ -367,7 +372,17 @@ void main() {
         // Give its centred pixels priority over the destination widget.
         const vec2 centered = vec2((uv.x - pp.hud_x0) / (pp.hud_x1 - pp.hud_x0),
                                    (uv.y - pp.hud_y0) / band_height);
-        if (pause_footer && uv.y >= 1.0 - (1.0 - footer_start) * band_height) {
+        if (music_race || music_grid) {
+            // Extend only empty rows. On the grid the title gradient and
+            // circuit map move together, above the car and button strip.
+            const float t = uv.y / band_height;
+            const float gap = pp.hud_y0 / band_height;
+            const float y = music_grid ? t - clamp(t - 750.0 / 1080.0, 0.0, 2.0 * gap) :
+                t - clamp(t - 400.0 / 1080.0, 0.0, gap) -
+                    clamp(t - footer_start - gap, 0.0, gap);
+            hud_uv = vec2(uv.x, y);
+            shown = true;
+        } else if (pause_footer && uv.y >= 1.0 - (1.0 - footer_start) * band_height) {
             hud_uv = vec2(uv.x, 1.0 - (1.0 - uv.y) / band_height);
             shown = true;
         } else if (paused_hud && pause_control(centered, hud_bar_state.w)) {

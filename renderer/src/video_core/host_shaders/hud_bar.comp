@@ -12,7 +12,7 @@ layout (local_size_x = 16) in;
 layout (binding = 0) uniform sampler2D hudBlack;
 layout (binding = 1) uniform sampler2D hudWhite;
 // result: x = 1 while the bar is moved, y = 1 while both black mattes are present,
-// z = strongest coverage shared across both sides of the Lap time widget,
+// z = shared Lap time coverage, or Music Rally's player (-1) or grid (-2),
 // w = opacity of a uniform black fade in the race picture.
 // state: x = the last frames' answer, y = how many frames in a row gave it,
 // z = the Retry/Exit pair on a license or mission result,
@@ -91,6 +91,20 @@ float PauseLayout(bool full) {
     return (Coverage(vec2(0.64, 0.77)) >= 0.9 ? 860.0 : 800.0) * Row;
 }
 
+// FIX-GT7-856: Music Rally has a wide player in place of the usual timers.
+// Compare both ends with the surrounding dimmer, also present during pause.
+bool MusicPlayer() {
+    float outside = max(Coverage(vec2(0.235, 0.05)), Coverage(vec2(0.765, 0.05)));
+    return outside < 0.9 && min(LapTimeCoverage(0.05), LapTimeCoverage(0.11)) >
+           mix(outside, 1.0, 0.5) && Coverage(vec2(0.5, 0.006)) < outside + 0.1;
+}
+
+// The song cover on the grid spans columns 80..260 of the 1920-wide HUD.
+bool MusicGrid() {
+    return min(Coverage(vec2(0.05, 0.21)), Coverage(vec2(0.125, 0.33))) > 0.9 &&
+           max(Coverage(vec2(0.03, 0.21)), Coverage(vec2(0.15, 0.33))) < 0.3;
+}
+
 void main() {
     const uint id = gl_LocalInvocationID.x;
     if (id == 0u) {
@@ -127,6 +141,11 @@ void main() {
         // FIX-GT7-289: the presenter knows whether the pause dimmer is active.
         result.z = max(LapTimeCoverage(0.20),
                        max(LapTimeCoverage(0.225), LapTimeCoverage(0.25)));
+        if (MusicPlayer()) {
+            result.z = -1.0;
+        } else if (MusicGrid()) {
+            result.z = -2.0;
+        }
         if (s.y >= 8.0) {
             result.x = s.x;
         }
