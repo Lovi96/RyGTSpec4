@@ -1305,11 +1305,16 @@ inline bool SkipRedundantDescriptorWork() {
 }
 
 struct NativeRenderer::DisplayDepth {
+    struct SampledView {
+        AmdGpu::CompMapping mapping;
+        bool stencil;
+        vk::UniqueImageView view;
+    };
     std::unique_ptr<Native::Rhi::Image> image;
-    vk::UniqueImageView view;
-    const Native::ImageEntry* source{};
-    u64 frame = ~u64{};
-    u64 version = ~u64{};
+    std::vector<SampledView> views;
+    const Native::ImageEntry* source = nullptr; ///< what it was copied from, and when
+    u64 version = 0;
+    u64 frame = ~u64{0};
     bool blit = false;
 };
 
