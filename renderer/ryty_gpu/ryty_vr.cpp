@@ -3491,6 +3491,11 @@ void AutoDrive(u8* race) {
 
 /// 0x1ee71c0 sets up a frame's steps: their length (+0x10) and number.
 void PS4_SYSV_ABI RaceStepsHook(u8* race, int steps) {
+#ifdef RYGT_VR_DEV
+    // DIAG-GT7-809 "carsweep" (collecting shaders): the race three times faster, so a run sees the whole lap. Not
+    // more than 12 steps a picture: the game takes any number, but a slow picture must not make the next one slower.
+    if (g_race_runs && steps > 0 && Dev("carsweep")) steps = std::max(steps, std::min(steps * 3, 12));
+#endif
     g_race_steps(race, steps);
 #ifdef RYGT_VR_DEV
     if (static bool fast = false; g_effects_clock && Dev("fxfast") != fast) { // the effects as before, for a comparison within a run
