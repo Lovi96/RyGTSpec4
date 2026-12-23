@@ -1183,6 +1183,13 @@ void Prepare(vk::Device device, VmaAllocator allocator, vk::CommandBuffer cmdbuf
         return;
     }
     const auto now = Clock::now();
+    // Test build only (FIX-GT7-320): GT7's mirrors and rims leave a trail with DLSS and frame
+    // generation, not with generation alone, which works from flat inputs. This gives it those.
+    static const bool flat_wanted = [] {
+        const char* env = std::getenv("SHADGT_DLSSG_FLAT");
+        return env && env[0] == '1';
+    }();
+    if (flat_wanted) scene = nullptr;
     const bool scene_valid = scene && scene->valid && scene->size.width && scene->size.height &&
         scene->depth && scene->motion && scene->depth_view && scene->motion_view &&
         scene->hudless && scene->hudless_view && scene->hudless_size == size;
@@ -1200,8 +1207,11 @@ void Prepare(vk::Device device, VmaAllocator allocator, vk::CommandBuffer cmdbuf
     static int last_scene_valid = -1;
     if (last_scene_valid != int(scene_valid)) {
         last_scene_valid = int(scene_valid);
-        LOG_WARNING(Render_Vulkan, "FIX-GT7-320: frame generation uses {} depth and motion",
-                    scene_valid ? "the scene's" : "flat");
+        const char* test_separation = std::getenv("SHADGT_DLSSG_DEPTH_SEPARATION");
+        LOG_WARNING(Render_Vulkan,
+                    "FIX-GT7-320: frame generation uses {} depth and motion{}, depth separation {}",
+                    scene_valid ? "the scene's" : "flat", flat_wanted ? " (asked for)" : "",
+                    test_separation ? test_separation : "40");
     }
 #ifdef SHADGT_DIAGNOSTICS
     {
@@ -1305,6 +1315,14 @@ void Prepare(vk::Device device, VmaAllocator allocator, vk::CommandBuffer cmdbuf
     // the car for the background and smears its edges. The flat stand-in depth has no direction.
     constants.depthInverted =
         scene_valid && Common::IsGt7() ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    // Test build only (FIX-GT7-320): how far apart (in 1 / depth) two things must be for generation
+    // to keep their motion apart. Streamline's own is 40; thin parts may need less.
+    static const float separation = [] {
+        const char* env = std::getenv("SHADGT_DLSSG_DEPTH_SEPARATION");
+        const float value = env ? std::strtof(env, nullptr) : 0.f;
+        return value > 0.f && value <= 1000.f ? value : 40.f;
+    }();
+    if (scene_valid) constants.minRelativeLinearDepthObjectSeparation = separation;
     constants.cameraMotionIncluded = sl::Boolean::eTrue;
     constants.motionVectors3D = sl::Boolean::eFalse;
     constants.reset = g_sl.reset_pending ? sl::Boolean::eTrue : sl::Boolean::eFalse;
