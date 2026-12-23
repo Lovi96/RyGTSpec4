@@ -16,9 +16,12 @@ release here and `Version.cs` disagree.
   When both versions are present, choose which garage to use or cancel. Show details
   lists file dates, sizes and media indicators. The conversion dialog explains how to
   create a fresh 1.73 save.
+* FEAT-GT7-319: Set up accepts GT7 1.71's original executable, as in the European edition (CUSA24767), and that
+  edition with update 1.71. Until now 1.71 needed one CUSA24769 executable that already carried other edits.
+  The bundled Offline mode patch is the same and is made for the original file.
 * FEAT-GT7-315: Set up accepts the European GT7 (CUSA24767) with update 1.73, with the same offline profile as
   the US edition. Folders, saves and settings keep the CUSA24769 name. Base game and update must be the same
-  edition, and the European edition has no 1.71 setup. The Game page says which edition and update the selected
+  edition. The Game page says which edition and update the selected
   folders hold and which are supported. The home page and GT7 saves show the edition's title ID. The home page
   is current after Set up.
 * FEAT-GT7-312: GT7 1.73 checks the selected executable, offline profile and converted game on Play.

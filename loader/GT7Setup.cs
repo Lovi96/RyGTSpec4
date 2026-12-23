@@ -121,7 +121,7 @@ namespace RyGT
     internal sealed class GameLayout
     {
         public const string TitleId = "CUSA24769";
-        // FEAT-GT7-315: the European edition. Its dump is accepted for 1.73 only (Gt7Update173 has its fingerprints);
+        // FEAT-GT7-315, FEAT-GT7-319: the European edition, set up with the same updates and patches as the US one.
         // GT7's folders, saves, settings and patch files keep the name TitleId whichever edition is set up.
         public const string EuropeanTitleId = "CUSA24767";
         internal static bool IsTitle(string id) { return id == TitleId || id == EuropeanTitleId; }
@@ -168,8 +168,6 @@ namespace RyGT
             var sfo = ReadSfo(Get("sce_sys\\param.sfo"));
             Version = Value(sfo, "APP_VER");
             Update = UpdateLevel(sfo);
-            if (Edition == EuropeanTitleId && !Gt7Update173.Candidate(Update))
-                throw new InvalidDataException("The European Gran Turismo 7 (" + EuropeanTitleId + ") can be set up with update 1.73 only; this dump has " + (Update ?? "no version") + ".");
         }
 
         /// FIX-RT-147: the update level is the higher of the sfo's VERSION and APP_VER. A merged dump keeps
@@ -222,7 +220,7 @@ namespace RyGT
                 string level = UpdateLevel(sfo);
                 bool newer = Gt7Update173.Candidate(level);
                 string update = newer ? "1.73" : level == null ? null : level.TrimStart('0');
-                usable = newer || (title == TitleId && update == "1.71");
+                usable = newer || update == "1.71";
                 return "Found: " + (title == TitleId ? "US" : "Europe") + " (" + title + "), " +
                        (update == null ? "unknown update" : "update " + update) + (usable ? "." : ". This version is not supported.");
             }
@@ -237,7 +235,7 @@ namespace RyGT
         static void ValidateTitle(Dictionary<string, string> sfo, string label)
         {
             if (!IsTitle(Value(sfo, "TITLE_ID")))
-                throw new InvalidDataException(label + " must be Gran Turismo 7 (" + TitleId + ", or " + EuropeanTitleId + " with update 1.73), but its title ID is " + Value(sfo, "TITLE_ID") + ".");
+                throw new InvalidDataException(label + " must be Gran Turismo 7 (" + TitleId + " or " + EuropeanTitleId + "), but its title ID is " + Value(sfo, "TITLE_ID") + ".");
         }
 
         static void ValidateSource(string source, string runtime)
@@ -682,6 +680,9 @@ namespace RyGT
         public const string GroupName = "Offline mode";
         // The ELF after unwrapping and the 1.00 conversion fix, the one tested with this patch.
         const string VerifiedElf = "E84B7AB142D2CB71ED11F5FD1F6D2CB8625F5AF7D0B1120C5E897837E429CE09";
+        // FEAT-GT7-319: the original executable of 1.71 after unwrapping, from the European edition. The patch is
+        // made for the original file. It needs no conversion fix: its unwind data ends at the instructions.
+        const string Original171 = "D47222B44A26357C3BEB7841A5C0557D987815F672A5325B7F2D90CA52656415";
         const long ConsoleBase = 0x400000;
         // The converter keeps every loadable segment in a .elfN section at its guest address + 0x10000.
         const long GuestRva = 0x10000;
@@ -797,8 +798,9 @@ namespace RyGT
 
         public byte[] ExtendLayout(byte[] elf)
         {
-            if (GameLayout.Sha256(elf) != VerifiedElf)
-                throw new InvalidDataException("The " + GroupName + " patch is only applied to the verified CUSA24769 executable. Remove patches\\" + GameLayout.TitleId + ".xml to set up this one.");
+            string hash = GameLayout.Sha256(elf);
+            if (hash != VerifiedElf && hash != Original171)
+                throw new InvalidDataException("The " + GroupName + " patch is only applied to a verified GT7 1.71 executable. Remove patches\\" + GameLayout.TitleId + ".xml to set up this one.");
             return Extend(elf, Writes);
         }
 

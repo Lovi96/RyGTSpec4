@@ -2923,7 +2923,7 @@ namespace RyGT
                 boxes[2].TextChanged += delegate { describe(); };
                 describe();
                 files.Controls.Add(found);
-                files.Controls.Add(Hint("Supported: US (CUSA24769) with update 1.73 or 1.71, and Europe (CUSA24767) with update 1.73. " +
+                files.Controls.Add(Hint("Supported: US (CUSA24769) and Europe (CUSA24767), with update 1.73 or 1.71. " +
                                         "1.73 is recommended if you have it. The launcher recognizes your version from the folders: base game and update " +
                                         "must be the same edition. Leave the update empty when your dump already includes it. Use a separate RyGT folder for each version, and run Set up after a change."));
             }
