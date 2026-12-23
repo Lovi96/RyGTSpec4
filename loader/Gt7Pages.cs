@@ -1398,6 +1398,7 @@ namespace RyGT
                     // FIX-RT-063: each one by name and value, so a bug report's setup.log shows them.
                     string customLine = CustomEnvironment.Describe(customEnv);
                     if (customLine != null) AppendSetupLog(root, GameInfo.GT7.TitleId, customLine);
+                    RigPrograms.Starting(root, customEnv, line => AppendSetupLog(root, GameInfo.GT7.TitleId, line)); // FEAT-GT7-793
                     // FIX-RT-084: not as the launcher's child, so Discord finds the game.
                     started = DetachedStart.Start(start, line => AppendSetupLog(root, GameInfo.GT7.TitleId, line));
                 }
@@ -1405,13 +1406,15 @@ namespace RyGT
                 {
                     AppendSetupLog(root, GameInfo.GT7.TitleId, "Could not start GT7: " + e.Message);
                     failed(e.Message);
+                    RigPrograms.Ended(line => AppendSetupLog(root, GameInfo.GT7.TitleId, line)); // FEAT-GT7-793
                     return;
                 }
-                if (started == null) return;
+                if (started == null) { RigPrograms.Ended(line => AppendSetupLog(root, GameInfo.GT7.TitleId, line)); return; }
                 GameStarted(); // FIX-RT-075: GameEnded below ends the count
                 int exitCode = -1; // FIX-RT-075: GameEnded always runs, so the count never stays up
                 try { using (Process game = started) { game.WaitForExit(); exitCode = game.ExitCode; } }
                 catch (Exception e) { AppendSetupLog(root, GameInfo.GT7.TitleId, "Could not wait for GT7: " + e.Message); }
+                RigPrograms.Ended(line => AppendSetupLog(root, GameInfo.GT7.TitleId, line)); // FEAT-GT7-793
 
                 // FIX-GTS-491: after a GPU device loss the game is not started again. The interrupted
                 // session could not be resumed anyway, and the restart hid the crash from the player

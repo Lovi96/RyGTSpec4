@@ -1425,6 +1425,67 @@ namespace RyGT
         // FEAT-RT-056: the wheel UI writes H-shifter gears as joystick lines with an optional
         // device suffix; the runtime reads those exact lines.
         // FIX-RT-067: a config-only Handbrake line and an external edit survive both save paths.
+        static List<string> GridNames(System.Windows.Forms.Control of)
+        {
+            var names = new List<string>();
+            var grid = of as System.Windows.Forms.DataGridView;
+            if (grid != null)
+                foreach (System.Windows.Forms.DataGridViewRow row in grid.Rows)
+                    foreach (System.Windows.Forms.DataGridViewCell cell in row.Cells) names.Add(Convert.ToString(cell.Value));
+            foreach (System.Windows.Forms.Control child in of.Controls) names.AddRange(GridNames(child));
+            return names;
+        }
+
+        static void RigChecks(string root) // FEAT-GT7-793
+        {
+            string data = Folder(root, "rig-appdata"), game = Folder(root, "rig game");
+            string link = RigPrograms.SimHubLink(data);
+            Check(RigPrograms.RegisterSimHub(game, data, false) == null && !File.Exists(link), "SimHub: nothing is written while it is off");
+            Check(RigPrograms.RegisterSimHub(game, data, true) != null, "SimHub: registered");
+            string definition = File.ReadAllText(link);
+            Check(Path.IsPathRooted(definition) && definition.StartsWith(game) && File.Exists(definition), "SimHub's link holds the definition's path, nothing else");
+            string text = File.ReadAllText(definition);
+            Check(text.Contains(RigPrograms.SimHubId) && text.Contains("\"DefaultUDPPort\": 33760") && text.Contains("\"ProcessName\": \"Gran Turismo 7\""),
+                  "The definition names the game, its port and its process");
+            Check(RigPrograms.RegisterSimHub(game, data, false) != null && !File.Exists(link), "SimHub: taken out again");
+
+            var env = new List<EnvVar> { new EnvVar { Name = RigPrograms.Pedal, Value = "1" }, new EnvVar { Name = RigPrograms.SimHub, Value = "1", Enabled = false }, new EnvVar { Name = RigPrograms.Qubic, Value = "0" } };
+            Check(RigPrograms.On(env, RigPrograms.Pedal) && !RigPrograms.On(env, RigPrograms.SimHub) && !RigPrograms.On(env, RigPrograms.Qubic) && !RigPrograms.On(env, RigPrograms.Sensit),
+                  "A rig switch is on only with a value, enabled");
+
+            var other = CustomEnvironment.Copy(env);
+            other.Reverse();
+            Check(AdvancedPage.Same(env, other), "The Advanced page stays as it is while the list says the same");
+            other[0].Enabled = !other[0].Enabled;
+            Check(!AdvancedPage.Same(env, other), "The Advanced page reads the list again when the Rig page changed it");
+
+            // The page itself: what another page switched off is gone from it, and does not come back with its next change.
+            using (var form = new System.Windows.Forms.Form())
+            using (var page = new System.Windows.Forms.TableLayoutPanel { Dock = System.Windows.Forms.DockStyle.Fill })
+            {
+                form.Controls.Add(page);
+                var both = new List<EnvVar> { new EnvVar { Enabled = true, Name = RigPrograms.Qubic, Value = "1" }, new EnvVar { Enabled = true, Name = "RYGT_KEPT", Value = "2" } };
+                AdvancedPage.Build(page, new System.Windows.Forms.Label(), System.Drawing.Color.Black, game, both, delegate { });
+                Check(GridNames(page).Contains(RigPrograms.Qubic) && GridNames(page).Contains("RYGT_KEPT"), "The Advanced page shows a rig switch");
+                AdvancedPage.ShowEnv(page, new List<EnvVar> { both[1] });
+                Check(!GridNames(page).Contains(RigPrograms.Qubic) && GridNames(page).Contains("RYGT_KEPT"), "Shown again after the Rig page switched it off, it is gone there too");
+            }
+
+            // Cockpit's one button for both ways: it answers with what it became.
+            bool active = false, done;
+            int presses = 0;
+            Func<string> press = delegate { presses++; active = !active; return "<button hx-post=\"/games/gt7/force-active\">" + (active ? "Stop Forcing Active" : "Force Active") + "</button>"; };
+            RigPrograms.SwitchCockpit(true, press, out done);
+            Check(done && active && presses == 1, "Cockpit is switched on");
+            RigPrograms.SwitchCockpit(true, press, out done);
+            Check(done && active && presses == 3, "Cockpit already on stays on");
+            RigPrograms.SwitchCockpit(false, press, out done);
+            Check(done && !active && presses == 4, "Cockpit is let go");
+            presses = 0;
+            RigPrograms.SwitchCockpit(true, delegate { presses++; return "404"; }, out done);
+            Check(!done && presses == 1, "An unknown answer is not pressed again");
+        }
+
         static void SimucubeChecks(string root) // FIX-RT-169, FEAT-GT7-450
         {
             var start = new System.Diagnostics.ProcessStartInfo("x.exe") { UseShellExecute = false };
@@ -1563,6 +1624,7 @@ namespace RyGT
                 WheelSettingsChecks(root);
                 WheelBindingChecks(root);
                 SimucubeChecks(root);
+                RigChecks(root);
                 AccentChecks();
                 FontChecks();
                 FormChecks(root);

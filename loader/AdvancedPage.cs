@@ -568,6 +568,20 @@ namespace RyGT
             return parts.Length >= 3 && parts[0].Length > 0 && parts[1].Length > 0 ? parts[0] + "_" + parts[1] : null;
         }
 
+        /// FEAT-GT7-793: the page's list is a copy; when another page (Rig, Graphics) changed the saved one meanwhile,
+        /// the page is built again from it. Without this its next change would bring the old values back.
+        public static void ShowEnv(TableLayoutPanel page, List<EnvVar> env)
+        {
+            var show = page.Tag as Action<List<EnvVar>>;
+            if (show != null) show(CustomEnvironment.Copy(env));
+        }
+
+        internal static bool Same(List<EnvVar> a, List<EnvVar> b)
+        {
+            Func<EnvVar, string> line = e => (e.Enabled ? "1|" : "0|") + e.Name + "=" + e.Value;
+            return a.Select(line).OrderBy(s => s, StringComparer.Ordinal).SequenceEqual(b.Select(line).OrderBy(s => s, StringComparer.Ordinal));
+        }
+
         public static void Build(TableLayoutPanel page, Control title, Color cardFill, string root, List<EnvVar> env, Action<List<EnvVar>> save)
         {
             Build(page, title, cardFill, root, env, save, null);
@@ -1255,6 +1269,8 @@ namespace RyGT
                 if (grid.IsCurrentCellInEditMode) grid.EndEdit();
                 rebuild(savedEnv, profiles.SelectedItem as string);
             };
+            // FEAT-GT7-793: another page changed the list: for ShowEnv.
+            page.Tag = (Action<List<EnvVar>>)(changed => { if (!Same(changed, savedEnv)) rebuild(changed, profiles.SelectedItem as string); });
 
             // FEAT-GTS-270: Save writes the current switches and other variables (as last saved) to a profile;
             // Load replaces them with a profile's and builds the page again.

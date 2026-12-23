@@ -187,6 +187,8 @@ ryty_add_library(ryty_gpu libSceVideoOut
         # FEAT-GT7-464: Gran Turismo Sophy for the PS4 game's computer cars (ryty_sophy.h).
         ryty_gpu/ryty_sophy.cpp
         ryty_gpu/ryty_sophy_core.cpp
+        # FEAT-GT7-793: the car's data for SimHub and Simucube Tuner (ryty_rig.h).
+        ryty_gpu/ryty_rig.cpp
         ryty_gpu/ryty_vr_watch.cpp
         # AMD FSR 3.1 frame generation (ryty_framegen.h).
         ryty_gpu/ryty_framegen.cpp
@@ -392,7 +394,7 @@ foreach(target IN ITEMS ryty_ngs2 ryty_ajm ryty_audio3d ryty_zlib ryty_discmap r
     target_sources(${target} PRIVATE ryty_gpu/ryty_hle_overlay_stub.cpp)
 endforeach()
 
-target_link_libraries(ryty_gpu PRIVATE bcrypt windowscodecs ole32 shell32 mfplat mfreadwrite mfuuid mmdevapi) # GTS-010, GTS-015
+target_link_libraries(ryty_gpu PRIVATE bcrypt windowscodecs ole32 shell32 mfplat mfreadwrite mfuuid mmdevapi ws2_32) # GTS-010, GTS-015
 
 # FEAT-GTS-436: ryty-feel-test, the launcher's Test buttons for HD rumble and the adaptive triggers
 # (shipped in tools\). It plays one effect through the same headers the renderer uses.

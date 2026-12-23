@@ -23,6 +23,7 @@
 #include "common/diagnostics.h"
 #include "common/game_title.h"
 #include "common/old_switch_names.h"
+#include "ryty_gpu/ryty_rig.h"
 #include "ryty_gpu/ryty_upscale.h"
 #include "common/guest_clock.h"
 #include "common/mapping_writeback_gate.h"
@@ -185,6 +186,7 @@ void RunWindowThread() {
     // The window was closed: end the game without DLL teardown (see Emulator::Shutdown).
     // Stop trigger effects before the deliberate TerminateProcess skips SDL cleanup.
     Input::TriggerFeedback::stopping = true;
+    RytyRig::Stop(); // FEAT-GT7-793
     const auto released = Input::TriggerFeedback::Vibration(0);
     for (int slot = 0; slot < 4; ++slot) {
         (*controllers)[slot]->SetTriggerFeedback(released, released, 0, 0);

@@ -2757,7 +2757,7 @@ namespace RyGT
             SwitchWalker.Game = target;
             CustomEnvironment.ExeName = info.ExeName;
             pageNames = !ready ? new[] { "Game", "About" }
-                      : target == GameKind.GT7 ? new[] { "Game", "Display", "Graphics", "Shaders", "Controls", "Account", "Trophies", "Online", "Advanced", "About" }
+                      : target == GameKind.GT7 ? new[] { "Game", "Display", "Graphics", "Shaders", "Controls", "Rig", "Account", "Trophies", "Online", "Advanced", "About" }
                       : new[] { "Game", "Display", "Graphics", "Shaders", "Controls", "Advanced", "About" };
 
             // The sidebar: the game's logo, or its title as text.
@@ -2807,6 +2807,7 @@ namespace RyGT
                 else
                     BuildGtsPages(graphicsPage, pro, upscaling, frameGen);
                 BuildShadersPage(shadersPage);
+                if (target == GameKind.GT7) BuildRigPage(); // FEAT-GT7-793
             }
             BuildAboutPage(ready);
             if (ready) BuildAdvancedPage();
@@ -3135,6 +3136,7 @@ namespace RyGT
             var pageGame = target;
             advancedHost.VisibleChanged += delegate
             {
+                if (advancedBuilt && advancedHost.Visible) AdvancedPage.ShowEnv(advancedPage, pageSettings.Env); // FEAT-GT7-793
                 if (advancedBuilt || !advancedHost.Visible) return;
                 advancedBuilt = true;
                 SwitchWalker.Game = pageGame;
@@ -3143,9 +3145,9 @@ namespace RyGT
                 AdvancedPage.Build(advancedPage,
                     PageTitle("Advanced", "Experimental renderer switches for testing and diagnosis. They can break rendering, slow the game " +
                                           "or write large logs; hover a switch for what it does. Saved as you change them; used the next time the game starts."),
-                    Dark.Card, pageRoot, pageSettings.Env, list =>
+                    Dark.Card, pageRoot, CustomEnvironment.Copy(pageSettings.Env), list =>
                     {
-                        pageSettings.Env = list;
+                        pageSettings.Env = CustomEnvironment.Copy(list); // the page keeps its own
                         try { pageSettings.Save(); }
                         catch (Exception e) { MessageBox.Show(this, "Could not save the switches: " + e.Message); }
                     });

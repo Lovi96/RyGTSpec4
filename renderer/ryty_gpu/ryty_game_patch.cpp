@@ -50,6 +50,7 @@
 #include "ryty_gpu/native/entry_hook.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_wheel.h"
+#include "ryty_gpu/ryty_rig.h"
 #include "ryty_gpu/ryty_sophy.h"
 #include "ryty_gpu/native/menu_snapshot_session.h"
 #include "ryty_gpu/native/menu_capture_compile_guard.h"
@@ -3110,8 +3111,10 @@ void InstallTriggerTelemetry(u8* base) {
 // trigger strength slider is above 0%. xacidr4inx's trigger feedback, ported.
 TelemetryUpdateFn g_telemetry_update_gt7{};
 void PS4_SYSV_ABI TelemetryUpdateHookGt7(void* service, void* context) {
+    RytyRig::BeforeUpdate(); // FEAT-GT7-793
     g_telemetry_update_gt7(service, context);
     const auto* packet = static_cast<const u8*>(service) + 0x1dc;
+    RytyRig::Publish(packet);
     // FIX-GT7-197: DLSS frame generation runs only while this packet says the car is on track;
     // without it, GT7 kept frame generation suspended in races (RyGT #122).
     Vulkan::RytyDlssG::PublishTelemetry(packet);
@@ -5729,6 +5732,7 @@ void RytyApplyGamePatches() {
     Vulkan::RytyVr::InstallGamePatches(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-GT7-300
     RytyWheel::Start(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));                    // FEAT-GT7-450
     RytySophy::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));                  // FEAT-GT7-464
+    RytyRig::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));                    // FEAT-GT7-793
 #ifndef NDEBUG
     InstallTextEntryDiag(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
 #endif
