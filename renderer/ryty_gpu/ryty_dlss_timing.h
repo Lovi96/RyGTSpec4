@@ -44,15 +44,22 @@ struct DlssTiming {
         const auto result = evaluate();
         cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, 1);
         timer->scheduler.DeferOperation([owner = std::move(query.value), device, bits, period,
-                                          qpc, input, output, kind, preset, ok = result == success] {
+                                          qpc, input, output, kind, preset, always, ok = result == success] {
             std::array<u64, 2> ts{};
             if (device.getQueryPoolResults(*owner, 0, 2, sizeof(ts), ts.data(), sizeof(u64),
                                            vk::QueryResultFlagBits::e64) != vk::Result::eSuccess) return;
             const auto mask = ~u64{0} >> (64 - bits);
             const double ms = double((ts[1] - ts[0]) & mask) * period / 1000000.;
-            LOG_INFO(Render_Vulkan, "DLSS GPU sample qpc={} kind={} preset={} input={}x{} output={}x{} ms={:.4f}",
-                     qpc, ok ? kind : "failed", preset, input.width, input.height,
-                     output.width, output.height, ms);
+            const auto line = fmt::format(
+                "DLSS GPU sample qpc={} kind={} preset={} input={}x{} output={}x{} ms={:.4f}", qpc,
+                ok ? kind : "failed", preset, input.width, input.height, output.width,
+                output.height, ms);
+            // Players run at the Warning level: a line meant for every run has to be one.
+            if (always) {
+                LOG_WARNING(Render_Vulkan, "{}", line);
+            } else {
+                LOG_INFO(Render_Vulkan, "{}", line);
+            }
         });
         return result;
     }

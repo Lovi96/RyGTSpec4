@@ -43,6 +43,7 @@ struct Settings {
     float detail = Setting(std::getenv("SHADGT_DLSS_NEURAL_DETAIL"), 1.0f, 0.0f, 1.0f);
     float local_tone = Setting(std::getenv("SHADGT_DLSS_NEURAL_TONE"), 0.0f, 0.0f, 1.0f);
     u32 style = static_cast<u32>(Setting(std::getenv("SHADGT_DLSS_NEURAL_STYLE"), 1.0f, 0.0f, 2.0f));
+    bool model_motion = Setting(std::getenv("SHADGT_DLSS_NEURAL_MOTION"), 0.0f, 0.0f, 1.0f) >= 0.5f;
     u32 preset =
         static_cast<u32>(Setting(std::getenv("SHADGT_DLSS_NEURAL_PRESET"), 0.0f, 0.0f, 2.0f));
 };
@@ -258,8 +259,14 @@ void Pass::Render(vk::Device device, VmaAllocator allocator, vk::CommandBuffer c
     frame.output = image(answer);
     frame.flags = (inputs.depth_inverted ? RYGT_DLSS_NEURAL_DEPTH_INVERTED : 0u) |
                   (inputs.reset || gap ? RYGT_DLSS_NEURAL_RESET : 0u);
+    // In pixels of the motion picture, as DLSS takes them (and VODKA passes them). Whether the model
+    // wants pixels of its own size instead is not documented: the switch is there to find out.
     frame.motion_scale_x = inputs.motion_scale_x;
     frame.motion_scale_y = inputs.motion_scale_y;
+    if (settings.model_motion && inputs.motion.width && inputs.motion.height) {
+        frame.motion_scale_x *= float(work_size.width) / float(inputs.motion.width);
+        frame.motion_scale_y *= float(work_size.height) / float(inputs.motion.height);
+    }
     frame.preset = settings.preset;
     frame.style = settings.style;
     frame.detail = settings.detail;
@@ -281,9 +288,10 @@ void Pass::Render(vk::Device device, VmaAllocator allocator, vk::CommandBuffer c
         logged = true;
         LOG_WARNING(Render_Vulkan,
                     "FEAT-SGT-493: DLSS 5 neural rendering on: scene {}x{}, model at {}x{}, style {}, "
-                    "preset {}, strength {:.2f}",
+                    "preset {}, strength {:.2f}, motion in {} pixels",
                     scene_size.width, scene_size.height, work_size.width, work_size.height,
-                    settings.style, settings.preset, settings.strength);
+                    settings.style, settings.preset, settings.strength,
+                    settings.model_motion ? "model" : "scene");
     }
 }
 

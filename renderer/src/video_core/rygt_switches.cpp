@@ -607,6 +607,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_DLSS_NEURAL_SCALE|choice|NVIDIA|0.5|1; 0.75; 0.5; 0.25|DLSS 5: the size the model works at, as a part of each side of the picture. Lower is faster.",
     "RYGTSW1|SHADGT_DLSS_NEURAL_STRENGTH|float|NVIDIA|1|0.0-1.0|DLSS 5: blend between the scene as it was (0) and the model's picture (1).",
     "RYGTSW1|SHADGT_DLSS_NEURAL_STYLE|choice|NVIDIA|1|0 = standard; 1 = natural; 2 = cinematic|DLSS 5: the model's look. Natural keeps the game's exposure and colours.",
+    "RYGTSW1|SHADGT_DLSS_NEURAL_MOTION|choice|NVIDIA|0|0 = scene pixels; 1 = model pixels|DLSS 5: the unit of the motion vectors the model gets. For tests of ghosting when the model works smaller than the scene.",
     "RYGTSW1|SHADGT_DLSS_NEURAL_PRESET|choice|NVIDIA|0|0 = automatic; 1 = A; 2 = B (lighter)|DLSS 5: the model's preset.",
     "RYGTSW1|SHADGT_DLSS_NEURAL_DETAIL|float|NVIDIA|1|0.0-1.0|DLSS 5: how strongly the model adds fine surface detail.",
     "RYGTSW1|SHADGT_DLSS_NEURAL_TONE|float|NVIDIA|0|0.0-1.0|DLSS 5: how strongly the model changes local contrast.",
