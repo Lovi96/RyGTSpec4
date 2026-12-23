@@ -4310,7 +4310,8 @@ namespace RyGT
                     env["SHADGT_FSR_TEMPORAL"] = "1";
                 }
                 if (gts && !RenderResolution.SupportsWideScene(size.Value)) env["SHADGT_UI_HIRES"] = "0";
-                env["SHADGT_DLSS_QUALITY"] = dlssMode == "native" ? "dlaa" : dlssMode;
+                // FEAT-RT-173: NGX has no working Ultra Quality mode; its Quality mode takes the larger scene.
+                env["SHADGT_DLSS_QUALITY"] = dlssMode == "native" ? "dlaa" : dlssMode == "ultra_quality" ? "quality" : dlssMode;
                 env["SHADGT_UPSCALE_QUALITY"] = dlssMode;
                 AppendSetupLog(root, game.TitleId, "Temporal " + upscalerName + " " + dlssMode + ": scene " +
                     RenderResolution.ModeKey(input.Value) + ", output " + RenderResolution.ModeKey(size.Value) + ".");

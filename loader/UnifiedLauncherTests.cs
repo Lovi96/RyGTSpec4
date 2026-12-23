@@ -527,7 +527,7 @@ namespace RyGT
             method.SelectedItem = "NVIDIA DLSS";
             Check(dlssAdvice.Text.StartsWith("Not recommended for now"), "The DLSS advice comes back with DLSS");
             var quality = (System.Windows.Forms.ComboBox)graphics.Controls.Find("UpscalingQuality", true).Single();
-            foreach (var label in new[] { "Quality", "Balanced", "Performance", "Ultra Performance", "Auto" }) {
+            foreach (var label in new[] { "Ultra Quality", "Quality", "Balanced", "Performance", "Ultra Performance", "Auto" }) {
                 quality.SelectedItem = label;
                 using (var reopened = new LoaderForm(game.Kind, root)) {
                     var restored = (System.Windows.Forms.ComboBox)reopened.Controls.Find("UpscalingQuality", true).Single();

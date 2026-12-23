@@ -8,13 +8,14 @@ foreach (var output in new[] {new Size(1280,720), new Size(1920,1080), new Size(
     var performance = RenderResolution.DlssScene(output, "performance");
     Check(performance == new Size(output.Width / 2, output.Height / 2), "DLSS Performance at " + output);
     var previous = output;
-    foreach (string quality in new[] {"quality","balanced","performance","ultra_performance"}) {
+    foreach (string quality in new[] {"ultra_quality","quality","balanced","performance","ultra_performance"}) {
         var scene = RenderResolution.DlssScene(output, quality);
         Check(scene.Width < previous.Width && scene.Height < previous.Height &&
               Math.Abs(scene.Width - (double)scene.Height * output.Width / output.Height) <= 2, "DLSS scale and aspect: " + quality);
         previous = scene;
     }
 }
+Check(RenderResolution.DlssScene(new Size(2560,1440), "ultra_quality") == new Size(1971,1109), "DLSS Ultra Quality is 77%");
 Check(RenderResolution.ResolveDlssMode("auto",new Size(2560,1440))=="quality" &&
       RenderResolution.ResolveDlssMode("auto",new Size(3200,1800))=="balanced" &&
       RenderResolution.ResolveDlssMode("auto",new Size(3840,2160))=="performance", "Automatic DLSS preset");

@@ -9,6 +9,7 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FEAT-RT-173: an Ultra Quality choice for DLSS and FSR 3.1 in GT7 and for DLSS in GT Sport, between Quality and native. The scene is rendered at 77% per axis (1971 x 1109 for a 2560 x 1440 picture) instead of Quality's 67%: sharper, but slower. DLSS runs it in its Quality mode, because NVIDIA's own Ultra Quality mode does not start. VODKA uses the same 77%.
 * FEAT-GT7-275, FIX-GT7-276: experimental setup for verified GT7 CUSA24769 1.73 dumps. Set up
   applies a local Offline mode profile to the converted executable and requires the MOZA placeholder.
   The Online play switch still controls how RyGT launches the game. The bundled profile remains for 1.71.

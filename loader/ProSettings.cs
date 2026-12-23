@@ -18,7 +18,7 @@ namespace RyGT
             if (index == 0) return "Auto selects Quality up to 1440p, Balanced below 2160p, and Performance at 2160p.";
             if (index == 1) return DlaaGuide;
             return RenderResolution.DlssLabels[index] + " renders the scene at about " +
-                new[] { "", "", "67%", "58%", "50%", "33%" }[index] + " per axis and reconstructs it before the HUD.";
+                new[] { "", "", "77%", "67%", "58%", "50%", "33%" }[index] + " per axis and reconstructs it before the HUD.";
         }
         // Shown in both games while NVIDIA DLSS is the upscaling method. Measured in a GT7 race on a
         // Ryzen 7 8700G and an RTX 4070 only, 3840 x 2160 output: 52.2 fps with DLSS Performance
