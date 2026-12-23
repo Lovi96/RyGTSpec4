@@ -972,6 +972,12 @@ bool Core::Load(const std::filesystem::path& ps5, std::string& error) {
     return impl->states && impl->specs && impl->commands;
 }
 
+bool Core::Knows(int course) const {
+    // The description names a file of the drivable area for every track of the training, under the track's number.
+    const auto it = impl->description.find("racingarea_data");
+    return course >= 0 && it != impl->description.end() && it->is_object() && it->contains(std::to_string(course));
+}
+
 bool Core::StartRace(const Track& track, std::string& error) {
     Impl& s = *impl;
     s.agent = 0;

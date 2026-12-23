@@ -2895,6 +2895,7 @@ namespace RyGT
                 boxes[i].Enabled = ready;
                 boxes[i].Leave += delegate { CommitPaths(game); };
             }
+            if (game == GameKind.GT7) AddSophyFolder(files, ready);
             string former = game == GameKind.GT7 ? state.FormerGt7Root() : null;
             if (!ready)
                 files.Controls.Add(Hint(game == GameKind.GT7
@@ -2905,6 +2906,53 @@ namespace RyGT
             if (former != null)
                 files.Controls.Add(Hint("GT7 used to have its own folder, " + former + ". Its saves and settings are still there: " +
                                         "copy user\\savedata\\CUSA24769 and CUSA24769.RyGT.ini into this folder to keep them."));
+        }
+
+        /// FEAT-GT7-464: GT7's optional Sophy AI folder. It is the Advanced page's SHADGT_GT7_SOPHY_DIR entry
+        /// (one value, shown in both places): with the three files of a PS5 copy of GT7 1.71 in it, Gran Turismo
+        /// Sophy drives the computer cars; empty, the game's own drivers do.
+        const string SophyFolderName = "SHADGT_GT7_SOPHY_DIR";
+        static readonly string[] SophyFiles = { "eboot.bin", @"contents\0\8\PMRUT", @"contents\9\M\6JKA3" };
+
+        static string SophyFolderState(string folder)
+        {
+            if (folder.Length == 0) return "Empty: the game's own drivers race you.";
+            foreach (string file in SophyFiles)
+            {
+                bool there = false;
+                try { there = File.Exists(Path.Combine(folder, file)); } catch { }
+                if (!there) return "Not found in this folder: " + file + ". Sophy stays off.";
+            }
+            return "All three files are there: Sophy drives the computer cars on the tracks it knows.";
+        }
+
+        void AddSophyFolder(TableLayoutPanel files, bool ready)
+        {
+            var settings = SettingsOf(GameKind.GT7);
+            EnvVar saved = settings.Env.Find(e => e.Name == SophyFolderName);
+            var state = Hint("");
+            TextBox box = null;
+            Action commit = delegate
+            {
+                if (box == null || box.IsDisposed) return;
+                string folder = box.Text.Trim();
+                state.Text = SophyFolderState(folder);
+                var s = SettingsOf(GameKind.GT7);
+                EnvVar entry = s.Env.Find(e => e.Name == SophyFolderName);
+                string before = entry != null && entry.Enabled ? entry.Value : "";
+                if (folder == before) return;
+                if (folder.Length == 0) s.Env.Remove(entry);
+                else if (entry != null) { entry.Value = folder; entry.Enabled = true; }
+                else s.Env.Add(new EnvVar { Enabled = true, Name = SophyFolderName, Value = folder });
+                try { s.Save(); } catch { }
+            };
+            box = AddRow(files, "Sophy AI folder (optional)", saved != null && saved.Enabled ? saved.Value : "", commit);
+            box.Enabled = ready;
+            box.Leave += delegate { commit(); };
+            files.Controls.Add(Hint("Gran Turismo Sophy from your own PS5 copy of GT7 1.71: a folder with eboot.bin, " +
+                                    "contents\\0\\8\\PMRUT and contents\\9\\M\\6JKA3 (laid out as in the PS5 game)."));
+            state.Text = SophyFolderState(box.Text.Trim());
+            files.Controls.Add(state);
         }
 
         /// The Game page's paths into each game's settings (saved when they changed).
