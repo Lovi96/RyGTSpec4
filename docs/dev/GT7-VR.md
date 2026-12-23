@@ -1248,6 +1248,9 @@ and the second at 0; every other count runs as before. `SHADGT_LOOP_LIMITS=0`: a
 
 ### Switches to try, all off (GFX-GT7-731 to 735, PERF-GT7-734)
 
+Cost with release 813 (23 December, Varjo, last 45 s of a race, mean / least pictures/s). Red Bull Ring in rain: none 89.0 / 86; TREES, CROWD=2, BLOOM_FINE, VIRTUAL_PROBES, MIRROR_GLARE and FAR_HEADLIGHTS together 89.3 / 87; SHADOW_MAP_SIZE=2048 89.1 / 87;
+MIRROR_SCALE=1.5 88.9 / 85; EYE_PIXELS=1536 87.2 / 82. High Speed Ring in rain: the first two groups 89.8 / 86, with the mirrors 84.6 / 80. Seen once with the first two groups (Montreal, low sun): a row of bright dots across the road, cause unknown.
+
 Better: `SHADGT_VR_TREES`, `SHADGT_VR_GRASS` (does nothing on the six courses looked at: they ask for full grass already), `SHADGT_VR_MIRROR_GLARE`, `SHADGT_VR_FAR_HEADLIGHTS`, `SHADGT_VR_VIRTUAL_PROBES`,
 `SHADGT_VR_SMOOTH_WET`, `SHADGT_VR_DARK_GAIN=<stops>`, `SHADGT_VR_MIRROR_SCALE=1.5|2`, `SHADGT_VR_BLOOM_FINE=1`, `SHADGT_VR_FOG=1`, `SHADGT_GT7_SHADOW_MAP_SIZE=2048`. Faster: `SHADGT_VR_SKY_HALF=1`,
 `SHADGT_VR_SHADOW_TILE=1|2`, `SHADGT_VR_WET_ROAD=1` (visible), `SHADGT_VR_PLAIN_TWINS=1`.
