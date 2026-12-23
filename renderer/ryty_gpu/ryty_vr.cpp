@@ -3489,12 +3489,34 @@ void AutoDrive(u8* race) {
 }
 #endif
 
+#ifdef RYGT_VR_DEV
+/// DIAG-GT7-809: a line when the player's car starts another lap. The game's lap record of a car (0x1f2b780): +0x74 its lap,
+/// 0 before the line; +0x60 the metres along it.
+void NoteLap(u8* race) {
+    static int last = 0;
+    const auto at = [](u8* p, u64 where) { return p ? *reinterpret_cast<u8**>(p + where) : nullptr; };
+    u8* const session = at(race, 0x2558);
+    u8* const cars = at(at(session, 0x48), 0x19b8);
+    u8* const players = at(at(session, 0x540), 0x310);
+    if (!cars || !players) return;
+    const u64 mask = *reinterpret_cast<u64*>(players + 0xc8);
+    if (!mask || std::countr_zero(mask) >= 32) return;
+    const int lap = *reinterpret_cast<int*>(cars + 0x10 + 0xad0 * std::countr_zero(mask) + 0x74);
+    if (lap == last || lap < 0 || lap > 1000) return;
+    Log("the player's lap: %d", last = lap);
+}
+#endif
+
 /// 0x1ee71c0 sets up a frame's steps: their length (+0x10) and number.
 void PS4_SYSV_ABI RaceStepsHook(u8* race, int steps) {
 #ifdef RYGT_VR_DEV
     // DIAG-GT7-809 "carsweep" (collecting shaders): the race three times faster, so a run sees the whole lap. Not
     // more than 12 steps a picture: the game takes any number, but a slow picture must not make the next one slower.
+    const int real_steps = steps; // the headset's pictures go by these
     if (g_race_runs && steps > 0 && Dev("carsweep")) steps = std::max(steps, std::min(steps * 3, 12));
+    if (g_race_runs) NoteLap(race);
+#else
+    const int real_steps = steps;
 #endif
     g_race_steps(race, steps);
 #ifdef RYGT_VR_DEV
@@ -3507,7 +3529,7 @@ void PS4_SYSV_ABI RaceStepsHook(u8* race, int steps) {
     AutoDrive(race);
     if (g_race_runs) g_run_steps += u64(std::max(steps, 0));
 #endif
-    g_steps_taken.fetch_add(u64(std::max(steps, 0)), std::memory_order_relaxed);
+    g_steps_taken.fetch_add(u64(std::max(real_steps, 0)), std::memory_order_relaxed);
     const u32 wanted = RaceRefreshRate();
     if ((wanted ? wanted : 60) != g_race_rate) {
         SetRaceRate(wanted ? wanted : 60);
