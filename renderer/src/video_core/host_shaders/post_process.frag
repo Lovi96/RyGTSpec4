@@ -22,7 +22,7 @@ layout (std140, binding = 4) uniform HudLayout {
     uvec4 count;
     HudWidget widgets[16];
 #ifdef GT7_HDR_MAPS // FIX-GT7-302
-    uvec4 map_rects[2];
+    uvec4 map_rects[6]; // FIX-GT7-854: Shader::Gt7Map::MaxMaps
 #endif
 } layout_;
 // FEAT-SGT-235: a fitted menu's top bar (menu_edges.comp): x = 1 while it is moved to the
@@ -38,10 +38,7 @@ layout (std430, binding = 6) readonly buffer HudBar {
 };
 
 #ifdef GT7_HDR_MAPS // FIX-GT7-302
-layout (binding = 7) uniform sampler2D mapForeground;
-layout (binding = 8) uniform sampler2D mapCoverage;
-layout (binding = 9) uniform sampler2D map2Foreground;
-layout (binding = 10) uniform sampler2D map2Coverage;
+layout (binding = 7) uniform sampler2D map_planes[12];
 #endif
 layout (push_constant) uniform settings {
     // Must match PostProcessingConstants (PostProcessingPass::Settings first) in pp_pass.cpp.
@@ -161,17 +158,16 @@ vec3 degamma(vec3 rgb) {
 
 #ifdef GT7_HDR_MAPS // FIX-GT7-302
 // The guest's mode-12 compositor blends in encoded sRGB at its interface white.
-vec3 compose_map(vec3 scene, vec2 coord, uint index) {
+vec3 compose_map(vec3 scene, vec2 coord, uint index, sampler2D color_plane,
+                 sampler2D coverage_plane) {
     const vec4 rect = vec4(layout_.map_rects[index]);
     const vec2 position = coord * vec2(textureSize(hudBlack, 0)) - rect.xy;
     if (any(lessThan(position, vec2(0.0))) || any(greaterThanEqual(position, rect.zw))) {
         return scene;
     }
     const vec2 tex_coord = position / rect.zw;
-    const vec3 foreground = index == 0u ? texture(mapForeground, tex_coord).rgb :
-                                          texture(map2Foreground, tex_coord).rgb;
-    const float coverage = index == 0u ? texture(mapCoverage, tex_coord).r :
-                                         texture(map2Coverage, tex_coord).r;
+    const vec3 foreground = texture(color_plane, tex_coord).rgb;
+    const float coverage = texture(coverage_plane, tex_coord).r;
     if (coverage == 0.0 && all(equal(foreground, vec3(0.0)))) {
         return scene;
     }
@@ -448,11 +444,34 @@ void main() {
         }
         if (shown) {
 #ifdef GT7_HDR_MAPS // FIX-GT7-302
-            if (pp.hdr != 0u && pp.sdr_input == 0u && layout_.count.z != 0u) {
-                color_linear.rgb = compose_map(color_linear.rgb, hud_uv, 0u);
-            }
-            if (pp.hdr != 0u && pp.sdr_input == 0u && layout_.count.w != 0u) {
-                color_linear.rgb = compose_map(color_linear.rgb, hud_uv, 1u);
+            // FIX-GT7-854: keep the draw order and use constant sampler indices
+            // so the pass needs no dynamic sampled-image array indexing.
+            if (pp.hdr != 0u && pp.sdr_input == 0u) {
+                const uint maps = layout_.count.z;
+                if ((maps & 1u) != 0u) {
+                    color_linear.rgb = compose_map(color_linear.rgb, hud_uv, 0u,
+                                                   map_planes[0], map_planes[1]);
+                }
+                if ((maps & 2u) != 0u) {
+                    color_linear.rgb = compose_map(color_linear.rgb, hud_uv, 1u,
+                                                   map_planes[2], map_planes[3]);
+                }
+                if ((maps & 4u) != 0u) {
+                    color_linear.rgb = compose_map(color_linear.rgb, hud_uv, 2u,
+                                                   map_planes[4], map_planes[5]);
+                }
+                if ((maps & 8u) != 0u) {
+                    color_linear.rgb = compose_map(color_linear.rgb, hud_uv, 3u,
+                                                   map_planes[6], map_planes[7]);
+                }
+                if ((maps & 16u) != 0u) {
+                    color_linear.rgb = compose_map(color_linear.rgb, hud_uv, 4u,
+                                                   map_planes[8], map_planes[9]);
+                }
+                if ((maps & 32u) != 0u) {
+                    color_linear.rgb = compose_map(color_linear.rgb, hud_uv, 5u,
+                                                   map_planes[10], map_planes[11]);
+                }
             }
 #endif
             // Over black the HUD left its colour times its coverage; over white also

@@ -32,7 +32,7 @@ bool RytyGt7ReplayReady();
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
-#include <boost/container/static_vector.hpp>
+
 #include <cstring>
 #include <vk_mem_alloc.h>
 
@@ -59,7 +59,7 @@ static_assert(sizeof(PostProcessingConstants) == 92);
 } // namespace
 
 void PostProcessingPass::Create(vk::Device device, vk::PhysicalDevice physical_device) {
-    boost::container::static_vector<vk::DescriptorSetLayoutBinding, 11> bindings{
+    const std::array<vk::DescriptorSetLayoutBinding, 8> bindings{{
         {
             .binding = 0,
             .descriptorType = vk::DescriptorType::eCombinedImageSampler,
@@ -102,16 +102,10 @@ void PostProcessingPass::Create(vk::Device device, vk::PhysicalDevice physical_d
             .descriptorCount = 1,
             .stageFlags = vk::ShaderStageFlagBits::eFragment,
         },
+        // FIX-GT7-854: a single descriptor array, statically indexed in the map shader.
         {.binding = 7, .descriptorType = vk::DescriptorType::eCombinedImageSampler,
-         .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eFragment},
-        {.binding = 8, .descriptorType = vk::DescriptorType::eCombinedImageSampler,
-         .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eFragment},
-    };
-
-    for (u32 i : {9u, 10u}) {
-        bindings.push_back({.binding = i, .descriptorType = vk::DescriptorType::eCombinedImageSampler,
-                            .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eFragment});
-    }
+         .descriptorCount = Shader::Gt7Map::MaxPlanes, .stageFlags = vk::ShaderStageFlagBits::eFragment},
+    }};
 
     const vk::DescriptorSetLayoutCreateInfo desc_layout_ci{
         .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
@@ -443,8 +437,9 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
                                 float side_x1, vk::ImageView hud_black, vk::ImageView hud_white,
                                 std::span<const HudWidget> hud_widgets,
                                 std::optional<vk::Rect2D> content_rect, bool hud_overlay_probe,
-                                std::array<vk::ImageView, 4> hud_map_coefficients,
-                                std::array<std::array<u32, 4>, 2> hud_map_rects, bool paused_hud) {
+                                std::array<vk::ImageView, Shader::Gt7Map::MaxPlanes> hud_map_coefficients,
+                                std::array<std::array<u32, 4>, Shader::Gt7Map::MaxMaps> hud_map_rects,
+                                bool paused_hud) {
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
             .pLabelName = "Host/Post processing",
@@ -510,14 +505,19 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         .imageLayout = hud ? vk::ImageLayout::eGeneral : vk::ImageLayout::eShaderReadOnlyOptimal,
     };
 
-    const bool first_map = hud && hud_map_coefficients[0] && hud_map_coefficients[1];
-    const bool second_map = hud && hud_map_coefficients[2] && hud_map_coefficients[3];
-    const bool with_maps = frame.image_view_format == HdrFrameFormat && map_pipeline &&
-                           (first_map || second_map);
-    std::array<vk::DescriptorImageInfo, 4> map_info;
+    u32 map_mask = 0;
+    if (hud && frame.image_view_format == HdrFrameFormat && map_pipeline) {
+        for (u32 i = 0; i < Shader::Gt7Map::MaxMaps; ++i) {
+            if (hud_map_coefficients[2 * i] && hud_map_coefficients[2 * i + 1]) {
+                map_mask |= 1u << i;
+            }
+        }
+    }
+    const bool with_maps = map_mask != 0;
+    std::array<vk::DescriptorImageInfo, Shader::Gt7Map::MaxPlanes> map_info;
     if (with_maps) {
         for (size_t i = 0; i < map_info.size(); ++i) {
-            const bool have_map = i < 2 ? first_map : second_map;
+            const bool have_map = (map_mask & (1u << (i / 2))) != 0;
             map_info[i] = {.sampler = *sampler,
                            .imageView = have_map ? hud_map_coefficients[i] : input,
                            .imageLayout = have_map ? vk::ImageLayout::eGeneral :
@@ -532,7 +532,9 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         const u32 count = static_cast<u32>(std::min<size_t>(hud_widgets.size(), MaxHudWidgets));
         // FIX-SGT-236: the second word tells the shader that the caller already knows whether a
         // whole-screen interface is up, so its two probe points are not read.
-        const std::array<u32, 4> header{hud ? count : 0u, hud_overlay_probe ? 0u : 1u, first_map ? 1u : 0u, second_map ? 1u : 0u};
+        const std::array<u32, 4> header{hud ? count : 0u, hud_overlay_probe ? 0u : 1u, map_mask, 0u};
+        static_assert(sizeof(header) + MaxHudWidgets * sizeof(HudWidget) + sizeof(hud_map_rects) <=
+                      HudSlotSize);
         std::memcpy(data, header.data(), sizeof(header));
         if (count != 0) {
             std::memcpy(data + sizeof(header), hud_widgets.data(), count * sizeof(HudWidget));
@@ -623,20 +625,10 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
             .pBufferInfo = &hud_bar_info,
         },
         vk::WriteDescriptorSet{
-            .dstSet = VK_NULL_HANDLE, .dstBinding = 7, .descriptorCount = 1,
-            .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &map_info[0],
-        },
-        vk::WriteDescriptorSet{
-            .dstSet = VK_NULL_HANDLE, .dstBinding = 8, .descriptorCount = 1,
-            .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &map_info[1],
-        },
-        vk::WriteDescriptorSet{
-            .dstSet = VK_NULL_HANDLE, .dstBinding = 9, .descriptorCount = 1,
-            .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &map_info[2],
-        },
-        vk::WriteDescriptorSet{
-            .dstSet = VK_NULL_HANDLE, .dstBinding = 10, .descriptorCount = 1,
-            .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &map_info[3],
+            .dstSet = VK_NULL_HANDLE, .dstBinding = 7,
+            .descriptorCount = Shader::Gt7Map::MaxPlanes,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .pImageInfo = map_info.data(),
         },
     };
 

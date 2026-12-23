@@ -1,5 +1,6 @@
 #include "video_core/renderer_vulkan/per_frame_shadow.h"
 #include "common/read_once.h"
+#include "shader_recompiler/gt7_map.h"
 #include "video_core/renderer_vulkan/page_coverage.h"
 #include "video_core/renderer_vulkan/page_watch_tracker.h"
 #include "video_core/renderer_vulkan/descriptor_set_reserve.h"
@@ -239,8 +240,8 @@ public:
         /// GT7-UW: the frame's HUD drawn over black and over white (both null without one).
         vk::ImageView hud_black{};
         vk::ImageView hud_white{};
-        std::array<vk::ImageView, 4> hud_map_coefficients{};
-        std::array<std::array<u32, 4>, 2> hud_map_rects{};
+        std::array<vk::ImageView, Shader::Gt7Map::MaxPlanes> hud_map_coefficients{};
+        std::array<std::array<u32, 4>, Shader::Gt7Map::MaxMaps> hud_map_rects{};
         /// GT7-UW: the frame's HUD is a race's (its moved pieces apply; not to menus).
         bool hud_race = false;
         bool center_menu = false;
@@ -248,7 +249,7 @@ public:
         /// anti-aliasing pass was seen in it (RYGT_DLSS_TEMPORAL=1).
         std::optional<RytyUpscale::TemporalInputs> temporal;
         // Keep the views alive between FindDisplay and submission of the presenter's reads.
-        std::array<std::shared_ptr<TemporalScratchImage>, 8> temporal_images{};
+        std::array<std::shared_ptr<TemporalScratchImage>, 4 + Shader::Gt7Map::MaxPlanes> temporal_images{};
     };
     void NoteTemporalRead(const Display& display, u64 tick);
     std::optional<Display> FindDisplay(const VideoCore::ImageInfo& info, vk::Format view_format,
@@ -672,8 +673,8 @@ private:
     struct HudLayer {
         std::shared_ptr<TemporalScratchImage> black;
         std::shared_ptr<TemporalScratchImage> white;
-        std::array<std::shared_ptr<TemporalScratchImage>, 4> map_coefficients;
-        std::array<vk::Rect2D, 2> map_rects{};
+        std::array<std::shared_ptr<TemporalScratchImage>, Shader::Gt7Map::MaxPlanes> map_coefficients;
+        std::array<vk::Rect2D, Shader::Gt7Map::MaxMaps> map_rects{};
         u32 map_count{};
         bool pq_display = false; // FIX-GT7-303: encoding of this HUD layer at record time.
         u64 map_frame = ~u64{0};

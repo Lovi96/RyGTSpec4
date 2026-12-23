@@ -8,6 +8,7 @@
 #include <span>
 
 #include "common/types.h"
+#include "shader_recompiler/gt7_map.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 
 typedef struct VmaAllocator_T* VmaAllocator;
@@ -75,8 +76,9 @@ public:
                 vk::ImageView hud_black = {}, vk::ImageView hud_white = {},
                 std::span<const HudWidget> hud_widgets = {},
                 std::optional<vk::Rect2D> content_rect = {}, bool hud_overlay_probe = true,
-                std::array<vk::ImageView, 4> hud_map_coefficients = {},
-                std::array<std::array<u32, 4>, 2> hud_map_rects = {}, bool paused_hud = false);
+                std::array<vk::ImageView, Shader::Gt7Map::MaxPlanes> hud_map_coefficients = {},
+                std::array<std::array<u32, 4>, Shader::Gt7Map::MaxMaps> hud_map_rects = {},
+                bool paused_hud = false);
 
 private:
     struct OutputPipeline {
