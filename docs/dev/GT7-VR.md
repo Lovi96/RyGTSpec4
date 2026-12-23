@@ -1160,7 +1160,7 @@ At Fuji a picture in two to three minutes had spikes across the sky or a huge wr
 
 ### Counters that did not start at zero (FIX-GT7-785, DIAG-GT7-782, 784, 2026-12-22)
 
-About once in 200 s at Fuji a surface was wrong for one picture: spikes, or a large flat area. **Found and mended; the long proof is under "Runs".**
+About once in 200 s at Fuji a surface was wrong for one picture: spikes, or a large flat area. **Found and mended.**
 
 **How it was found.** `SHADGT_VR_PROBE=1` (development builds) puts a check at the end of every vertex and tessellation evaluation shader: a vertex with w 0, not a number, further than 1e6, or x and y both 0 is written to a buffer the CPU reads,
 and the word `flash` prints the last five pictures' entries by shader. In a picture that was 10 % wrong the shaders `bb4d7c31` and `d34078bf` put some 16,000 vertices at (0, 0, 0, 0), in ordinary moments none. Their instance numbers were 14,505 and 13,087;
@@ -1173,7 +1173,7 @@ In 50,000 rounds guest memory was 0 at the start of every one.
 **The fix.** `ClearCullCounters`: the first culling of a round (a table not summed up yet) clears the table with a fill. `SHADGT_GT7_CLEAR_COUNTERS=0`: as before. In one race each with the watcher: the highest first instance 1,662 (before: 20,856, in an earlier race 64,997), the most
 instances of one draw 338 (before: 694).
 
-**Runs** at Fuji, 100 s each, wrong surfaces: five with the fix, none. Without it: one in two races the same evening, three large ones in seven races before. Five clean races can still be chance (about 1 in 13).
+**Runs** at Fuji, 100 s each, wrong surfaces: five with the fix, none. Without it: one in two races the same evening, three large ones in seven races before. Three longer ones after that were clean too: 849 s in all, where about four were to be expected (chance: 1 or 2 in 100).
 
 **Not it:** FIX-GT7-781, a try that kept the compute queue from making regions, is taken out again: its reason (a new region takes in its neighbours) was wrong, only overlapping ones are taken in. Provoked on purpose without more faults: regions remade, mirrors dropped, cullings moved to the graphics queue.
 
