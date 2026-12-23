@@ -372,7 +372,15 @@ void main() {
         // Give its centred pixels priority over the destination widget.
         const vec2 centered = vec2((uv.x - pp.hud_x0) / (pp.hud_x1 - pp.hud_x0),
                                    (uv.y - pp.hud_y0) / band_height);
-        if (music_race || music_grid) {
+        if ((pp.hud & 32u) != 0u) {
+            // FIX-GT7-855: the full-height scene already contains the blur.
+            // Help text slides through the last row. Sample the plain margin
+            // outside the canvas so its letters cannot fill the lower band.
+            const float edge = 0.5 / float(textureSize(hudBlack, 0).y);
+            const bool outside = centered.y < 0.0 || centered.y >= 1.0;
+            hud_uv = vec2(outside ? 0.03 : centered.x, clamp(centered.y, edge, 1.0 - edge));
+            shown = true;
+        } else if (music_race || music_grid) {
             // Extend only empty rows. On the grid the title gradient and
             // circuit map move together, above the car and button strip.
             const float t = uv.y / band_height;

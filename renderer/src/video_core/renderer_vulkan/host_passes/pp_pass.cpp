@@ -32,7 +32,6 @@ bool RytyGt7ReplayReady();
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
-
 #include <cstring>
 #include <vk_mem_alloc.h>
 
@@ -439,7 +438,7 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
                                 std::optional<vk::Rect2D> content_rect, bool hud_overlay_probe,
                                 std::array<vk::ImageView, Shader::Gt7Map::MaxPlanes> hud_map_coefficients,
                                 std::array<std::array<u32, 4>, Shader::Gt7Map::MaxMaps> hud_map_rects,
-                                bool paused_hud) {
+                                bool paused_hud, bool pause_backdrop) {
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
             .pLabelName = "Host/Post processing",
@@ -485,8 +484,8 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
     if (hud && settings.hud_y0 > 0.0f && hud_bar_buffer &&
         Common::IsGt7() && Gt7MenuLayout::Is16By10(RytyDisplayAspect())) {
         // FIX-GT7-291: distinguish the pre-race menu and demo from the race layout.
-        settings.hud |= hud_widgets.empty() ? 8u : 2u;
-        if (hud_widgets.empty() && RytyGt7ReplayReady()) {
+        settings.hud |= pause_backdrop ? 32u : (hud_widgets.empty() ? 8u : 2u);
+        if (!pause_backdrop && hud_widgets.empty() && RytyGt7ReplayReady()) {
             settings.hud |= 16u; // FIX-GT7-292: replay and post-finish controls.
         }
         if (paused_hud && !hud_widgets.empty()) {

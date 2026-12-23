@@ -638,6 +638,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
                 }
             }
             display.hud_race = it->second.race_frame + 1 == frame;
+            display.pause_backdrop = it->second.pause_backdrop_frame + 1 == frame;
         }
     }
     // DLSS-GT7-001: a result no draw came to replace stays the game's.

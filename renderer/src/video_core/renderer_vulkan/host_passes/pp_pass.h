@@ -78,7 +78,7 @@ public:
                 std::optional<vk::Rect2D> content_rect = {}, bool hud_overlay_probe = true,
                 std::array<vk::ImageView, Shader::Gt7Map::MaxPlanes> hud_map_coefficients = {},
                 std::array<std::array<u32, 4>, Shader::Gt7Map::MaxMaps> hud_map_rects = {},
-                bool paused_hud = false);
+                bool paused_hud = false, bool pause_backdrop = false);
 
 private:
     struct OutputPipeline {

@@ -2348,6 +2348,28 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         targets.colors[0]->info.size.width <= 1024 && targets.colors[0]->info.size.height <= 600) {
         hud_depth_drawn[targets.colors[0]->info.guest_address] = frame;
     }
+#ifdef RYTY_GPU
+    // FIX-GT7-855: the two blur passes write the full dialog backdrop into
+    // the same scratch surface as the small button captures. Track its last writer.
+    if (targets.colors[0]) {
+        const auto& dst = targets.colors[0]->info;
+        if (dst.guest_address == pause_blur_address) {
+            pause_blur_address = 0;
+        }
+        if (dst.size.width == 1920 && regs.num_indices == 4 && !indirect &&
+            std::abs(regs.viewports[0].xscale) == 960.f &&
+            std::abs(regs.viewports[0].yscale) == 540.f) {
+            const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+            const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+            if (fs && fs->pgm_hash == 0x3be222a4 && vs && vs->pgm_hash == 0x482206fa &&
+                Common::IsGt7() && RytyGt7RacePaused() &&
+                Gt7MenuLayout::Is16By10(RytyDisplayAspect())) {
+                pause_blur_address = dst.guest_address;
+                pause_blur_frame = frame;
+            }
+        }
+    }
+#endif
     if (HudSplitNow() && targets.colors[0] &&
         targets.state.num_color_attachments == 1 &&
         IsDisplayAddress(targets.colors[0]->info.guest_address)) {
@@ -2358,6 +2380,44 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             gt7_scene_again = Gt7WideMenusNow() && scene_fs &&
                               g_gt7_scene_shaders.contains(scene_fs->pgm_hash);
 #ifdef RYTY_GPU
+            // FIX-GT7-855: draw the blurred scene at display size. The following
+            // dialog and help text can then stay on their own centered HUD.
+            if (pause_blur_frame == frame && pause_blur_address && scene_fs && layer.black &&
+                scene_fs->pgm_hash == (layer.pq_display ? 0xba262d29 : 0x5ad38338) &&
+                scene_fs->images.size() == 1 && regs.num_indices == 4 &&
+                !is_indexed && !indirect && !targets.depth &&
+                regs.viewport_control.xscale_enable && regs.viewport_control.yscale_enable &&
+                !(temporal.mirror && temporal.frame == frame)) {
+                const auto image = scene_fs->images[0].GetSharp(*scene_fs);
+                const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+                const auto& size = layer.black->info.size;
+                const vk::Extent2D extent{size.width / layer.scale, size.height / layer.scale};
+                const auto covers_display = [&] {
+                    // Use the same offsets and combined scissors as the draw.
+                    DynamicState geometry{};
+                    auto* previous = Rasterizer::t_dynamic_state;
+                    Rasterizer::t_dynamic_state = &geometry;
+                    r.UpdateViewportScissorState();
+                    Rasterizer::t_dynamic_state = previous;
+                    if (geometry.viewports.size() != 1 || geometry.scissors.size() != 1) {
+                        return false;
+                    }
+                    const auto& vp = geometry.viewports.front();
+                    const auto& clip = geometry.scissors.front();
+                    return vp.x == 0.f && vp.width == extent.width &&
+                           std::min(vp.y, vp.y + vp.height) == 0.f &&
+                           std::abs(vp.height) == extent.height &&
+                           clip.offset == vk::Offset2D{} && clip.extent.width >= extent.width &&
+                           clip.extent.height >= extent.height;
+                };
+                if (vs && vs->pgm_hash == 0xfa3f5430 && image.Address() == pause_blur_address &&
+                    image.width + 1 == 1920 && image.height + 1 == 1080 &&
+                    covers_display()) {
+                    gt7_scene_again = true;
+                    layer.pause_backdrop_frame = frame;
+                    pause_blur_address = 0;
+                }
+            }
             // FIX-GT7-279: Rewards draws UI before its full-size pilot scene.
             // Match the recorded scene pipeline before using the existing scene-over-HUD path.
             if (!gt7_scene_again && scene_fs && scene_fs->pgm_hash == 0x48b1d92full &&

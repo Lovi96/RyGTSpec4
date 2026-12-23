@@ -244,6 +244,7 @@ public:
         std::array<std::array<u32, 4>, Shader::Gt7Map::MaxMaps> hud_map_rects{};
         /// GT7-UW: the frame's HUD is a race's (its moved pieces apply; not to menus).
         bool hud_race = false;
+        bool pause_backdrop = false; // FIX-GT7-855: the dialog's blur is already in the scene.
         bool center_menu = false;
         /// DLSS-GT7-001: the frame's depth, motion vectors and jitter, when the game's temporal
         /// anti-aliasing pass was seen in it (RYGT_DLSS_TEMPORAL=1).
@@ -682,12 +683,16 @@ private:
         u64 hud_frame = ~u64{0};       ///< the frame HUD draws went to the layer in
         bool clear_pending = false;    ///< the next HUD draw clears both pictures first
         u64 race_frame = ~u64{0};      ///< the frame its HUD showed a race's maps
+        u64 pause_backdrop_frame = ~u64{0};
         u32 scale = 1;                 ///< DLSS-GT7-001: the pictures' size over the display's
     };
     /// GT7-UW: small pictures drawn with a depth buffer, and the frame (a race HUD's track
     /// and course maps are drawn so every frame; menus' HUDs take none).
     std::unordered_map<VAddr, u64> hud_depth_drawn; ///< by address
     std::unordered_map<VAddr, HudLayer> hud_layers;
+    // FIX-GT7-855: the guest reuses its blur scratch image for individual buttons too.
+    VAddr pause_blur_address{};
+    u64 pause_blur_frame = ~u64{0};
     static bool HudSplitOn();
 
     /// DLSS-GT7-001 (temporal DLSS): what GT7's temporal anti-aliasing pass
