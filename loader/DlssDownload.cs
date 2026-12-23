@@ -291,10 +291,11 @@ namespace RyGT
                 if (start >= 0 && response.StatusCode != HttpStatusCode.PartialContent)
                     throw new InvalidDataException("The download server does not support partial downloads.");
                 using (var stream = response.GetResponseStream())
-                using (var memory = new MemoryStream())
+                using (var memory = new MemoryStream((int)Math.Max(0, response.ContentLength)))
                 {
                     stream.CopyTo(memory);
-                    return memory.ToArray();
+                    // Sized right from the start: the DLSS 5 model is too large to hold twice for nothing.
+                    return memory.Length == memory.Capacity ? memory.GetBuffer() : memory.ToArray();
                 }
             }
         }
@@ -363,10 +364,10 @@ namespace RyGT
                 if (e[0] == 0) return raw;
                 if (e[0] != 8) throw new InvalidDataException(suffix + ": unsupported compression.");
                 using (var input = new DeflateStream(new MemoryStream(raw), CompressionMode.Decompress))
-                using (var output = new MemoryStream())
+                using (var output = new MemoryStream((int)e[2]))
                 {
                     input.CopyTo(output);
-                    return output.ToArray();
+                    return output.Length == output.Capacity ? output.GetBuffer() : output.ToArray();
                 }
             }
 

@@ -168,7 +168,9 @@ namespace RyGT
                 return list;
             };
             neuralList("Model resolution", "dlss_neural_scale", new[] { "1", "0.75", "0.5", "0.25" },
-                       new[] { "100% (slowest)", "75%", "50% (recommended)", "25% (fastest)" }, "0.5");
+                       new[] { "100% (slowest)", "75%", "50%", "25% (fastest)" }, "0.5");
+            neuralList("Model version", "dlss_neural_preset", new[] { "2", "1", "0" },
+                       new[] { "B (lighter, recommended)", "A (heavier)", "Model's own choice" }, "2");
             neuralList("Look", "dlss_neural_style", new[] { "1", "0", "2" },
                        new[] { "Natural (recommended)", "Standard", "Cinematic" }, "1");
             neuralList("Strength", "dlss_neural_strength", new[] { "1", "0.75", "0.5", "0.25" },
@@ -1465,6 +1467,7 @@ namespace RyGT
                     {
                         start.EnvironmentVariables["SHADGT_DLSS_NEURAL"] = "1";
                         start.EnvironmentVariables["SHADGT_DLSS_NEURAL_SCALE"] = GpuSetting(root, "dlss_neural_scale") as string ?? "0.5";
+                        start.EnvironmentVariables["SHADGT_DLSS_NEURAL_PRESET"] = GpuSetting(root, "dlss_neural_preset") as string ?? "2";
                         start.EnvironmentVariables["SHADGT_DLSS_NEURAL_STYLE"] = GpuSetting(root, "dlss_neural_style") as string ?? "1";
                         start.EnvironmentVariables["SHADGT_DLSS_NEURAL_STRENGTH"] = GpuSetting(root, "dlss_neural_strength") as string ?? "1";
                     }

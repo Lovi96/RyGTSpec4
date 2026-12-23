@@ -10,7 +10,7 @@ release here and `Version.cs` disagree.
 ## Unreleased
 
 * FEAT-RT-172: GT7's Graphics page has a DLSS 5 neural rendering section (experimental): on or off, the model's
-  resolution, look and strength, and a line that says what keeps it from running. Its button downloads only the model
+  resolution, version, look and strength, and a line that says what keeps it from running. Its button downloads only the model
   this card needs out of a third-party archive (github.com/ShyVortex/dlss-unlocked) and checks its SHA-256: NVIDIA's
   signed file on RTX 50, the unofficial openNR build on other RTX cards, after a warning. It is not used together with
   NVIDIA DLSS frame generation.
