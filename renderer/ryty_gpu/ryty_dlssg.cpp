@@ -1294,7 +1294,10 @@ void Prepare(vk::Device device, VmaAllocator allocator, vk::CommandBuffer cmdbuf
     constants.cameraFar = 10000.0f;
     constants.cameraFOV = 1.0f;
     constants.cameraAspectRatio = float(size.width) / float(std::max(size.height, 1u));
-    constants.depthInverted = sl::Boolean::eFalse;
+    // FIX-GT7-320: GT7's depth has near at 1 (FIX-SGT-206). Told the opposite, generation takes
+    // the car for the background and smears its edges. The flat stand-in depth has no direction.
+    constants.depthInverted =
+        scene_valid && Common::IsGt7() ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     constants.cameraMotionIncluded = sl::Boolean::eTrue;
     constants.motionVectors3D = sl::Boolean::eFalse;
     constants.reset = g_sl.reset_pending ? sl::Boolean::eTrue : sl::Boolean::eFalse;
