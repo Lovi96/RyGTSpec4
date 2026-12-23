@@ -79,6 +79,7 @@ FrameFn g_frame_original = nullptr;
 std::string g_ps5;
 bool g_all_tracks = false;
 bool g_sign = true; // FEAT-GT7-467
+std::atomic<int> g_driven_count{0}; // FEAT-GT7-468: for the sign in the headset
 std::FILE* g_log = nullptr;
 
 bool Readable(u64 address, u64 size) {
@@ -408,6 +409,7 @@ void MarkName(int car, bool on) {
 void Release() {
     if (!r.driving) return;
     r.driving = false;
+    g_driven_count.store(0, std::memory_order_relaxed);
     for (int car : r.driven) MarkName(car, false);
     if (!Readable(r.records, kCommandsOn + 1)) return;
     for (int car : r.driven) {
@@ -485,6 +487,7 @@ void OnFrame() {
             ClearEntry(records, player);
             std::erase(r.driven, player);
             MarkName(player, false);
+            g_driven_count.store(int(r.driven.size()), std::memory_order_relaxed);
             std::fprintf(stderr, "[sophy] FIX-GT7-791: an old command for the player's car (%d) was taken away\n", player);
         }
     }
@@ -548,6 +551,7 @@ void OnFrame() {
             MarkName(car, true); // again with every answer: a restart of the race writes the names anew
         }
         *reinterpret_cast<u8*>(records + kCommandsOn) = 1;
+        g_driven_count.store(int(r.driven.size()), std::memory_order_relaxed);
         r.driving = true;
         r.last_answer = now;
     } else if (r.driving && now - r.last_answer > 0.5) {
@@ -597,6 +601,8 @@ u64 PS4_SYSV_ABI FrameHook(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, __m128 x0, 
 }
 
 } // namespace
+
+int DrivenCars() { return g_driven_count.load(std::memory_order_relaxed); }
 
 void Install(u8* exe_base) {
     // The folder alone turns Sophy on; SHADGT_GT7_SOPHY=0 turns it off without forgetting the folder.

@@ -60,6 +60,9 @@ private:
     std::unique_ptr<Impl> impl;
 };
 
+/// FEAT-GT7-468: how many cars Sophy drives right now, 0 with the game's own drivers. Any thread.
+int DrivenCars();
+
 /// Once, when the game's patches are applied. Does nothing unless SHADGT_GT7_SOPHY=1.
 void Install(std::uint8_t* exe_base);
 
