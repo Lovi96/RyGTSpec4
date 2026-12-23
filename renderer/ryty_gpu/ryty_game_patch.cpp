@@ -3886,9 +3886,9 @@ void InstallRetailBuild(u8* base) {
 // which 1.71 showed with the patch's former "Debug Settings" group (eboot 0x157b9b0 -> xor eax,
 // eax; ret). The Adhoc bindings IsDebugSettingEnable (eboot 0x252ca0) and IsDebugSettingAvailable
 // (0x267d40) answer true; with the retail build (GTS-012) the in-race debug menus stay hidden.
-// SHADGT_DEBUG_SETTINGS=1: on.
+// This test build: on by default, SHADGT_DEBUG_SETTINGS=0: off (upstream: opt-in).
 void InstallDebugSettingsTab(u8* base) {
-    if (const char* env = std::getenv("SHADGT_DEBUG_SETTINGS"); !(env && env[0] == '1')) {
+    if (const char* env = std::getenv("SHADGT_DEBUG_SETTINGS"); env && env[0] == '0') {
         return;
     }
     // Checked up to the call: push rbp; mov rbp, rsp; push rbx; push rax; mov rbx, rdi;
@@ -3926,6 +3926,33 @@ void InstallGt7SkipIntro(u8* base) {
     Apply(base, Patch{0x2dc9cac, {0x83, 0xe3, 0x20, 0xc1, 0xeb, 0x05, 0x89, 0xd8},
                       {0x83, 0xe3, 0x00, 0xc1, 0xeb, 0x05, 0x89, 0xd8},
                       "FEAT-GT7-311 1.73 skip the first-start Music Rally"});
+}
+
+// FEAT-GT7-319: GT7 without spectators. The course set-up (eboot 1.71 0x2394460, 1.73 0x20bd980)
+// loads the crowd's models and positions only when its caller asks for them: test r14d, r14d;
+// je past the load. That je is now always taken, which is the game's own way of loading a course
+// with no crowd: the crowd object stays empty, and everything that updates or draws it checks for
+// that first. Nothing of it is loaded, animated, culled or drawn. Read when a track loads, so it
+// takes effect from the next one. Crowds a menu scene loads by itself (Crowd2Component) stay.
+// SHADGT_GT7_NO_SPECTATORS=1 (the Graphics page's "Spectators: Off"): on.
+void InstallGt7NoSpectators(u8* base) {
+    if (!Common::IsGt7()) return;
+    if (const char* env = std::getenv("SHADGT_GT7_NO_SPECTATORS"); !(env && env[0] == '1')) {
+        return;
+    }
+    // From the test r14d, r14d up to the arguments of the load; the same bytes in both versions.
+    const std::vector<u8> original{0x45, 0x85, 0xf6, 0x74, 0x5a, 0x80, 0xbd, 0xf0, 0xfe, 0xff, 0xff, 0x00,
+                                   0x74, 0x51, 0x48, 0x8b, 0x3b, 0x8a, 0x4d, 0x40, 0x8a, 0x45, 0x38};
+    std::vector<u8> skip = original;
+    skip[3] = 0xeb; // je -> jmp
+    for (const u32 rva : {0x23a4553u /* 1.71 */, 0x20cda73u /* 1.73 */}) {
+        if (ReadableRange(base + rva, original.size()) &&
+            std::memcmp(base + rva, original.data(), original.size()) == 0) {
+            Apply(base, Patch{rva, original, skip, "FEAT-GT7-319 no spectators"});
+            return;
+        }
+    }
+    std::fprintf(stderr, "[patch] GT7 no spectators: unsupported executable, not applied\n");
 }
 
 // PERF-GT7-113: GT7's file cipher. The game decrypts what it reads (ChaCha20: 20 rounds, a 32-bit
@@ -5811,6 +5838,26 @@ constexpr std::array<Site, 2> kSites{{
     {0x26c445a, 0xa90ef0, 1, {S::RbpModel, S::R13, S::R14, S::R15, S::None}, "shape draw, sub-view loop"},
     {0x26c3d73, 0xa90ef0, 2, {S::RbpModel, S::R13, S::None, S::None, S::None}, "shape draw, batch runs"},
 }};
+// GT7 1.73: found by reading the code, not measured under the debugger as 1.71's were. The interpreter (eboot 0x241a070)
+// has two shape-draw ops, each with a sub-view loop and batch runs, and all four call the sceGnmDrawIndex wrapper.
+// The frame holds, whatever the registers do: [rbp-0x198] the interpreter's fourth argument (the model instance: level
+// of detail array at +0x90), [rbp-0x2d8] the op's address in the model's program, the shape's mesh record
+// ([rbp-0x310] in the first op, [rbp-0x390] in the second) and [rbp-0x280] the sub-view's index.
+constexpr std::array<Site, 4> kSites173{{
+    {0x241c46a, 0xafafb0, 1, {S::Rbp198, S::Rbp2d8, S::Rbp310, S::Rbp280, S::None}, "1.73 shape draw, sub-view loop"},
+    {0x241bd8b, 0xafafb0, 2, {S::Rbp198, S::Rbp2d8, S::Rbp310, S::Rbp280, S::None}, "1.73 shape draw, batch runs"},
+    {0x241ecc2, 0xafafb0, 3, {S::Rbp198, S::Rbp2d8, S::Rbp390, S::Rbp280, S::None}, "1.73 second op, sub-view loop"},
+    {0x241e5f1, 0xafafb0, 4, {S::Rbp198, S::Rbp2d8, S::Rbp390, S::Rbp280, S::None}, "1.73 second op, batch runs"},
+}};
+
+/// Whether the site's call is there and reaches the expected target.
+bool Matches(const u8* base, const Site& site) {
+    const u8* const call = base + site.call + kTextRvaShift;
+    s32 rel = 0;
+    if (!ReadableRange(const_cast<u8*>(call), 5) || call[0] != 0xe8) return false;
+    std::memcpy(&rel, call + 1, 4);
+    return call + 5 + rel == base + site.target + kTextRvaShift;
+}
 
 void Install(u8* base) {
     const int form = DrawIdentity::g_form = DrawIdentity::AskedForm();
@@ -5832,7 +5879,11 @@ void Install(u8* base) {
         return;
     }
     u32 used = 0, applied = 0;
-    for (const Site& site : kSites) {
+    const bool is_173 = std::ranges::all_of(kSites173, [&](const Site& site) { return Matches(base, site); });
+    // SHADGT_DRAW_TAG_MODEL=0 (1.73, test): the model instance is left out, in case it is another object every frame.
+    const char* model = std::getenv("SHADGT_DRAW_TAG_MODEL");
+    const bool no_model = model && model[0] == '0';
+    for (const Site& site : is_173 ? std::span<const Site>{kSites173} : std::span<const Site>{kSites}) {
         u8* const call = base + site.call + kTextRvaShift;
         u8* const target = base + site.target + kTextRvaShift;
         s32 rel = 0;
@@ -5843,7 +5894,8 @@ void Install(u8* base) {
             continue;
         }
         auto src = site.src;
-        if (site.site == 1 && form >= 8) src[4] = form == 8 ? S::R12 : S::RbpR12; // free100
+        if (is_173 && no_model) src[0] = S::None;
+        if (!is_173 && site.site == 1 && form >= 8) src[4] = form == 8 ? S::R12 : S::RbpR12; // free100
         const std::vector<u8> code = S::Build(src, slot, site.site, reinterpret_cast<u64>(target)); // RyGT's own code
         if (used + code.size() > 0x1000) break;
         u8* const stub = stubs + used;
@@ -5877,6 +5929,7 @@ void RytyApplyGamePatches() {
     InstallRetailBuild(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallDebugSettingsTab(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallGt7SkipIntro(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
+    InstallGt7NoSpectators(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallExperimentalSceneViewport(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMenuSnapshotSessionGuard(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallIdleKeyboardClose(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));

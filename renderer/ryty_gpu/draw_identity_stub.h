@@ -17,7 +17,9 @@ namespace DrawIdentityStub {
 
 /// free100: R12 (the register at the call) and RbpR12 (qword [rbp-0x2c0], the interpreter frame slot that holds r12;
 /// design note 52qw-re) for the fifth value of SHADGT_DRAW_TAG_SEND=8 and 9.
-enum Src : std::uint8_t { None, R13, R14, R15, Rdx, RbpModel, R12, RbpR12 };
+enum Src : std::uint8_t { None, R13, R14, R15, Rdx, RbpModel, R12, RbpR12,
+                          /// GT7 1.73, whose interpreter frame keeps all four values in slots (below rbp):
+                          Rbp198, Rbp2d8, Rbp310, Rbp390, Rbp280 };
 
 inline void Emit(std::vector<std::uint8_t>& out, std::initializer_list<std::uint8_t> bytes) {
     out.insert(out.end(), bytes);
@@ -35,6 +37,13 @@ inline void StoreImm(std::vector<std::uint8_t>& out, std::uint32_t slot, std::ui
     Emit(out, {0x65, 0x48, 0xc7, 0x04, 0x25});
     Emit32(out, slot);
     Emit32(out, imm);
+}
+
+/// mov r11, qword ptr [rbp-below]; mov qword ptr gs:[slot], r11.
+inline void StoreSlot(std::vector<std::uint8_t>& out, std::uint32_t below, std::uint32_t slot) {
+    Emit(out, {0x4c, 0x8b, 0x9d});
+    Emit32(out, 0u - below);
+    StoreReg(out, 0x4c, 3, slot);
 }
 
 /// slot[0]: the site's slot, slot[1..5]: the values' (TEB offsets). RbpModel is qword [rbp-0x1d8]. free100: five values.
@@ -57,6 +66,11 @@ inline std::vector<std::uint8_t> Build(const std::array<Src, 5>& src, const std:
             Emit(code, {0x4c, 0x8b, 0x9d, 0x28, 0xfe, 0xff, 0xff}); // mov r11, qword ptr [rbp-0x1d8]
             StoreReg(code, 0x4c, 3, at);
             break;
+        case Rbp198: StoreSlot(code, 0x198, at); break;
+        case Rbp2d8: StoreSlot(code, 0x2d8, at); break;
+        case Rbp310: StoreSlot(code, 0x310, at); break;
+        case Rbp390: StoreSlot(code, 0x390, at); break;
+        case Rbp280: StoreSlot(code, 0x280, at); break;
         case None: StoreImm(code, at, 0); break;
         }
     }
