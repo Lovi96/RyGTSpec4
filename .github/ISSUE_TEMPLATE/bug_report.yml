@@ -20,10 +20,13 @@ body:
     id: game
     attributes:
       label: Game and update
-      description: RyGT runs GT Sport with update 1.69 and GT7 with update 1.71 only.
+      description: RyGT runs GT Sport with update 1.69 and GT7 with update 1.71 or 1.73 only.
       options:
         - GT Sport (CUSA03220) update 1.69
-        - GT7 (CUSA24769) update 1.71
+        - GT7 US (CUSA24769) update 1.71
+        - GT7 US (CUSA24769) update 1.73
+        - GT7 Europe (CUSA24767) update 1.71
+        - GT7 Europe (CUSA24767) update 1.73
         - Another update (not supported)
         - Not about a game (the launcher, setup, ...)
     validations:
