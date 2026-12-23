@@ -188,6 +188,9 @@ struct StageSpecialization {
     static_assert(NUM_BUFFERS + NUM_IMAGES + NUM_FMASKS <= MaxStageResources);
 
     const Info* info{};
+    /// FIX-SGT-319: the program, for DepthExportIgnorable: `info` may be gone by the time a kept
+    /// specialization is compared (GT7 crashed there at start). 0: read from a store.
+    u64 program_hash{};
     RuntimeInfo runtime_info{};
     std::bitset<MaxStageResources> bitset{};
     /// FIX-GT7-024: bound buffers the rasterizer binds empty (IsBoundEmpty). Not stored: only
@@ -206,7 +209,7 @@ struct StageSpecialization {
                         Backend::Bindings start_,
                         const Gcn::FetchShaderData* translated_fetch = nullptr,
                         const RuntimeInfo* compiled_tess_layout = nullptr)
-        : info{&info_}, runtime_info{runtime_info_}, start{start_} {
+        : info{&info_}, program_hash{info_.pgm_hash}, runtime_info{runtime_info_}, start{start_} {
         bool parsed_fetch = false;
         if (info_.sw_stage == SwStage::Vertex) {
             if (translated_fetch) {
@@ -661,9 +664,9 @@ public:
     // FIX-SGT-319: runtime infos differing only in depth export state that changes nothing the
     // program's depth exports write.
     bool DepthExportIgnorable(const StageSpecialization& other) const {
-        const Info* program = info ? info : other.info;
+        const u64 program = program_hash ? program_hash : other.program_hash;
         if (!program || runtime_info.hw_stage != HwStage::Fragment) return false;
-        const auto exports = DepthExportNotes::Exports(program->pgm_hash);
+        const auto exports = DepthExportNotes::Exports(program);
         return exports && SameDepthExportWrites(runtime_info, other.runtime_info, *exports);
     }
 
@@ -778,9 +781,8 @@ public:
                 }
                 if (fa.z_export_format != fb.z_export_format || fa.mrtz_mask != fb.mrtz_mask) {
                     // FIX-SGT-319: why DepthExportIgnorable refused it.
-                    const Info* program = info ? info : other.info;
-                    const auto exports =
-                        program ? DepthExportNotes::Exports(program->pgm_hash) : std::nullopt;
+                    const u64 program = program_hash ? program_hash : other.program_hash;
+                    const auto exports = program ? DepthExportNotes::Exports(program) : std::nullopt;
                     if (!exports) return "fs depth export (program not noted)";
                     if (*exports & DepthExportNotes::Compressed) return "fs depth export (compressed)";
                     for (u32 en = 1; en < 16; ++en) {

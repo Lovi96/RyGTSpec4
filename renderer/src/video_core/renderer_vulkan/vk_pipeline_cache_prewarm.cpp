@@ -445,6 +445,18 @@ void PipelineCache::PrewarmRead(std::stop_token stop) {
         }
         const size_t listed = keys.size();
         const u64 keep = PrecompileKeep();
+        // PERF-GT7-806
+        static const bool stored_lane = [] {
+            const char* env = std::getenv("SHADGT_STORED_LANE");
+            return !(env && env[0] == '0');
+        }();
+        if (stored_lane) {
+            stored_known.reserve(known.size());
+            for (const auto& name : known) { // "g_0x<hash>"
+                if (name.size() > 4) stored_known.insert(std::strtoull(name.c_str() + 4, nullptr, 16));
+            }
+            stored_known_ready.store(true, std::memory_order_release);
+        }
         std::vector<std::string> still_known;
         size_t index = 0;
         std::erase_if(keys, [&](const auto& key) {
@@ -1008,6 +1020,12 @@ void PipelineCache::NoteReleased(const GraphicsPipelineKey& key) {
     if (RebuildWaitOn()) {
         released_graphics.try_emplace(key, u8{1});
     }
+}
+
+bool PipelineCache::CacheHas(const GraphicsPipelineKey& key) const {
+    return released_graphics.contains(key) ||
+           (stored_known_ready.load(std::memory_order_acquire) &&
+            stored_known.contains(std::hash<GraphicsPipelineKey>{}(key)));
 }
 
 bool PipelineCache::NeverSkipped(const std::array<const Shader::Info*, MaxShaderStages>& infos) {

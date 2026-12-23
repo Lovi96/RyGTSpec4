@@ -101,11 +101,14 @@ inline std::atomic<u64> g_tour_builds_done{0};
 /// the game runs) run only when neither waits, on at most `max_background` workers at once,
 /// and not while paused: each pipeline a draw needs pauses them for a while, so they never
 /// compete with the builds the game is waiting for.
+/// PERF-GT7-806: Stored jobs (pipelines the driver's cache has: a millisecond each) run first, on
+/// `stored_limit` workers of their own: behind a race's two builds of new pipelines, 100 ms each,
+/// a new track's stored ones waited for whole seconds with their draws left out.
 class BuildQueue {
 public:
     using Job = std::function<void()>;
     using Clock = std::chrono::steady_clock;
-    enum class Kind { Urgent, Screen, Soon, Tessellated, Normal, Background };
+    enum class Kind { Urgent, Screen, Soon, Tessellated, Normal, Background, Stored };
 
     explicit BuildQueue(u32 max_foreground_, u32 max_background_, u32 max_boost_ = 0)
         : max_foreground{max_foreground_}, max_background{max_background_},
@@ -148,6 +151,9 @@ public:
             case Kind::Background:
                 background.push_back({std::move(job), heavy, tour});
                 break;
+            case Kind::Stored: // PERF-GT7-806
+                stored.push_back({std::move(job), false, false});
+                break;
             }
         }
         g_build_jobs.fetch_add(1, std::memory_order_relaxed); // FIX-GT7-100
@@ -162,12 +168,25 @@ public:
 
     /// Waits for the next job. False once stopped. `is_background` tells which queue it came
     /// from; a background job must be followed by FinishedBackground, any other by
-    /// FinishedForeground.
-    bool Pop(Job& job, bool& is_background, std::stop_token stop, bool* is_heavy = nullptr, bool* is_read_ahead = nullptr) {
+    /// FinishedForeground, or with `is_stored` set by FinishedStored (a caller that doesn't ask gets
+    /// no Stored job).
+    bool Pop(Job& job, bool& is_background, std::stop_token stop, bool* is_heavy = nullptr, bool* is_read_ahead = nullptr,
+             bool* is_stored = nullptr) {
+        if (is_stored) *is_stored = false;
         std::unique_lock lk{mutex};
         while (true) {
             if (stop.stop_requested()) {
                 return false;
+            }
+            if (is_stored && StoredReady()) { // PERF-GT7-806
+                job = std::move(stored.front().job);
+                stored.pop_front();
+                ++running_stored;
+                *is_stored = true;
+                is_background = false;
+                if (is_heavy) *is_heavy = false;
+                if (is_read_ahead) *is_read_ahead = false;
+                return true;
             }
             bool tour_ok = true;
             if (auto* entries = RunnableForeground(tour_ok); entries && HasCapacity(running_foreground, ForegroundLimit())) {
@@ -202,14 +221,14 @@ public:
             }
             if (!background.empty() && paused) {
                 cv.wait_until(lk, stop, pause_until, [&] {
-                    return (RunnableForeground() && HasCapacity(running_foreground, ForegroundLimit())) ||
+                    return (is_stored && StoredReady()) || (RunnableForeground() && HasCapacity(running_foreground, ForegroundLimit())) ||
                            boost.load(std::memory_order_relaxed) || Clock::now() >= pause_until;
                 });
             } else {
                 cv.wait(lk, stop, [&] {
                     const u32 limit = boost.load(std::memory_order_relaxed) ? max_boost
                                                                             : max_background;
-                    return (RunnableForeground() && HasCapacity(running_foreground, ForegroundLimit())) ||
+                    return (is_stored && StoredReady()) || (RunnableForeground() && HasCapacity(running_foreground, ForegroundLimit())) ||
                            (Runnable(background) != background.end() && ReadAheadAvailable() && HasCapacity(running_background, limit));
                 });
             }
@@ -227,11 +246,25 @@ public:
         cv.notify_all();
     }
 
+    void FinishedStored() { // PERF-GT7-806
+        {
+            std::scoped_lock lk{mutex};
+            --running_stored;
+        }
+        g_build_jobs.fetch_sub(1, std::memory_order_relaxed);
+        cv.notify_all();
+    }
+
+    void SetStoredLimit(u32 limit) {
+        { std::scoped_lock lk{mutex}; stored_limit = std::max(1u, limit); }
+        cv.notify_all();
+    }
+
     /// PERF-101: no draw or read-ahead build is queued or running.
     bool ForegroundIdle() {
         std::scoped_lock lk{mutex};
         return urgent.empty() && screen.empty() && soon.empty() && tessellated.empty() &&
-               normal.empty() && running_foreground == 0;
+               normal.empty() && running_foreground == 0 && stored.empty() && running_stored == 0;
     }
 
     void FinishedBackground(bool heavy = false) {
@@ -260,12 +293,12 @@ public:
     size_t Pending() {
         std::scoped_lock lk{mutex};
         return urgent.size() + screen.size() + soon.size() + tessellated.size() + normal.size() +
-               background.size();
+               background.size() + stored.size();
     }
 
     bool Busy() {
         std::scoped_lock lk{mutex};
-        return running_foreground || running_background || !urgent.empty() || !screen.empty() ||
+        return running_foreground || running_background || running_stored || !stored.empty() || !urgent.empty() || !screen.empty() ||
                !soon.empty() || !tessellated.empty() || !normal.empty() || !background.empty();
     }
 
@@ -330,6 +363,10 @@ private:
                 running_foreground + running_background < background_limit);
     }
     struct Entry { Job job; bool heavy; bool tour = false; };
+    bool StoredReady() const { return !stored.empty() && running_stored < stored_limit; }
+    std::deque<Entry> stored; ///< PERF-GT7-806
+    u32 running_stored{};
+    u32 stored_limit{4};
     std::deque<Entry> urgent;
     std::deque<Entry> screen;      ///< FIX-GT7-009
     std::deque<Entry> soon;        ///< PERF-GT7-025

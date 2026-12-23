@@ -770,6 +770,13 @@ private:
     /// a driver-cache hit, instead of being skipped like a pipeline never built.
     tsl::robin_map<GraphicsPipelineKey, u8> released_graphics;
     void NoteReleased(const GraphicsPipelineKey& key);
+    /// PERF-GT7-806: the hashes of the stored pipelines the driver's cache has had since an earlier
+    /// start and this start's precompile left out (written once, before `stored_known_ready`).
+    /// SHADGT_STORED_LANE=0: none.
+    std::unordered_set<u64> stored_known;
+    std::atomic<bool> stored_known_ready{};
+    /// Whether the driver's cache has this pipeline: its build is a load of a millisecond or two.
+    bool CacheHas(const GraphicsPipelineKey& key) const;
     u64 prewarm_adopted{};
     u64 prewarm_installed{}; ///< FEAT-GTS-470: precompile builds queued, in install order
     bool PrecompileLibrariesOnly() const;

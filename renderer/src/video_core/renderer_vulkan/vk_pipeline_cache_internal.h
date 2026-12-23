@@ -1067,6 +1067,9 @@ public:
         : queue{NumWorkers(), std::max(1u, NumWorkers() / 4), StartupWorkers()} {
         // Translation and pipeline pools share a topology-derived CPU budget.
         // Idle workers sleep; compiler priority leaves critical game threads first choice.
+        // PERF-GT7-806: SHADGT_STORED_BUILDS=<n>: how many stored pipelines load at once (4).
+        const char* stored = std::getenv("SHADGT_STORED_BUILDS");
+        queue.SetStoredLimit(stored && *stored ? u32(std::strtoul(stored, nullptr, 10)) : 4u);
         for (u32 i = 0; i < NumWorkers(); ++i) {
             threads.emplace_back([this](std::stop_token stop) { Work(stop); });
         }
@@ -1253,8 +1256,8 @@ private:
         static const bool backlog_cores = Common::PerfFeatureEnabled(160);
         while (true) {
             BuildQueue::Job job;
-            bool background = false, heavy = false, read_ahead = false;
-            if (!queue.Pop(job, background, stop, &heavy, &read_ahead)) {
+            bool background = false, heavy = false, read_ahead = false, stored = false;
+            if (!queue.Pop(job, background, stop, &heavy, &read_ahead, &stored)) {
                 return;
             }
             if (backlog_cores) {
@@ -1279,7 +1282,9 @@ private:
                 SCOPE_EXIT { memory_gate.Leave(); };
                 job();
             }
-            if (background) {
+            if (stored) {
+                queue.FinishedStored(); // PERF-GT7-806
+            } else if (background) {
                 queue.FinishedBackground(heavy);
             } else {
                 queue.FinishedForeground(heavy, read_ahead);

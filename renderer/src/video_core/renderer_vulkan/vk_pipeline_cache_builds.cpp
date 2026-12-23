@@ -486,7 +486,9 @@ std::shared_ptr<PipelineCache::PipelineBuild> PipelineCache::StartPipelineBuild(
         build->new_shader_work.Take();
     }
     build->urgent = urgent && !in_order;
-    QueueBuild(build, !urgent ? BuildQueue::Kind::Normal
+    // PERF-GT7-806: one the driver's cache has doesn't wait behind the new ones.
+    const bool stored = (!urgent || in_order) && stored_known_ready.load(std::memory_order_acquire) && CacheHas(build->key);
+    QueueBuild(build, stored ? BuildQueue::Kind::Stored : !urgent ? BuildQueue::Kind::Normal
                             : in_order ? BuildQueue::Kind::Soon : BuildQueue::Kind::Urgent);
     return build;
 }

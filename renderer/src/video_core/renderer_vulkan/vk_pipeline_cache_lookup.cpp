@@ -571,7 +571,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
         // from the old renderer's sessions, so it takes milliseconds).
         if (build && AsyncPipelines() && !LegacyWaits() && !WritesMemory(S().infos) &&
             !NeverSkipped(S().infos) && !MenusWait() &&
-            build->done.wait_for(released_graphics.contains(S().graphics_key)
+            build->done.wait_for(CacheHas(S().graphics_key) // PERF-GT7-806
                                      ? ReleasedRebuildWait()
                                      : QuickWait()) != std::future_status::ready) {
             build->async = true;
