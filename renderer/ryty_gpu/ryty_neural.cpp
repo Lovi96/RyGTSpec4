@@ -44,6 +44,7 @@ struct Settings {
     float local_tone = Setting(std::getenv("SHADGT_DLSS_NEURAL_TONE"), 0.0f, 0.0f, 1.0f);
     u32 style = static_cast<u32>(Setting(std::getenv("SHADGT_DLSS_NEURAL_STYLE"), 1.0f, 0.0f, 2.0f));
     bool model_motion = Setting(std::getenv("SHADGT_DLSS_NEURAL_MOTION"), 0.0f, 0.0f, 1.0f) >= 0.5f;
+    bool no_history = Setting(std::getenv("SHADGT_DLSS_NEURAL_NO_HISTORY"), 0.0f, 0.0f, 1.0f) >= 0.5f;
     u32 preset =
         static_cast<u32>(Setting(std::getenv("SHADGT_DLSS_NEURAL_PRESET"), 0.0f, 0.0f, 2.0f));
 };
@@ -258,7 +259,7 @@ void Pass::Render(vk::Device device, VmaAllocator allocator, vk::CommandBuffer c
     frame.motion = inputs.motion;
     frame.output = image(answer);
     frame.flags = (inputs.depth_inverted ? RYGT_DLSS_NEURAL_DEPTH_INVERTED : 0u) |
-                  (inputs.reset || gap ? RYGT_DLSS_NEURAL_RESET : 0u);
+                  (inputs.reset || gap || settings.no_history ? RYGT_DLSS_NEURAL_RESET : 0u);
     // In pixels of the motion picture, as DLSS takes them (and VODKA passes them). Whether the model
     // wants pixels of its own size instead is not documented: the switch is there to find out.
     frame.motion_scale_x = inputs.motion_scale_x;
@@ -288,10 +289,11 @@ void Pass::Render(vk::Device device, VmaAllocator allocator, vk::CommandBuffer c
         logged = true;
         LOG_WARNING(Render_Vulkan,
                     "FEAT-SGT-493: DLSS 5 neural rendering on: scene {}x{}, model at {}x{}, style {}, "
-                    "preset {}, strength {:.2f}, motion in {} pixels",
+                    "preset {}, strength {:.2f}, motion in {} pixels{}",
                     scene_size.width, scene_size.height, work_size.width, work_size.height,
                     settings.style, settings.preset, settings.strength,
-                    settings.model_motion ? "model" : "scene");
+                    settings.model_motion ? "model" : "scene",
+                    settings.no_history ? ", no history" : "");
     }
 }
 
