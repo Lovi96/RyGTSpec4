@@ -5811,6 +5811,26 @@ constexpr std::array<Site, 2> kSites{{
     {0x26c445a, 0xa90ef0, 1, {S::RbpModel, S::R13, S::R14, S::R15, S::None}, "shape draw, sub-view loop"},
     {0x26c3d73, 0xa90ef0, 2, {S::RbpModel, S::R13, S::None, S::None, S::None}, "shape draw, batch runs"},
 }};
+// GT7 1.73: found by reading the code, not measured under the debugger as 1.71's were. The interpreter (eboot 0x241a070)
+// has two shape-draw ops, each with a sub-view loop and batch runs, and all four call the sceGnmDrawIndex wrapper.
+// The frame holds, whatever the registers do: [rbp-0x198] the interpreter's fourth argument (the model instance: level
+// of detail array at +0x90), [rbp-0x2d8] the op's address in the model's program, the shape's mesh record
+// ([rbp-0x310] in the first op, [rbp-0x390] in the second) and [rbp-0x280] the sub-view's index.
+constexpr std::array<Site, 4> kSites173{{
+    {0x241c46a, 0xafafb0, 1, {S::Rbp198, S::Rbp2d8, S::Rbp310, S::Rbp280, S::None}, "1.73 shape draw, sub-view loop"},
+    {0x241bd8b, 0xafafb0, 2, {S::Rbp198, S::Rbp2d8, S::Rbp310, S::Rbp280, S::None}, "1.73 shape draw, batch runs"},
+    {0x241ecc2, 0xafafb0, 3, {S::Rbp198, S::Rbp2d8, S::Rbp390, S::Rbp280, S::None}, "1.73 second op, sub-view loop"},
+    {0x241e5f1, 0xafafb0, 4, {S::Rbp198, S::Rbp2d8, S::Rbp390, S::Rbp280, S::None}, "1.73 second op, batch runs"},
+}};
+
+/// Whether the site's call is there and reaches the expected target.
+bool Matches(const u8* base, const Site& site) {
+    const u8* const call = base + site.call + kTextRvaShift;
+    s32 rel = 0;
+    if (!ReadableRange(const_cast<u8*>(call), 5) || call[0] != 0xe8) return false;
+    std::memcpy(&rel, call + 1, 4);
+    return call + 5 + rel == base + site.target + kTextRvaShift;
+}
 
 void Install(u8* base) {
     const char* send = std::getenv("SHADGT_DRAW_TAG_SEND");
@@ -5834,7 +5854,11 @@ void Install(u8* base) {
     }
     DrawIdentity::g_slot = slot;
     u32 used = 0;
-    for (const Site& site : kSites) {
+    const bool is_173 = std::ranges::all_of(kSites173, [&](const Site& site) { return Matches(base, site); });
+    // SHADGT_DRAW_TAG_MODEL=0 (1.73, test): the model instance is left out, in case it is another object every frame.
+    const char* model = std::getenv("SHADGT_DRAW_TAG_MODEL");
+    const bool no_model = model && model[0] == '0';
+    for (const Site& site : is_173 ? std::span<const Site>{kSites173} : std::span<const Site>{kSites}) {
         u8* const call = base + site.call + kTextRvaShift;
         u8* const target = base + site.target + kTextRvaShift;
         s32 rel = 0;
@@ -5845,7 +5869,8 @@ void Install(u8* base) {
             continue;
         }
         auto src = site.src;
-        if (site.site == 1 && form >= 8) src[4] = form == 8 ? S::R12 : S::RbpR12; // free100
+        if (is_173 && no_model) src[0] = S::None;
+        if (!is_173 && site.site == 1 && form >= 8) src[4] = form == 8 ? S::R12 : S::RbpR12; // free100
         const std::vector<u8> code = S::Build(src, slot, site.site, reinterpret_cast<u64>(target)); // RyGT's own code
         if (used + code.size() > 0x1000) break;
         u8* const stub = stubs + used;
