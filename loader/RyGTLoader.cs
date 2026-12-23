@@ -2403,7 +2403,7 @@ namespace RyGT
         GameInfo info { get { return GameInfo.Of(target); } }
 
         TextBox log;
-        Button setup, addDlss, downloadDlss;
+        Button setup, addDlss, downloadDlss, downloadNeural;
         readonly Button play;
         readonly Label status;
         volatile bool busy;
@@ -2748,7 +2748,7 @@ namespace RyGT
             hiddenPages.Clear();
             pathBoxes.Clear();
             log = null;
-            setup = addDlss = downloadDlss = null;
+            setup = addDlss = downloadDlss = downloadNeural = null;
             controls = null;
             uiHiresBox = null;
             rendererCombo = null;
@@ -3343,6 +3343,7 @@ namespace RyGT
                 if (setup != null) setup.Enabled = false;
                 if (addDlss != null) addDlss.Enabled = false;
                 if (downloadDlss != null) downloadDlss.Enabled = false;
+                if (downloadNeural != null) downloadNeural.Enabled = false;
                 if (!busy) status.Text = info.Name + " has no folder yet: open the settings (the gear) and pick the " + info.Product + " folder on the Game page.";
                 return;
             }

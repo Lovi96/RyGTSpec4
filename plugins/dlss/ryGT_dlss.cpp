@@ -23,6 +23,8 @@
 #include "nvsdk_ngx_helpers_vk.h"
 #include "nvsdk_ngx_vk.h"
 
+#include "NeuralRendering.hpp"
+
 namespace {
 
 // A GUID-like project id for NGX's custom-engine path.
@@ -46,6 +48,9 @@ VkDevice g_device = VK_NULL_HANDLE;
 bool g_initialized = false;
 NVSDK_NGX_Parameter* g_params = nullptr;
 RygtDlss::ModeCache<NVSDK_NGX_PerfQuality_Value> modeCache;
+PFN_vkGetInstanceProcAddr g_gipa = nullptr;
+PFN_vkGetDeviceProcAddr g_gdpa = nullptr;
+RygtDlss::NeuralRendering g_neural; // FEAT-SGT-493
 
 // Device functions the plugin itself uses.
 PFN_vkGetPhysicalDeviceMemoryProperties p_vkGetPhysicalDeviceMemoryProperties = nullptr;
@@ -385,6 +390,10 @@ bool ValidTemporalFrame(const RygtDlssFrame* frame) {
     }
 }
 
+RygtDlss::NeuralRendering::Device NeuralDevice() {
+    return {g_instance, g_physical_device, g_device, g_gipa, g_gdpa, p_vkDeviceWaitIdle, g_plugin_dir};
+}
+
 } // namespace
 
 extern "C" {
@@ -446,6 +455,8 @@ __declspec(dllexport) int VKAPI_CALL RygtDlss_Init(VkInstance instance,
     g_instance = instance;
     g_physical_device = physical_device;
     g_device = device;
+    g_gipa = gipa;
+    g_gdpa = gdpa;
 
     p_vkGetPhysicalDeviceMemoryProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
         gipa(instance, "vkGetPhysicalDeviceMemoryProperties"));
@@ -714,7 +725,28 @@ __declspec(dllexport) int VKAPI_CALL RygtDlss_EvaluateTemporal(VkCommandBuffer c
     return 0;
 }
 
+__declspec(dllexport) int VKAPI_CALL RygtDlss_EvaluateNeural(VkCommandBuffer cmd,
+                                                            const RygtDlssNeuralFrame* frame) {
+    if (!g_initialized || !cmd) {
+        SetError("DLSS 5: NGX is not initialized or command buffer is null");
+        return 1;
+    }
+    if (!frame || frame->struct_size != sizeof(RygtDlssNeuralFrame) ||
+        frame->version != RYGT_DLSS_NEURAL_API_VERSION || !ValidImage(frame->color) ||
+        !ValidImage(frame->depth) || !ValidImage(frame->motion) || !ValidImage(frame->output) ||
+        frame->color.width != frame->output.width || frame->color.height != frame->output.height ||
+        frame->depth.format != VK_FORMAT_R32_SFLOAT || !std::isfinite(frame->motion_scale_x) ||
+        !std::isfinite(frame->motion_scale_y)) {
+        SetError("DLSS 5: invalid frame inputs");
+        return 1;
+    }
+    const int result = g_neural.Evaluate(NeuralDevice(), cmd, *frame);
+    SetError(result == 1 ? g_neural.Error() : "");
+    return result;
+}
+
 __declspec(dllexport) void VKAPI_CALL RygtDlss_Shutdown(void) {
+    if (g_initialized) g_neural.Shutdown(NeuralDevice());
     modeCache.Reset();
     ReleaseAllFeatures();
     if (g_params) {

@@ -33,6 +33,7 @@ struct Plugin {
     PFN_RygtDlss_TemporalApiVersion temporal_version{};
     PFN_RygtDlss_GetOptimalSettings optimal_settings{};
     PFN_RygtDlss_EvaluateTemporal evaluate_temporal{};
+    PFN_RygtDlss_EvaluateNeural evaluate_neural{};
     bool tried{};
     bool ready{}; // Init succeeded
 };
@@ -132,6 +133,7 @@ bool Load() {
     LOAD(temporal_version, "RygtDlss_TemporalApiVersion");
     LOAD(optimal_settings, "RygtDlss_GetOptimalSettings");
     LOAD(evaluate_temporal, "RygtDlss_EvaluateTemporal");
+    LOAD(evaluate_neural, "RygtDlss_EvaluateNeural"); // FEAT-SGT-493, optional
 #undef LOAD
     if (!g_plugin.get_instance_extensions || !g_plugin.get_device_extensions || !g_plugin.init ||
         !g_plugin.supports || !g_plugin.evaluate || !g_plugin.shutdown || !g_plugin.last_error) {
@@ -246,6 +248,18 @@ bool EvaluateTemporal(vk::CommandBuffer cmdbuf, const RygtDlssFrame& frame) {
         return false;
     }
     return true;
+}
+
+int EvaluateNeural(vk::CommandBuffer cmdbuf, const RygtDlssNeuralFrame& frame) {
+    if (!g_plugin.ready || !g_plugin.evaluate_neural) {
+        LOG_ERROR(Render_Vulkan, "FEAT-SGT-493: dlss\\ryGT_dlss.dll has no neural rendering");
+        return 1;
+    }
+    const int result = g_plugin.evaluate_neural(cmdbuf, &frame);
+    if (result == 1) {
+        LOG_ERROR(Render_Vulkan, "FEAT-SGT-493: {}", LastError());
+    }
+    return result;
 }
 
 bool CanScale(vk::Extent2D input_size, vk::Extent2D output_size) {

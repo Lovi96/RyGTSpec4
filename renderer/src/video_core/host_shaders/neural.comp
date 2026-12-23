@@ -1,0 +1,74 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// FEAT-SGT-493 (ryty_gpu/ryty_neural.cpp): the two passes around DLSS 5 neural rendering. The model
+// takes an 8-bit display-encoded picture, so:
+//   encode (no define)   the scene DLSS reconstructed -> the 8-bit picture the model sees, at the
+//                        model's own (possibly smaller) size
+//   resolve (RESOLVE=1)  what the model changed -> laid on the scene in place
+// The change is carried over as a ratio in linear light, so the scene keeps its full-size detail
+// when the model worked smaller, and its 10 bits. The method is VODKA's (git.vodka.build/skuza/vodka,
+// crates/larp-gpu/src/dlss/nr); this is our own shader.
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform image2D scene;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D seen_out;
+layout(set = 0, binding = 2) uniform sampler2D seen;
+layout(set = 0, binding = 3) uniform sampler2D answer;
+
+layout(push_constant) uniform Constants {
+    float strength; // 0 = the scene as it was, 1 = the model's answer
+    uint swap_rb;   // the scene is held with red and blue exchanged
+} constants;
+
+vec3 Order(vec3 c) {
+    return constants.swap_rb != 0 ? c.bgr : c;
+}
+
+vec3 ToLinear(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
+}
+
+vec3 ToDisplay(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
+}
+
+void main() {
+    const ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 scene_size = imageSize(scene);
+#ifndef RESOLVE
+    const ivec2 size = imageSize(seen_out);
+    if (any(greaterThanEqual(at, size))) {
+        return;
+    }
+    // Four taps over the texel's footprint, averaged in linear light (the pixel itself at 1:1).
+    const vec2 span = vec2(scene_size) / vec2(size);
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < 4; ++i) {
+        const vec2 tap = vec2((i & 1) != 0 ? 0.25 : -0.25, (i & 2) != 0 ? 0.25 : -0.25);
+        const ivec2 from = clamp(ivec2((vec2(at) + 0.5 + tap) * span), ivec2(0), scene_size - 1);
+        sum += ToLinear(Order(imageLoad(scene, from).rgb));
+    }
+    imageStore(seen_out, at, vec4(ToDisplay(sum * 0.25), 1.0));
+#else
+    if (any(greaterThanEqual(at, scene_size))) {
+        return;
+    }
+    // A ratio above this light, a plain difference near black (8-bit steps would blow a ratio up).
+    const float floor_light = 0.05;
+    const vec2 uv = (vec2(at) + 0.5) / vec2(scene_size);
+    const vec4 stored = imageLoad(scene, at);
+    const vec3 before = ToLinear(Order(stored.rgb));
+    const vec3 shown = ToLinear(textureLod(seen, uv, 0.0).rgb);
+    const vec3 given = ToLinear(textureLod(answer, uv, 0.0).rgb);
+    const vec3 after =
+        (before + floor_light) * (given + floor_light) / (shown + floor_light) - floor_light;
+    const vec3 light = mix(before, after, constants.strength);
+    imageStore(scene, at, vec4(Order(ToDisplay(light)), stored.a));
+#endif
+}

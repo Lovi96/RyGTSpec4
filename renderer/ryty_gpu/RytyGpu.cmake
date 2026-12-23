@@ -176,6 +176,8 @@ ryty_add_library(ryty_gpu libSceVideoOut
         # NVIDIA DLSS through the optional plugin dlss\ryGT_dlss.dll (ryty_dlss.h).
         ryty_gpu/ryty_dlss.cpp
         ryty_gpu/ryty_gts_dlss.cpp
+        # NVIDIA DLSS 5 neural rendering after the scene's DLSS (ryty_neural.h).
+        ryty_gpu/ryty_neural.cpp
         # AMD FSR 3.1 through amd_fidelityfx_vk.dll (ryty_fsr3.h).
         ryty_gpu/ryty_fsr3.cpp
         # Intel XeSS-SR through libxess.dll (ryty_xess.h).

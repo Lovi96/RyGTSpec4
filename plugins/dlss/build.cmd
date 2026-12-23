@@ -16,4 +16,4 @@ if not exist "%OUT%" mkdir "%OUT%"
 clang-cl /nologo /O2 /MD /EHsc /std:c++17 /DVK_NO_PROTOTYPES /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
     /I"%DLSS_SDK%\include" /I"%VULKAN_INCLUDE%" /I"%~dp0." ^
     "%~dp0ryGT_dlss.cpp" /LD /Fe"%OUT%\ryGT_dlss.dll" /Fo"%OUT%\ryGT_dlss.obj" ^
-    /link "%DLSS_SDK%\lib\Windows_x86_64\x64\nvsdk_ngx_d.lib" advapi32.lib user32.lib
+    /link "%DLSS_SDK%\lib\Windows_x86_64\x64\nvsdk_ngx_d.lib" advapi32.lib user32.lib bcrypt.lib

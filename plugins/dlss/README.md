@@ -84,6 +84,19 @@ The half-rate mirror patch is disabled while temporal DLSS is selected to preser
 `rygt_dlss_api.h` is the interface between the renderer and the plugin; shadGT's
 `ryty_gpu/rygt_dlss_api.h` must stay identical.
 
+## DLSS 5 neural rendering (experimental)
+
+`RygtDlss_EvaluateNeural` (`NeuralRendering.hpp`, FEAT-SGT-493) runs NVIDIA's DLSS 5 model, NGX feature
+18, on the scene DLSS rebuilt. NVIDIA's public SDK does not describe the feature; its parameter names
+and how to start it were learned from VODKA 0.9.1 and openNR. No code of theirs is in this plugin.
+
+- `dlss\nvngx_dlssnr.dll`: NVIDIA's signed model, used through NGX where NGX offers it (RTX 50).
+- `dlss\nr-compat\nvngx_dlssnr.dll`: the unofficial openNR build for RTX 20/30/40, NVIDIA's file patched
+  by third parties. NVIDIA's licence does not allow changed files. RyGT does not ship it; the launcher
+  downloads it after a warning. The plugin loads only the build whose SHA-256 it knows, calls its Vulkan
+  functions directly, and answers its question for the calling module's name with `nvngx.dll`, as it
+  expects NVIDIA's NGX core. Not under Wine, and not beside MFG-Unlocker (the two can hang the GPU).
+
 ## Tests
 
 The mode-cache and temporal-history tests need a C++17 compiler and CMake, without the DLSS SDK

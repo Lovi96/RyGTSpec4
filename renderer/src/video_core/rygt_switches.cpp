@@ -603,6 +603,13 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_NEO_PIXEL_RATE|flag|NVIDIA|on in the PS4 Pro mode|0 = off, as before|In the PS4 Pro mode, a draw with more depth samples than colour samples runs its pixel shader per pixel on NVIDIA, which avoids a GPU loss (NEO-GT7-005).",
     "RYGTSW1|SHADGT_NVIDIA_CACHED_FRAGMENT_SETS|flag|NVIDIA|on (NVIDIA, native mode)|exactly 0 = off|NVIDIA native mode: pixel shader descriptor sets use the immutable descriptor cache instead of pushes; 0 turns it off.",
     "RYGTSW1|SHADGT_SNAPSHOT_DRIVER_GRACE_MS|int|NVIDIA|30000|milliseconds; 0 = wait forever for nvrtum64.dll (FIX-354 behaviour)|NVIDIA: how long to wait for nvrtum64.dll to load before snapshot reuse starts anyway (PERF-GTS-424).",
+    "RYGTSW1|SHADGT_DLSS_NEURAL|flag|NVIDIA|off|1 = on|DLSS 5 neural rendering on the scene temporal DLSS rebuilt, before the HUD (FEAT-SGT-493). Experimental, RTX only, SDR; costs many frames and video memory.",
+    "RYGTSW1|SHADGT_DLSS_NEURAL_SCALE|choice|NVIDIA|0.5|1; 0.75; 0.5; 0.25|DLSS 5: the size the model works at, as a part of each side of the picture. Lower is faster.",
+    "RYGTSW1|SHADGT_DLSS_NEURAL_STRENGTH|float|NVIDIA|1|0.0-1.0|DLSS 5: blend between the scene as it was (0) and the model's picture (1).",
+    "RYGTSW1|SHADGT_DLSS_NEURAL_STYLE|choice|NVIDIA|1|0 = standard; 1 = natural; 2 = cinematic|DLSS 5: the model's look. Natural keeps the game's exposure and colours.",
+    "RYGTSW1|SHADGT_DLSS_NEURAL_PRESET|choice|NVIDIA|0|0 = automatic; 1 = A; 2 = B (lighter)|DLSS 5: the model's preset.",
+    "RYGTSW1|SHADGT_DLSS_NEURAL_DETAIL|float|NVIDIA|1|0.0-1.0|DLSS 5: how strongly the model adds fine surface detail.",
+    "RYGTSW1|SHADGT_DLSS_NEURAL_TONE|float|NVIDIA|0|0.0-1.0|DLSS 5: how strongly the model changes local contrast.",
     "RYGTSW1|SHADGT_DLSS_QUALITY|choice|NVIDIA|GPU DLSS quality setting|ultra_performance; performance; balanced; quality; dlaa|Overrides the temporal DLSS quality mode.",
     "RYGTSW1|SHADGT_DLSS_TEMPORAL|flag|NVIDIA|GT Sport: GPU.dlss_enabled setting; GT7: on with DLSS through Streamline, without frame generation|GT Sport: exactly 1 = on, any other value = off; GT7: 0 = off, 1 = on|Overrides whether temporal DLSS upscaling is used. GT Sport reconstructs in the frame (the half-rate mirror patch is then not applied), GT7 at the present (DLSS-GT7-001).",
     // Runtime
