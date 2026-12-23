@@ -589,11 +589,21 @@ Gt7CarCode PS4_SYSV_ABI Gt7RivalCar(u8* entry) {
         }
         size_t all = 0;
         if (labels && range < labels + 2) {
+            std::FILE* const names = std::fopen((std::string(path) + ".all").c_str(), "w"); // "code label"
             for (u64 at = range[0]; at < range[1]; at += kStringSize, ++all) {
                 const Gt7CarCode car = g_gt7_car_of_label(reinterpret_cast<const void*>(at));
+                if (names && (car.known & 1) && car.code) {
+                    const u64* const text = reinterpret_cast<const u64*>(at);
+                    std::fprintf(names, "%d %s\n", *car.code,
+                                 text[4] < 16 ? reinterpret_cast<const char*>(text + 1)
+                                              : reinterpret_cast<const char*>(text[1]));
+                }
                 if ((car.known & 1) && car.code && !done.contains(*car.code)) {
                     left.push_back(*car.code);
                 }
+            }
+            if (names) {
+                std::fclose(names);
             }
         }
         std::fprintf(stderr, "[patch] DIAG-GT7-808: %zu cars, %zu not shown yet\n", all, left.size());
