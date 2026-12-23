@@ -473,6 +473,25 @@ namespace RyGT
                 try { WriteSetting("GPU", "shadow_map_size", shadowSizes[shadowSize.SelectedIndex]); }
                 catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
             };
+            // FEAT-GT7-319: spectators (GPU.no_spectators, the game gets it as SHADGT_GT7_NO_SPECTATORS=1):
+            // Off loads every track without its crowd.
+            var spectators = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230, FlatStyle = FlatStyle.Flat };
+            spectators.Items.AddRange(new object[] { "On (game default)", "Off (faster)" });
+            graphics.Controls.Add(new SettingRow("Spectators", spectators) { NoLine = true });
+            var spectatorsHint = Hint("Off removes the crowds on every track, for a better frame rate near full stands.");
+            spectatorsHint.AutoSize = false;
+            spectatorsHint.MaximumSize = Size.Empty;
+            spectatorsHint.Dock = DockStyle.Fill;
+            spectatorsHint.Height = 28;
+            spectatorsHint.Margin = new Padding(0);
+            spectatorsHint.Paint += (sender, e) => { using (var line = new Pen(Dark.Line)) e.Graphics.DrawLine(line, 0, spectatorsHint.Height - 1, spectatorsHint.Width, spectatorsHint.Height - 1); };
+            graphics.Controls.Add(spectatorsHint);
+            spectators.SelectedIndex = ReadSetting("GPU", "no_spectators", false) ? 1 : 0;
+            spectators.SelectedIndexChanged += delegate
+            {
+                try { WriteSetting("GPU", "no_spectators", spectators.SelectedIndex == 1); }
+                catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
+            };
             // Shader cache size (GPU.driver_cache_gb, GPU.driver_cache_unlimited; the game gets it as
             // RYGT_DRIVER_CACHE_MAX_MB): the renderer's saved GPU shader cache, like NVIDIA's own
             // setting. 0 turns it off; a bigger cache keeps more cars and tracks compiled, and is saved
@@ -1380,6 +1399,10 @@ namespace RyGT
                     string shadowMapSize = GpuSetting(root, "shadow_map_size") as string;
                     if (shadowMapSize == "2048" || shadowMapSize == "4096" || shadowMapSize == "8192")
                         start.EnvironmentVariables["SHADGT_GT7_SHADOW_MAP_SIZE"] = shadowMapSize;
+                    // FEAT-GT7-319: no spectators, from the Graphics page; on sets nothing.
+                    object noSpectators = GpuSetting(root, "no_spectators");
+                    if (noSpectators is bool && (bool)noSpectators)
+                        start.EnvironmentVariables["SHADGT_GT7_NO_SPECTATORS"] = "1";
                     // FEAT-RT-032: the game language from the Display page (a PS4 language id). Never
                     // chosen: nothing is set, so an RTY_SYSTEM_LANGUAGE set by hand still applies.
                     string language = GameSetting(root, "General", "system_language") as string;

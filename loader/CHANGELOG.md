@@ -19,6 +19,8 @@ release here and `Version.cs` disagree.
   and Extreme (8192). The game makes its real-time shadow cascades at that size (SHADGT_GT7_SHADOW_MAP_SIZE). While
   Extreme is selected, an accent line says it is very experimental, may lower the frame rate and uses about 1 GB
   more video memory.
+* FEAT-GT7-319: GT7's Graphics page has a Spectators option (On, Off). Off loads every track without its crowd,
+  for a better frame rate near full stands; the game gets it as SHADGT_GT7_NO_SPECTATORS.
 * FIX-GT7-269: GT7's graphics page sends the selected DLSS frame multiplier and upscaling quality to the renderer.
 * FIX-RT-168: the Graphics page advises against AMD FSR for now. While an FSR upscaler or FSR frame generation is
   chosen, on GT7's page or GT Sport's, a warning line says several players report crashes with it, on NVIDIA

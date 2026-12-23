@@ -3928,6 +3928,33 @@ void InstallGt7SkipIntro(u8* base) {
                       "FEAT-GT7-311 1.73 skip the first-start Music Rally"});
 }
 
+// FEAT-GT7-319: GT7 without spectators. The course set-up (eboot 1.71 0x2394460, 1.73 0x20bd980)
+// loads the crowd's models and positions only when its caller asks for them: test r14d, r14d;
+// je past the load. That je is now always taken, which is the game's own way of loading a course
+// with no crowd: the crowd object stays empty, and everything that updates or draws it checks for
+// that first. Nothing of it is loaded, animated, culled or drawn. Read when a track loads, so it
+// takes effect from the next one. Crowds a menu scene loads by itself (Crowd2Component) stay.
+// SHADGT_GT7_NO_SPECTATORS=1 (the Graphics page's "Spectators: Off"): on.
+void InstallGt7NoSpectators(u8* base) {
+    if (!Common::IsGt7()) return;
+    if (const char* env = std::getenv("SHADGT_GT7_NO_SPECTATORS"); !(env && env[0] == '1')) {
+        return;
+    }
+    // From the test r14d, r14d up to the arguments of the load; the same bytes in both versions.
+    const std::vector<u8> original{0x45, 0x85, 0xf6, 0x74, 0x5a, 0x80, 0xbd, 0xf0, 0xfe, 0xff, 0xff, 0x00,
+                                   0x74, 0x51, 0x48, 0x8b, 0x3b, 0x8a, 0x4d, 0x40, 0x8a, 0x45, 0x38};
+    std::vector<u8> skip = original;
+    skip[3] = 0xeb; // je -> jmp
+    for (const u32 rva : {0x23a4553u /* 1.71 */, 0x20cda73u /* 1.73 */}) {
+        if (ReadableRange(base + rva, original.size()) &&
+            std::memcmp(base + rva, original.data(), original.size()) == 0) {
+            Apply(base, Patch{rva, original, skip, "FEAT-GT7-319 no spectators"});
+            return;
+        }
+    }
+    std::fprintf(stderr, "[patch] GT7 no spectators: unsupported executable, not applied\n");
+}
+
 // PERF-GT7-113: GT7's file cipher. The game decrypts what it reads (ChaCha20: 20 rounds, a 32-bit
 // block counter in state word 12, 16 state words at +8 of the cipher object) one 64-byte block at
 // a time and XORs the keystream one byte at a time: while a race loads its file thread (FexpR)
@@ -5902,6 +5929,7 @@ void RytyApplyGamePatches() {
     InstallRetailBuild(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallDebugSettingsTab(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallGt7SkipIntro(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
+    InstallGt7NoSpectators(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallExperimentalSceneViewport(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMenuSnapshotSessionGuard(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallIdleKeyboardClose(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
