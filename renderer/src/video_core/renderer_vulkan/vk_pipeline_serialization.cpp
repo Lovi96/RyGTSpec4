@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <span>
 
 #include "common/recoverable.h"
 #include "common/serdes.h"
@@ -744,6 +747,19 @@ bool PersistentSrtInfo::Deserialize(Serialization::Archive& ar, std::shared_ptr<
     std::shared_ptr<void> next_owner;
     if (loaded.walker_func_size) {
         if (loaded.walker_func_size > ar.RemainingBytes()) return false;
+        // FIX-GT7-323: a walker stored after a faulting load had become a zero for good (xor r10d, r10d or
+        // xor rdi, rdi, which no walker is made with) lost a texture or a constant: translated again.
+        const std::span<const u8> stored{ar.CurrPtr(), static_cast<size_t>(loaded.walker_func_size)};
+        constexpr std::array<u8, 3> no_word{0x45, 0x31, 0xD2}, no_pointer{0x48, 0x31, 0xFF};
+        if (!std::ranges::search(stored, no_word).empty() || !std::ranges::search(stored, no_pointer).empty()) {
+            static std::atomic<u32> logged{};
+            if (const u32 n = ++logged; n <= 32 || std::has_single_bit(n)) {
+                LOG_WARNING(Render_Vulkan,
+                            "FIX-GT7-323: a stored translation had a load patched away, translated again ({} so far)",
+                            n);
+            }
+            return false;
+        }
         auto code = RegisterWalkerCode(ar.CurrPtr(), loaded.walker_func_size, walker_key);
         ar.Advance(loaded.walker_func_size);
         loaded.walker_func = code.function;

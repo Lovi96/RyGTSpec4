@@ -13,7 +13,12 @@ void SignalDispatch::RemoveHandlers() {
     // No OS handlers are installed in tests, so there is nothing to remove.
 }
 
-bool SignalDispatch::DispatchAccessViolation(void* /*context*/, void* /*fault_address*/) const {
+bool SignalDispatch::DispatchAccessViolation(void* context, void* fault_address) const {
+    for (const auto& [handler, priority] : access_violation_handlers) {
+        if (handler(context, fault_address)) {
+            return true;
+        }
+    }
     return false;
 }
 

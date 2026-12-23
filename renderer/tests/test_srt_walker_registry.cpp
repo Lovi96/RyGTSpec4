@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <csignal>
+#include <cstdlib>
 #include <atomic>
 #include <array>
 #include <cstring>
@@ -9,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include "core/signals.h"
 #include "shader_recompiler/ir/passes/srt.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
@@ -92,3 +95,44 @@ TEST(SrtWalkerRegistry, EmittedWalkerSurvivesInfoCopiesAndChurn) {
     EXPECT_EQ(copied.flattened_ud_buf[offset], 99u);
     EXPECT_EQ(copied.flattened_ud_src[offset], reinterpret_cast<u64>(&table[2]));
 }
+
+#if defined(__linux__) && defined(__x86_64__)
+// FIX-GT7-323: a load that faults reads zero for that walk only; the next one, with a good pointer, reads
+// the table again. Patched for good, one draw with a stray pointer took the texture from every later one.
+TEST(SrtWalkerRegistry, FaultedLoadReadsZeroOnce) {
+    struct sigaction action{}, previous{};
+    action.sa_flags = SA_SIGINFO;
+    action.sa_sigaction = [](int, siginfo_t* info, void* context) {
+        if (!Core::Signals::Instance()->DispatchAccessViolation(context, info->si_addr)) {
+            std::_Exit(1);
+        }
+    };
+    ASSERT_EQ(sigaction(SIGSEGV, &action, &previous), 0);
+    Shader::Pools pools;
+    Shader::Info info{};
+    Shader::IR::Program program{info};
+    auto* block = pools.block_pool.Create(pools.inst_pool);
+    Shader::IR::IREmitter ir{*block};
+    program.blocks.push_back(block);
+    program.post_order_blocks.push_back(block);
+    std::array<u32, 16> user_data{};
+    std::array<u32, 4> table{11, 22, 33, 44};
+    const auto address = reinterpret_cast<u64>(table.data());
+    std::memcpy(user_data.data(), &address, sizeof(address));
+    info.user_data = user_data;
+    const auto base = ir.CompositeConstruct(ir.GetUserData(Shader::IR::ScalarReg::S0),
+                                            ir.GetUserData(Shader::IR::ScalarReg::S1));
+    const auto read = ir.ReadConst(base, ir.Imm32(2U));
+    Shader::Optimization::FlattenExtendedUserdataPass(program);
+    const auto offset = read.Inst()->Flags<u16>();
+    ASSERT_NE(offset, 0u);
+    const u64 stray = 0x1000;
+    std::memcpy(user_data.data(), &stray, sizeof(stray));
+    info.RefreshFlatBuf();
+    EXPECT_EQ(info.flattened_ud_buf[offset], 0u);
+    std::memcpy(user_data.data(), &address, sizeof(address));
+    info.RefreshFlatBuf();
+    EXPECT_EQ(info.flattened_ud_buf[offset], 33u);
+    sigaction(SIGSEGV, &previous, nullptr);
+}
+#endif

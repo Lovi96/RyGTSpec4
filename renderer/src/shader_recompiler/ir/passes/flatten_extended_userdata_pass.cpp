@@ -7,10 +7,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <sys/ucontext.h>
 #endif
 #include <boost/container/flat_map.hpp>
 #include <queue>
@@ -243,6 +249,24 @@ static void DumpSrtProgram(const Shader::Info& info, const u8* code, size_t code
     }
 }
 
+// FIX-GT7-323: the load reads zero this time only: the register is cleared and the thread goes on after it.
+// False where the context cannot be changed here.
+static bool SkipFaultedLoad(void* context, bool pointer, size_t length) {
+#if defined(_WIN32)
+    auto* const record = static_cast<EXCEPTION_POINTERS*>(context)->ContextRecord;
+    (pointer ? record->Rdi : record->R10) = 0;
+    record->Rip += length;
+    return true;
+#elif defined(__linux__) && defined(ARCH_X86_64)
+    auto* const registers = static_cast<ucontext_t*>(context)->uc_mcontext.gregs;
+    registers[pointer ? REG_RDI : REG_R10] = 0;
+    registers[REG_RIP] += static_cast<greg_t>(length);
+    return true;
+#else
+    return false;
+#endif
+}
+
 static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
     // Only handle if the fault address is within the SRT code range
     const void* code = Common::GetRip(context);
@@ -277,6 +301,27 @@ static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
     ASSERT(ZYAN_SUCCESS(status) && instruction.mnemonic == ZYDIS_MNEMONIC_MOV &&
            operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
            operands[1].type == ZYDIS_OPERAND_TYPE_MEMORY);
+
+    // FIX-GT7-323: a draw that leaves a texture unused may hold any pointer for it, and one that led to unmapped
+    // memory turned the load into a zero for good: every later draw with the shader lost that texture, and
+    // since the walker's code is stored with the translation, later sessions could lose it too. Only this
+    // load reads zero now. SHADGT_SRT_FAULT_PATCH=1: patched for good, as before.
+    static const bool patch_for_good = [] {
+        const char* env = std::getenv("SHADGT_SRT_FAULT_PATCH");
+        return env && env[0] == '1';
+    }();
+    const auto target = operands[0].reg.value;
+    if (!patch_for_good && (target == ZYDIS_REGISTER_RDI || target == ZYDIS_REGISTER_R10D) &&
+        SkipFaultedLoad(context, target == ZYDIS_REGISTER_RDI, instruction.length)) {
+        static std::atomic<u64> skipped{};
+        if (const u64 n = ++skipped; n <= 32 || std::has_single_bit(n)) {
+            LOG_WARNING(Render_Recompiler,
+                        "FIX-GT7-323: a load of the SRT walker at {} reads zero this once, fault address {} "
+                        "({} so far)",
+                        code, fault_address, n);
+        }
+        return true;
+    }
 
     const size_t len = instruction.length;
     const size_t patch_size = 3;
@@ -936,6 +981,24 @@ static void GenerateSrtProgram(Info& info, PassInfo& pass_info, FindGuards&& fin
         // now been copied into the flat buffer, even when they came from a later sibling/root.
     } while (pass_info.dst_off_dw != previous_size && has_unresolved_loads());
 
+    // What keeps an offset from being computed here: the first value of it that is not a constant.
+    const auto blocker = [&](auto&& self, const IR::Value& value, u32 depth) -> std::string {
+        if (value.IsImmediate() || CanComputeOffset(pass_info, value)) {
+            return {};
+        }
+        const auto* inst = value.Inst();
+        if (depth == 0 || !IsAllowedOffsetInstruction(inst) ||
+            inst->GetOpcode() == IR::Opcode::ReadConst ||
+            inst->GetOpcode() == IR::Opcode::ReadConstBuffer) {
+            return std::string{magic_enum::enum_name(inst->GetOpcode())};
+        }
+        for (size_t i = 0; i < inst->NumArgs(); ++i) {
+            if (auto found = self(self, inst->Arg(i), depth - 1); !found.empty()) {
+                return found;
+            }
+        }
+        return {};
+    };
     for (const auto& [pointer, uses] : pass_info.pointer_uses) {
         size_t unresolved{};
         IR::Value first_offset;
@@ -950,13 +1013,14 @@ static void GenerateSrtProgram(Info& info, PassInfo& pass_info, FindGuards&& fin
             const auto* offset_source = first_offset.TryInst();
             LOG_ERROR(Render_Recompiler,
                       "Failed to compute offset for SRT walker: shader {:#x}, {} unresolved loads "
-                      "from {} pointer {}, first offset source {} {}",
+                      "from {} pointer {}, first offset source {} {}; stage {}, kept back by {}",
                       info.pgm_hash, unresolved, magic_enum::enum_name(pointer->GetOpcode()),
                       fmt::ptr(pointer),
                       offset_source ? magic_enum::enum_name(offset_source->GetOpcode())
                                     : "Immediate",
                       offset_source ? fmt::format("{}", fmt::ptr(offset_source))
-                                    : fmt::format("{:#x}", first_offset.U32()));
+                                    : fmt::format("{:#x}", first_offset.U32()),
+                      info.hw_stage, offset_source ? blocker(blocker, first_offset, 8) : "its pointer");
         }
     }
 
