@@ -579,17 +579,29 @@ Gt7CarCode PS4_SYSV_ABI Gt7RivalCar(u8* entry) {
             }
             std::fclose(file);
         }
+        // The list from an earlier run, if there is one: the game's builder of it failed once (bad_alloc, 23 December).
+        const std::string all_path = std::string(path) + ".all"; // "code label"
+        size_t all = 0;
+        if (std::FILE* file = std::fopen(all_path.c_str(), "r")) {
+            s32 code = 0;
+            while (std::fscanf(file, "%d %*s", &code) == 1) {
+                ++all;
+                if (!done.contains(code)) {
+                    left.push_back(code);
+                }
+            }
+            std::fclose(file);
+        }
         constexpr u64 kStringSize = 0x28;
-        const u64* const labels = g_gt7_car_labels();
+        const u64* const labels = all ? nullptr : g_gt7_car_labels();
         const u64* range = labels;
         for (; labels && range < labels + 2; ++range) {
             if (range[0] > 0x10000 && range[1] > range[0] && (range[1] - range[0]) % kStringSize == 0) {
                 break;
             }
         }
-        size_t all = 0;
         if (labels && range < labels + 2) {
-            std::FILE* const names = std::fopen((std::string(path) + ".all").c_str(), "w"); // "code label"
+            std::FILE* const names = std::fopen(all_path.c_str(), "w");
             for (u64 at = range[0]; at < range[1]; at += kStringSize, ++all) {
                 const Gt7CarCode car = g_gt7_car_of_label(reinterpret_cast<const void*>(at));
                 if (names && (car.known & 1) && car.code) {
