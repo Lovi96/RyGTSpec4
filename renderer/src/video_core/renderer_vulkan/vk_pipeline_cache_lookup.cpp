@@ -571,9 +571,15 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
         // from the old renderer's sessions, so it takes milliseconds).
         if (build && AsyncPipelines() && !LegacyWaits() && !WritesMemory(S().infos) &&
             !NeverSkipped(S().infos) && !MenusWait() &&
-            build->done.wait_for(CacheHas(S().graphics_key) // PERF-GT7-806
-                                     ? ReleasedRebuildWait()
-                                     : QuickWait()) != std::future_status::ready) {
+            [&] {
+                if (!CacheHas(S().graphics_key)) { // PERF-GT7-806
+                    return build->done.wait_for(QuickWait());
+                }
+                const auto start = std::chrono::steady_clock::now();
+                const auto status = build->done.wait_for(ReleasedRebuildWait());
+                NoteRebuildWaited(std::chrono::steady_clock::now() - start); // PERF-GT7-807
+                return status;
+            }() != std::future_status::ready) {
             build->async = true;
             pending_builds[S().graphics_key] = build;
             graphics_pipelines.erase(it);

@@ -365,6 +365,7 @@ private:
     static std::chrono::microseconds QuickWait();
     /// FIX-SGT-036: the wait for a released pipeline's rebuild in a race (budgeted).
     static std::chrono::microseconds ReleasedRebuildWait();
+    static void NoteRebuildWaited(std::chrono::steady_clock::duration waited); // PERF-GT7-807
     /// FIX-119: whether this draw's old-renderer (D10) pipeline is waited for.
     bool LegacyWaits() const;
     /// PB-1: SHADGT_REPLAY_TEST, see the constructor.

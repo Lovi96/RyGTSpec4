@@ -23,6 +23,7 @@
 #include <fmt/format.h>
 
 #include "common/logging/log.h"
+#include "video_core/cache_storage.h"
 #include "common/read_capture.h"
 #include "common/thread.h"
 #include "video_core/amdgpu/regs_shader.h"
@@ -358,7 +359,13 @@ std::pair<bool, bool> DecideTour(const std::filesystem::path& store_dir) {
                                    "runs in the menus");
         return {true, false};
     }
-    size_t pipelines = 0;
+    // PERF-SGT-443: the store's pipelines are in its pack; files are what an earlier build left.
+    size_t pipelines = Storage::DataBase::Instance().CountBlobs(Storage::BlobType::PipelineKey, "g_");
+    if (pipelines >= FreshStorePipelines) {
+        LOG_INFO(Render_Vulkan, "FEAT-SGT-322: the shader store isn't fresh ({} pipelines): no tour "
+                                "(SHADGT_PREPARE_SHADERS=1 runs it)", pipelines);
+        return {false, false};
+    }
     std::error_code ec;
     for (std::filesystem::directory_iterator it{store_dir, ec}, end; !ec && it != end; it.increment(ec)) {
         const auto name = it->path().filename().string();
@@ -573,6 +580,7 @@ bool HoldsTranslations() {
 #include <cstdlib>
 
 #include "common/logging/log.h"
+#include "video_core/cache_storage.h"
 
 namespace Vulkan::ShaderCapture {
 bool Enabled() {

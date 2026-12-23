@@ -496,3 +496,42 @@ TEST(BuildQueue, BuildJobsCountQueuedAndRunning) {
     Finish(queue, background);
     EXPECT_EQ(Vulkan::g_build_jobs.load(), before);
 }
+
+// PERF-GT7-806: a stored pipeline's load doesn't wait behind a race's two builds of new ones, and
+// no more than the stored limit run at once.
+TEST(BuildQueue, StoredJobsHaveWorkersOfTheirOwn) {
+    BuildQueue queue{6, 1};
+    queue.SetForegroundLimit(1);
+    queue.SetStoredLimit(2);
+    const auto take = [&](bool& stored) {
+        BuildQueue::Job job;
+        bool background{}, heavy{}, read_ahead{};
+        EXPECT_TRUE(queue.Pop(job, background, {}, &heavy, &read_ahead, &stored));
+        EXPECT_FALSE(background);
+        job();
+    };
+    std::string order;
+    queue.Push([&] { order += 'n'; }, BuildQueue::Kind::Soon);
+    bool stored = true;
+    take(stored);
+    EXPECT_FALSE(stored);
+    queue.Push([&] { order += 'm'; }, BuildQueue::Kind::Urgent);
+    for (int i = 0; i < 3; ++i) queue.Push([&] { order += 's'; }, BuildQueue::Kind::Stored);
+    take(stored);
+    EXPECT_TRUE(stored);
+    take(stored);
+    EXPECT_TRUE(stored);
+    EXPECT_EQ(queue.Pending(), 2u); // the third stored one and the new one wait
+    queue.FinishedStored();
+    take(stored);
+    EXPECT_TRUE(stored);
+    queue.FinishedForeground();
+    take(stored);
+    EXPECT_FALSE(stored);
+    EXPECT_EQ(order, "nsssm");
+    queue.FinishedStored();
+    queue.FinishedStored();
+    EXPECT_FALSE(queue.ForegroundIdle());
+    queue.FinishedForeground();
+    EXPECT_TRUE(queue.ForegroundIdle());
+}
