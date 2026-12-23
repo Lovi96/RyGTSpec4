@@ -527,6 +527,12 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             }();
             auto* readable_direct = r.buffer_cache.GetDirectMemory();
             g_bind_hash = stage.pgm_hash; // DIAG-SGT-003
+            // FIX-SGT-329: 0xc959ee53's visibility states (GT7's CPU reads them back), right after
+            // its occlusion blocks, go to guest memory wherever GT7 put them (0x10201ac700+0x27100
+            // listed; in course memory after the preparation tour's scene).
+            if (bindable && desc.is_written && stage.pgm_hash == 0xc959ee53 && size >= 4_KB) {
+                LearnInplaceRange(base, size, "GT7 visibility states");
+            }
             if (bindable) size = Native::ReadableBindingSize(base, size, desc.is_written,
                 readable_cut, readable_direct != nullptr,
                 [&](u64 a, u64 n) { std::shared_lock lock{buffer_map_mutex}; return RegionOver(a, n) != nullptr; },

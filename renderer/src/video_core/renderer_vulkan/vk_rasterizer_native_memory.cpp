@@ -342,6 +342,7 @@ void NativeRenderer::OnUnmap(VAddr address, u64 size) {
                                     VideoCore::PageManager::GetNextPageAddr(address + size - 1));
     }
     DropRegionsOver(address, size, MirrorUnmapDrop);
+    Common::ForgetInplace(address, address + size); // FIX-SGT-329: learned there again if needed
     ++buffer_generation;        // OPT-003
     ++buffer_hard_generation;   // PERF-GT7-047: invalidates even disjoint memos
     ++unmap_generation;         // OPT-002

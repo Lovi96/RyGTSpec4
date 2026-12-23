@@ -1,3 +1,4 @@
+#include "video_core/renderer_vulkan/shader_capture.h" // FEAT-SGT-324
 #include "video_core/renderer_vulkan/compile_cpu_batch.h"
 #include "video_core/renderer_vulkan/fragment_descriptor_policy.h"
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
@@ -436,7 +437,10 @@ void GraphicsPipeline::NotePipelineMiss() {
 class PipelineLinkWorkers {
 public:
     static PipelineLinkWorkers& Instance() { static PipelineLinkWorkers workers; return workers; }
-    bool TryPush(IdleCompileQueue::Job job) { return queue.TryPush(std::move(job)); }
+    // FEAT-SGT-324: a link runs for the tour step it was queued in.
+    bool TryPush(IdleCompileQueue::Job job) {
+        return queue.TryPush(ShaderCapture::WithTourStep(std::move(job)));
+    }
 private:
     IdleCompileQueue queue{32, [] {
         Common::SetCurrentThreadName("shadGT:PipelineLink");

@@ -97,6 +97,7 @@
 #include "common/thread.h"
 #include "common/native_thread_priority.h"
 #include "common/game_title.h"
+#include "common/learned_inplace.h" // FIX-SGT-329
 #include "video_core/title_defaults.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
@@ -1696,7 +1697,27 @@ inline const std::vector<std::pair<VAddr, VAddr>>& NativeInplaceRanges() {
         }
         return result;
     }();
-    return ranges;
+    static Common::LearnedInplaceCache learned; // FIX-SGT-329
+    return Common::WithLearnedInplace(ranges, learned);
+}
+
+// FIX-SGT-329 (GT7 with listed ranges; SHADGT_GT7_LEARN_CULLING=0: as before).
+inline bool LearnCullingOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_GT7_LEARN_CULLING");
+        return Common::IsGt7() && Common::NativeInplaceRangesSetting() != nullptr &&
+               !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+/// Whether [address, address + size) is one to learn: not yet in a listed or learned range.
+inline bool CullingRangeToLearn(VAddr address, u64 size) {
+    if (!LearnCullingOn() || size == 0) return false;
+    const VAddr end = address + size;
+    return !std::ranges::any_of(NativeInplaceRanges(), [&](const auto& range) {
+        return range.first <= address && end <= range.second;
+    });
 }
 
 inline bool NativeInplaceWritebackEnabled() {
@@ -1752,6 +1773,8 @@ bool InPerFrameMemory(VAddr address, u64 size);
 
 /// FIX-GT7-122: where SHADGT_NATIVE_INPLACE_EXTRA's ranges start in InplaceRanges().
 inline size_t g_inplace_extra_from = ~size_t{0};
+/// FIX-SGT-329: how many of InplaceRanges() are listed (the learned ones come after them).
+inline size_t g_inplace_listed_count = 0;
 
 /// FIX-172 (diagnosis, SHADGT_NATIVE_INPLACE_RANGES=<hex address>+<hex size>,...): written ranges
 /// meeting one of these stay in guest memory too.
@@ -1785,9 +1808,13 @@ inline const std::vector<std::pair<VAddr, VAddr>>& InplaceRanges() {
                 at = *end == ',' ? end + 1 : end;
             }
         }
+        g_inplace_listed_count = list.size();
         return list;
     }();
-    return inplace_ranges;
+    // FIX-SGT-329: the learned ranges come after the listed and extra ones (g_inplace_extra_from
+    // still points at the first extra one).
+    static Common::LearnedInplaceCache learned;
+    return Common::WithLearnedInplace(inplace_ranges, learned);
 }
 
 // FIX-GT7-122: GT7's per-frame memory as listed: FIX-GT7-029's tail (the first range of
@@ -1927,7 +1954,11 @@ inline u64 ListedReadCut(VAddr base, u64 size, bool written) {
     }
     const VAddr per_frame = PerFrameListed().first;
     const VAddr per_frame_end = PerFrameEnd();
-    for (const auto& [range_begin, range_end] : InplaceRanges()) {
+    // FIX-SGT-329: listed ranges only; a learned occlusion block sits in course memory, where
+    // the course's own long reads cross it.
+    const auto& ranges = InplaceRanges();
+    for (const auto& [range_begin, range_end] :
+         std::span{ranges}.first(std::min(ranges.size(), g_inplace_listed_count))) {
         if (per_frame != 0 && range_begin >= per_frame && range_end <= per_frame_end) {
             continue; // FIX-GT7-195's
         }

@@ -821,6 +821,11 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
         if (!WalkerTranslationAllowed(params.hash, hw_stage)) {
             return std::make_tuple(nullptr, vk::ShaderModule{}, u64{0});
         }
+        // FEAT-SGT-127: while a preparation tour runs, nothing new is translated, so nothing is
+        // stored and no menu pipeline is built for what it loads; the draw is skipped.
+        if (ShaderCapture::HoldsTranslations()) {
+            return std::make_tuple(nullptr, vk::ShaderModule{}, u64{0});
+        }
         const bool unlocked = t_required_lookup_lock && UnlockedShadersEnabled() && !read_ahead &&
                               !force_legacy && !fallback_nested && PreservesDepthOutput();
         if (read_ahead || defer_misses || skip_wait || unlocked) {

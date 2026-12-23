@@ -34,6 +34,12 @@
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 
+#ifdef RYTY_GPU
+namespace Vulkan {
+void RytyPrepareFrameTick(); // FEAT-SGT-389, ryty_game_patch.cpp
+}
+#endif
+
 namespace Libraries::VideoOut {
 
 static std::unique_ptr<VideoOutDriver> driver;
@@ -236,6 +242,9 @@ s32 PS4_SYSV_ABI sceVideoOutIsFlipPending(s32 handle) {
 }
 
 s32 PS4_SYSV_ABI sceVideoOutSubmitFlip(s32 handle, s32 bufferIndex, s32 flipMode, s64 flipArg) {
+#ifdef RYTY_GPU
+    Vulkan::RytyPrepareFrameTick(); // FEAT-SGT-389: the game's own thread, each frame
+#endif
     auto* port = driver->GetPort(handle);
     if (!port) {
         LOG_ERROR(Lib_VideoOut, "Invalid handle = {}", handle);

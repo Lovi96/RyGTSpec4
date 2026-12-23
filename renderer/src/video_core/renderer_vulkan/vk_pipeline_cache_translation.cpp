@@ -185,6 +185,7 @@ bool PipelineCache::WalkerTranslationAllowed(u64 pgm_hash, HwStage hw_stage) {
                     walker_refused.size(), walker_refused_entries, null_draws);
         walker_report = now;
     }
+    ShaderCapture::NoteRefusedTranslation(); // FEAT-SGT-314: a recording tour part misses it
     return false;
 }
 
@@ -219,6 +220,7 @@ bool PipelineCache::QueueTranslation(HwStage hw_stage, SwStage sw_stage,
     // FIX-SGT-094: first, before translate_jobs gets an entry for this program (the queue cap
     // below walks the whole map).
     if (!WalkerTranslationAllowed(params.hash, hw_stage)) return false;
+    if (ShaderCapture::HoldsTranslations()) return false; // FEAT-SGT-127: a preparation tour runs
     auto& jobs = translate_jobs[params.hash];
     const auto now = std::chrono::steady_clock::now();
     std::erase_if(jobs, [&](const auto& job) {

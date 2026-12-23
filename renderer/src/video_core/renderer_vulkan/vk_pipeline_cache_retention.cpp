@@ -110,8 +110,12 @@ void PipelineCache::TrimUnusedPipelines() {
     if (!lock.owns_lock()) return;
     retention_now = now;
     if (PipelineRetirementWorker().PendingCount() >= 512) return;
+    // FEAT-SGT-392: the preparation tour's step: what no draw used since a little before it goes,
+    // pressure or not. Each step's pipelines are in the store and the driver's cache once built; kept,
+    // the showroom pass held 9,000 of them and filled the system's commit (2026-12-07).
+    const s64 tour_step = g_tour_step_retire.load(std::memory_order_relaxed);
     // Queued selections hold a shared reference; retirement cannot invalidate them.
-    constexpr size_t retire_batch = 128;
+    const size_t retire_batch = tour_step != 0 ? 256 : 128;
     // FIX-GTS-523: a pipeline unused for this long may be retired under pressure (it was 5 s). On
     // an 8 GB GPU GT7 is always within the reserve, so the trim ran all the time and retired every
     // pipeline five seconds out of view; back in view, its draw was skipped while it was rebuilt
@@ -129,11 +133,43 @@ void PipelineCache::TrimUnusedPipelines() {
         const char* env = std::getenv("SHADGT_PIPELINE_IDLE_RAM_S");
         return seconds{env && *env ? std::max<long long>(1, std::strtoll(env, nullptr, 10)) : 10};
     }();
-    const auto cutoff = now - (system_pressure ? std::min(idle, idle_ram) : idle);
+    auto cutoff = now - (system_pressure ? std::min(idle, idle_ram) : idle);
+    if (tour_step != 0) { // FEAT-SGT-392
+        cutoff = std::max(cutoff, steady_clock::time_point{steady_clock::duration{tour_step}} - seconds{2});
+    }
     std::vector<std::shared_ptr<const void>> retired;
     // FIX-GTS-468: without pressure too, the precompile's pipelines no draw used go once it is
     // done (beyond SHADGT_PRECOMPILE_KEEP); the driver's cache rebuilds one quickly if needed.
     RetireUnclaimedPrewarm(retired);
+    if (tour_step != 0) {
+        // FEAT-SGT-392: at the preparation tour's step, a build done in the background before it goes
+        // at once, not after FIX-SGT-395's idle time: it is installed only when a draw of its key
+        // comes again, and the tour's car is gone by then (11,748 stayed after 103 showroom loads,
+        // 2026-12-07). Its key is stored once built (FIX-SGT-086); a draw would build it again from
+        // the driver's cache.
+        const auto step_time = steady_clock::time_point{steady_clock::duration{tour_step}} - seconds{2};
+        size_t dropped = 0;
+        for (auto it = pending_builds.begin(); it != pending_builds.end();) {
+            const auto& build = it->second;
+            if (build && !build->preloading && !build->libraries_only && build->required_waiters == 0 &&
+                build->queued < step_time && build->done.valid() &&
+                build->done.wait_for(seconds{0}) == std::future_status::ready) {
+                retired.emplace_back(build);
+                it = pending_builds.erase(it);
+                ++dropped;
+            } else {
+                ++it;
+            }
+        }
+        if (dropped != 0) {
+            stored_modules_dirty = true; // FIX-SGT-396 then releases the step's store-read modules
+            static u64 dropped_total = 0;
+            if ((dropped_total += dropped) % 1024 < dropped) {
+                LOG_INFO(Render_Vulkan, "FEAT-SGT-392: {} built pipelines no draw took dropped at the tour's "
+                         "steps, {} builds pending", dropped_total, pending_builds.size());
+            }
+        }
+    }
     // FIX-SGT-395: finished builds no draw took go once no draw has asked for them for
     // SHADGT_BUILT_UNCLAIMED_S (60; 0 keeps them), or for the RAM time under RAM or commit pressure.
     static const auto built_idle = [] {
@@ -161,9 +197,11 @@ void PipelineCache::TrimUnusedPipelines() {
     // FIX-SGT-396: then, in a later pass than any retirement (the stage-library cache keys
     // libraries by module handle: a module is destroyed only once the pipelines built from it are),
     // store-read modules and programs nothing uses any more go back to the stored state. At most
-    // every 5 s, after pipelines or builds went.
+    // every 5 s, after pipelines or builds went. FEAT-SGT-392: during the preparation tour too, whatever
+    // FIX-SGT-404 says: its showroom pass held 26,000 programs after 140 loads (about 12 MB a load).
     static steady_clock::time_point stored_released_at{};
-    if (stored_modules_dirty && PlayBuildMemory() && retired.empty() && PipelineRetirementWorker().PendingCount() == 0 &&
+    if (stored_modules_dirty && (PlayBuildMemory() || tour_step != 0) && retired.empty() &&
+        PipelineRetirementWorker().PendingCount() == 0 &&
         scheduler.PendingOperationCount() == 0 && now - stored_released_at >= seconds{5}) {
         stored_modules_dirty = false;
         stored_released_at = now;
@@ -180,7 +218,7 @@ void PipelineCache::TrimUnusedPipelines() {
         })) {
         ReleasePrewarmModules();
     }
-    if (!under_pressure && retired.empty()) return;
+    if (!under_pressure && tour_step == 0 && retired.empty()) return;
     const auto trim = [&](auto& cache) {
         using Entry = typename std::remove_reference_t<decltype(cache)>::value_type;
         using Key = std::remove_const_t<typename Entry::first_type>;
@@ -215,7 +253,7 @@ void PipelineCache::TrimUnusedPipelines() {
             cache.erase(it);
         }
     };
-    if (under_pressure) {
+    if (under_pressure || tour_step != 0) {
         trim(graphics_pipelines);
         // FIX-GTS-521: compute pipelines stay under VRAM pressure. They are few and small, and one
         // retired was built again while its dispatches were skipped (keep going, PERF-GTS-493):
@@ -235,6 +273,14 @@ void PipelineCache::TrimUnusedPipelines() {
             PipelineRetirementWorker().Enqueue([pipeline = std::move(pipeline)] {});
         }
     });
+    if (tour_step != 0 && !under_pressure) { // FEAT-SGT-392
+        static u64 tour_retired = 0;
+        tour_retired += count;
+        if (tour_retired % 2048 < count) {
+            LOG_INFO(Render_Vulkan, "FEAT-SGT-392: the tour's steps retired {} pipelines, {} cached",
+                     tour_retired, graphics_pipelines.size() + compute_pipelines.size());
+        }
+    }
     if (!under_pressure) return; // RetireUnclaimedPrewarm logs its own progress
     // FIX-SGT-275: commit left and the destruction backlog (deferred until the GPU is done, then
     // the cleanup worker), so a run shows whether destroying keeps up with retiring.

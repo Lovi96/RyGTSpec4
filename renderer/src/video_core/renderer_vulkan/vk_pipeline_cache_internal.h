@@ -8,6 +8,7 @@
 #include "video_core/renderer_vulkan/shared_pipeline_policy.h"
 #include "common/geometry_trace.h"
 #include "video_core/renderer_vulkan/oneshot_shader.h"
+#include "video_core/renderer_vulkan/shader_capture.h"
 #include "video_core/renderer_vulkan/ordered_parallel_read.h"
 #include "video_core/renderer_vulkan/bounded_read_cache.h"
 #include "video_core/renderer_vulkan/driver_cache_snapshot.h"
@@ -294,6 +295,7 @@ struct TranslationActivity {
 bool RytyGtsInRace(); // FIX-110, ryty_game_patch.cpp
 bool RytyRaceRunning();     // GAME-006, ryty_game_patch.cpp
 bool RytyRaceStartSignal(); // GAME-006
+bool RytyPrepareTourBusy(); // FEAT-SGT-385, ryty_game_patch.cpp
 bool RytyReplayPlaying();   // FIX-GTS-531, ryty_game_patch.cpp
 bool RytyGtsProjectHooks(); // FIX-GT7-140
 bool RytyGtsMenuCaptureCanContinue();
@@ -583,10 +585,31 @@ inline bool TranslateJobsDiag() {
 class PipelineCache::TranslateWorkers {
 public:
     TranslateWorkers(const Shader::Profile& profile_, vk::Device device_, u32 count, bool keep_code_)
-        : profile{profile_}, device{device_}, keep_code{keep_code_} {
+        : profile{profile_}, device{device_}, keep_code{keep_code_}, usual_count{count} {
         for (u32 i = 0; i < count; ++i) {
             threads.emplace_back([this, i](std::stop_token stop) { Run(stop, i); });
         }
+    }
+    /// FEAT-SGT-401: while the preparation tour runs in the menus, translations use every logical
+    /// CPU: the workers past the usual ones are made the first time and only work while wide.
+    void SetWide(bool on) {
+        if (on) {
+            std::scoped_lock lk{grow_mutex};
+            const u32 every = std::max(2u, std::thread::hardware_concurrency());
+            for (u32 i = static_cast<u32>(threads.size()); i < every; ++i) {
+                try {
+                    grown.store(true, std::memory_order_relaxed); // before the worker can wait
+                    threads.emplace_back([this, i](std::stop_token stop) { Run(stop, i); });
+                } catch (const std::system_error&) {
+                    break;
+                }
+            }
+        }
+        {
+            std::scoped_lock lk{mutex}; // a worker checks `wide` under it
+            wide.store(on, std::memory_order_relaxed);
+        }
+        cv.notify_all();
     }
     ~TranslateWorkers() {
         for (auto& thread : threads) {
@@ -600,7 +623,7 @@ public:
             std::scoped_lock lk{mutex};
             RequireTranslation(queue, job);
         }
-        cv.notify_one();
+        Wake();
     }
 
     void Queue(std::shared_ptr<TranslateJob> job) {
@@ -622,10 +645,21 @@ public:
                 EnqueueTranslation(queue, std::move(job), MaxAge().count() > 0);
             }
         }
-        cv.notify_one();
+        Wake();
     }
 
 private:
+    // FEAT-SGT-401: once SetWide made extra workers, one woken while not wide goes back to sleep:
+    // a single wake-up could land on it and leave the job for the next one queued (a race's draw
+    // waiting on its translation), so every worker is woken then.
+    void Wake() {
+        if (grown.load(std::memory_order_relaxed)) {
+            cv.notify_all();
+        } else {
+            cv.notify_one();
+        }
+    }
+
     static std::chrono::milliseconds MaxAge() {
         static const auto max_age = [] {
             return ParseTranslationMaxAge(std::getenv("SHADGT_TRANSLATE_MAX_AGE_MS"));
@@ -644,7 +678,10 @@ private:
             bool expired = false;
             {
                 std::unique_lock lk{mutex};
-                cv.wait(lk, stop, [this] { return !queue.empty() || !urgent.empty(); });
+                cv.wait(lk, stop, [this, index] {
+                    return (index < usual_count || wide.load(std::memory_order_relaxed)) &&
+                           (!queue.empty() || !urgent.empty());
+                });
                 if (!urgent.empty()) {
                     job = std::move(urgent.front()); // PERF-GT7-114
                     urgent.pop_front();
@@ -759,6 +796,10 @@ private:
     std::deque<std::shared_ptr<TranslateJob>> queue;
     std::deque<std::shared_ptr<TranslateJob>> urgent; // PERF-GT7-114: hull shaders, first in order
     std::vector<std::jthread> threads;
+    u32 usual_count{};          // FEAT-SGT-401: the workers made at start
+    std::atomic<bool> wide{};   // FEAT-SGT-401: the ones past usual_count work
+    std::atomic<bool> grown{};  // FEAT-SGT-401: there are workers past usual_count (Wake)
+    std::mutex grow_mutex;      // FEAT-SGT-401: SetWide adds to `threads`
 };
 
 
@@ -1041,11 +1082,29 @@ public:
         queue.NotifyAll();
     }
 
-    void Push(std::function<void()>&& job, BuildQueue::Kind kind, bool heavy = false) {
-        queue.Push(std::move(job), kind, heavy);
+    // FEAT-SGT-324: a job runs for the tour step it was queued in (its files and failures are that
+    // step's, however late it runs).
+    // FEAT-SGT-327: a job of a tour step yields to the others in a race (BuildQueue::Push).
+    void NotifyAll() { queue.NotifyAll(); } // FEAT-SGT-385
+    // FEAT-SGT-385: `on_screen`: a draw skipped again asks for it, so it's on screen, the menu's
+    // as much as the tour's: never one of the tour's jobs that yield.
+    void Push(std::function<void()>&& job, BuildQueue::Kind kind, bool heavy = false, bool on_screen = false) {
+        // An urgent job is one the game waits for (a compute dispatch out of a race, a draw that
+        // isn't skipped): never one that yields, or the game hung seconds behind the others.
+        const bool of_step = ShaderCapture::TourStep().has_value();
+        const bool tour = !on_screen && kind != BuildQueue::Kind::Urgent && of_step;
+        if (of_step) {
+            // FEAT-SGT-388: counted over when the job ends, whether it ran or was dropped.
+            g_tour_builds_queued.fetch_add(1, std::memory_order_relaxed);
+            std::shared_ptr<void> over{nullptr, [](void*) {
+                g_tour_builds_done.fetch_add(1, std::memory_order_relaxed);
+            }};
+            job = [over = std::move(over), job = std::move(job)] { job(); };
+        }
+        queue.Push(ShaderCapture::WithTourStep(std::move(job)), kind, heavy, tour);
     }
     void PushBackground(std::function<void()>&& job, bool heavy = false) {
-        queue.Push(std::move(job), BuildQueue::Kind::Background, heavy);
+        queue.Push(ShaderCapture::WithTourStep(std::move(job)), BuildQueue::Kind::Background, heavy);
     }
     void PauseBackground(BuildQueue::Clock::time_point until) {
         queue.PauseBackground(until);
@@ -1240,6 +1299,7 @@ private:
 // PERF-019: what a worker needs to build one graphics pipeline. The shader infos are copied
 // (with their user data) because the command thread keeps changing the cached ones.
 struct PipelineCache::PipelineBuild {
+    std::optional<u32> tour_step = ShaderCapture::TourStep(); // FEAT-SGT-324: the draw's
     GraphicsPipelineKey key{};
     std::array<Shader::Info, MaxShaderStages> info_copies{};
     std::array<std::vector<u32>, MaxShaderStages> user_data{};

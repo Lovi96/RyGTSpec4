@@ -183,7 +183,21 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                 return std::chrono::milliseconds{
                     (env && *env ? std::max<long long>(0, std::strtoll(env, nullptr, 10)) : 10) * 1000};
             }();
-            if (const auto dropped = ExpireIdleAsyncBuilds(pending_builds, S().graphics_key, now, async_idle)) {
+            // FEAT-SGT-385: the preparation tour's builds are made for no later draw: a car it
+            // loaded is gone after a second or so, and its builds wait behind hundreds of others
+            // (863 queued in a showroom pass, 2026-12-07; 188 dropped). None is dropped from the
+            // tour's start until the builds queued meanwhile are done.
+            static bool tour_builds = false;
+            if (RytyPrepareTourBusy()) {
+                tour_builds = true;
+            } else if (tour_builds && g_build_jobs.load(std::memory_order_relaxed) == 0) {
+                tour_builds = false;
+            }
+            if (g_tour_yields.exchange(tour_builds, std::memory_order_relaxed) != tour_builds && build_workers) {
+                build_workers->NotifyAll(); // the queue's order changed
+            }
+            if (const auto dropped = tour_builds ? 0
+                                                 : ExpireIdleAsyncBuilds(pending_builds, S().graphics_key, now, async_idle)) {
                 static std::atomic<u64> total{};
                 static std::chrono::steady_clock::time_point last_log{};
                 total += dropped;

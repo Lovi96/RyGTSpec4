@@ -508,6 +508,27 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                 LOG_WARNING(Render_Vulkan, "PERF-GT7-111: verification unavailable: {}", e.what());
             }
         }
+        // FEAT-SGT-316: a part of the tour compiles on every core: the splash's boost (every
+        // startup worker, SetCompileCoresWide) while it runs. Its builds are made after the
+        // splash, so the workers are there. FEAT-SGT-401: its translations too.
+        ShaderCapture::SetTourBoost([this](bool on) {
+            if (build_workers) {
+                build_workers->SetBoost(on);
+            }
+            if (translate_workers) {
+                translate_workers->SetWide(on);
+            }
+            LOG_INFO(Render_Vulkan, "FEAT-SGT-316: preparation tour part {}: compiles on {}",
+                     on ? "started" : "ended", on ? "every core" : "the usual cores");
+        });
+        // FEAT-SGT-324: whether the tour's pipelines are all built, and whether any file failed.
+        ShaderCapture::SetTourStoreCheck([this] {
+            return ShaderCapture::TourStore{
+                .building = build_workers && !build_workers->ForegroundIdle(),
+                .failed_writes =
+                    PipelineCacheFiles::detail::GetStats().write_failed.load(std::memory_order_relaxed) +
+                    Storage::BlobWriteFailures()};
+        });
     }
     // PERF-032: the shader store is used again, without the startup precompile Lance had removed:
     // a program's stored translations are read when a draw first uses it, and new translations
@@ -641,6 +662,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             }
         }
     }
+    // FEAT-SGT-117: a preparation run captures the recorded programs' code, into the folder
+    // pre-translation reads. FEAT-SGT-322: once the store is open, which decides whether it runs.
+    ShaderCapture::Start(g_programs_dir, g_manifest_dir, g_capture_dir,
+                         Storage::DataBase::Instance().IsOpened() ? Storage::DataBase::Instance().StorePath()
+                                                                  : std::filesystem::path{});
     if (CompileMode() == 1 && AsyncPipelines()) {
         static std::jthread slow_motion{SlowMotionThread}; // PERF-103
     }
@@ -659,7 +685,10 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
 #endif
     // PERF-GT7-028: up to half the logical CPUs translate shaders; the
     // independent heavy-driver-compile admission limit remains in force.
-    if (const u32 count = std::clamp(std::thread::hardware_concurrency() / 2, 2u, 8u);
+    // FEAT-SGT-316: a preparation run (SHADGT_PREPARE_SHADERS=1) translates on every logical CPU.
+    if (const u32 count = ShaderCapture::Enabled()
+                              ? std::max(2u, std::thread::hardware_concurrency())
+                              : std::clamp(std::thread::hardware_concurrency() / 2, 2u, 8u);
         Common::PerfFeatureEnabled(102)) {
         translate_workers =
             std::make_unique<TranslateWorkers>(profile, instance.GetDevice(), count,
@@ -710,6 +739,8 @@ PipelineCache::~PipelineCache() {
     prewarm_reader.request_stop();
     if (precompiled_saver.joinable()) precompiled_saver.join();
     if (prewarm_reader.joinable()) prewarm_reader.join();
+    ShaderCapture::SetTourBoost({}); // FEAT-SGT-316
+    ShaderCapture::SetTourStoreCheck({}); // FEAT-SGT-324
     translate_workers.reset();
     build_workers.reset();
     // Shutdown only: deliver all GPU-complete handoffs and drain before device teardown.

@@ -2195,6 +2195,10 @@ void NoteDrawForFault(u64 pipeline_hash, u32 info) {
     entry.serial.store(serial + 1, std::memory_order_release);
 }
 
+#ifdef RYTY_GPU
+void RytyPrepareGpuCrash(const char* what); // FEAT-SGT-332, ryty_game_patch.cpp
+#endif
+
 void Instance::LogDeviceFault() const {
     // DIAG-206 / DIAG-243: once, after the device was lost.
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
@@ -2202,6 +2206,9 @@ void Instance::LogDeviceFault() const {
         return;
     }
     LOG_CRITICAL(Render_Vulkan, "DIAG-243: the GPU device was lost");
+#ifdef RYTY_GPU
+    RytyPrepareGpuCrash("the GPU device was lost"); // FEAT-SGT-332
+#endif
     if (shader_object) {
         // SO-012: the next start uses pipelines once.
         std::error_code ec;

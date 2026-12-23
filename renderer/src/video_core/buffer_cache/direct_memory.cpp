@@ -29,6 +29,7 @@
 
 #include "common/thread.h"
 #include "common/game_title.h" // FIX-SGT-261
+#include "common/learned_inplace.h" // FIX-SGT-329
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "core/memory.h"
@@ -914,7 +915,8 @@ const std::vector<std::pair<VAddr, VAddr>>& ListedInPlaceRanges() {
         }
         return out;
     }();
-    return ranges;
+    static Common::LearnedInplaceCache learned; // FIX-SGT-329: and the learned ones
+    return Common::WithLearnedInplace(ranges, learned);
 }
 
 // PERF-GT7-022 (Will Scarlett): import a bounded piece when first used rather

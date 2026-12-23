@@ -67,6 +67,7 @@ static bool KeysAtBuildEnd() {
 
 void PipelineCache::FinishBuild(PipelineBuild& build) {
     if (!build.started.exchange(true)) {
+      ShaderCapture::TourStepScope tour_step{build.tour_step}; // FEAT-SGT-324
       // FIX-SGT-411: built or failed, no longer new-shader work (a built one may wait for its draw).
       SCOPE_EXIT { build.new_shader_work.Release(); };
       const bool diag = DiagPrecompile();
@@ -148,7 +149,7 @@ void PipelineCache::NoteAsyncSkip(const std::shared_ptr<PipelineBuild>& build, b
         try {
             { std::scoped_lock lock{on_screen_mutex}; on_screen.push_back(build); }
             // The chosen build is not known until this job runs, so reserve the heavy slot.
-            build_workers->Push([this] { BuildOnScreen(); }, BuildQueue::Kind::Screen, true);
+            build_workers->Push([this] { BuildOnScreen(); }, BuildQueue::Kind::Screen, true, true);
         } catch (const std::exception&) {
             std::scoped_lock lock{on_screen_mutex};
             std::erase(on_screen, build);

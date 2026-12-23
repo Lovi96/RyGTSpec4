@@ -201,6 +201,21 @@ constexpr u64 GridPrograms[] = {0x5ddb85fd, 0x1efca59c, 0x02fd4648, 0x1efe03c4,
                                 0x929a4548, 0x580bb020, 0x496e23e1, 0xebdbf166};
 } // namespace
 
+bool NativeRenderer::LearnInplaceRange(VAddr address, u64 size, const char* what) {
+    // With `mutex` held (the recorder: GridScratch, BindBuffers).
+    if (!CullingRangeToLearn(address, size)) return false;
+    if (!Common::LearnInplace(address, address + size)) return false;
+    const u32 dropped = DropRegionsOver(address, size);
+    ++buffer_generation;      // OPT-003: memos bound through a dropped region look again
+    ++buffer_hard_generation; // PERF-GT7-047
+    static std::atomic<u32> logged{};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+        LOG_INFO(Render_Vulkan, "FIX-SGT-329: {} {:#x}+{:#x} kept in guest memory ({} regions over "
+                 "it dropped)", what, address, size, dropped);
+    }
+    return true;
+}
+
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shader::Info* stage,
                                                                       VAddr base, u64 size) {
     if (GridVramMode() == 0) return std::nullopt;
@@ -293,6 +308,9 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shad
             break;
         }
     }
+    // FIX-SGT-329: a known place is learned again too: an unmap forgets it, and GT7 opens the
+    // block at the same place after mapping that memory again.
+    if (place) LearnInplaceRange(place, GridBlockSize, "GT7 occlusion block");
     if (place && (base - place) % r.instance.StorageMinAlignment() != 0) {
         static std::atomic<u32> logged{};
         if (Sample(logged)) {
@@ -308,7 +326,15 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shad
         // dispatch).
         const bool opens = size == GridBlockSize ||
                            (size == 0x80000 && stage->pgm_hash == GridPrograms[0]);
-        if (!opens || (base & 0xff) != 0 || RegionOver(base, GridBlockSize)) {
+        if (!opens || (base & 0xff) != 0) {
+            return std::nullopt;
+        }
+        // FIX-SGT-329: a block outside the listed ranges (GT7 moved it into course memory) is kept
+        // in guest memory as the listed one is, before the region check: a region over it was
+        // made from guest memory once, and the culling's readers (0xaca0d43e, 0xc959ee53) kept
+        // reading that copy while this pass wrote its blocks back to guest memory.
+        LearnInplaceRange(base, GridBlockSize, "GT7 occlusion block");
+        if (RegionOver(base, GridBlockSize)) {
             return std::nullopt;
         }
         place = base;

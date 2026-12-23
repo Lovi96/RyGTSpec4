@@ -21,6 +21,10 @@ namespace Vulkan {
 /// reads; see g_new_shader_work).
 inline std::atomic<u32> g_build_jobs{0};
 
+/// FEAT-SGT-392: set by the preparation tour at each step (steady_clock ticks; 0: none). The
+/// pipeline trim then retires every pipeline unused since a little before it, pressure or not.
+inline std::atomic<s64> g_tour_step_retire{0};
+
 /// FIX-SGT-411: work on shaders that are new to this session, the only work the compile notice
 /// counts. The notice read g_build_jobs, so every pipeline build said "Compiling shaders": stored
 /// pipelines the precompile builds in the background, read-ahead builds, and builds the driver's
@@ -80,6 +84,14 @@ inline bool NewShaderWorkRecent(std::chrono::steady_clock::time_point now) {
 /// cores at its usual width, and background compiles that read it pause.
 inline std::atomic<bool> g_game_in_play{false};
 
+/// FEAT-SGT-385: the preparation tour runs (or its builds are still queued): its jobs yield to the
+/// others in menus too, so a menu's draws skipped meanwhile get their pipelines first.
+inline std::atomic<bool> g_tour_yields{false};
+/// FEAT-SGT-388: the build jobs a tour step asked for, and how many of them are over (run or
+/// dropped): the preparation's bar shows what's left to compile, not only the tour's loads.
+inline std::atomic<u64> g_tour_builds_queued{0};
+inline std::atomic<u64> g_tour_builds_done{0};
+
 /// The pipeline build workers' jobs (PERF-019). Urgent jobs (a draw waits) run last-first,
 /// then FIX-GT7-009's Screen jobs (draws skipped again) in order, then Soon jobs (a draw went
 /// on, PERF-GT7-025) in draw order, then PERF-171's tessellated read-ahead jobs (the cars), then
@@ -111,27 +123,30 @@ public:
         }
     }
 
-    void Push(Job&& job, Kind kind, bool heavy = false) {
+    /// FEAT-SGT-327: `tour`: queued for a step of the shader preparation's tour. While the game is
+    /// in play (g_game_in_play: a race) such jobs yield to every other foreground job, whatever
+    /// their kinds: a race the player started mid-tour doesn't wait behind the tour's backlog.
+    void Push(Job&& job, Kind kind, bool heavy = false, bool tour = false) {
         {
             std::scoped_lock lk{mutex};
             switch (kind) {
             case Kind::Urgent:
-                urgent.push_front({std::move(job), heavy});
+                urgent.push_front({std::move(job), heavy, tour});
                 break;
             case Kind::Screen:
-                screen.push_back({std::move(job), heavy});
+                screen.push_back({std::move(job), heavy, tour});
                 break;
             case Kind::Soon:
-                soon.push_back({std::move(job), heavy});
+                soon.push_back({std::move(job), heavy, tour});
                 break;
             case Kind::Tessellated:
-                tessellated.push_back({std::move(job), heavy});
+                tessellated.push_back({std::move(job), heavy, tour});
                 break;
             case Kind::Normal:
-                normal.push_back({std::move(job), heavy});
+                normal.push_back({std::move(job), heavy, tour});
                 break;
             case Kind::Background:
-                background.push_back({std::move(job), heavy});
+                background.push_back({std::move(job), heavy, tour});
                 break;
             }
         }
@@ -154,8 +169,9 @@ public:
             if (stop.stop_requested()) {
                 return false;
             }
-            if (auto* entries = RunnableForeground(); entries && HasCapacity(running_foreground, max_foreground + extra_running)) {
-                auto next = Runnable(*entries);
+            bool tour_ok = true;
+            if (auto* entries = RunnableForeground(tour_ok); entries && HasCapacity(running_foreground, ForegroundLimit())) {
+                auto next = Runnable(*entries, tour_ok);
                 const bool heavy = next->heavy;
                 job = std::move(next->job);
                 entries->erase(next);
@@ -186,14 +202,14 @@ public:
             }
             if (!background.empty() && paused) {
                 cv.wait_until(lk, stop, pause_until, [&] {
-                    return (RunnableForeground() && HasCapacity(running_foreground, max_foreground + extra_running)) ||
+                    return (RunnableForeground() && HasCapacity(running_foreground, ForegroundLimit())) ||
                            boost.load(std::memory_order_relaxed) || Clock::now() >= pause_until;
                 });
             } else {
                 cv.wait(lk, stop, [&] {
                     const u32 limit = boost.load(std::memory_order_relaxed) ? max_boost
                                                                             : max_background;
-                    return (RunnableForeground() && HasCapacity(running_foreground, max_foreground + extra_running)) ||
+                    return (RunnableForeground() && HasCapacity(running_foreground, ForegroundLimit())) ||
                            (Runnable(background) != background.end() && ReadAheadAvailable() && HasCapacity(running_background, limit));
                 });
             }
@@ -292,6 +308,14 @@ private:
     std::atomic<bool> boost{false};
     std::mutex mutex;
     std::condition_variable_any cv;
+    // FEAT-SGT-403: boosted (the splash, a part of the preparation tour), foreground jobs run on
+    // every boost worker too: the tour's builds are foreground ones (a draw skipped asks for
+    // them), and with the play's limit they ran on 6 of 16 workers while the rest slept.
+    u32 ForegroundLimit() const {
+        return (boost.load(std::memory_order_relaxed) ? std::max(max_foreground, max_boost)
+                                                       : max_foreground) +
+               extra_running;
+    }
     bool HasCapacity(u32 running_kind, u32 kind_limit) const {
         const u32 total_limit = (boost.load(std::memory_order_relaxed)
                                      ? std::max(max_foreground, max_boost)
@@ -305,7 +329,7 @@ private:
                (running_read_ahead < max_read_ahead &&
                 running_foreground + running_background < background_limit);
     }
-    struct Entry { Job job; bool heavy; };
+    struct Entry { Job job; bool heavy; bool tour = false; };
     std::deque<Entry> urgent;
     std::deque<Entry> screen;      ///< FIX-GT7-009
     std::deque<Entry> soon;        ///< PERF-GT7-025
@@ -313,22 +337,39 @@ private:
     std::deque<Entry> normal;
     std::deque<Entry> background;
     // Keep queued heavy jobs out of worker threads until memory capacity is available.
-    std::deque<Entry>::iterator Runnable(std::deque<Entry>& entries) {
-        return std::find_if(entries.begin(), entries.end(), [this](const Entry& entry) {
-            return !entry.heavy || running_heavy < CompilerWorkerBudget::HeavyQueueLimit();
+    std::deque<Entry>::iterator Runnable(std::deque<Entry>& entries, bool tour_ok = true) {
+        return std::find_if(entries.begin(), entries.end(), [this, tour_ok](const Entry& entry) {
+            return (tour_ok || !entry.tour) &&
+                   (!entry.heavy || running_heavy < CompilerWorkerBudget::HeavyQueueLimit());
         });
     }
     // PERF-109 (WillScarlettOhara, PERF-GT7-025): preserve priority while allowing
     // runnable lighter jobs to bypass heavy jobs blocked by the shared budget.
-    std::deque<Entry>* RunnableForeground() {
-        for (auto* entries : {&urgent, &screen, &soon}) {
-            if (Runnable(*entries) != entries->end()) return entries;
+    // FEAT-SGT-327: in play, the tour's jobs come after all the others (`tour_ok` false while
+    // another is found).
+    std::deque<Entry>* RunnableForeground(bool& tour_ok) {
+        const bool yield = g_game_in_play.load(std::memory_order_relaxed) ||
+                           g_tour_yields.load(std::memory_order_relaxed); // FEAT-SGT-385
+        for (const bool tour : {false, true}) {
+            if (tour && !yield) {
+                break;
+            }
+            tour_ok = !yield || tour;
+            for (auto* entries : {&urgent, &screen, &soon}) {
+                if (Runnable(*entries, tour_ok) != entries->end()) return entries;
+            }
+            if (ReadAheadAvailable()) {
+                for (auto* entries : {&tessellated, &normal}) {
+                    if (Runnable(*entries, tour_ok) != entries->end()) return entries;
+                }
+            }
         }
-        if (!ReadAheadAvailable()) return nullptr;
-        for (auto* entries : {&tessellated, &normal}) {
-            if (Runnable(*entries) != entries->end()) return entries;
-        }
+        tour_ok = true;
         return nullptr;
+    }
+    std::deque<Entry>* RunnableForeground() {
+        bool tour_ok = true;
+        return RunnableForeground(tour_ok);
     }
     u32 max_read_ahead{UINT32_MAX};
     u32 background_limit{~0u}; ///< FIX-GT7-022

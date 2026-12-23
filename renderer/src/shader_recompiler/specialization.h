@@ -6,8 +6,12 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <cstdlib>
+#include <optional>
+#include <shared_mutex>
 #include <span>
 #include <type_traits>
+#include <unordered_map>
 
 #include "common/perf_monitor.h"
 #include "common/types.h"
@@ -80,6 +84,91 @@ struct FMaskSpecialization {
 
     bool operator==(const FMaskSpecialization&) const = default;
 };
+
+// FIX-SGT-319: a pixel shader's depth export state (z_export_format and mrtz_mask's export bits,
+// 0-3) only shapes the translation of its exports to the depth target (MRTZ). Two draws whose
+// state makes each of those exports write the same components need the same translation, so they
+// share a permutation (GT7: 265 of a race's 1,300 translations differed in that state alone, none
+// of them writing depth). The pipeline cache notes each pixel program's MRTZ exports when it
+// builds a draw's runtime info: bit n set for an export enabling components n (EXP's en, 0-15),
+// bit 16 for a compressed one, whose unpacking reads the format, so it is compared as before.
+// A program not noted yet is compared as before too. SHADGT_DEPTH_EXPORT_COMPARE=1: always.
+class DepthExportNotes {
+public:
+    static constexpr u32 Compressed = 1u << 16;
+    static void Note(u64 pgm_hash, u32 exports) {
+        auto& self = Instance();
+        std::unique_lock lk{self.mutex};
+        self.programs.try_emplace(pgm_hash, exports);
+    }
+    static bool Known(u64 pgm_hash) {
+        auto& self = Instance();
+        std::shared_lock lk{self.mutex};
+        return self.programs.contains(pgm_hash);
+    }
+    // The program's noted exports; nullopt when not noted or the comparison is forced.
+    static std::optional<u32> Exports(u64 pgm_hash) {
+        static const bool always = [] {
+            const char* env = std::getenv("SHADGT_DEPTH_EXPORT_COMPARE");
+            return env && env[0] == '1';
+        }();
+        if (always) return std::nullopt;
+        auto& self = Instance();
+        std::shared_lock lk{self.mutex};
+        const auto it = self.programs.find(pgm_hash);
+        if (it == self.programs.end()) return std::nullopt;
+        return it->second;
+    }
+
+private:
+    static DepthExportNotes& Instance() {
+        static DepthExportNotes notes;
+        return notes;
+    }
+    std::shared_mutex mutex;
+    std::unordered_map<u64, u32> programs;
+};
+
+// The components an uncompressed MRTZ export enabling `en` writes under this state, as the
+// translator picks them; nullopt for a format it doesn't take.
+inline std::optional<u32> DepthExportWrites(u32 en, const HwFragmentRuntimeInfo& fs) {
+    const u32 mask = en & fs.mrtz_mask & 0xf;
+    if (mask == 0) return 0u;
+    switch (fs.z_export_format) {
+    case AmdGpu::ShaderExportFormat::R_32:
+        return mask & 1;
+    case AmdGpu::ShaderExportFormat::GR_32:
+        return mask & 3;
+    case AmdGpu::ShaderExportFormat::AR_32:
+        return mask & 9;
+    case AmdGpu::ShaderExportFormat::ABGR_32:
+        return mask;
+    default:
+        return std::nullopt;
+    }
+}
+
+// Both pixel stages, equal but for depth export state under which each of the program's MRTZ
+// exports writes the same components.
+inline bool SameDepthExportWrites(const RuntimeInfo& a, const RuntimeInfo& b, u32 exports) {
+    if (a.hw_stage != HwStage::Fragment || b.hw_stage != HwStage::Fragment) return false;
+    if (exports & DepthExportNotes::Compressed) return false;
+    constexpr u8 ExportBits = 0xf;
+    if (a.hw.fs.z_export_format == b.hw.fs.z_export_format &&
+        ((a.hw.fs.mrtz_mask ^ b.hw.fs.mrtz_mask) & ExportBits) == 0) {
+        return false;
+    }
+    for (u32 en = 1; en < 16; ++en) {
+        if (!(exports & (1u << en))) continue;
+        const auto wa = DepthExportWrites(en, a.hw.fs);
+        const auto wb = DepthExportWrites(en, b.hw.fs);
+        if (!wa || !wb || *wa != *wb) return false;
+    }
+    RuntimeInfo c = b;
+    c.hw.fs.z_export_format = a.hw.fs.z_export_format;
+    c.hw.fs.mrtz_mask = u8((b.hw.fs.mrtz_mask & ~ExportBits) | (a.hw.fs.mrtz_mask & ExportBits));
+    return a == c;
+}
 
 struct SamplerSpecialization {
     u8 force_unnormalized : 1;
@@ -569,6 +658,15 @@ public:
                                           : buffers[i] == other.buffers[i];
     }
 
+    // FIX-SGT-319: runtime infos differing only in depth export state that changes nothing the
+    // program's depth exports write.
+    bool DepthExportIgnorable(const StageSpecialization& other) const {
+        const Info* program = info ? info : other.info;
+        if (!program || runtime_info.hw_stage != HwStage::Fragment) return false;
+        const auto exports = DepthExportNotes::Exports(program->pgm_hash);
+        return exports && SameDepthExportWrites(runtime_info, other.runtime_info, *exports);
+    }
+
     bool operator==(const StageSpecialization& other) const {
         if (!Valid() || !other.Valid()) {
             return false;
@@ -585,7 +683,7 @@ public:
             return false;
         }
 
-        if (runtime_info != other.runtime_info) {
+        if (runtime_info != other.runtime_info && !DepthExportIgnorable(other)) {
             return false;
         }
 
@@ -648,7 +746,7 @@ public:
         if (vs_attribs != other.vs_attribs) {
             return "vs attributes";
         }
-        if (runtime_info != other.runtime_info) {
+        if (runtime_info != other.runtime_info && !DepthExportIgnorable(other)) {
             const auto& a = runtime_info;
             const auto& b = other.runtime_info;
             if (a.hw_stage != b.hw_stage || a.sw_stage != b.sw_stage) {
@@ -675,8 +773,24 @@ public:
                 if (fa.num_inputs != fb.num_inputs) {
                     return "fs input count";
                 }
+                if ((fa.mrtz_mask ^ fb.mrtz_mask) & 0xf0) {
+                    return "fs pixel rate bits"; // mrtz_mask 4-7 (NEO-GT7-005, NEO-GTS-511..513)
+                }
                 if (fa.z_export_format != fb.z_export_format || fa.mrtz_mask != fb.mrtz_mask) {
-                    return "fs depth export";
+                    // FIX-SGT-319: why DepthExportIgnorable refused it.
+                    const Info* program = info ? info : other.info;
+                    const auto exports =
+                        program ? DepthExportNotes::Exports(program->pgm_hash) : std::nullopt;
+                    if (!exports) return "fs depth export (program not noted)";
+                    if (*exports & DepthExportNotes::Compressed) return "fs depth export (compressed)";
+                    for (u32 en = 1; en < 16; ++en) {
+                        if (!(*exports & (1u << en))) continue;
+                        const auto wa = DepthExportWrites(en, fa);
+                        const auto wb = DepthExportWrites(en, fb);
+                        if (!wa || !wb) return "fs depth export (format)";
+                        if (*wa != *wb) return "fs depth export (writes differ)";
+                    }
+                    return "fs depth export (other field too)";
                 }
                 if (fa.num_samples != fb.num_samples) {
                     return "fs samples";

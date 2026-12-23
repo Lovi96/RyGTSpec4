@@ -1279,6 +1279,9 @@ private:
                               u64 granule = ~u64{0},u64 age = ~u64{0});
     /// NAT-146, FIX-GT7-086: regions and mirrors over the range go (with `mutex` held); how many.
     u32 DropRegionsOver(VAddr address, u64 size, u32 mirror_reason = ~u32{0});
+    /// FIX-SGT-329: keeps [address, address + size) in guest memory as the listed in-place ranges
+    /// are (GT7's occlusion blocks outside them); the regions over it go. Whether it was new.
+    bool LearnInplaceRange(VAddr address, u64 size, const char* what);
     /// FIX-GT7-122: a range starting in GT7's per-frame memory and ending past its known end
     /// moves the end there (at most 64 MB past the listed end, through mapped memory).
     void NotePerFrameRange(VAddr address, u64 size);

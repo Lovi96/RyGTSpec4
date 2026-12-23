@@ -115,6 +115,37 @@ TEST(BuildQueue, SoonWakesWorkerWhileBackgroundPaused) {
     EXPECT_EQ(queue.BackgroundQueued(), 1u);
 }
 
+// FEAT-SGT-403: boosted, foreground jobs (the preparation tour's builds) run on every boost
+// worker, not only the play's foreground limit; unboosted, the limit holds again.
+TEST(BuildQueue, BoostRaisesForegroundLimit) {
+    BuildQueue queue{2, 1, 4};
+    for (int i = 0; i < 5; ++i) queue.Push([] {}, BuildQueue::Kind::Normal);
+    queue.SetBoost(true);
+    std::vector<Popped> running;
+    for (int i = 0; i < 4; ++i) {
+        running.push_back(Pop(queue));
+        ASSERT_TRUE(running.back().success);
+        ASSERT_FALSE(running.back().background);
+    }
+    {
+        WaitingPop waiting{queue};
+        EXPECT_FALSE(waiting.Ready(50ms)); // 4 of 4 boost workers busy
+        waiting.Stop();
+    }
+    queue.SetBoost(false);
+    Finish(queue, running.back());
+    running.pop_back();
+    {
+        WaitingPop waiting{queue};
+        EXPECT_FALSE(waiting.Ready(50ms)); // 3 running, the play's limit is 2
+        waiting.Stop();
+    }
+    for (auto& result : running) Finish(queue, result);
+    auto last = Pop(queue);
+    ASSERT_TRUE(last.success);
+    Finish(queue, last);
+}
+
 TEST(BuildQueue, SoonWaitsForSharedTotalCapacity) {
     BuildQueue queue{1, 1};
     queue.Push([] {}, BuildQueue::Kind::Background);
