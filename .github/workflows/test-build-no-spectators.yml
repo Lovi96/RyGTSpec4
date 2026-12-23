@@ -1,9 +1,8 @@
-# Test build: upstream feat/gt7-serial-recorder (one recorder, cheaper draws), laid out as the
-# files to copy over an existing RyGT folder.
-name: GT7 serial recorder test build
+# Test build of the GT7 no spectators branch (not for upstream).
+name: GT7 no spectators test build
 on:
   push:
-    branches: [rygt-gt7-serial-recorder-test]
+    branches: [gt7-disable-spectators]
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [Renderer] # everything else equals development
+        target: [Launcher, Renderer]
     steps:
       - name: Support long paths
         run: git config --global core.longpaths true
@@ -31,17 +30,14 @@ jobs:
           $ErrorActionPreference = 'Stop'
           . ./ci/setup-hosted-windows.ps1
           & ./ci/build-windows.ps1 -Target ${{ matrix.target }}
-      - name: Drop the placeholder libraries
-        if: matrix.target == 'Runtime'
-        shell: pwsh
-        run: |
-          # An install has full versions of these four, which GT7 needs: never replace them.
-          foreach ($name in 'libSceAjm','libSceAudio3d','libSceNgs2','libSceNpAuth') {
-            Remove-Item -Force -ErrorAction SilentlyContinue "artifacts/runtime/$name.prx"
-          }
+      - name: Launcher checks
+        if: matrix.target == 'Launcher'
+        shell: cmd
+        run: loader\test-launcher.cmd build\launcher-tests
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
         with:
-          name: rygt-dev-serial-recorder-b2-${{ matrix.target }}
+          name: rygt-no-spectators-${{ matrix.target }}
           path: artifacts/**
           if-no-files-found: error
           retention-days: 30
