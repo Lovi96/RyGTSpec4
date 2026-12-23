@@ -61,6 +61,7 @@ constexpr u64 kSpecsFilled = 0x18cee; // the game fills the cars' data once and 
 constexpr u64 kSpecMass = 0x34;
 constexpr u64 kEntries = 0x3814, kEntryStride = 0x54, kActive = 0x3ea4;
 // In a command entry.
+constexpr u64 kEntryOn = 0x1c, kEntryScale = 0x20; // the command in use
 constexpr u64 kEntryCommand = 0x24, kEntryPending = 0x48, kEntryLife = 0x4c, kEntryKeep = 0x50, kActiveOn = 0x1c;
 // In a car's state.
 constexpr u64 kStatePosition = 0, kStateSpeed = 0x9c, kStateGear = 0xb0, kStateDistance = 0xb8,
@@ -339,13 +340,25 @@ struct Racing {
 };
 Racing r;
 
+// FIX-GT7-791: takes a car's command away, as the game's own function for it does (0x1c8d8a0). The next command
+// and the one in use are separate: the game copies the first over the second and keeps using that until it is
+// cleared. Left there it came back with the next race's first command for any car, also on the car that had
+// become the player's in the meantime (a race with fewer cars): that car no longer took pedals, gears or steering.
+void ClearEntry(u64 records, int car) {
+    u8* entry = reinterpret_cast<u8*>(records + kEntries + car * kEntryStride);
+    std::memset(entry, 0, kEntryScale);
+    const float one = 1.0f;
+    std::memcpy(entry + kEntryScale, &one, sizeof(one));
+    entry[kEntryPending] = 0;
+}
+
 // Gives the cars back to the game's own drivers.
 void Release() {
     if (!r.driving) return;
     r.driving = false;
     if (!Readable(r.records, kCommandsOn + 1)) return;
     for (int car : r.driven) {
-        *reinterpret_cast<u8*>(r.records + kEntries + car * kEntryStride + kEntryPending) = 0;
+        ClearEntry(r.records, car);
         *reinterpret_cast<u8*>(r.records + kActive + car * kEntryStride + kActiveOn) = 0;
     }
     *reinterpret_cast<u8*>(r.records + kCommandsOn) = 0;
@@ -411,6 +424,15 @@ void OnFrame() {
     // The records, as the PS5 game fills them every frame.
     const s32 player = reinterpret_cast<PlayerCarFn>(Game(kPlayerCar))(At<s32>(grid + 0xd0), At<u64>(race + 0x540));
     *reinterpret_cast<s32*>(records + kPlayerIndex) = player;
+    // FIX-GT7-791: whatever happened before, no command may be there for the player's own car.
+    if (player >= 0 && player < kMaxCars) {
+        const u8* entry = reinterpret_cast<const u8*>(records + kEntries + player * kEntryStride);
+        if (entry[kEntryOn] || entry[kEntryPending]) {
+            ClearEntry(records, player);
+            std::erase(r.driven, player);
+            std::fprintf(stderr, "[sophy] FIX-GT7-791: an old command for the player's car (%d) was taken away\n", player);
+        }
+    }
     // The cars' data is filled once only, and the first fill of a session comes before any car is there:
     // it is asked for again until every car in the race has its data.
     if (!r.specs_there) *reinterpret_cast<u8*>(records + kSpecsFilled) = 0;
