@@ -334,8 +334,12 @@ void main() {
         // FIX-GT7-291: the demonstration hides the bottom controls while the top
         // bar remains opaque. Keep its anchor independent of the bottom probe.
         const bool standalone_bar = (pp.hud & 8u) != 0u && cover_top < 0.10;
+        // FIX-GT7-853: after a scene-only gap in Circuit Experience, the music
+        // half is already at the top. Move the whole opaque pre-race bar on
+        // its first frame, keeping the filtered result when it disappears.
+        const bool entering_bar = standalone_bar && hud_bar_state.x != 0.0 && hud_bar.y == 0.0;
         const bool menu_bar_hud = !letterboxed && (overlay || standalone_bar) &&
-                                  pp.hud_y0 > 0.0 && hud_bar.x != 0.0;
+                                  pp.hud_y0 > 0.0 && (hud_bar.x != 0.0 || entering_bar);
         // FIX-GT7-292: the replay footer darkens the bottom, unlike a uniform
         // fade. Anchor its gradient and controls together, below the central UI.
         const bool replay = (pp.hud & 16u) != 0u;
