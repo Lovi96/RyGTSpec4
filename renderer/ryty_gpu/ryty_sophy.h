@@ -24,6 +24,7 @@ struct Track {
     TrackLine left;   ///< the edge with side 1
     TrackLine centre;
     float length = 0.0f;
+    int course = -1;  ///< the game's number for this track (and layout), -1 if it could not be read
 };
 
 /// The part that knows nothing of the running PS4 game: the PS5 program's Sophy code, loaded from the
@@ -38,6 +39,9 @@ public:
     /// contents\9\M\6JKA3. False with `error` set if one is missing, is not the version this was written for, or
     /// cannot be read.
     bool Load(const std::filesystem::path& ps5, std::string& error);
+
+    /// After Load: whether the agent's description lists this track (the tracks Sophy was trained on).
+    bool Knows(int course) const;
 
     /// A new race: the track and a fresh agent.
     bool StartRace(const Track& track, std::string& error);

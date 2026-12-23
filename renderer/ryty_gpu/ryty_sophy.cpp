@@ -76,15 +76,22 @@ using PlayerCarFn = s32 PS4_SYSV_ABI (*)(s32, u64);
 u8* g_base = nullptr;
 FrameFn g_frame_original = nullptr;
 std::string g_ps5;
+bool g_all_tracks = false;
 std::FILE* g_log = nullptr;
 
 bool Readable(u64 address, u64 size) {
-    MEMORY_BASIC_INFORMATION info{};
-    if (address < 0x10000 || !VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) ||
-        info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
-        return false;
-    }
-    return address + size <= reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize;
+    // The range may lie over several regions (pages of one block with different protection).
+    if (address < 0x10000) return false;
+    const u64 end = address + size;
+    do {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) || info.State != MEM_COMMIT ||
+            (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+            return false;
+        }
+        address = reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize;
+    } while (address < end);
+    return true;
 }
 template <typename T>
 T At(u64 address) {
@@ -144,8 +151,16 @@ bool ReadLine(u64 object, TrackLine& line, u8& side) {
     return true;
 }
 
-// The race's track: a centre line and two edges. The first point carries the lap's length where the others
-// carry their distance, and the last point is the first again.
+// The game's number for the track and layout of this race (11 = High Speed Ring, 16 = Fuji, 896 = Autopolis),
+// kept in two of the race's objects: -1 unless both are there and agree.
+int CourseNumber(u64 race) {
+    const u64 a = Ptr(race + 0x60), b = Ptr(Ptr(race + 0x30) + 0x4b8);
+    if (!a || !b || !Readable(a + 0x48, 4) || !Readable(b + 0x40, 4)) return -1;
+    const std::int32_t number = At<std::int32_t>(a + 0x48);
+    return number > 0 && number == At<std::int32_t>(b + 0x40) ? number : -1;
+}
+
+// The race's track: a centre line and two edges, each point with its distance along the track.
 bool ReadTrack(u64 course, Track& track) {
     if (!Readable(course, 0x70)) return false;
     const u64 centres = At<u64>(course + 0x38), edges_a = At<u64>(course + 0x58), edges_b = At<u64>(course + 0x28);
@@ -164,9 +179,12 @@ bool ReadTrack(u64 course, Track& track) {
         if (side == 1) track.left = std::move(line), left = true;
     }
     if (!right || !left) return false;
-    track.length = track.centre[0][3];
+    // The lap's length is the centre line's largest distance: on some tracks the first point carries it (and is
+    // really at 0), on others the last point, which is the first again, does.
+    track.length = 0.0f;
+    for (const auto& point : track.centre) track.length = std::max(track.length, point[3]);
     for (TrackLine* line : {&track.right, &track.left, &track.centre}) {
-        (*line)[0][3] = 0.0f;
+        if ((*line)[0][3] > (*line)[1][3]) (*line)[0][3] = 0.0f;
         const auto& a = line->front();
         const auto& b = line->back();
         if (std::fabs(a[0] - b[0]) + std::fabs(a[1] - b[1]) + std::fabs(a[2] - b[2]) < 1e-3f) line->pop_back();
@@ -256,6 +274,13 @@ DWORD WINAPI Thread(void*) {
                     return 0;
                 }
                 std::fprintf(stderr, "[sophy] FEAT-GT7-464: the PS5 program and the network are loaded (%.2f s)\n", Seconds() - t);
+            }
+            if (!g_all_tracks && !core.Knows(track.course)) {
+                std::fprintf(stderr, "[sophy] FEAT-GT7-464: Sophy was not trained on this track (number %d): the game's own drivers\n",
+                             track.course);
+                std::lock_guard lock(g.mutex);
+                g.race_failed = true;
+                continue;
             }
             const bool ok = core.StartRace(track, error);
             if (ok) {
@@ -404,10 +429,13 @@ void OnFrame() {
     if (!r.asked_for_race) {
         Track track;
         if (!ReadTrack(course, track)) {
-            if (!r.told_no_track) std::fprintf(stderr, "[sophy] FEAT-GT7-464: this track's lines are not there yet\n");
+            if (!r.told_no_track) {
+                std::fprintf(stderr, "[sophy] FEAT-GT7-464: this track's lines are not there yet (number %d)\n", CourseNumber(race));
+            }
             r.told_no_track = true;
             return;
         }
+        track.course = CourseNumber(race);
         r.asked_for_race = true;
         std::lock_guard lock(g.mutex);
         g.track = std::move(track);
@@ -498,6 +526,7 @@ void Install(u8* exe_base) {
     }
     g_base = exe_base;
     g_ps5 = ps5;
+    if (const char* all = std::getenv("SHADGT_GT7_SOPHY_ALL_TRACKS")) g_all_tracks = all[0] == '1' && !all[1];
     const auto matches = [&](u64 va, const auto& bytes) {
         return Readable(Game(va), sizeof(bytes)) && std::memcmp(reinterpret_cast<const void*>(Game(va)), bytes, sizeof(bytes)) == 0;
     };
