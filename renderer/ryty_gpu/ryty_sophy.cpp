@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// FEAT-GT7-464: Gran Turismo Sophy drives the computer cars of the PS4 game (GT7 1.71).
+//
+// SHADGT_GT7_SOPHY_DIR=<folder> turns it on (SHADGT_GT7_SOPHY=0 turns it off again). The folder holds three
+// files of the player's own PS5 copy of GT7 1.71, laid out as there: eboot.bin, contents\0\8\PMRUT (the agent's
+// description) and contents\9\M\6JKA3 (its network). Nothing of the PS5 game is part of RyGT: the files are
+// read when the first race starts (ryty_sophy_core.cpp runs them).
+//
+// The PS4 game has what Sophy needs, left over from its development and unused in the shop version:
+//  - a record of every car's state and data, in the PS5 game's layout, and a function that fills them
+//    (kFill), which nothing calls;
+//  - a command entry for every car: throttle, brake and steering that replace the game's own driver.
+// Each frame of a race the records are filled. Ten times a second a copy of them goes to a thread of its
+// own, which asks Sophy; its answer is written to the command entries in the next frame. The player's car is
+// left alone. When Sophy cannot go on (no PS5 copy, a track without lines, an error) the entries are given
+// back and the game's own drivers take over again.
+//
+// DIAG-GT7-465: SHADGT_DIAG_GT7_SOPHY_LOG=<file> writes one line for every car and decision (diagnostics builds).
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <immintrin.h>
+#include <mutex>
+#include <string>
+#include "common/diagnostics.h"
+#include "common/types.h"
+#include "ryty_gpu/native/entry_hook.h"
+#include "ryty_gpu/ryty_sophy.h"
+
+namespace RytySophy {
+namespace {
+
+// The PS4 game 1.71 (eboot addresses).
+constexpr u64 kFrame = 0x2364960;       // a per-frame update; the race's own is the call with kFrameObject
+constexpr u64 kFill = 0x1c9f110;        // (records*, race*, records + 0x18d10, float seconds): fills the records
+constexpr u64 kPlayerCar = 0x1f4b890;   // int (int, void*): the index of the player's car
+constexpr u64 kEngine = 0x6355c48;      // [[this]] is the game's main object
+constexpr u8 kFrameBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+constexpr u8 kFillBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec};
+constexpr u8 kPlayerCarBytes[] = {0x55, 0x48, 0x89, 0xe5, 0xb8, 0xff, 0xff, 0xff, 0xff, 0x85, 0xff, 0x7e, 0x2a, 0x48, 0x8b, 0x8e};
+// In the main object.
+constexpr u64 kEngineRace = 0x2558, kEngineService = 0x2e7a0, kEngineFrameList = 0x9c3a8;
+// In the records object ([[engine + kEngineService] + 8]).
+constexpr u64 kSpecs = 0x470, kSpecsSize = kSpecSize * kMaxCars + kMaxCars; // the cars' data
+constexpr u64 kStates = 0x4540, kStatesHead = 0x6b0, kStateStride = 0x2d0;
+constexpr u64 kStatesSize = kStatesHead + kStateStride * kMaxCars;
+constexpr u64 kPlayerIndex = 0x444, kFillWork = 0x18d10, kCommandsOn = 0x18cec;
+constexpr u64 kSpecsFilled = 0x18cee; // the game fills the cars' data once and notes it here
+constexpr u64 kSpecMass = 0x34;
+constexpr u64 kEntries = 0x3814, kEntryStride = 0x54, kActive = 0x3ea4;
+// In a command entry.
+constexpr u64 kEntryCommand = 0x24, kEntryPending = 0x48, kEntryLife = 0x4c, kEntryKeep = 0x50, kActiveOn = 0x1c;
+// In a car's state.
+constexpr u64 kStatePosition = 0, kStateSpeed = 0x9c, kStateGear = 0xb0, kStateDistance = 0xb8,
+              kStateEdges = 0x13c, kStateControls = 0x164, kStateOff = 0x2a4, kStateHitCar = 0x2b2,
+              kStateHitWall = 0x2b3, kStateThere = 0x2c2;
+
+constexpr double kDecision = 0.1; // Sophy decides ten times a second, as in the PS5 game
+
+using FrameFn = u64 PS4_SYSV_ABI (*)(u64, u64, u64, u64, u64, u64, __m128, __m128, __m128, __m128, __m128, __m128, __m128, __m128);
+using FillFn = void PS4_SYSV_ABI (*)(u64, u64, u64, float);
+using PlayerCarFn = s32 PS4_SYSV_ABI (*)(s32, u64);
+
+u8* g_base = nullptr;
+FrameFn g_frame_original = nullptr;
+std::string g_ps5;
+std::FILE* g_log = nullptr;
+
+bool Readable(u64 address, u64 size) {
+    MEMORY_BASIC_INFORMATION info{};
+    if (address < 0x10000 || !VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) ||
+        info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        return false;
+    }
+    return address + size <= reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize;
+}
+template <typename T>
+T At(u64 address) {
+    T v;
+    std::memcpy(&v, reinterpret_cast<const void*>(address), sizeof(T));
+    return v;
+}
+// A pointer in the game's memory: 0 if it cannot be read.
+u64 Ptr(u64 address) {
+    return address && Readable(address, 8) ? At<u64>(address) : 0;
+}
+u64 Game(u64 eboot_va) {
+    return reinterpret_cast<u64>(g_base) + Native::kEbootToExe + eboot_va;
+}
+double Seconds() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// ---- the track's lines ---------------------------------------------------------------------------------
+
+// A line object: the count, "closed", the side, the bytes a point, the packing, the scale, three offsets,
+// the points (+0x28) and each point's distance along the track (+0x30). Packed coordinates are big-endian.
+bool ReadLine(u64 object, TrackLine& line, u8& side) {
+    if (!Readable(object, 0x38)) return false;
+    const u32 count = At<u32>(object);
+    side = At<u8>(object + 5);
+    const u8 stride = At<u8>(object + 6), packing = At<u8>(object + 7);
+    const float scale = At<float>(object + 8);
+    const u64 data = At<u64>(object + 0x28), distances = At<u64>(object + 0x30);
+    const u64 point_size = packing ? stride : 12;
+    if (count < 8 || count > 200000 || !point_size || !Readable(data, count * point_size) ||
+        !Readable(distances, count * 4ull)) {
+        return false;
+    }
+    line.resize(count);
+    for (u32 i = 0; i < count; ++i) {
+        const u8* p = reinterpret_cast<const u8*>(data + i * point_size);
+        float xyz[3] = {};
+        if (!packing) {
+            std::memcpy(xyz, p, 12);
+        } else {
+            const u8* end = p + stride;
+            u32 widths = packing;
+            for (int axis = 0; axis < 3; ++axis, widths >>= 2) {
+                const u32 width = widths & 3;
+                if (p + width > end) return false;
+                s32 v = 0;
+                if (width == 1) v = static_cast<s8>(p[0]);
+                if (width == 2) v = static_cast<s16>(p[0] << 8 | p[1]);
+                if (width == 3) v = static_cast<s32>(static_cast<u32>(p[0] << 24 | p[1] << 16 | p[2] << 8)) >> 8;
+                p += width;
+                xyz[axis] = static_cast<float>(v) * scale + At<float>(object + 0xc + axis * 4);
+            }
+        }
+        line[i] = {xyz[0], xyz[1], xyz[2], At<float>(distances + i * 4ull)};
+    }
+    return true;
+}
+
+// The race's track: a centre line and two edges. The first point carries the lap's length where the others
+// carry their distance, and the last point is the first again.
+bool ReadTrack(u64 course, Track& track) {
+    if (!Readable(course, 0x70)) return false;
+    const u64 centres = At<u64>(course + 0x38), edges_a = At<u64>(course + 0x58), edges_b = At<u64>(course + 0x28);
+    const u32 centre_count = At<u32>(course + 0x24), count_a = At<u32>(course + 0x60), count_b = At<u32>(course + 0x1c);
+    u8 side = 0;
+    if (!centre_count || centre_count > 64 || !ReadLine(Ptr(centres), track.centre, side)) return false;
+    const bool use_a = edges_a && count_a > 0 && count_a < 8;
+    const u64 edges = use_a ? edges_a : edges_b;
+    const u32 edge_count = use_a ? count_a : count_b;
+    if (!edges || edge_count < 2 || edge_count > 8 || !Readable(edges, edge_count * 8ull)) return false;
+    bool right = false, left = false;
+    for (u32 i = 0; i < edge_count; ++i) {
+        TrackLine line;
+        if (!ReadLine(At<u64>(edges + i * 8ull), line, side)) continue;
+        if (side == 0) track.right = std::move(line), right = true;
+        if (side == 1) track.left = std::move(line), left = true;
+    }
+    if (!right || !left) return false;
+    track.length = track.centre[0][3];
+    for (TrackLine* line : {&track.right, &track.left, &track.centre}) {
+        (*line)[0][3] = 0.0f;
+        const auto& a = line->front();
+        const auto& b = line->back();
+        if (std::fabs(a[0] - b[0]) + std::fabs(a[1] - b[1]) + std::fabs(a[2] - b[2]) < 1e-3f) line->pop_back();
+    }
+    return track.length > 100.0f && track.length < 100000.0f;
+}
+
+// ---- Sophy's thread ----------------------------------------------------------------------------------------
+
+struct Shared {
+    std::mutex mutex;
+    std::condition_variable wake;
+    // to the thread
+    bool race_waiting = false, step_waiting = false;
+    Track track;
+    u64 race_id = 0;
+    std::vector<u8> states = std::vector<u8>(kStatesSize), specs = std::vector<u8>(kSpecsSize);
+    int cars = 0;
+    std::vector<int> drive;
+    double asked = 0.0;
+    // from the thread
+    bool busy = false;
+    bool race_ready = false, race_failed = false;
+    bool answer = false;
+    u64 answer_race = 0;
+    std::vector<int> answer_drive;
+    u8 commands[kCommandSize * kMaxCars] = {};
+    bool gone = false; // Sophy cannot be loaded at all: nothing more is tried
+};
+Shared g;
+
+void Line(const u8* state, int car, bool driven, double time, std::array<float, 2> out, double ms) {
+    const auto f = [&](u64 o) {
+        float v;
+        std::memcpy(&v, state + o, 4);
+        return v;
+    };
+    s32 gear;
+    std::memcpy(&gear, state + kStateGear, 4);
+    std::fprintf(g_log, "%.3f,%d,%d,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%.4f,%.3f,%.3f,%d,%.4f,%.4f,%.2f\n", time, car, driven,
+                 f(kStateDistance), f(kStateSpeed), f(kStateEdges), f(kStateEdges + 4),
+                 state[kStateOff] + state[kStateOff + 1] + state[kStateOff + 2] + state[kStateOff + 3],
+                 state[kStateHitWall], state[kStateHitCar], f(kStateControls), f(kStateControls + 4),
+                 f(kStateControls + 8), gear, out[0], out[1], ms);
+}
+
+DWORD WINAPI Thread(void*) {
+    Core core;
+    bool loaded = false;
+    std::vector<u8> states(kStatesSize), specs(kSpecsSize);
+    std::vector<int> drive;
+    Track track;
+    u8 commands[kCommandSize * kMaxCars];
+    const double begin = Seconds();
+    for (;;) {
+        bool race = false;
+        u64 race_id = 0;
+        int cars = 0;
+        {
+            std::unique_lock lock(g.mutex);
+            g.busy = false;
+            g.wake.wait(lock, [] { return g.race_waiting || g.step_waiting; });
+            g.busy = true;
+            race_id = g.race_id;
+            if (g.race_waiting) {
+                race = true;
+                track = std::move(g.track);
+                g.race_waiting = g.step_waiting = false;
+            } else {
+                states.swap(g.states);
+                specs.swap(g.specs);
+                drive = g.drive;
+                cars = g.cars;
+                g.step_waiting = false;
+            }
+        }
+        std::string error;
+        try {
+        if (race) {
+            if (!loaded) {
+                const double t = Seconds();
+                loaded = core.Load(g_ps5, error);
+                if (!loaded) {
+                    std::fprintf(stderr, "[sophy] FEAT-GT7-464: Sophy is off: %s\n", error.c_str());
+                    std::lock_guard lock(g.mutex);
+                    g.gone = g.race_failed = true;
+                    return 0;
+                }
+                std::fprintf(stderr, "[sophy] FEAT-GT7-464: the PS5 program and the network are loaded (%.2f s)\n", Seconds() - t);
+            }
+            const bool ok = core.StartRace(track, error);
+            if (ok) {
+                std::fprintf(stderr, "[sophy] FEAT-GT7-464: Sophy drives on this track (%.0f m, %zu points)\n",
+                             static_cast<double>(track.length), track.centre.size());
+            } else {
+                std::fprintf(stderr, "[sophy] FEAT-GT7-464: no Sophy in this race: %s\n", error.c_str());
+            }
+            std::lock_guard lock(g.mutex);
+            (ok ? g.race_ready : g.race_failed) = true;
+            continue;
+        }
+        const double t = Seconds();
+        const bool ok = core.Step(states.data() + kStatesHead, kStateStride, specs.data(), cars, drive, commands, error);
+        const double ms = (Seconds() - t) * 1000.0;
+        if (!ok) std::fprintf(stderr, "[sophy] FEAT-GT7-464: Sophy stopped in this race: %s\n", error.c_str());
+        if (Common::DiagnosticsBuilt && g_log && ok) {
+            for (int c = 0; c < cars; ++c) {
+                const auto at = std::find(drive.begin(), drive.end(), c);
+                const bool driven = at != drive.end();
+                Line(states.data() + kStatesHead + kStateStride * c, c, driven, t - begin,
+                     driven ? core.LastOutput(at - drive.begin()) : std::array<float, 2>{}, ms);
+            }
+            std::fflush(g_log);
+        }
+        std::lock_guard lock(g.mutex);
+        if (!ok) {
+            g.race_failed = true;
+            g.race_ready = false;
+        } else if (race_id == g.race_id) {
+            std::memcpy(g.commands, commands, sizeof(commands));
+            g.answer_drive = drive;
+            g.answer_race = race_id;
+            g.answer = true;
+        }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[sophy] FEAT-GT7-464: Sophy is off: %s\n", e.what());
+            std::lock_guard lock(g.mutex);
+            g.gone = g.race_failed = true;
+            return 0;
+        }
+    }
+}
+
+// ---- in the game's own thread -------------------------------------------------------------------------------
+
+struct Racing {
+    u64 race = 0, course = 0, records = 0;
+    bool asked_for_race = false;
+    bool driving = false;        // command entries are in use
+    std::vector<int> driven;     // the cars whose entries are in use
+    double last_frame = 0.0, since_decision = 0.0, last_answer = 0.0;
+    float last_position[3] = {};
+    bool told_no_track = false;
+    bool specs_there = false;    // the cars' data was filled with the cars in place
+};
+Racing r;
+
+// Gives the cars back to the game's own drivers.
+void Release() {
+    if (!r.driving) return;
+    r.driving = false;
+    if (!Readable(r.records, kCommandsOn + 1)) return;
+    for (int car : r.driven) {
+        *reinterpret_cast<u8*>(r.records + kEntries + car * kEntryStride + kEntryPending) = 0;
+        *reinterpret_cast<u8*>(r.records + kActive + car * kEntryStride + kActiveOn) = 0;
+    }
+    *reinterpret_cast<u8*>(r.records + kCommandsOn) = 0;
+    r.driven.clear();
+}
+
+void NewRace(u64 race, u64 course, u64 records) {
+    Release();
+    r.race = race;
+    r.course = course;
+    r.records = records;
+    r.asked_for_race = false;
+    r.told_no_track = false;
+    r.specs_there = false;
+    r.since_decision = 0.0;
+    std::lock_guard lock(g.mutex);
+    ++g.race_id;
+    g.race_ready = g.race_failed = g.answer = g.race_waiting = g.step_waiting = false;
+}
+
+void OnFrame() {
+    // The game's objects. Any of them may be missing or half made outside a race.
+    const u64 engine = Ptr(Ptr(Game(kEngine)));
+    if (!engine) return;
+    const u64 race = Ptr(engine + kEngineRace);
+    const u64 records = Ptr(Ptr(engine + kEngineService) + 8);
+    const u64 course = race ? Ptr(Ptr(Ptr(race)) + 0x170) : 0;
+    if (!race || !records || !course || !Readable(records, kFillWork + 0x100) || !Readable(race, 0x5a8)) {
+        if (r.race) NewRace(0, 0, 0);
+        return;
+    }
+    if (race != r.race || course != r.course || records != r.records) NewRace(race, course, records);
+    if (At<u64>(race + 0x5a0) != 0) { // the game's own test for "no records now"
+        Release();
+        return;
+    }
+    const u64 grid = Ptr(race + 0x30);
+    if (!grid || !Readable(grid, 0xd8)) return;
+
+    bool ready, failed, gone, busy, answer;
+    std::vector<int> answer_drive;
+    u8 commands[kCommandSize * kMaxCars];
+    {
+        std::lock_guard lock(g.mutex);
+        ready = g.race_ready;
+        failed = g.race_failed;
+        gone = g.gone;
+        busy = g.busy || g.race_waiting || g.step_waiting;
+        answer = g.answer && g.answer_race == g.race_id;
+        if (answer) {
+            answer_drive = g.answer_drive;
+            std::memcpy(commands, g.commands, sizeof(commands));
+            g.answer = false;
+        }
+    }
+    if (gone || failed) {
+        Release();
+        return;
+    }
+    const double now = Seconds();
+    const double passed = std::clamp(now - r.last_frame, 1.0 / 500.0, 0.1);
+    r.last_frame = now;
+    // The records, as the PS5 game fills them every frame.
+    const s32 player = reinterpret_cast<PlayerCarFn>(Game(kPlayerCar))(At<s32>(grid + 0xd0), At<u64>(race + 0x540));
+    *reinterpret_cast<s32*>(records + kPlayerIndex) = player;
+    // The cars' data is filled once only, and the first fill of a session comes before any car is there:
+    // it is asked for again until every car in the race has its data.
+    if (!r.specs_there) *reinterpret_cast<u8*>(records + kSpecsFilled) = 0;
+    reinterpret_cast<FillFn>(Game(kFill))(records, race, records + kFillWork, static_cast<float>(passed));
+    if (!r.specs_there) {
+        int with_data = 0, there = 0;
+        for (int c = 0; c < kMaxCars; ++c) {
+            if (!At<u8>(records + kStates + kStatesHead + kStateStride * c + kStateThere)) continue;
+            ++there;
+            with_data += At<float>(records + kSpecs + kSpecSize * c + kSpecMass) > 1.0f;
+        }
+        r.specs_there = there > 0 && with_data == there;
+        if (!r.specs_there) return;
+    }
+
+    if (!r.asked_for_race) {
+        Track track;
+        if (!ReadTrack(course, track)) {
+            if (!r.told_no_track) std::fprintf(stderr, "[sophy] FEAT-GT7-464: this track's lines are not there yet\n");
+            r.told_no_track = true;
+            return;
+        }
+        r.asked_for_race = true;
+        std::lock_guard lock(g.mutex);
+        g.track = std::move(track);
+        g.race_waiting = true;
+        g.wake.notify_one();
+        return;
+    }
+    if (!ready) return;
+
+    const u8* states = reinterpret_cast<const u8*>(records + kStates);
+    if (answer) {
+        // Sophy's commands: the entry's command with "from outside" set, kept until the next one.
+        for (size_t i = 0; i < answer_drive.size(); ++i) {
+            const int car = answer_drive[i];
+            if (car == player) continue;
+            u8* entry = reinterpret_cast<u8*>(records + kEntries + car * kEntryStride);
+            u8 command[kCommandSize];
+            std::memcpy(command, commands + kCommandSize * i, kCommandSize);
+            command[0x1d] = 1;
+            std::memcpy(entry + kEntryCommand, command, kCommandSize);
+            std::memset(entry + kEntryLife, 0, 4);
+            entry[kEntryKeep] = 1;
+            entry[kEntryPending] = 1;
+            if (std::find(r.driven.begin(), r.driven.end(), car) == r.driven.end()) r.driven.push_back(car);
+        }
+        *reinterpret_cast<u8*>(records + kCommandsOn) = 1;
+        r.driving = true;
+        r.last_answer = now;
+    } else if (r.driving && now - r.last_answer > 0.5) {
+        Release(); // Sophy fell silent: better the game's driver than an old command
+    }
+
+    r.since_decision += passed;
+    if (r.since_decision < kDecision - 0.002 || busy) return;
+    r.since_decision = 0.0;
+    int cars = 0;
+    std::vector<int> drive;
+    for (int c = 0; c < kMaxCars; ++c) {
+        if (!states[kStatesHead + kStateStride * c + kStateThere]) continue;
+        cars = c + 1;
+        if (c != player) drive.push_back(c);
+    }
+    if (player < 0 || player >= cars || drive.empty()) {
+        Release(); // no player's car: a replay or a demonstration, which is not Sophy's to drive
+        return;
+    }
+    // A car that is suddenly somewhere else: the race was started again, so Sophy starts again too.
+    float position[3];
+    std::memcpy(position, states + kStatesHead + kStateStride * drive[0] + kStatePosition, sizeof(position));
+    const float moved = std::fabs(position[0] - r.last_position[0]) + std::fabs(position[1] - r.last_position[1]) +
+                        std::fabs(position[2] - r.last_position[2]);
+    std::memcpy(r.last_position, position, sizeof(position));
+    if (moved > 60.0f && r.driving) {
+        NewRace(race, course, records);
+        return;
+    }
+    std::lock_guard lock(g.mutex);
+    std::memcpy(g.states.data(), states, kStatesSize);
+    std::memcpy(g.specs.data(), reinterpret_cast<const void*>(records + kSpecs), kSpecsSize);
+    g.cars = cars;
+    g.drive = std::move(drive);
+    g.step_waiting = true;
+    g.wake.notify_one();
+}
+
+u64 PS4_SYSV_ABI FrameHook(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, __m128 x0, __m128 x1, __m128 x2, __m128 x3,
+                           __m128 x4, __m128 x5, __m128 x6, __m128 x7) {
+    const u64 result = g_frame_original(a, b, c, d, e, f, x0, x1, x2, x3, x4, x5, x6, x7);
+    // Several objects share this function; the race's is the first in the main object's list.
+    const u64 engine = Ptr(Ptr(Game(kEngine)));
+    if (engine && a == Ptr(Ptr(Ptr(Ptr(engine + kEngineFrameList) + 0x40) + 8))) OnFrame();
+    return result;
+}
+
+} // namespace
+
+void Install(u8* exe_base) {
+    // The folder alone turns Sophy on; SHADGT_GT7_SOPHY=0 turns it off without forgetting the folder.
+    const char* ps5 = std::getenv("SHADGT_GT7_SOPHY_DIR");
+    if (!ps5 || !*ps5) return;
+    if (const char* on = std::getenv("SHADGT_GT7_SOPHY"); on && on[0] == '0' && !on[1]) return;
+    for (const char* file : {"eboot.bin", "contents/0/8/PMRUT", "contents/9/M/6JKA3"}) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(std::filesystem::path(ps5) / file, error)) {
+            std::fprintf(stderr, "[sophy] FEAT-GT7-464: %s is not in %s, Sophy is off\n", file, ps5);
+            return;
+        }
+    }
+    g_base = exe_base;
+    g_ps5 = ps5;
+    const auto matches = [&](u64 va, const auto& bytes) {
+        return Readable(Game(va), sizeof(bytes)) && std::memcmp(reinterpret_cast<const void*>(Game(va)), bytes, sizeof(bytes)) == 0;
+    };
+    if (!matches(kFrame, kFrameBytes) || !matches(kFill, kFillBytes) || !matches(kPlayerCar, kPlayerCarBytes)) {
+        std::fprintf(stderr, "[sophy] FEAT-GT7-464: not GT7 1.71, Sophy is off\n");
+        return;
+    }
+    if (const char* log = Common::DiagEnv("SHADGT_DIAG_GT7_SOPHY_LOG"); log && *log) { // DIAG-GT7-465
+        g_log = std::fopen(log, "w");
+        if (g_log) std::fprintf(g_log, "t,car,sophy,distance,kmh,edge_left,edge_right,off,wall,hit,steer,throttle,brake,gear,out_steer,out_pedal,ms\n");
+    }
+    // The PS5 code is deep in places; 4 MB of stack is more than it was seen to use.
+    const HANDLE thread = CreateThread(nullptr, 4 << 20, &Thread, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (!thread) return;
+    CloseHandle(thread);
+    static Native::NearCode code{exe_base};
+    g_frame_original = reinterpret_cast<FrameFn>(
+        Native::HookEntry(code, exe_base, kFrame, kFrameBytes, reinterpret_cast<void*>(&FrameHook), "FEAT-GT7-464 race frame"));
+    if (g_frame_original) std::fprintf(stderr, "[sophy] FEAT-GT7-464: Sophy will drive the computer cars (PS5 game in %s)\n", ps5);
+}
+
+} // namespace RytySophy
