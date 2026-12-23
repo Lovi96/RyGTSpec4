@@ -538,13 +538,40 @@ using Gt7CarLabelsFn = const u64*(PS4_SYSV_ABI*)();
 Gt7CarOfLabelFn g_gt7_car_of_label = nullptr;
 Gt7CarLabelsFn g_gt7_car_labels = nullptr;
 
+// The same for the player's own car: SHADGT_PLAYER_CAR=<car code>. Its entry names a car of the garage
+// (+0x120); without that number BuildCarFromEntry makes a new car from the label, as for a rival.
+constexpr u64 kGt7BuildCar = 0x1aa0880; // {car, owner}* (out, entry)
+constexpr u64 kGt7BuildCarCalls[] = {0x3945b9f, 0x3ca8157, 0x10d0008, 0x1aaa5a8, 0x394ced8, 0x394e261};
+using Gt7BuildCarFn = void*(PS4_SYSV_ABI*)(void*, u8*);
+Gt7BuildCarFn g_gt7_build_car = nullptr;
+s32 g_gt7_player_car = 0;
+thread_local bool t_gt7_player_entry = false;
+
+void* PS4_SYSV_ABI Gt7BuildCar(void* out, u8* entry) {
+    u64 garage = 0;
+    std::memcpy(&garage, entry + 0x120, 8);
+    if (garage == 0 || g_gt7_player_car == 0) {
+        return g_gt7_build_car(out, entry);
+    }
+    std::fprintf(stderr, "[patch] DIAG-GT7-808: the player drives car %d\n", g_gt7_player_car);
+    std::memset(entry + 0x120, 0, 8);
+    t_gt7_player_entry = true;
+    void* const result = g_gt7_build_car(out, entry);
+    t_gt7_player_entry = false;
+    std::memcpy(entry + 0x120, &garage, 8);
+    return result;
+}
+
 Gt7CarCode PS4_SYSV_ABI Gt7RivalCar(u8* entry) {
     static std::mutex mutex;
     static std::vector<s32> left;             // cars not given yet
     static std::unordered_map<s32, s32*> given;       // the game's car -> the new one
     static bool listed = false;
     const Gt7CarCode own = g_gt7_car_of_label(entry);
-    if (!(own.known & 1) || !own.code) {
+    if (t_gt7_player_entry) {
+        return {1, &g_gt7_player_car};
+    }
+    if (!(own.known & 1) || !own.code || !std::getenv("SHADGT_RIVAL_CARS")) {
         return own;
     }
     std::scoped_lock lock{mutex};
@@ -600,10 +627,12 @@ Gt7CarCode PS4_SYSV_ABI Gt7RivalCar(u8* entry) {
 
 void InstallGt7RivalCars(u8* base) {
     const char* const path = std::getenv("SHADGT_RIVAL_CARS");
-    if (!path || !path[0]) {
+    const char* const player = std::getenv("SHADGT_PLAYER_CAR");
+    g_gt7_player_car = player ? std::atoi(player) : 0;
+    if (!(path && path[0]) && g_gt7_player_car <= 0) {
         return;
     }
-    u8* const stub = AllocNear(base);
+    u8* stub = AllocNear(base);
     if (!stub) {
         return;
     }
@@ -611,6 +640,14 @@ void InstallGt7RivalCars(u8* base) {
     g_gt7_car_labels = reinterpret_cast<Gt7CarLabelsFn>(base + kGt7CarLabels + kTextRvaShift);
     RedirectCall(base, stub, kGt7EntryCarCall, kGt7CarOfLabel,
                  reinterpret_cast<void*>(&Gt7RivalCar), "DIAG-GT7-808 rivals' cars");
+    if (g_gt7_player_car > 0) {
+        g_gt7_build_car = reinterpret_cast<Gt7BuildCarFn>(base + kGt7BuildCar + kTextRvaShift);
+        for (const u64 call : kGt7BuildCarCalls) {
+            stub += 16;
+            RedirectCall(base, stub, call, kGt7BuildCar, reinterpret_cast<void*>(&Gt7BuildCar),
+                         "DIAG-GT7-808 the player's car");
+        }
+    }
 }
 
 
