@@ -639,11 +639,10 @@ void InstallGt7RivalCars(u8* base) {
     if (!stub) {
         return;
     }
-    // The menus let any car race on snow and dirt: their scripts are told that no track is either.
-    for (const u64 check : {0x10902c0ull, 0x1090220ull, 0xc44920ull}) { // IsSnowTrack, IsDirtTrack, IsDirtOrSnowCondition
-        Apply(base, Patch{check + kTextRvaShift, {0x55, 0x48, 0x89, 0xe5}, {0xc6, 0x07, 0x00, 0xc3}, // mov byte [rdi], 0; ret
-                          "DIAG-GT7-808 any car on snow and dirt"});
-    }
+    // Any car may race on snow and dirt: the entry's rules (0x1ab6xxx) no longer find a wrong tire there.
+    Apply(base, Patch{0x1ab67f4 + kTextRvaShift, {0x75, 0x11}, {0xeb, 0x11}, "DIAG-GT7-808 any tire on dirt"});
+    Apply(base, Patch{0x1ab6818 + kTextRvaShift, {0x0f, 0x84, 0xb3, 0x04, 0x00, 0x00}, {0x90, 0x90, 0x90, 0x90, 0x90, 0x90},
+                      "DIAG-GT7-808 any tire on snow"});
     g_gt7_car_of_label = reinterpret_cast<Gt7CarOfLabelFn>(base + kGt7CarOfLabel + kTextRvaShift);
     g_gt7_car_labels = reinterpret_cast<Gt7CarLabelsFn>(base + kGt7CarLabels + kTextRvaShift);
     RedirectCall(base, stub, kGt7EntryCarCall, kGt7CarOfLabel,
