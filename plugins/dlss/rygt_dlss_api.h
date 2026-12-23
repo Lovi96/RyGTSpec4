@@ -110,6 +110,38 @@ typedef int(VKAPI_PTR* PFN_RygtDlss_GetOptimalSettings)(
 typedef int(VKAPI_PTR* PFN_RygtDlss_EvaluateTemporal)(VkCommandBuffer cmd,
                                                    const RygtDlssFrame* frame);
 
+// DLSS 5 neural rendering (FEAT-SGT-493), optional: a plugin without RygtDlss_EvaluateNeural has none.
+#define RYGT_DLSS_NEURAL_API_VERSION 1
+
+typedef enum RygtDlssNeuralFlags {
+    RYGT_DLSS_NEURAL_DEPTH_INVERTED = 1u << 0,
+    RYGT_DLSS_NEURAL_RESET = 1u << 1
+} RygtDlssNeuralFlags;
+
+// Color (8-bit, display-encoded), depth and motion in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+// output in VK_IMAGE_LAYOUT_GENERAL, a storage image of color's format and size. Depth and motion
+// may be of another size than color. motion * motion_scale = the motion in motion-image pixels.
+typedef struct RygtDlssNeuralFrame {
+    uint32_t struct_size;
+    uint32_t version;
+    uint64_t frame_id;
+    RygtDlssImage color;
+    RygtDlssImage depth;
+    RygtDlssImage motion;
+    RygtDlssImage output;
+    uint32_t flags;
+    float motion_scale_x, motion_scale_y;
+    uint32_t preset; // 0 the model's default, 1 A, 2 B (lighter)
+    uint32_t style;  // 0 standard, 1 natural, 2 cinematic
+    float detail;     // 0..1
+    float local_tone; // 0..1
+} RygtDlssNeuralFrame;
+
+// Records neural rendering into cmd; loads the model at the first call. Returns 0 on success, 2 when
+// output was not written this time only (the feature was just made), 1 on failure (LastError).
+typedef int(VKAPI_PTR* PFN_RygtDlss_EvaluateNeural)(VkCommandBuffer cmd,
+                                                    const RygtDlssNeuralFrame* frame);
+
 #ifdef __cplusplus
 }
 #endif

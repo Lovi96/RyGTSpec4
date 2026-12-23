@@ -45,6 +45,8 @@ RygtDlssQuality Quality();
 bool GetOptimalSettings(u32 width, u32 height, RygtDlssQuality quality,
                         RygtDlssOptimalSettings& settings);
 bool EvaluateTemporal(vk::CommandBuffer cmdbuf, const RygtDlssFrame& frame);
+/// FEAT-SGT-493: DLSS 5 neural rendering through the plugin: 0 done, 2 not this frame, 1 failed.
+int EvaluateNeural(vk::CommandBuffer cmdbuf, const RygtDlssNeuralFrame& frame);
 /// Whether DLSS can scale input_size to output_size now.
 bool CanScale(vk::Extent2D input_size, vk::Extent2D output_size);
 

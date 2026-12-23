@@ -795,6 +795,23 @@ void GtsDlssPass::Resolve(u64 frame, GtsSceneImage display) {
         LOG_WARNING(Render_Vulkan, "Temporal DLSS: NGX failed on frame {}; returning to game TAA", frame);
         return;
     }
+    // FEAT-SGT-493: on the picture DLSS gave, so the HUD drawn over it later never goes through the
+    // model. The texture cache's pictures are read with red and blue exchanged (above).
+    if (RytyNeural::Requested()) {
+        neural.Render(instance.GetDevice(), instance.GetAllocator(), cmd,
+                      {.scene = reconstruction.image,
+                       .scene_view = reconstruction.view.get(),
+                       .scene_size = outputSize,
+                       .swap_rb = display.cached != nullptr,
+                       .depth = desc.depth,
+                       .motion = desc.motion,
+                       .motion_scale_x = motionScaleX,
+                       .motion_scale_y = motionScaleY,
+                       .depth_inverted = SceneDepthInvertedOn(),
+                       .reset = reset,
+                       .frame_id = frame});
+        scheduler.GetDynamicState().Invalidate();
+    }
     ++evaluatedFrames;
     static u32 loggedFrames = 0;
     if (loggedFrames++ < 8) {

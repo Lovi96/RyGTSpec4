@@ -10,6 +10,7 @@
 #include "ryty_gpu/ryty_dlss.h"
 #include "ryty_gpu/ryty_fsr3.h"
 #include "ryty_gpu/ryty_framegen.h"
+#include "ryty_gpu/ryty_neural.h"
 #include "ryty_gpu/ryty_xess.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -131,6 +132,7 @@ private:
     RytyFsr3::Temporal fsr;
     bool useXess{}; // XESS-200: the scene goes to Intel XeSS
     RytyXess::Temporal xess;
+    RytyNeural::Pass neural; // FEAT-SGT-493: DLSS 5 on the reconstructed scene, before the HUD
     // FIX-SGT-206: the pass that writes GT7's motion vectors without the frame's jitter.
     vk::UniqueDescriptorSetLayout motionSetLayout;
     vk::UniquePipelineLayout motionLayout;
