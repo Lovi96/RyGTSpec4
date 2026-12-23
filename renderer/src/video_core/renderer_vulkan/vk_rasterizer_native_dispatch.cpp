@@ -775,6 +775,75 @@ bool NativeRenderer::MetaClearDispatch(const Shader::Info& cs) {
     return cleared;
 }
 
+/// FIX-GT7-785: GT7 counts on the GPU what it sees of each mesh: cs 0x5972569e adds to a table of {count, place}, once or more a
+/// round, 0x9c199f98 sums it up. Neither clears the table: the game's CPU stores zeros there. Where guest memory still held 0
+/// (what the GPU counted there before never went back to it) such a store changes nothing, and a refreshed region keeps the
+/// GPU's words the CPU did not change (FIX-GT7-458, FIX-173): the old counts stayed and the new ones went on top, some ten
+/// tables a frame. Draws then had more instances than were seen, and some a first instance past the end of the list (13,087
+/// of 765): zeros for a matrix, the wrong surfaces of single pictures. The table is cleared here when a round starts.
+/// SHADGT_GT7_CLEAR_COUNTERS=0: as before.
+void NativeRenderer::ClearCullCounters(const Shader::Info& stage, u64 program, Stream& s) {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_GT7_CLEAR_COUNTERS");
+        return !(env && env[0] == '0');
+    }();
+    std::optional<AmdGpu::Buffer> table; // the last one it writes: the culling's first is its answer for each instance
+    for (const auto& desc : stage.buffers) {
+        if (desc.IsSpecial() || !desc.is_written) continue;
+        const auto sharp = desc.GetSharp(stage);
+        if (sharp.GetStride() == 8 && sharp.base_address && sharp.GetSize()) table = sharp;
+    }
+    if (!table) return;
+    const VAddr base = table->base_address;
+    static std::vector<VAddr> open; // tables counted into and not summed up yet; the recorder's
+    const auto known = std::ranges::find(open, base);
+    if (program == 0x9c199f98) {
+#ifdef RYGT_VR_DEV
+        if (known == open.end()) {
+            static u32 told = 0;
+            if (told++ < 20) std::fprintf(stderr, "[counters] summed up, not counted: %llx, frame %llu\n", (unsigned long long)base, (unsigned long long)frame);
+        }
+#endif
+        if (known != open.end()) open.erase(known);
+        return;
+    }
+    if (known != open.end()) return;
+    if (open.size() >= 256) open.erase(open.begin());
+    open.push_back(base);
+    const u64 size = table->GetSize();
+    const Region* const region = RegionOver(base, size);
+    const bool inside = region && base >= region->begin && base + size <= region->end && (base & 3) == 0 && (size & 3) == 0;
+#ifdef RYGT_VR_DEV
+    { // DIAG-GT7-785: is it the CPU that clears them?
+        static u64 rounds = 0, outside = 0, not_zero = 0, large = 0, next = 0;
+        static std::vector<u32> words;
+        words.resize(std::min<u64>(size, 1_MB) / 4);
+        ++rounds, outside += !inside, large += size > 64_KB;
+        if (Core::RytyMemory::GuardedCopy(words.data(), reinterpret_cast<const void*>(base), words.size() * 4)) {
+            const auto first = std::ranges::find_if(words, [](u32 w) { return w != 0; });
+            if (first != words.end() && not_zero++ < 20)
+                std::fprintf(stderr, "[counters] guest memory not 0 at the start of a round: %llx+%llx, word %zu is %x, frame %llu%s\n", (unsigned long long)base, (unsigned long long)size, size_t(first - words.begin()), *first, (unsigned long long)frame, in_async ? ", compute queue" : "");
+        }
+        if (frame >= next) {
+            next = frame + 900;
+            std::fprintf(stderr, "[counters] %llu rounds, %llu outside a region, %llu over 64 KB, guest memory not 0 in %llu\n", (unsigned long long)rounds, (unsigned long long)outside, (unsigned long long)large, (unsigned long long)not_zero);
+        }
+    }
+#endif
+    if (!on || !inside) return; // read in guest memory: the game's zeros are there
+    const vk::MemoryBarrier2 before{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                                    .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                                    .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                                    .dstAccessMask = vk::AccessFlagBits2::eTransferWrite};
+    const vk::MemoryBarrier2 after{.srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                                   .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                   .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                                   .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
+    s.cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &before});
+    s.cmd.fillBuffer(vk::Buffer{Handle<VkBuffer_T>(region->buffer->NativeHandle())}, base - region->begin, size, 0);
+    s.cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &after});
+}
+
 void NativeRenderer::DispatchDirect() {
     const RytyVr::Early::DispatchScope dispatching; // PERF-GT7-769
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DispatchTotal}; // DIAG-SGT-023
@@ -980,6 +1049,7 @@ void NativeRenderer::DispatchDirect() {
     } else {
         EndRendering();
     }
+    if (program == 0x5972569e || program == 0x9c199f98) ClearCullCounters(pipeline->GetStage(Shader::SwStage::Compute), program, s); // FIX-GT7-785
 #ifdef RYGT_VR_DEV
     // DIAG-GT7-457: the counters before and after the culling, and the arguments made of them.
     const auto cull_copy = [&](u32 kind, bool written, u32 stride) {

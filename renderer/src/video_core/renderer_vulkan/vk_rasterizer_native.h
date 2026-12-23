@@ -1340,6 +1340,7 @@ private:
     /// PERF-GT7-303: the video-memory copy of GT7's per-frame memory, when on and `address` is in it.
     PerFrameShadow* FrameShadow(VAddr address);
     void NoteNotCopied(VAddr address, u64 size);
+    void ClearCullCounters(const Shader::Info& stage, u64 program, Stream& s); ///< FIX-GT7-785
     PerFrameShadow* RewrittenShadow(VAddr address); // PERF-GT7-307
     void DropGathers(VAddr address, u64 size); // PERF-GTS-365, FIX-SGT-282
     std::optional<std::pair<vk::Buffer, u64>> GuestBufferLookup(VAddr address, u64 size, bool write,

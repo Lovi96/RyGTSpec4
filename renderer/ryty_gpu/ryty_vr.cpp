@@ -4,6 +4,7 @@
 // FEAT-GT7-300, see ryty_vr.h.
 
 #include "ryty_gpu/ryty_vr_ab.h"
+#include "ryty_gpu/ryty_vr_probe.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_vr_programs.h"
 
@@ -1966,6 +1967,8 @@ private:
         ++pictures;
         Events::g_on.store(true, std::memory_order_relaxed);
         if (pictures % 1500 == 0) Events::Print(stderr, "no flash, to compare", 150);
+        Probe::Step();
+        if (pictures % 1500 == 0) Probe::Print(stderr, "no flash, to compare", 5), Probe::PrintReads(stderr, 60);
         if (Dev("flashall")) { // DIAG-GT7-444: every picture, for flashtrace.py
             static std::FILE* const all = std::fopen("D:/RyGT-dev/vrtest/flashall.bin", "wb");
             if (all) {
@@ -1985,6 +1988,8 @@ private:
             Log("flash %u in picture %u: %.1f %% of the view for one picture%s", ++found, pictures, 100.0 * odd / double(last[2].size()),
                 !Ab::g_on ? "" : Ab::g_side.load(std::memory_order_relaxed) ? " (NEW side)" : " (old side)"); // DIAG-GT7-775
             Events::Print(stderr, "before a flash", 150);
+            Probe::Print(stderr, "before a flash", 5);
+            Probe::PrintReads(stderr, 60);
             static std::FILE* const out = std::fopen("D:/RyGT-dev/vrtest/flash.bin", "wb");
             if (out) {
                 const u32 head[2]{pictures, odd};

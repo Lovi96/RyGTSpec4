@@ -36,6 +36,7 @@ inline u64 g_max_instances = 0, g_max_first = 0, g_rounds_read = 0, g_draws = 0,
 inline std::map<u64, std::array<u64, 3>> g_vs; ///< vertex program: draws, unknown arguments, old ones
 
 inline bool Is(u64 p) { return p == Cull || p == Sum || p == List || p == Args; }
+inline u64 g_not_clear = 0; ///< rounds with a counter that is not 0 before them (more than one culling in a round counts too)
 inline bool Say() { return g_said++ < 300; }
 
 inline void Order(u64 p, bool barrier, bool unsynced) {
@@ -138,6 +139,7 @@ inline void Read(const u8* mapped, u64 done, u64 frame) {
             if (g_counter_base[c.round % 1024] != c.base) return true; // the instance list
             u32 bad = 0, first = 0;
             for (u32 i = 0; i + 1 < n; i += 2) if (w[i]) { if (!bad++) first = i; }
+            g_not_clear += bad != 0;
             if (bad && Say()) std::fprintf(stderr, "[cull] frame %llu round %llu: %u of %u counters at %llx not 0 before the culling, first [%u] = %x %x\n", (unsigned long long)c.frame, (unsigned long long)c.round, bad, n / 2, (unsigned long long)c.base, first / 2, w[first], w[first + 1]);
         } else if (c.kind == 1) {
             u64 sum = 0;
@@ -167,7 +169,7 @@ inline void Read(const u8* mapped, u64 done, u64 frame) {
     static u64 told = 0;
     if (frame < told + 600) return;
     told = frame;
-    std::fprintf(stderr, "[cull] frame %llu: %llu rounds read, most instances %llu, highest first %llu; indirect draws %llu, unknown %llu, old %llu, moved %llu; refreshed over %llu, drawn from such %llu\n", (unsigned long long)frame, (unsigned long long)g_rounds_read, (unsigned long long)g_max_instances, (unsigned long long)g_max_first, (unsigned long long)g_draws, (unsigned long long)g_draws_unknown, (unsigned long long)g_draws_old, (unsigned long long)g_draws_moved, (unsigned long long)g_overs, (unsigned long long)g_over_draws);
+    std::fprintf(stderr, "[cull] frame %llu: %llu rounds read, most instances %llu, highest first %llu; indirect draws %llu, unknown %llu, old %llu, moved %llu; refreshed over %llu, drawn from such %llu; counters not 0 before %llu\n", (unsigned long long)frame, (unsigned long long)g_rounds_read, (unsigned long long)g_max_instances, (unsigned long long)g_max_first, (unsigned long long)g_draws, (unsigned long long)g_draws_unknown, (unsigned long long)g_draws_old, (unsigned long long)g_draws_moved, (unsigned long long)g_overs, (unsigned long long)g_over_draws, (unsigned long long)g_not_clear);
     std::fprintf(stderr, "[cull]   FIX-GT7-458: %llu pages kept %llu words of the card, last in frame %llu; %llu pages without a copy of before\n", (unsigned long long)CardWrites::g_pages_kept, (unsigned long long)CardWrites::g_words_kept, (unsigned long long)CardWrites::g_last_kept, (unsigned long long)CardWrites::g_unknown);
     std::fprintf(stderr, "[cull]   FIX-GT7-459: before the card was done with their frame: %llu pages due, %llu ranges of the card due to go, %llu changed by the game, last in frame %llu; %llu read a frame later; %llu draws with arguments of the frame before\n", (unsigned long long)CardWrites::g_early_pages, (unsigned long long)CardWrites::g_early_owned, (unsigned long long)CardWrites::g_early_changed, (unsigned long long)CardWrites::g_last_early, (unsigned long long)CardWrites::g_next_reads, (unsigned long long)g_draws_next);
     std::fprintf(stderr, "[cull]   GUEST BYTES under these draws' arguments: a count that is not 0 for %llu draws, over 100000 for %llu, the largest %u\n", (unsigned long long)g_guest_counts, (unsigned long long)g_guest_huge, g_guest_worst);

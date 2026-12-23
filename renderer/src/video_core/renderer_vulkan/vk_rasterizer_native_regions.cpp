@@ -158,6 +158,8 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         const char* env = std::getenv("SHADGT_REGION_COPY");
         return !(env && env[0] == '0');
     }();
+    RytyVr::Events::Note(in_async ? "region made by compute" : "region made", begin, end - begin);
+    if (!merged.empty()) RytyVr::Events::Note(in_async ? "  by compute, with others taken in" : "  with others taken in", begin, merged.size());
     std::vector<Native::RegionInitRange> covered;
     covered.reserve(merged.size());
     for (const auto& old : merged) covered.push_back({old.begin,old.end});

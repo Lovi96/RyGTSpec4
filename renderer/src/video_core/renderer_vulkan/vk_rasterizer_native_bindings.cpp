@@ -3,6 +3,7 @@
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "ryty_gpu/ryty_vr_in_place.h"
 #include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_probe.h"
 #ifdef RYGT_VR_DEV
 namespace Vulkan {
 // GFX-GT7-366: who reads the game's TAA result in VR (set by the TAA pass's log in _draw.cpp).
@@ -415,6 +416,18 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             const u64 memo_epoch = binding_epoch();
             const u64 memo_cut = PerFrameEnd();
             const u32 memo_frame = static_cast<u32>(frame) & 0x7fffffffu;
+#ifdef RYGT_VR_DEV
+            if (RytyVr::Probe::Follows(stage.pgm_hash) && base && sharp_size) { // DIAG-GT7-784
+                const Region* const over = RegionOver(base, std::min<u64>(sharp_size, 1_MB));
+                RytyVr::Probe::NoteRead(stage.pgm_hash, 'b', buffer_index, base, sharp_size, vsharp.GetStride(), over ? over->begin : FrameShadow(base) ? 1 : 0);
+            }
+            if (base && sharp_size > PerFrameShadow::MaxRange && vsharp.num_records != UINT32_MAX && FrameShadow(base)) {
+                static std::map<u64, u64> most; // the recorder's
+                u64& known = most[stage.pgm_hash];
+                RytyVr::Events::Note("buffer of the frame cut to 64 KB", base, sharp_size);
+                if (sharp_size > known + known / 4) std::fprintf(stderr, "[cut] %llx b%u stride %u: %llx+%llx, frame %llu\n", (unsigned long long)stage.pgm_hash, u32(buffer_index), u32(vsharp.GetStride()), (unsigned long long)base, (unsigned long long)sharp_size, (unsigned long long)frame), known = sharp_size;
+            }
+#endif
             // PERF-GT7-303: a read of GT7's per-frame memory comes from its video-memory copy. An unbounded
             // one needs the bytes a draw can reach from its start; the rest of its range is only bound.
             if (!desc.is_written && base != 0 && sharp_size != 0 && stage.pgm_hash != 0x8aa6e00c && !taa_jitter) {

@@ -20,6 +20,7 @@
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/ryty_vr_focus.h"
+#include "ryty_gpu/ryty_vr_probe.h"
 #endif
 
 namespace Vulkan {
@@ -343,6 +344,10 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device, bool k
     std::vector<u32> eyes; // PERF-GT7-714
     const u32 eye_words = RytyVr::EyesPatch(code, eyes);
     if (eye_words != 0) code = eyes;
+#ifdef RYGT_VR_DEV
+    std::vector<u32> probed; // DIAG-GT7-782
+    if (RytyVr::Probe::Patch(code, probed)) code = probed;
+#endif
 #endif
     const vk::ShaderModuleCreateInfo shader_info = {
         .codeSize = code.size() * sizeof(u32),

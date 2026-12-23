@@ -2,6 +2,7 @@
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 #include "video_core/renderer_vulkan/precompile_record.h"
 #include "ryty_gpu/ryty_vr_focus.h"
+#include "ryty_gpu/ryty_vr_probe.h"
 
 namespace Vulkan {
 
@@ -183,6 +184,9 @@ std::string PipelineCache::PrecompiledFingerprint() {
     const auto props = instance.GetPhysicalDevice().getProperties();
     // GFX-GT7-371: count this up when RytyVr::FocusPatch, GlassPatch, EyesPatch, InterfacePatch or TaaPatch (vr_taa.frag) changes what it writes.
     if (RytyVr::FocusWanted()) version += "|vr-places-24";
+#ifdef RYGT_VR_DEV
+    if (const u64 probe = RytyVr::Probe::Init(instance)) version += fmt::format("|probe2-{:x}", probe); // DIAG-GT7-782
+#endif
     const std::string mode = PipelineBinaryStore::StoresEverything(instance)
                                  ? (PipelineCacheFiles::On(instance)
                                         ? fmt::format("files{}", PipelineCacheFiles::KeyVersion)
