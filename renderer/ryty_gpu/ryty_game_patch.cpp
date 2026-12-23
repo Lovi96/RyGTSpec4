@@ -538,28 +538,24 @@ using Gt7CarLabelsFn = const u64*(PS4_SYSV_ABI*)();
 Gt7CarOfLabelFn g_gt7_car_of_label = nullptr;
 Gt7CarLabelsFn g_gt7_car_labels = nullptr;
 
-// The same for the player's own car: SHADGT_PLAYER_CAR=<car code>. Its entry names a car of the garage
-// (+0x120); without that number BuildCarFromEntry makes a new car from the label, as for a rival.
-constexpr u64 kGt7BuildCar = 0x1aa0880; // {car, owner}* (out, entry)
-constexpr u64 kGt7BuildCarCalls[] = {0x3945b9f, 0x3ca8157, 0x10d0008, 0x1aaa5a8, 0x394ced8, 0x394e261};
-using Gt7BuildCarFn = void*(PS4_SYSV_ABI*)(void*, u8*);
-Gt7BuildCarFn g_gt7_build_car = nullptr;
+// The same for the player's own car: SHADGT_PLAYER_CAR=<car code>. The race takes a copy of the
+// garage's car (BuildEntries, 0x1aaaa1f); it becomes a new car of that code, in its default colour.
+constexpr u64 kGt7PlayerCarCall = 0x1aaaac6;   // in BuildEntries, on the player's car
+constexpr u64 kGt7PlayerCarTarget = 0x1aaafe0; // (car, float, float)
+constexpr u64 kGt7SetCarCode = 0x225f990;      // (car, code)
+constexpr u64 kGt7DefaultColour = 0x226ec20;   // s32 (car)
+constexpr u64 kGt7SetColour = 0x226e670;       // (car, colour)
+using Gt7PlayerCarFn = void*(PS4_SYSV_ABI*)(void*, float, float);
+u8* g_gt7_base = nullptr;
 s32 g_gt7_player_car = 0;
-thread_local bool t_gt7_player_entry = false;
 
-void* PS4_SYSV_ABI Gt7BuildCar(void* out, u8* entry) {
-    u64 garage = 0;
-    std::memcpy(&garage, entry + 0x120, 8);
-    if (garage == 0 || g_gt7_player_car == 0) {
-        return g_gt7_build_car(out, entry);
-    }
+void* PS4_SYSV_ABI Gt7PlayerCar(void* car, float a, float b) {
+    const auto at = [](u64 rva) { return g_gt7_base + rva + kTextRvaShift; };
     std::fprintf(stderr, "[patch] DIAG-GT7-808: the player drives car %d\n", g_gt7_player_car);
-    std::memset(entry + 0x120, 0, 8);
-    t_gt7_player_entry = true;
-    void* const result = g_gt7_build_car(out, entry);
-    t_gt7_player_entry = false;
-    std::memcpy(entry + 0x120, &garage, 8);
-    return result;
+    reinterpret_cast<void(PS4_SYSV_ABI*)(void*, s32)>(at(kGt7SetCarCode))(car, g_gt7_player_car);
+    const s32 colour = reinterpret_cast<s32(PS4_SYSV_ABI*)(void*)>(at(kGt7DefaultColour))(car);
+    reinterpret_cast<void(PS4_SYSV_ABI*)(void*, s32)>(at(kGt7SetColour))(car, colour);
+    return reinterpret_cast<Gt7PlayerCarFn>(at(kGt7PlayerCarTarget))(car, a, b);
 }
 
 Gt7CarCode PS4_SYSV_ABI Gt7RivalCar(u8* entry) {
@@ -568,9 +564,6 @@ Gt7CarCode PS4_SYSV_ABI Gt7RivalCar(u8* entry) {
     static std::unordered_map<s32, s32*> given;       // the game's car -> the new one
     static bool listed = false;
     const Gt7CarCode own = g_gt7_car_of_label(entry);
-    if (t_gt7_player_entry) {
-        return {1, &g_gt7_player_car};
-    }
     if (!(own.known & 1) || !own.code || !std::getenv("SHADGT_RIVAL_CARS")) {
         return own;
     }
@@ -641,12 +634,9 @@ void InstallGt7RivalCars(u8* base) {
     RedirectCall(base, stub, kGt7EntryCarCall, kGt7CarOfLabel,
                  reinterpret_cast<void*>(&Gt7RivalCar), "DIAG-GT7-808 rivals' cars");
     if (g_gt7_player_car > 0) {
-        g_gt7_build_car = reinterpret_cast<Gt7BuildCarFn>(base + kGt7BuildCar + kTextRvaShift);
-        for (const u64 call : kGt7BuildCarCalls) {
-            stub += 16;
-            RedirectCall(base, stub, call, kGt7BuildCar, reinterpret_cast<void*>(&Gt7BuildCar),
-                         "DIAG-GT7-808 the player's car");
-        }
+        g_gt7_base = base;
+        RedirectCall(base, stub + 16, kGt7PlayerCarCall, kGt7PlayerCarTarget,
+                     reinterpret_cast<void*>(&Gt7PlayerCar), "DIAG-GT7-808 the player's car");
     }
 }
 
