@@ -640,6 +640,8 @@ void InstallGt7RivalCars(u8* base) {
         return;
     }
     // Any car may race on snow and dirt: the entry's rules (0x1ab6xxx) no longer find a wrong tire there.
+    // The menu's own question first: CourseUtil's IsTireValid(...) says yes: mov byte [rdi], 1; ret.
+    Apply(base, Patch{0x1090340 + kTextRvaShift, {0x55, 0x48, 0x89, 0xe5}, {0xc6, 0x07, 0x01, 0xc3}, "DIAG-GT7-808 any tire is valid"});
     Apply(base, Patch{0x1ab67f4 + kTextRvaShift, {0x75, 0x11}, {0xeb, 0x11}, "DIAG-GT7-808 any tire on dirt"});
     Apply(base, Patch{0x1ab6818 + kTextRvaShift, {0x0f, 0x84, 0xb3, 0x04, 0x00, 0x00}, {0x90, 0x90, 0x90, 0x90, 0x90, 0x90},
                       "DIAG-GT7-808 any tire on snow"});
