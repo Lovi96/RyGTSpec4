@@ -132,6 +132,15 @@ void MigrateGt7ShaderNames();
 inline const char* NativeInplaceRangesSetting() {
     static const char* const value = [] {
         const char* env = std::getenv("SHADGT_NATIVE_INPLACE_RANGES");
+        // GT7 1.73 (test): the launcher's list is 1.71's culling memory. 1.73 reads its rain and
+        // effect buffers from 0x101f0d9490 (0x101d8d9490 in 1.71), through that range: such a read is
+        // bound in guest memory, while GPU writes beside the range go to a video-memory region it
+        // never sees. The stock list is widened over both; SHADGT_GT7_WIDE_INPLACE=0: as before.
+        const char* const wide = std::getenv("SHADGT_GT7_WIDE_INPLACE");
+        if (env && IsGt7() && !(wide && wide[0] == '0') &&
+            std::string_view{env} == "1020000000+412000,200000000+8000000") {
+            return "101f000000+5412000,200000000+8000000";
+        }
         if (env) return env;
         return IsGt7() ? static_cast<const char*>(nullptr) : "200000000+4000000";
     }();

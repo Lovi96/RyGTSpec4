@@ -1,12 +1,12 @@
-# Test build of the DLSS 5 neural rendering branch (not for upstream).
-name: DLSS 5 test build
+# Test build of the GT7 1.73 rain and effects fix (not for upstream).
+name: GT7 1.73 rain effects test build
 on:
   push:
-    branches: [gt7-dlss5-test4]
+    branches: [gt7-173-rain-effects-test]
 permissions:
   contents: read
 concurrency:
-  group: dlss5-test4-build
+  group: rain-effects-build
   cancel-in-progress: true
 jobs:
   build:
@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [Launcher, Renderer]
+        target: [Renderer]
     steps:
       - name: Support long paths
         run: git config --global core.longpaths true
@@ -39,7 +39,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
-          name: rygt-dlss5-${{ matrix.target }}
+          name: rygt-rain-effects-${{ matrix.target }}
           path: artifacts/**
           if-no-files-found: error
           retention-days: 30
