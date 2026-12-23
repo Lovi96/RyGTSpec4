@@ -1,8 +1,8 @@
-# Test build of the GT7 no spectators branch (not for upstream).
-name: GT7 no spectators test build
+# Test build: DLSS 5 neural rendering plus the no spectators option (not for upstream).
+name: DLSS 5 and no spectators test build
 on:
   push:
-    branches: [gt7-disable-spectators]
+    branches: [gt7-dlss5-no-spectators-test]
   workflow_dispatch:
 permissions:
   contents: read
@@ -37,7 +37,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
-          name: rygt-no-spectators-${{ matrix.target }}
+          name: rygt-dlss5-no-spectators-${{ matrix.target }}
           path: artifacts/**
           if-no-files-found: error
           retention-days: 30
