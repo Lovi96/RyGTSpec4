@@ -20,13 +20,14 @@ struct DlssTiming {
     template <typename Evaluate, typename Result>
     static Result Measure(DlssTiming* timer, vk::CommandBuffer cmd, vk::Extent2D input,
                           vk::Extent2D output, const char* kind, const char* preset,
-                          Evaluate evaluate, Result success) {
+                          Evaluate evaluate, Result success, bool always = false) {
         static const bool enabled = [] {
             const char* value = std::getenv("RYGT_PROFILE_DLSS");
             return value && std::string_view(value) == "1";
         }();
         static thread_local unsigned frame = 0;
-        if (!enabled || !timer || frame++ % 16 != 0) return evaluate();
+        // `always`: a sample now and then in every run (FEAT-SGT-493), without the switch.
+        if (!timer || !(enabled || always) || frame++ % (enabled ? 16 : 128) != 0) return evaluate();
 
         auto physical = timer->instance.GetPhysicalDevice();
         auto device = timer->instance.GetDevice();

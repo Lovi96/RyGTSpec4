@@ -798,7 +798,9 @@ void GtsDlssPass::Resolve(u64 frame, GtsSceneImage display) {
     // FEAT-SGT-493: on the picture DLSS gave, so the HUD drawn over it later never goes through the
     // model. The texture cache's pictures are read with red and blue exchanged (above).
     if (RytyNeural::Requested()) {
-        neural.Render(instance.GetDevice(), instance.GetAllocator(), cmd,
+        // Its GPU time is logged every so often: it is most of what DLSS 5 costs.
+        DlssTiming::Measure(&timing, cmd, renderSize, outputSize, "neural", "dlss5", [&] {
+            neural.Render(instance.GetDevice(), instance.GetAllocator(), cmd,
                       {.scene = reconstruction.image,
                        .scene_view = reconstruction.view.get(),
                        .scene_size = outputSize,
@@ -810,6 +812,8 @@ void GtsDlssPass::Resolve(u64 frame, GtsSceneImage display) {
                        .depth_inverted = SceneDepthInvertedOn(),
                        .reset = reset,
                        .frame_id = frame});
+            return true;
+        }, true, true);
         scheduler.GetDynamicState().Invalidate();
     }
     ++evaluatedFrames;
