@@ -239,15 +239,35 @@ namespace RyGT
             HandleCreated += delegate { Dark.TitleBar(this); };
 
             timer = new Timer { Interval = 50 };
-            timer.Tick += delegate { Tick(); };
+            timer.Tick += delegate { WatchGame(); Tick(); };
             Shown += delegate { StartProbe(); timer.Start(); };
             FormClosed += delegate { timer.Stop(); StopProbe(); };
         }
 
         // ---------------------------------------------------------------- probe
 
+        bool paused;
+        DateTime nextLook;
+
+        /// FIX-GT7-790, as Wheel.WatchGame: the wheel is the game's while one runs.
+        void WatchGame()
+        {
+            if (DateTime.UtcNow < nextLook) return;
+            nextLook = DateTime.UtcNow.AddSeconds(1);
+            bool runs = Wheel.GameRuns();
+            if (runs && !paused) { StopProbe(); Pause(); }
+            else if (!runs && paused) { paused = false; StartProbe(); }
+        }
+
+        void Pause()
+        {
+            paused = true;
+            status.Text = "Paused while the game runs, so that the game keeps the wheel and its force.";
+        }
+
         void StartProbe()
         {
+            if (Wheel.GameRuns()) { Pause(); return; }
             if (!File.Exists(probePath))
             {
                 status.Text = "tools\\ryty-wheel-probe.exe is missing, so the wheel cannot be detected here. " +

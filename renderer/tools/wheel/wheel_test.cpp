@@ -29,5 +29,17 @@ int main() {
     run(3, true, true, true);            // driving
     run(3.6, true, false, true);         // the game stops reading the wheel
     run(5, true, true, true); send(0, true); run(5.5, false, true, false); // driving, then the game ends the force
-    e->Unload(); e->Release(); run(5.8, true, true, false); printf("done, %s\n", g_constant ? "still held" : "given back");
+    // FIX-GT7-790: another program takes the wheel for 0.2 s, then SDL2 gets it back with its next force
+    e->Start(1, 0); run(7, true, true, true);
+    const auto playing = [&] { DWORD v = 0; return SUCCEEDED(e->GetEffectStatus(&v)) && (v & DIEGES_PLAYING); };
+    const auto level = [] { std::scoped_lock l{g_shaper_mutex}; ForceShaper copy = g_shaper; return std::abs(copy.Output(Seconds())); };
+    for (int way = 0; way < 2; ++way) { // 0: sets are refused; 1: nothing is refused, it only no longer plays
+        if (way == 0) { StandIn::taken = true; run(Seconds() - t0 + .2, true, true, true); printf("taken: %s\n", playing() ? "playing?" : "not playing"); StandIn::taken = false; }
+        else static_cast<StandIn*>(e)->playing = false;
+        const double at = Seconds(); double back = -1; float first = -1, most = 0;
+        while (Seconds() - at < 1.0) { run(Seconds() - t0 + .004, true, true, true); if (back < 0 && playing()) back = Seconds() - at, first = level(); most = std::max(most, level()); }
+        printf("way %d: plays again after %.3f s, force then %.3f, later up to %.3f: %s\n", way, back, first, most, back >= 0 && back < .12 && first < .08f && most > .15f ? "good" : "BAD");
+    }
+    run(Seconds() - t0 + .3, true, true, true); send(0, true); e->Stop(); run(Seconds() - t0 + .3, false, true, false); printf("stopped by the game: %s\n", playing() ? "BAD, started again" : "good, stays so");
+    e->Unload(); e->Release(); run(Seconds() - t0 + .3, true, true, false); printf("done, %s\n", g_constant ? "still held" : "given back");
 }

@@ -177,9 +177,39 @@ namespace RyGT
 
         public bool Probing { get { return probe != null; } }
 
+        /// FIX-GT7-790: the probe opens the wheel as the game does, for itself alone, and again at each controller that
+        /// comes or goes. That took the wheel from a running game: its force stopped, and the wheel turned freely.
+        public static bool GameRuns()
+        {
+            bool runs = false;
+            foreach (var game in GameInfo.GT7.Running().Concat(GameInfo.GTSport.Running())) { runs = true; game.Dispose(); }
+            return runs;
+        }
+
+        bool paused;
+        public bool Paused { get { return paused && probe == null; } }
+        DateTime nextLook;
+
+        /// Lets go of the wheel while a game runs, and takes it up again after. Called by the page's timer.
+        public void WatchGame()
+        {
+            if (DateTime.UtcNow < nextLook) return;
+            nextLook = DateTime.UtcNow.AddSeconds(1);
+            bool runs = GameRuns();
+            if (runs && probe != null) { StopProbe(); Pause(); }
+            else if (!runs && paused) { paused = false; StartProbe(); }
+        }
+
+        void Pause()
+        {
+            paused = true;
+            Status = "Paused while the game runs, so that the game keeps the wheel and its force.";
+        }
+
         public void StartProbe()
         {
             if (probe != null) return;
+            if (GameRuns()) { Pause(); return; }
             if (!File.Exists(probePath))
             {
                 Status = "tools\\ryty-wheel-probe.exe is missing, so the wheel cannot be detected here. " +

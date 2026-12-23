@@ -76,6 +76,9 @@ public:
         return std::clamp(((smooth + detail) * reading + damping * alive) * settings.gain, -1.0f, 1.0f);
     }
 
+    /// From nothing up to the full force in 0.3 s (FIX-GT7-790: after the wheel was gone).
+    void FadeIn() { alive = reading = 0.0f; }
+
     ForceSettings settings;
 
 private:

@@ -8,6 +8,11 @@
 // created (SDL2 holds the wheel for itself alone, so a second device object would get no force). SDL2's own updates of that one
 // effect are left out meanwhile; springs, dampers and everything else still go through it.
 //
+// FIX-GT7-790: another program that opens the wheel for its forces (SDL2 always does; the launcher's wheel page did at each controller
+// that came or went) takes it from the game and stops its effects. SDL2 gets the wheel back at its next force, and every set succeeds
+// again, but the effect may no longer play: the wheel turned freely until the end of the race. Guard looks 20 times a second and starts it
+// again; the force comes back over 0.3 s. tools/wheel/wheel_share.cpp shows it on the wheel itself, with forces of 0.
+//
 // RYGT_WHEEL_SMOOTH=0: off, libScePad's own handling.
 // DIAG-GT7-450: RYGT_WHEEL_TRACE=<file>: every report, wheel read and force played, with its time (Record).
 // DIAG-GT7-450: RYGT_WHEEL_FAKE=<file>: a driver for tests (Fake).
@@ -254,7 +259,7 @@ u32 Swap(u8* exe_base, const void* from, const void* to) {
 // ---- the wheel's own effect
 
 enum DeviceSlot { SetPropertySlot = 6, CreateEffectSlot = 18, SendCommandSlot = 22 };
-enum EffectSlot { AddRefSlot = 1, ReleaseSlot = 2, SetParametersSlot = 6, StartSlot = 7, StopSlot = 8, UnloadSlot = 11 };
+enum EffectSlot { AddRefSlot = 1, ReleaseSlot = 2, SetParametersSlot = 6, StartSlot = 7, StopSlot = 8, StatusSlot = 9, UnloadSlot = 11 };
 using CreateEffectFn = HRESULT(STDMETHODCALLTYPE*)(void*, REFGUID, const DIEFFECT*, IDirectInputEffect**, IUnknown*);
 using SetPropertyFn = HRESULT(STDMETHODCALLTYPE*)(void*, const GUID&, const DIPROPHEADER*);
 using SendCommandFn = HRESULT(STDMETHODCALLTYPE*)(void*, DWORD);
@@ -262,6 +267,7 @@ using SetParametersFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputEffect*, const D
 using StartFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputEffect*, DWORD, DWORD);
 using PlainFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputEffect*);
 using CountFn = ULONG(STDMETHODCALLTYPE*)(IDirectInputEffect*);
+using StatusFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputEffect*, DWORD*);
 
 bool g_dry{};
 struct DeviceTable {
@@ -276,11 +282,13 @@ SetParametersFn g_set{};
 StartFn g_start{};
 PlainFn g_stop{}, g_unload{};
 CountFn g_add{}, g_release{};
+StatusFn g_status{};
 
 std::mutex g_effect_mutex;                 ///< never held during a call into DirectInput
 IDirectInputEffect* g_constant{};          ///< SDL2's constant force
 std::atomic<bool> g_running{};             ///< it has been started
 std::atomic<bool> g_busy{};                ///< our thread is setting it
+std::atomic<bool> g_lost{};                ///< another program has the wheel (FIX-GT7-790)
 std::atomic<double> g_refused{-10.0};      ///< when the wheel last refused a force from here: SDL2 then has it, and gets the wheel back
 
 bool Patch(void** slot, void* to) {
@@ -316,6 +324,27 @@ void Forget(IDirectInputEffect* effect) {
     for (int i = 0; i < 50 && g_busy; ++i) Sleep(1); // a set under way ends first; never waits for long
 }
 
+/// Starts the force again on a wheel that is back.
+void Revive(IDirectInputEffect* effect) {
+    {
+        std::scoped_lock lock{g_shaper_mutex};
+        g_shaper.FadeIn();
+    }
+    if (FAILED(g_start(effect, 1, 0))) {
+        g_lost = true, g_refused = Seconds(); // SDL2 has the force now, and takes the wheel back with the next one
+        return;
+    }
+    g_lost = false;
+    g_refused = -10.0;
+    static std::atomic<u32> told{};
+    if (const u32 n = ++told; n <= 20 || n % 100 == 0) {
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        std::fprintf(stderr, "[wheel] FIX-GT7-790 %02u:%02u:%02u.%03u another program had taken the wheel: the force is started again (%u)\n", unsigned(now.wHour),
+                     unsigned(now.wMinute), unsigned(now.wSecond), unsigned(now.wMilliseconds), n);
+    }
+}
+
 HRESULT STDMETHODCALLTYPE SetHook(IDirectInputEffect* effect, const DIEFFECT* values, DWORD flags) {
     if (Takes(effect)) return DI_OK;
     bool constant;
@@ -324,7 +353,15 @@ HRESULT STDMETHODCALLTYPE SetHook(IDirectInputEffect* effect, const DIEFFECT* va
         constant = effect == g_constant;
     }
     if (constant) TracePlayed(Magnitude(values), 0);
-    return g_set(effect, values, flags);
+    if (!constant || !g_lost) return g_set(effect, values, flags);
+    // SDL2 takes the wheel back. The force starts from 0; the thread here brings it back up.
+    DIEFFECT none = *values;
+    DICONSTANTFORCE zero{0};
+    const bool fade = g_smooth && g_reports && values->cbTypeSpecificParams == sizeof(zero) && values->lpvTypeSpecificParams;
+    if (fade) none.lpvTypeSpecificParams = &zero;
+    const HRESULT result = g_set(effect, fade ? &none : values, flags);
+    if (SUCCEEDED(result)) Revive(effect);
+    return result;
 }
 HRESULT STDMETHODCALLTYPE StartHook(IDirectInputEffect* effect, DWORD iterations, DWORD flags) {
     const HRESULT result = g_start(effect, iterations, flags);
@@ -364,15 +401,19 @@ public:
     HRESULT STDMETHODCALLTYPE Initialize(HINSTANCE, DWORD, REFGUID) override { return DI_OK; }
     HRESULT STDMETHODCALLTYPE GetEffectGuid(LPGUID) override { return DI_OK; }
     HRESULT STDMETHODCALLTYPE GetParameters(LPDIEFFECT, DWORD) override { return DI_OK; }
-    HRESULT STDMETHODCALLTYPE SetParameters(LPCDIEFFECT, DWORD) override { return DI_OK; }
-    HRESULT STDMETHODCALLTYPE Start(DWORD, DWORD) override { return DI_OK; }
-    HRESULT STDMETHODCALLTYPE Stop() override { return DI_OK; }
-    HRESULT STDMETHODCALLTYPE GetEffectStatus(LPDWORD status) override { return *status = DIEGES_PLAYING, DI_OK; }
+    HRESULT STDMETHODCALLTYPE SetParameters(LPCDIEFFECT, DWORD) override { return Answer(); }
+    HRESULT STDMETHODCALLTYPE Start(DWORD, DWORD) override { return taken ? Answer() : (playing = true, DI_OK); }
+    HRESULT STDMETHODCALLTYPE Stop() override { return playing = false, DI_OK; }
+    HRESULT STDMETHODCALLTYPE GetEffectStatus(LPDWORD status) override { return *status = playing ? DIEGES_PLAYING : 0, Answer(); }
     HRESULT STDMETHODCALLTYPE Download() override { return DI_OK; }
     HRESULT STDMETHODCALLTYPE Unload() override { return DI_OK; }
     HRESULT STDMETHODCALLTYPE Escape(LPDIEFFESCAPE) override { return DI_OK; }
 
+    static inline std::atomic<bool> taken{}; ///< wheel_test: another program has the wheel
+    std::atomic<bool> playing{};
+
 private:
+    HRESULT Answer() { return taken ? (playing = false, DIERR_NOTEXCLUSIVEACQUIRED) : DI_OK; }
     std::atomic<ULONG> count{1};
 };
 
@@ -396,6 +437,7 @@ HRESULT STDMETHODCALLTYPE CreateHook(void* device, REFGUID guid, const DIEFFECT*
         g_unload = reinterpret_cast<PlainFn>(table[UnloadSlot]);
         g_add = reinterpret_cast<CountFn>(table[AddRefSlot]);
         g_release = reinterpret_cast<CountFn>(table[ReleaseSlot]);
+        g_status = reinterpret_cast<StatusFn>(table[StatusSlot]);
         if (Patch(table + SetParametersSlot, reinterpret_cast<void*>(&SetHook)) && Patch(table + StartSlot, reinterpret_cast<void*>(&StartHook)) &&
             Patch(table + StopSlot, reinterpret_cast<void*>(&StopHook)) && Patch(table + UnloadSlot, reinterpret_cast<void*>(&UnloadHook)) &&
             Patch(table + ReleaseSlot, reinterpret_cast<void*>(&ReleaseHook))) {
@@ -521,6 +563,7 @@ void Play() {
                 TracePlayed(magnitude, 1);
             } else {
                 g_refused = Seconds(); // SDL2's next update asks for the wheel again
+                g_lost = true;
                 before = nullptr;
                 if (++refused <= 5) std::fprintf(stderr, "[wheel] the wheel refused a force: %08lx\n", static_cast<unsigned long>(result));
             }
@@ -531,6 +574,35 @@ void Play() {
             std::fprintf(stderr, "[wheel] %.0f forces a second, %.2f ms each (worst %.1f), %u refused\n", sets / (Seconds() - told), took * 1000.0, worst * 1000.0, refused);
             told = Seconds(), sets = 0, worst = 0.0;
         }
+    }
+}
+
+/// FIX-GT7-790: sees to it that the constant force plays while it should, whoever sets it.
+void Guard() {
+    SetThreadDescription(GetCurrentThread(), L"RyGT wheel guard");
+    for (;; Sleep(50)) {
+        IDirectInputEffect* effect;
+        {
+            std::scoped_lock lock{g_effect_mutex};
+            effect = g_running ? g_constant : nullptr;
+            if (effect) g_add(effect);
+        }
+        if (!effect) continue;
+        DWORD status = 0;
+        const HRESULT result = g_status(effect, &status);
+        if (FAILED(result)) {
+            g_lost = true, g_refused = Seconds();
+        } else if (!(status & DIEGES_PLAYING)) {
+            bool wanted;
+            {
+                std::scoped_lock lock{g_effect_mutex};
+                wanted = g_running && g_constant == effect; // not one the game has just stopped
+            }
+            if (wanted) Revive(effect);
+        } else {
+            g_lost = false;
+        }
+        g_release(effect);
     }
 }
 
@@ -597,7 +669,11 @@ void Start(u8* exe_base) {
     }
     g_smooth = smooth && narrow && wide;
     if (g_smooth) std::thread(Play).detach();
+    if (narrow || wide) std::thread(Guard).detach();
     std::thread([exe_base] {
+        // The loader fills the game's table while this looks: one part was there and the other not, and the smooth force stayed off
+        // for a whole drive (FIX-GT7-790). So it looks on until it has both, and a few times more for the rest of them.
+        u32 reads = 0, outputs = 0, more = 0;
         for (u32 i = 0; i < 600; ++i, Sleep(100)) {
             const HMODULE pad = GetModuleHandleA("libScePad.prx");
             if (!pad) continue;
@@ -605,12 +681,15 @@ void Start(u8* exe_base) {
                 original = reinterpret_cast<std::remove_reference_t<decltype(original)>>(GetProcAddress(pad, nid));
                 return Swap(exe_base, reinterpret_cast<void*>(original), reinterpret_cast<void*>(mine));
             };
-            const u32 reads = hook("5Wf4q349s+Q", g_read, &ReadHook) + hook("QjwkT2Ycmew", g_reads, &ReadsHook) + // scePadReadStateExt, ReadExt
+            reads += hook("5Wf4q349s+Q", g_read, &ReadHook) + hook("QjwkT2Ycmew", g_reads, &ReadsHook) + // scePadReadStateExt, ReadExt
                               hook("YndgXqQVV7c", g_pad_read, &PadReadHook) + hook("q1cHNfGycLI", g_pad_reads, &PadReadsHook); // ReadState, Read
-            const u32 outputs = hook("DrUu8cPrje8", g_output, &OutputHook); // scePadOutputReport
-            if (outputs && reads) return;
-            if (outputs + reads) break;
+            outputs += hook("DrUu8cPrje8", g_output, &OutputHook); // scePadOutputReport
+            if (outputs && reads && ++more == 5) {
+                std::fprintf(stderr, "[wheel] the game's wheel functions: %u to read, %u to send\n", reads, outputs);
+                return;
+            }
         }
+        if (outputs && reads) return;
         g_smooth = false;
         std::fprintf(stderr, "[wheel] the game's wheel functions were not found: the force stays as it is\n");
     }).detach();

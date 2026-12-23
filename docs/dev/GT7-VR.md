@@ -913,6 +913,19 @@ Not felt by anyone yet. Time the base takes for one force: unknown; the output s
 libScePad has the better place for this, and the hub's name in its own list now, but was not built here (its compiler and SDL2's source are not on this machine): until then
 the launcher gives SDL2 the name.
 
+**The force that went away (FIX-GT7-790, 2026-12-22).** The player: "sometimes the force feedback just disappears and the wheel becomes extremely easy to rotate". Two faults of ours:
+
+- The launcher's wheel page runs `ryty-wheel-probe.exe` while it is open, also during a race. It opens the wheel through SDL2, which always asks for it exclusively and resets
+  its forces, and it opens everything again at each controller that comes or goes (Windows' log of the drive has a Bluetooth controller going at 20:59:32 and 21:05:32). DirectInput
+  gives the wheel to whoever asks last. SDL2 in the game takes it back at its next force; after a few rounds of that (6 in 0.1 s) every set succeeds, but the effect no longer
+  plays, and nobody looks. Shown on the Simucube 3 with forces of 0 (`wheel_share.cpp`: `fight` beside the probe).
+- `ryty_wheel.cpp` looked for the game's wheel functions while the loader was still filling its table, found those to read and not the one to send, and gave up: "the game's wheel
+  functions were not found". The whole drive had libScePad's own handling, with its clicks and grain. 1 of 399 test runs had it too.
+
+Now a thread (`Guard`) asks 20 times a second whether the constant force plays (3 us) and starts it again, from 0 up over 0.3 s; it also has SDL2 take the wheel back when the force
+does not change just then. The search goes on until both are found. The launcher's wheel pages let go of the wheel while a game runs. On the wheel, forces of 0, taken four times by the
+probe and `wheel_share open` (`wheel_real.cpp`): 11 gaps, the longest 52 ms, playing at the end; before, silent for good. The log names each time ("another program had taken the wheel").
+
 Tools: `renderer/tools/wheel/` (`wheel_replay.cpp`: a recording through both ways; `wheel_test.cpp`: the output without game or wheel); `wheeldrive.sh`, `wheelplayed.py`, `wtune.py`.
 
 ### Lamp covers, spinning rims, square shadows, ghosting signs (GFX-GT7-452 to 456, 2026-12-21)

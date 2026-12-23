@@ -1843,6 +1843,7 @@ namespace RyGT
 
         void TickWheel()
         {
+            wheel.WatchGame(); // FIX-GT7-790
             List<Wheel.Device> found;
             Wheel.Device primary;
             bool detected;
@@ -1858,7 +1859,7 @@ namespace RyGT
                 if (row.Source != null) steering = wheel.Live(row) / 1000f - 0.5f;
             }
             pill.Show(primary != null, primary != null ? primary.Name : "No wheel found",
-                      primary != null ? (primary.IsWheel ? "Wheel connected" : "Joystick connected") : wheel.Probing ? "Plug it in and start its software" : "Probe not running");
+                      primary != null ? (primary.IsWheel ? "Wheel connected" : "Joystick connected") : wheel.Paused ? "Paused while the game runs" : wheel.Probing ? "Plug it in and start its software" : "Probe not running");
             if (rawInput.Text != raw) rawInput.Text = raw.Length > 0 ? raw : "Nothing yet.";
             // The drawn wheel turns as far as yours (half the rotation each way).
             wheelView.WheelAngle = steering * wheel.Rotation;
