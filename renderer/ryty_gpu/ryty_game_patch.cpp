@@ -6789,6 +6789,62 @@ void InstallGt7JobIdle(u8* base) {
                  sleep_us, idle_us);
 }
 
+// FIX-GT7-320: a ticket that can only give a Brand Central invitation crashed the game while a valid
+// invitation was held. The draw (eboot 0x3d92ed0 in 1.73, 0x3b4c6d0 in 1.71) offers the held
+// invitations that are missing from the game's list, which is none, so it found nothing to give. The
+// ticket code then shares that prize's chance among the ticket's other prizes and divides by their
+// number: 0. Now the draw offers the listed invitations that are not held; with none held it is the
+// same draw as before. If all are held, the divisor is at least 1 and the game goes on to its own
+// last prize. Tickets with other prizes share the chance as before.
+struct Gt7TicketSite {
+    const char* version;
+    u64 draw;  // the loops that collect the invitations to draw from
+    u64 share; // the division
+    const char* draw_original;
+    const char* draw_replacement;
+};
+constexpr Gt7TicketSite kGt7TicketSites[] = {
+    {"1.71", 0x3b4c739, 0x3b4cf2f,
+     "4939dc0f841c0100004c8d6d904d85ff741e498b4610418b0c2431d2488b40"
+     "103908741748ffc24883c0104939d775f04c89ef4c89e6e80c994efc4983c4",
+     "4c8d6d904d85ff7433498b46104c8b6010418b0c24488b45b84839d8740a39"
+     "0874114883c010ebf14c89ef4c89e6e814994efc4983c41049ffcf75d5eb40"},
+    {"1.73", 0x3d92f39, 0x3d9372f,
+     "4939dc0f841c0100004c8d6d904d85ff741e498b4610418b0c2431d2488b40"
+     "103908741748ffc24883c0104939d775f04c89ef4c89e6e85c312afc4983c4",
+     "4c8d6d904d85ff7433498b46104c8b6010418b0c24488b45b84839d8740a39"
+     "0874114883c010ebf14c89ef4c89e6e864312afc4983c41049ffcf75d5eb40"},
+};
+// The replaced draw, for reading: r14+0x10 the list (count +8, entries of 16 bytes +0x10), r15 its
+// count, rbp-0x48 to rbx the held ones (16 bytes each), rbp-0x70 the vector drawn from.
+//   for (entry : list) if (none of held has entry.id) candidates.push_back(entry.id);
+constexpr const char* kGt7TicketShareOriginal =
+    "31f601fabf300000004401d283792c00400f9fc601c6418b466401d699f7fe";
+// The same sum in fewer bytes, then `cmp esi, 1; adc esi, 0`: 0 becomes 1.
+constexpr const char* kGt7TicketShareReplacement =
+    "8d341001fe4401d66a305f83792c0183deff83fe0183d600418b466499f7fe";
+
+void InstallGt7InvitationTicketFix(u8* base) {
+    for (const Gt7TicketSite& site : kGt7TicketSites) {
+        const std::vector<u8> draw = ParseHex(site.draw_original);
+        const std::vector<u8> share = ParseHex(kGt7TicketShareOriginal);
+        const u8* const draw_code = base + site.draw + kTextRvaShift;
+        const u8* const share_code = base + site.share + kTextRvaShift;
+        // GT Sport, or the other GT7 version.
+        if (!ReadableRange(draw_code, draw.size()) || !ReadableRange(share_code, share.size()) ||
+            std::memcmp(draw_code, draw.data(), draw.size()) != 0 ||
+            std::memcmp(share_code, share.data(), share.size()) != 0) {
+            continue;
+        }
+        const std::string name = std::string{"FIX-GT7-320 "} + site.version + " invitation ticket";
+        Apply(base, Patch{site.draw + kTextRvaShift, draw, ParseHex(site.draw_replacement),
+                          name + " (draw)"});
+        Apply(base, Patch{site.share + kTextRvaShift, share, ParseHex(kGt7TicketShareReplacement),
+                          name + " (no other prize)"});
+        return;
+    }
+}
+
 void InstallMiscHooks(u8* base) {
 #ifndef NDEBUG
     const char* diag = Common::DiagEnv("SHADGT_ENV_DIAG");
@@ -10417,6 +10473,7 @@ void RytyApplyGamePatches() {
     InstallGtsRaceStartSignal(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-006
     InstallGt7CpuOcclusion(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-003
     InstallGt7JobIdle(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));      // GAME-008
+    InstallGt7InvitationTicketFix(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FIX-GT7-320
     Gt7Cipher::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));     // PERF-GT7-113
     Gt7RaceContextGuard::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FIX-GT7-162
     Gt7JobXmmCopy::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));       // FIX-GT7-201
