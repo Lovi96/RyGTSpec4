@@ -266,8 +266,12 @@ bool os_check = false;
                 // The GPU wait's own time, counted in ticks so a debugger pause is not 10 s.
                 const s64 gpu_seconds =
                     gpu_wait.since != 0 ? (now - gpu_wait.since) / 1'000'000'000 : 0;
-                const bool work_lost = limit > 0 && gpu_wait.since != 0 && gpu_seconds >= limit &&
-                                       gpu_ticks >= static_cast<u32>(limit) - 1;
+                // FIX-GT7-786: a reset takes Windows' own device with it. While that one answers, the wait is more likely
+                // for work this process was too slow to hand over: with the drive kept busy by a download a race start
+                // stood still for more than 10 s, and the game was closed just before it went on.
+                const s64 patience = os_check && os_reason == 0 && !lost ? limit * 6 : limit;
+                const bool work_lost = limit > 0 && gpu_wait.since != 0 && gpu_seconds >= patience &&
+                                       gpu_ticks >= static_cast<u32>(patience) - 1;
                 if (ticks <= 3 || ticks % 30 == 0 || lost || work_lost) {
                     LOG_WARNING(Render_Vulkan,
                                 "FIX-SGT-292: the {} has not returned for {} s; Windows "
