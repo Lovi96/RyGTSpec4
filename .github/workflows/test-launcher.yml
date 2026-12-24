@@ -1,0 +1,33 @@
+name: launcher tests
+on:
+  push:
+    branches: [gt7-173-keep-modded-exe-test]
+permissions:
+  contents: read
+jobs:
+  fix:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Launcher tests with the fix
+        shell: cmd
+        run: loader\test-launcher.cmd %RUNNER_TEMP%\out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RyGTLauncher
+          path: ${{ runner.temp }}/out/RyGTLauncher.exe
+  old-check:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - name: The new test must fail with the old check
+        shell: pwsh
+        run: |
+          git checkout HEAD~2 -- loader/GT7Setup.cs
+          $o = cmd /c "loader\test-launcher.cmd $env:RUNNER_TEMP\out 2>&1" | Out-String
+          $code = $LASTEXITCODE
+          $o
+          if ($code -eq 0 -or $o -notmatch 'A mod in the converted executable was replaced') { exit 1 }
+          exit 0
