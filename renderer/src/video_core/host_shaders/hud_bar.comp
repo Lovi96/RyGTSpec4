@@ -15,7 +15,8 @@ layout (binding = 1) uniform sampler2D hudWhite;
 // z = shared Lap time coverage, or Music Rally's player (-1) or grid (-2),
 // w = opacity of a uniform black fade in the race picture.
 // state: x = the last frames' answer, y = how many frames in a row gave it,
-// z = Retry/Exit (1), a replay opening (2), or one lost opening (3),
+// z = finish text (-1), Retry/Exit (1), replay opening (2), one lost
+//     opening (3), or the closing replay fade (4),
 // w = FIX-GT7-852 pause layout: -2 for a footer, -1 for a window, 0 for buttons,
 // or the bottom of the Settings list in HUD coordinates.
 layout (std430, binding = 2) buffer HudBar {
@@ -25,6 +26,7 @@ layout (std430, binding = 2) buffer HudBar {
 
 shared uint covered;
 shared uint matte_columns; // FIX-GT7-277
+shared uint finish_strokes; // FIX-GT7-863
 
 const float Row = 1.0 / 1080.0;
 
@@ -130,6 +132,7 @@ void main() {
     if (id == 0u) {
         covered = 0u;
         matte_columns = 0u;
+        finish_strokes = 0u;
     }
     barrier();
     const float x = (float(id) + 0.5) / 16.0;
@@ -138,6 +141,15 @@ void main() {
     }
     if (Matte(vec2(x, 0.03)) && Matte(vec2(x, 0.97))) {
         atomicAdd(matte_columns, 1u);
+    }
+    // FIX-GT7-863: a mission place and a license time share a baseline.
+    // Compare the white strokes with their outline just below the digits.
+    // The narrow centre span also catches short places such as "4th".
+    const float sx = 0.455 + 0.09 * x;
+    const vec3 ink = textureLod(hudBlack, vec2(sx, 566.5 * Row), 0.0).rgb;
+    if (min(ink.r, min(ink.g, ink.b)) >
+        textureLod(hudBlack, vec2(sx, 574.5 * Row), 0.0).g + 0.15) {
+        atomicOr(finish_strokes, 1u << id);
     }
     barrier();
     if (id == 0u) {
@@ -161,6 +173,7 @@ void main() {
             Matte(vec2(0.15, 0.50)) && Matte(vec2(0.85, 0.50)) &&
             Matte(vec2(0.50, 0.15)) && Matte(vec2(0.50, 0.85));
         result.y = (matte_columns >= 14u || song_intro) ? 1.0 : 0.0;
+        const float previous_fade = result.w;
         float fade = FadeOpacity(vec2(0.32, 0.33));
         result.w = fade > 0.01 && abs(FadeOpacity(vec2(0.68, 0.33)) - fade) < 0.01 &&
                    abs(FadeOpacity(vec2(0.32, 0.67)) - fade) < 0.01 &&
@@ -173,7 +186,14 @@ void main() {
             abs(FadeOpacity(vec2(0.80, 0.67)) - result.w) < 0.01) {
             s.z = 3.0;
         }
-        state = s;
+        // FIX-GT7-864: the opening and red button lose contrast before
+        // Retry or Exit has finished fading. Follow only an established
+        // replay into black and release it as the next scene brightens.
+        if (state.z >= 2.0 && s.z < 2.0 && result.w > 0.0 &&
+            (result.w > previous_fade || (state.z == 4.0 && result.w == previous_fade)) &&
+            FadeOpacity(vec2(0.50, 0.03)) > 0.1 && FadeOpacity(vec2(0.75, 0.95)) > 0.1) {
+            s.z = 4.0;
+        }
         // FIX-GT7-289: the presenter knows whether the pause dimmer is active.
         result.z = max(LapTimeCoverage(0.20),
                        max(LapTimeCoverage(0.225), LapTimeCoverage(0.25)));
@@ -182,6 +202,15 @@ void main() {
         } else if (result.z <= 0.30 && MusicGrid()) {
             result.z = -2.0;
         }
+        // FIX-GT7-863: the instructor can displace Retry/Exit. Require
+        // strokes on both sides of centre and the dimmer across the race.
+        // A countdown or the pit controls leave the sides uncovered.
+        if (s.z == 0.0 && result.z > 0.30 && bitCount(finish_strokes) >= 3 &&
+            (finish_strokes & 0xffu) != 0u && (finish_strokes & 0xff00u) != 0u &&
+            Coverage(vec2(0.20, 0.50)) > 0.03 && Coverage(vec2(0.80, 0.50)) > 0.03) {
+            s.z = -1.0;
+        }
+        state = s;
         if (s.y >= 8.0) {
             result.x = s.x;
         }

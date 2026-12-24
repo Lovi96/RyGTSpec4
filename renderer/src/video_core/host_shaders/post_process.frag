@@ -264,6 +264,9 @@ void main() {
         // The selected Retry/Exit button distinguishes it from tyre selection.
         const bool result_hud = (pp.hud & 2u) != 0u && (pp.hud & 4u) == 0u &&
                                 hud_bar_state.z != 0.0;
+        // FIX-GT7-858: missions can show Try Again without race widgets.
+        const bool replay_inset = (pp.hud & (2u | 8u)) != 0u && (pp.hud & 4u) == 0u &&
+                                  hud_bar_state.z >= 2.0;
         // FIX-GT7-852: a nested window replaces the HUD with a 16:9 picture.
         // Its top centre can contain scenery, not the plain pause dimmer.
         const bool pause_panel = (pp.hud & 4u) != 0u && hud_bar_state.w == -1.0;
@@ -283,7 +286,15 @@ void main() {
             // Keep the medal and clock centred. Extend only the blank space
             // between them and the two rows anchored at the screen edges.
             const float band = pp.hud_y1 - pp.hud_y0;
-            if (hud_uv.y < 0.25) {
+            if (hud_bar_state.z < 0.0) {
+                // FIX-GT7-863: keep the trophies at the top, the place or
+                // time centred, and the instructor with the bottom row.
+                // Join the anchors continuously as the medal spins behind them.
+                const float shift = pp.hud_y0 / band;
+                const float top = uv.y / band;
+                hud_uv.y = top - shift * clamp((top - 0.20) / (0.20 + shift), 0.0, 1.0);
+                hud_uv.y -= shift * clamp((hud_uv.y - 0.60) / (0.05 + shift), 0.0, 1.0);
+            } else if (hud_uv.y < 0.25) {
                 hud_uv.y = min(uv.y / band, 0.25);
             } else if (hud_uv.y > 0.87) {
                 hud_uv.y = max(1.0 - (1.0 - uv.y) / band, 0.87);
@@ -341,16 +352,18 @@ void main() {
         // "World Circuits / Single Race" band), so that stays joined to the bar.
         // FIX-GT7-291: the demonstration hides the bottom controls while the top
         // bar remains opaque. Keep its anchor independent of the bottom probe.
-        const bool standalone_bar = (pp.hud & 8u) != 0u && cover_top < 0.10;
+        // FIX-GT7-864: a closing replay dimmer also covers the menu bar
+        // probes. Keep its stamp, buttons and pointer on the same canvas.
+        const bool standalone_bar = !replay_inset && (pp.hud & 8u) != 0u && cover_top < 0.10;
         // FIX-GT7-853: after a scene-only gap in Circuit Experience, the music
         // half is already at the top. Move the whole opaque pre-race bar on
         // its first frame, keeping the filtered result when it disappears.
         const bool entering_bar = standalone_bar && hud_bar_state.x != 0.0 && hud_bar.y == 0.0;
-        const bool menu_bar_hud = !letterboxed && (overlay || standalone_bar) &&
+        const bool menu_bar_hud = !letterboxed && !replay_inset && (overlay || standalone_bar) &&
                                   pp.hud_y0 > 0.0 && (hud_bar.x != 0.0 || entering_bar);
         // FIX-GT7-292: the replay footer darkens the bottom, unlike a uniform
         // fade. Anchor its gradient and controls together, below the central UI.
-        const bool replay = (pp.hud & 16u) != 0u;
+        const bool replay = (pp.hud & 16u) != 0u && !replay_inset;
         const bool replay_footer = replay && cover_bottom + 0.02 < cover_top;
         // FIX-GT7-306: the camera target card crosses the footer cut and stays
         // visible when the playback controls fade out. Keep its anchor stable.
@@ -492,11 +505,8 @@ void main() {
                 shown = true;
             }
         }
-        // FIX-GT7-858: missions can show Try Again without race widgets.
-        // Align only the dimmer edges with the middle half of the display.
+        // FIX-GT7-858: align only the dimmer edges with the middle half of the display.
         // Leave the stamp, caption and buttons in their own layout.
-        const bool replay_inset = (pp.hud & (2u | 8u)) != 0u && (pp.hud & 4u) == 0u &&
-                                  hud_bar_state.z >= 2.0;
         const float inset_edge = 0.5 * pp.hud_y0 + 2.0 / 1080.0;
         if (replay_inset && abs(abs(uv.y - 0.5) - 0.25) < inset_edge &&
             abs(uv.x - 0.5) < 0.25 + 2.0 / 1920.0) {
