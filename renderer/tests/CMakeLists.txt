@@ -170,7 +170,7 @@ target_compile_features(shadgt_upload_memory_recovery_test PRIVATE cxx_std_23)
 target_link_libraries(shadgt_upload_memory_recovery_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadgt_upload_memory_recovery_test)
 add_executable(shadgt_native_command_ring_test test_native_command_ring.cpp)
-target_include_directories(shadgt_native_command_ring_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_include_directories(shadgt_native_command_ring_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR})
 target_compile_features(shadgt_native_command_ring_test PRIVATE cxx_std_23)
 target_link_libraries(shadgt_native_command_ring_test PRIVATE GTest::gtest_main fmt::fmt Boost::headers Vulkan::Headers)
 gtest_discover_tests(shadgt_native_command_ring_test)
@@ -296,7 +296,7 @@ add_executable(shadps4_shader_program_test test_shader_program.cpp stubs/perf_mo
 target_include_directories(shadps4_shader_program_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR})
 target_link_libraries(shadps4_shader_program_test PRIVATE
     GTest::gtest_main fmt::fmt Boost::headers Vulkan::Headers tsl::robin_map xxHash::xxhash
-    magic_enum::magic_enum)
+    magic_enum::magic_enum GPUOpen::VulkanMemoryAllocator)
 gtest_discover_tests(shadps4_shader_program_test)
 
 add_executable(shadps4_compute_warm_recipe_test test_compute_warm_recipe.cpp)
@@ -420,7 +420,7 @@ gtest_discover_tests(shadps4_image_mips_test)
 
 add_executable(shadps4_draw_pipe_test test_draw_pipe.cpp stubs/perf_monitor_stub.cpp
     ${CMAKE_SOURCE_DIR}/src/video_core/amdgpu/draw_pipe.cpp)
-target_include_directories(shadps4_draw_pipe_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_include_directories(shadps4_draw_pipe_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR})
 target_compile_features(shadps4_draw_pipe_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_draw_pipe_test PRIVATE GTest::gtest_main fmt::fmt Vulkan::Headers)
 gtest_discover_tests(shadps4_draw_pipe_test)
