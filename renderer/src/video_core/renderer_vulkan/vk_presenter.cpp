@@ -1877,8 +1877,8 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     // FIX-GT7-281: an offline pause keeps the underlying race widgets at their anchors.
     const bool paused_hud = display->hud_race && Common::IsGt7() &&
                             Gt7MenuLayout::Is16By10(RytyDisplayAspect()) && RytyGt7RacePaused();
-    if (display->hud_black && display->hud_white && display->hud_race && !display->pause_backdrop &&
-        (HudPiecesApart() || paused_hud)) {
+    if (display->hud_black && display->hud_white && display->hud_race &&
+        !display->pause_backdrop && (display->pause_overlay || HudPiecesApart() || paused_hud)) {
         auto& layout = HudLayout();
         std::scoped_lock lock{layout.mutex};
         if (!layout.loaded) {
@@ -1900,7 +1900,7 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
                    display->output_view ? display->side_x1 : 1.0f, display->hud_black,
                    display->hud_white, hud_widgets, content_rect, HudOverlayProbe(),
                    display->hud_map_coefficients, display->hud_map_rects, paused_hud,
-                   display->pause_backdrop);
+                   display->pause_backdrop, display->pause_overlay);
     if (time_passes) {
         g_presenter_times.Mark(pass_cmdbuf, 2);
         g_presenter_times.End();

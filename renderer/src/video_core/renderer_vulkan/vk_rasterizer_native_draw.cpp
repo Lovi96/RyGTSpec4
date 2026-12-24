@@ -2375,6 +2375,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         IsDisplayAddress(targets.colors[0]->info.guest_address)) {
         HudLayer& layer = hud_layers[targets.colors[0]->info.guest_address];
         bool gt7_scene_again = false; // FEAT-GT7-204 (F03)
+#ifdef RYTY_GPU
+        bool pause_backdrop = false;
+#endif
         if (layer.composite_frame == frame && !world_hud) {
             const Shader::Info* scene_fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
             gt7_scene_again = Gt7WideMenusNow() && scene_fs &&
@@ -2413,7 +2416,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 if (vs && vs->pgm_hash == 0xfa3f5430 && image.Address() == pause_blur_address &&
                     image.width + 1 == 1920 && image.height + 1 == 1080 &&
                     covers_display()) {
-                    gt7_scene_again = true;
+                    pause_backdrop = true;
                     layer.pause_backdrop_frame = frame;
                     pause_blur_address = 0;
                 }
@@ -2430,6 +2433,16 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
 #endif
         }
         if (layer.composite_frame != frame) {
+            // FIX-GT7-861: keep the pair during navigation, then retire it
+            // through the same native and presenter ticks as resized HUDs.
+            if ((layer.dialog[0] || layer.dialog[1]) && frame - layer.dialog_frame > 120 &&
+                TemporalRetirementEnabled()) {
+                for (auto& image : layer.dialog) {
+                    if (image) {
+                        RetireTemporalPicture(image);
+                    }
+                }
+            }
             layer.composite_frame = frame;
             layer.clear_pending = true;
             // DLSS-GT7-001: the shown part of the display (ShownPart), times the HUD's scale.
@@ -2443,19 +2456,53 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             // target so both their glyphs and their screen positions follow the cars.
             [[maybe_unused]] static const int seen =
                 std::fputs("[native] GT7 CarSign: drawing projected labels with the race scene\n", stderr);
+#ifdef RYTY_GPU
+        } else if (pause_backdrop) {
+            // FIX-GT7-860: the dialog fades in over the paused race. Draw
+            // its blur into the scene without clearing the existing dimmer
+            // and controls from the two HUD records.
+            // FIX-GT7-861: reserve the last unused plane pair for the
+            // centered overlay, without displacing an existing HDR map.
+            if (layer.hud_frame == frame && !layer.clear_pending && layer.race_frame == frame &&
+                (layer.map_frame != frame || layer.map_count < layer.map_rects.size()) &&
+                layer.dialog_frame != frame && frame >= layer.dialog_retry_frame &&
+                presenter && presenter->CanComposeGt7Dialog()) {
+                const auto& size = layer.black->info.size;
+                const vk::Extent2D extent{size.width, size.height};
+                const VideoCore::TextureCache::ImageDesc desc{regs.color_buffers[0],
+                                                              r.liverpool->DrawCbExtent(0)};
+                const auto ready = [&](auto& slot) {
+                    return TemporalPicture(slot, *targets.colors[0], extent) &&
+                           View(*slot, desc.view_info, ViewUse::Attachment) &&
+                           View(*slot, desc.view_info, ViewUse::Sampled);
+                };
+                if (ready(layer.dialog[0]) && ready(layer.dialog[1])) {
+                    layer.dialog_frame = frame;
+                    layer.dialog_clear_pending = true;
+                } else {
+                    // Stay on the single HUD path under memory pressure.
+                    layer.dialog_retry_frame = frame + 120;
+                }
+            }
+#endif
         } else if (gt7_scene_again) {
             // The scene: into the display itself. The game draws it over what the interface drew
             // before it (the garage's own page under a Scapes movie), so the HUD pictures start
             // again with the next HUD draw (the movie's logo).
             layer.clear_pending = true;
+            layer.pause_backdrop_frame = ~u64{0};
+            layer.dialog_frame = ~u64{0};
             layer.map_count = 0; // FIX-GT7-302: start the map records over with the HUD.
             layer.map_frame = ~u64{0};
             g_gt7_scene_over[targets.colors[0]->info.guest_address] = frame; // FEAT-GT7-204 (F06)
         } else if (layer.black && layer.white) {
             const VideoCore::TextureCache::ImageDesc desc{regs.color_buffers[0],
                                                           r.liverpool->DrawCbExtent(0)};
-            const vk::ImageView black = View(*layer.black, desc.view_info, ViewUse::Attachment);
-            const vk::ImageView white = View(*layer.white, desc.view_info, ViewUse::Attachment);
+            const bool dialog = layer.dialog_frame == frame;
+            const vk::ImageView black = View(*(dialog ? layer.dialog[0] : layer.black),
+                                             desc.view_info, ViewUse::Attachment);
+            const vk::ImageView white = View(*(dialog ? layer.dialog[1] : layer.white),
+                                             desc.view_info, ViewUse::Attachment);
             if (black && white) {
                 hud_black_state = targets.state;
                 hud_white_state = targets.state;
@@ -2463,11 +2510,12 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 auto& w0 = hud_white_state->color_attachments[0];
                 b0.image_view = black;
                 w0.image_view = white;
-                b0.is_clear = w0.is_clear = layer.clear_pending ? 1u : 0u;
+                const bool clear = dialog ? layer.dialog_clear_pending : layer.clear_pending;
+                b0.is_clear = w0.is_clear = clear ? 1u : 0u;
                 b0.clear_value = {};
                 const u32 one = std::bit_cast<u32>(1.0f);
-                w0.clear_value = layer.clear_pending ? std::array<u32, 4>{one, one, one, one}
-                                                     : std::array<u32, 4>{};
+                w0.clear_value = clear ? std::array<u32, 4>{one, one, one, one}
+                                       : std::array<u32, 4>{};
                 layer.clear_pending = false;
                 layer.hud_frame = frame;
                 hud_layer = &layer;
@@ -2514,7 +2562,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     };
     // (The layer first, which few draws have: no draw has read its pixel stage yet, and asking every one for the
     // hash here waited 0.2 ms a frame for that line.)
-    if (hud_layer && hud_layer->pq_display && hud_black_state && hud_white_state &&
+    if (hud_layer && hud_layer->pq_display && hud_layer->dialog_frame != frame &&
+        hud_black_state && hud_white_state &&
         map_stage && map_stage->pgm_hash == Shader::Gt7Map::Variant &&
         !raw_scene_state && !kept_result_state && !indirect && !targets.depth && supported_map() &&
         !temporal.mirror && hud_scale == 1 && regs.blend_control[0].enable &&
@@ -5215,14 +5264,22 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         if (pause_fs && Gt7PauseBackdrop::IsLibraryShader(pause_fs->pgm_hash, Gt7PauseBackdrop::FragmentHash) &&
             pipeline->GetGraphicsKey().blend_controls[0] == Gt7PauseBackdrop::AttenuateColor() &&
             (!regs.blend_control[0].enable || regs.color_buffers[0].info.blend_bypass) &&
-            targets.state.width == Gt7PauseBackdrop::CaptureWidth &&
-            targets.state.height == Gt7PauseBackdrop::CaptureHeight &&
             RytyGt7RacePaused() && !(temporal.mirror && temporal.frame == frame) &&
             b.sampled.size() == 1 && b.sampled.front()) {
+            const bool button = targets.state.width == Gt7PauseBackdrop::CaptureWidth &&
+                                targets.state.height == Gt7PauseBackdrop::CaptureHeight;
+            // FIX-GT7-860: the panel samples the display after the full blur,
+            // before the pause dimmer from the HUD has reached the display.
+            const bool panel = targets.state.width == Gt7PauseBackdrop::PanelWidth &&
+                               regs.num_indices == 4 && !indirect && !is_indexed &&
+                               std::abs(regs.viewports[0].xscale) * 2.f == targets.state.width &&
+                               std::abs(regs.viewports[0].yscale) * 4.f == targets.state.height;
             const auto layer = hud_layers.find(b.sampled.front()->info.guest_address);
             if (layer != hud_layers.end() && layer->second.hud_frame == frame &&
-                !layer->second.clear_pending) {
-                constexpr float brightness = Gt7PauseBackdrop::Brightness;
+                !layer->second.clear_pending &&
+                (button || (panel && layer->second.pause_backdrop_frame == frame))) {
+                const float brightness = button ? Gt7PauseBackdrop::Brightness
+                                                : Gt7PauseBackdrop::PanelBrightness;
                 s.dynamic.SetBlendConstants({brightness, brightness, brightness, 1.0f});
                 s.dynamic.made_from.blend = 0; // (FEAT-SGT-088: not what the registers give)
             }
@@ -6026,6 +6083,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 bind_state();
             }
             issue();
+        }
+        // FIX-GT7-861: a skipped first draw must leave the next clear armed.
+        if (hud_white_state && hud_layer && hud_layer->dialog_frame == frame) {
+            hud_layer->dialog_clear_pending = false;
         }
         if (record_map) {
             for (size_t i = 0; i < map_coefficient_states.size(); ++i) {

@@ -202,8 +202,15 @@ bool continue_edge(vec2 p) {
 // FIX-GT7-852: keep Settings with the pause buttons where the list crosses
 // the dashboard. Exclude its moved copy and retain the original pixels.
 bool pause_control(vec2 p, float list_end) {
-    return continue_edge(p) || (p.x >= 940.0 / 1920.0 && p.x < 1265.0 / 1920.0 &&
+    // FIX-GT7-857: the list shadow extends beyond both edges of the panel.
+    return continue_edge(p) || (p.x >= 932.0 / 1920.0 && p.x < 1272.0 / 1920.0 &&
                                 p.y >= 0.55 && p.y < list_end);
+}
+
+// FIX-GT7-859: below the bar shadow the title gradient has no colour
+// against black. The white pointer is the only ink crossing this seam.
+bool pointer_at_seam(vec2 p) {
+    return all(greaterThan(textureLod(hudBlack, p, 0.0).rgb, vec3(0.05)));
 }
 
 void main() {
@@ -396,21 +403,41 @@ void main() {
         } else if (paused_hud && pause_control(centered, hud_bar_state.w)) {
             hud_uv = centered;
             shown = true;
+        } else if (standalone_bar && !music_grid && hud_bar.z > 0.99 && cover_bottom < 0.01 &&
+                   hud_bar_state.w == -1.0) {
+            // FIX-GT7-859: the championship exit dialog includes the entire
+            // blurred scene. Keep the dialog centred and extend the backdrop
+            // continuously to both edges instead of repeating a scenery row.
+            const float margin = 0.20;
+            const float edge = margin * band_height + pp.hud_y0;
+            hud_uv = vec2(uv.x, uv.y < edge ? uv.y * margin / edge :
+                          uv.y > 1.0 - edge ? 1.0 - (1.0 - uv.y) * margin / edge : centered.y);
+            shown = true;
         } else if (menu_bar_hud && uv.x >= pp.hud_x0 && uv.x <= pp.hud_x1) {
             const float band = pp.hud_y1 - pp.hud_y0;
-            const float cut = 80.0 / 1080.0 * band;
+            // FIX-GT7-859: keep the bar's shadow at its native height. The
+            // empty row after it carries the title gradient, before the logo.
+            const bool grid = (pp.hud & 8u) != 0u;
+            const float cut = (grid ? 88.5 : 80.0) / 1080.0 * band;
             const float extra = 1.0 - band;
             const float x = (uv.x - pp.hud_x0) / (pp.hud_x1 - pp.hud_x0);
-            if (uv.y < cut) {
-                hud_uv = vec2(x, uv.y / band);
-                shown = true;
-            } else if (uv.y < cut + extra) {
-                hud_uv = vec2(x, 81.5 / 1080.0);
-                shown = true;
-            } else {
-                hud_uv = vec2(x, (uv.y - extra) / band);
-                shown = true;
+            float split = cut;
+            vec2 fill = vec2(x, (grid ? 88.5 : 81.5) / 1080.0);
+            if (grid && uv.y >= cut && uv.y < cut + extra + band * (40.0 / 1080.0)) {
+                // Keep the tail with the tip, including the wider right edge.
+                // Shift the cut down only in the columns occupied by the arrow.
+                const bool ink = pointer_at_seam(fill);
+                if (ink || pointer_at_seam(fill - vec2(10.0 / 1920.0, 0.0)) ||
+                           pointer_at_seam(fill - vec2(20.0 / 1920.0, 0.0))) {
+                    split += band * (40.0 / 1080.0);
+                    if (ink) {
+                        fill.x += (x < 0.5 ? 1.0 : -1.0) * (36.0 / 1920.0);
+                    }
+                }
             }
+            hud_uv = uv.y < split ? vec2(x, uv.y / band) :
+                     uv.y < split + extra ? fill : vec2(x, (uv.y - extra) / band);
+            shown = true;
         } else if ((pp.hud & 8u) != 0u && uv.x >= 0.5 &&
                    centered.y < 80.0 / 1080.0) {
             // FIX-GT7-310: the music notification grows left with the title
@@ -465,6 +492,17 @@ void main() {
                 shown = true;
             }
         }
+        // FIX-GT7-858: missions can show Try Again without race widgets.
+        // Align only the dimmer edges with the middle half of the display.
+        // Leave the stamp, caption and buttons in their own layout.
+        const bool replay_inset = (pp.hud & (2u | 8u)) != 0u && (pp.hud & 4u) == 0u &&
+                                  hud_bar_state.z >= 2.0;
+        const float inset_edge = 0.5 * pp.hud_y0 + 2.0 / 1080.0;
+        if (replay_inset && abs(abs(uv.y - 0.5) - 0.25) < inset_edge &&
+            abs(uv.x - 0.5) < 0.25 + 2.0 / 1920.0) {
+            hud_uv = uv;
+            shown = true;
+        }
         if (shown) {
 #ifdef GT7_HDR_MAPS // FIX-GT7-302
             // FIX-GT7-854: keep the draw order and use constant sampler indices
@@ -501,9 +539,28 @@ void main() {
             // 1 - coverage. Blended as the game blends it, in the display buffer's encoding.
             const vec3 black = texture(hudBlack, hud_uv).rgb;
             const vec3 white = texture(hudWhite, hud_uv).rgb;
-            const float coverage = clamp(1.0 - dot(white - black, vec3(1.0 / 3.0)), 0.0, 1.0);
-            color_linear.rgb = color_linear.rgb * (1.0 - coverage) + black;
+            float transmission = dot(white - black, vec3(1.0 / 3.0));
+            // FIX-GT7-862: remove the extra black layer behind the stamp,
+            // preserving its premultiplied colour and the dimmed surround.
+            if (replay_inset && hud_bar_state.z == 3.0 &&
+                all(lessThan(abs(uv - 0.5), vec2(0.25)))) {
+                transmission /= 1.0 - hud_bar.w;
+            }
+            color_linear.rgb = color_linear.rgb * clamp(transmission, 0.0, 1.0) + black;
         }
+#ifdef GT7_HDR_MAPS
+        // FIX-GT7-861: only the dialog uses centred coordinates. Keep the
+        // dimmer, timer, map and instruments in their ordinary pause layout.
+        if ((pp.hud & 64u) != 0u) {
+            const float edge = 0.5 / float(textureSize(map_planes[10], 0).y);
+            const bool outside = centered.y < 0.0 || centered.y >= 1.0;
+            const vec2 p = vec2(outside ? 0.03 : centered.x, clamp(centered.y, edge, 1.0 - edge));
+            const vec3 black = texture(map_planes[10], p).rgb;
+            const vec3 white = texture(map_planes[11], p).rgb;
+            color_linear.rgb = color_linear.rgb * clamp(dot(white - black, vec3(1.0 / 3.0)),
+                                                        0.0, 1.0) + black;
+        }
+#endif
     }
     if ((pp.hdr != 0u) && (pp.sdr_input != 0u)) {
         // SDR frame on the HDR10 swapchain: BT.709 linear to BT.2020, at the SDR white level.

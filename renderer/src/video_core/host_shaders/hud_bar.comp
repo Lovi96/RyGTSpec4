@@ -15,7 +15,7 @@ layout (binding = 1) uniform sampler2D hudWhite;
 // z = shared Lap time coverage, or Music Rally's player (-1) or grid (-2),
 // w = opacity of a uniform black fade in the race picture.
 // state: x = the last frames' answer, y = how many frames in a row gave it,
-// z = the Retry/Exit pair on a license or mission result,
+// z = Retry/Exit (1), a replay opening (2), or one lost opening (3),
 // w = FIX-GT7-852 pause layout: -2 for a footer, -1 for a window, 0 for buttons,
 // or the bottom of the Settings list in HUD coordinates.
 layout (std430, binding = 2) buffer HudBar {
@@ -69,6 +69,13 @@ bool ResultButton(float x) {
     return c.r > 0.05 && c.r > ratio * max(c.g, c.b);
 }
 
+// FIX-GT7-858: Try Again cuts a half-width, half-height opening in the
+// dimmer. Check both horizontal edges away from the stamp and the caption.
+bool ReplayOpening(float x) {
+    return Coverage(vec2(x, 0.24)) - Coverage(vec2(x, 0.26)) > 0.1 &&
+           Coverage(vec2(x, 0.76)) - Coverage(vec2(x, 0.74)) > 0.1;
+}
+
 // FIX-GT7-852: image and camera adjustments cover the full width from row
 // 880 down. Check both margins across that edge, away from the gauges.
 bool AdjustmentEdge(float x) {
@@ -81,14 +88,27 @@ float PauseLayout(bool full) {
     if (full) {
         return -1.0;
     }
-    if (min(Coverage(vec2(0.51, 0.61)), Coverage(vec2(0.64, 0.61))) < 0.9) {
-        return AdjustmentEdge(0.05) && AdjustmentEdge(0.95) ? -2.0 : 0.0;
+    // FIX-GT7-857: during the fade the list already covers both probes
+    // more than the dimmer on either side, well before it becomes opaque.
+    float inside = min(Coverage(vec2(0.51, 0.61)), Coverage(vec2(0.64, 0.61)));
+    float left = Coverage(vec2(0.40, 0.61));
+    if (inside < 0.9) {
+        if (AdjustmentEdge(0.05) && AdjustmentEdge(0.95)) {
+            return -2.0;
+        }
+        float outside = max(left, Coverage(vec2(0.68, 0.61)));
+        if (inside <= outside + 0.01) {
+            return 0.0;
+        }
+        // Keep the sixth row attached while it fades in with the other five.
+        float ghost = min(Coverage(vec2(0.60, 0.77)), Coverage(vec2(0.64, 0.77)));
+        return (ghost > outside + 0.01 ? 872.0 : 808.0) * Row;
     }
-    if (Coverage(vec2(0.40, 0.61)) >= 0.9) {
+    if (left >= 0.9) {
         return -1.0;
     }
-    // Licenses have an extra Ghost Settings row.
-    return (Coverage(vec2(0.64, 0.77)) >= 0.9 ? 860.0 : 800.0) * Row;
+    // Include the shadow below the last row in both layouts.
+    return (Coverage(vec2(0.64, 0.77)) >= 0.9 ? 872.0 : 808.0) * Row;
 }
 
 // FIX-GT7-856: Music Rally has a wide player in place of the usual timers.
@@ -131,8 +151,10 @@ void main() {
         s.z = (ResultButton(0.40) || ResultButton(0.60)) &&
               Coverage(vec2(0.50, 0.03)) > 0.1 &&
               Coverage(vec2(0.75, 0.95)) > 0.1 ? 1.0 : 0.0;
+        if (s.z != 0.0 && ReplayOpening(0.32) && ReplayOpening(0.68)) {
+            s.z = 2.0;
+        }
         s.w = PauseLayout(found != 0.0);
-        state = s;
         // FIX-GT7-856: the song toast covers the upper right of the black
         // intro. Keep the cover and its reflection on a single canvas.
         const bool song_intro = covered == 16u && matte_columns >= 10u &&
@@ -143,6 +165,15 @@ void main() {
         result.w = fade > 0.01 && abs(FadeOpacity(vec2(0.68, 0.33)) - fade) < 0.01 &&
                    abs(FadeOpacity(vec2(0.32, 0.67)) - fade) < 0.01 &&
                    abs(FadeOpacity(vec2(0.68, 0.67)) - fade) < 0.01 ? fade : 0.0;
+        // FIX-GT7-862: on a dropped cutout the inset suddenly has exactly
+        // the surrounding dimmer. Bridge one frame only, while Retry/Exit
+        // is still present. A real fade also darkens the surrounding matte.
+        if (state.z == 2.0 && s.z == 1.0 && result.w > 0.0 && result.w < 0.9 &&
+            abs(FadeOpacity(vec2(0.20, 0.33)) - result.w) < 0.01 &&
+            abs(FadeOpacity(vec2(0.80, 0.67)) - result.w) < 0.01) {
+            s.z = 3.0;
+        }
+        state = s;
         // FIX-GT7-289: the presenter knows whether the pause dimmer is active.
         result.z = max(LapTimeCoverage(0.20),
                        max(LapTimeCoverage(0.225), LapTimeCoverage(0.25)));

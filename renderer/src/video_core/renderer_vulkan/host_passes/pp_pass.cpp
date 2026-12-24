@@ -249,12 +249,10 @@ void PostProcessingPass::Create(vk::Device device, vk::PhysicalDevice physical_d
     }
 
 #ifdef RYTY_GPU
-    // FIX-GT7-302: construct the extra pipeline only for GT7's 16:10 HDR path.
-    if (Common::IsGt7() && EmulatorSettings.IsHdrAllowed() &&
-        !EmulatorSettings.IsPatchShaders() && Gt7MenuLayout::Is16By10(RytyDisplayAspect()) &&
-        std::ranges::any_of(output_pipelines, [](const OutputPipeline& output) {
-            return output.format == HdrFrameFormat && bool(output.pipeline);
-        })) {
+    // FIX-GT7-861: SDR dialogs can use the same statically indexed plane
+    // bindings as the HDR maps. Other aspect ratios use the base pipeline.
+    if (Common::IsGt7() && !EmulatorSettings.IsPatchShaders() &&
+        Gt7MenuLayout::Is16By10(RytyDisplayAspect())) {
         auto map_desc_layout_ci = desc_layout_ci;
         map_desc_layout_ci.bindingCount = static_cast<u32>(bindings.size());
         map_set_layout = Check<"create HDR map descriptor set layout">(
@@ -268,10 +266,13 @@ void PostProcessingPass::Create(vk::Device device, vk::PhysicalDevice physical_d
         shaders_ci[1].module = map_module;
         auto map_pipeline_info = pipeline_info;
         map_pipeline_info.layout = *map_pipeline_layout;
-        const auto map_format = HdrFrameFormat;
-        rendering_info.pColorAttachmentFormats = &map_format;
-        map_pipeline = Check<"create HDR map post process pipeline">(
-            device.createGraphicsPipelineUnique({}, map_pipeline_info));
+        for (auto& output : output_pipelines) {
+            if (output.pipeline) {
+                rendering_info.pColorAttachmentFormats = &output.format;
+                output.layer_pipeline = Check<"create GT7 layer post process pipeline">(
+                    device.createGraphicsPipelineUnique({}, map_pipeline_info));
+            }
+        }
         device.destroyShaderModule(map_module);
     }
 #endif
@@ -438,7 +439,7 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
                                 std::optional<vk::Rect2D> content_rect, bool hud_overlay_probe,
                                 std::array<vk::ImageView, Shader::Gt7Map::MaxPlanes> hud_map_coefficients,
                                 std::array<std::array<u32, 4>, Shader::Gt7Map::MaxMaps> hud_map_rects,
-                                bool paused_hud, bool pause_backdrop) {
+                                bool paused_hud, bool pause_backdrop, bool pause_overlay) {
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
             .pLabelName = "Host/Post processing",
@@ -484,8 +485,9 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
     if (hud && settings.hud_y0 > 0.0f && hud_bar_buffer &&
         Common::IsGt7() && Gt7MenuLayout::Is16By10(RytyDisplayAspect())) {
         // FIX-GT7-291: distinguish the pre-race menu and demo from the race layout.
-        settings.hud |= pause_backdrop ? 32u : (hud_widgets.empty() ? 8u : 2u);
-        if (!pause_backdrop && hud_widgets.empty() && RytyGt7ReplayReady()) {
+        settings.hud |= pause_overlay ? (64u | 4u | 2u) :
+                        pause_backdrop ? 32u : (hud_widgets.empty() ? 8u : 2u);
+        if (!pause_overlay && !pause_backdrop && hud_widgets.empty() && RytyGt7ReplayReady()) {
             settings.hud |= 16u; // FIX-GT7-292: replay and post-finish controls.
         }
         if (paused_hud && !hud_widgets.empty()) {
@@ -505,18 +507,20 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
     };
 
     u32 map_mask = 0;
-    if (hud && frame.image_view_format == HdrFrameFormat && map_pipeline) {
-        for (u32 i = 0; i < Shader::Gt7Map::MaxMaps; ++i) {
+    if (hud && frame.image_view_format == HdrFrameFormat && HasGt7MapPipeline()) {
+        for (u32 i = 0; i < Shader::Gt7Map::MaxMaps - u32(pause_overlay); ++i) {
             if (hud_map_coefficients[2 * i] && hud_map_coefficients[2 * i + 1]) {
                 map_mask |= 1u << i;
             }
         }
     }
     const bool with_maps = map_mask != 0;
+    const bool layered = with_maps || pause_overlay;
     std::array<vk::DescriptorImageInfo, Shader::Gt7Map::MaxPlanes> map_info;
-    if (with_maps) {
+    if (layered) {
         for (size_t i = 0; i < map_info.size(); ++i) {
-            const bool have_map = (map_mask & (1u << (i / 2))) != 0;
+            const bool have_map = (map_mask & (1u << (i / 2))) != 0 ||
+                                  (pause_overlay && i >= map_info.size() - 2);
             map_info[i] = {.sampler = *sampler,
                            .imageView = have_map ? hud_map_coefficients[i] : input,
                            .imageLayout = have_map ? vk::ImageLayout::eGeneral :
@@ -741,9 +745,9 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         UNREACHABLE_MSG("Unsupported post-processing attachment format: {}",
                         vk::to_string(frame.image_view_format));
     }
-    const auto active_layout = with_maps ? *map_pipeline_layout : *pipeline_layout;
+    const auto active_layout = layered ? *map_pipeline_layout : *pipeline_layout;
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics,
-                        with_maps ? *map_pipeline : *output->pipeline);
+                        layered ? *output->layer_pipeline : *output->pipeline);
 
     // With a widened camera the guest can still submit a 16:9 buffer. Its projection
     // expects the full window. GT Sport's True wide compositor fits its boot screens.
@@ -808,7 +812,7 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
 
     const std::span<const vk::WriteDescriptorSet> writes{set_writes};
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, active_layout, 0,
-                                with_maps ? writes : writes.first(7));
+                                layered ? writes : writes.first(7));
     float dlss_sharpening = 0.0f;
 #ifdef RYTY_GPU
     {

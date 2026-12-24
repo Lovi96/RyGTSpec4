@@ -245,6 +245,7 @@ public:
         /// GT7-UW: the frame's HUD is a race's (its moved pieces apply; not to menus).
         bool hud_race = false;
         bool pause_backdrop = false; // FIX-GT7-855: the dialog's blur is already in the scene.
+        bool pause_overlay = false; // FIX-GT7-861: last plane pair holds the dialog, not a map.
         bool center_menu = false;
         /// DLSS-GT7-001: the frame's depth, motion vectors and jitter, when the game's temporal
         /// anti-aliasing pass was seen in it (RYGT_DLSS_TEMPORAL=1).
@@ -684,6 +685,11 @@ private:
         bool clear_pending = false;    ///< the next HUD draw clears both pictures first
         u64 race_frame = ~u64{0};      ///< the frame its HUD showed a race's maps
         u64 pause_backdrop_frame = ~u64{0};
+        // FIX-GT7-861: the paused race and its dialog have different anchors.
+        std::array<std::shared_ptr<TemporalScratchImage>, 2> dialog;
+        u64 dialog_frame = ~u64{0};
+        u64 dialog_retry_frame = 0;
+        bool dialog_clear_pending = false;
         u32 scale = 1;                 ///< DLSS-GT7-001: the pictures' size over the display's
     };
     /// GT7-UW: small pictures drawn with a depth buffer, and the frame (a race HUD's track
@@ -787,6 +793,7 @@ private:
     void RetireTemporalPicture(std::shared_ptr<TemporalScratchImage>& slot);
     void SealTemporalPictures(u64 tick);
     void CollectTemporalPictures(u64 completed);
+    static bool TemporalRetirementEnabled();
     void ReleaseTemporalPicture(std::shared_ptr<TemporalScratchImage>& picture);
     void ClearTemporalPictures();
     /// DLSS-GT7-001: the HUD split for this frame: a wide screen's, or a frame with the pass.
