@@ -650,6 +650,32 @@ GraphicsPipeline::GraphicsPipeline(
         GetVertexInputs(sdata.vertex_attributes, sdata.vertex_bindings, sdata.divisors,
                         guest_buffers, vs_info.step_rate_0, vs_info.step_rate_1);
     }
+    if (!instance.IsVertexInputDynamicState()) {
+        // FIX-GCN-001: without vertex input dynamic state (Polaris/GCN drivers) the vertex format
+        // is baked into the pipeline. The pipeline of a skipped draw is built later on a worker
+        // thread, where the V# read again was another draw's or all zero, and the pipeline kept
+        // that format for good (and was stored with it, to be preloaded wrong in the next
+        // session). The key was made at the draw and holds the format the draw really had; a
+        // draw with no format never gets as far as a key. Stored pipelines are healed here too.
+        static std::atomic<u32> corrected{};
+        for (auto& attribute : sdata.vertex_attributes) {
+            const u32 slot = attribute.location;
+            if (slot >= key.vertex_buffer_formats.size() ||
+                key.vertex_buffer_formats[slot] == vk::Format::eUndefined ||
+                key.vertex_buffer_formats[slot] == attribute.format) {
+                continue;
+            }
+            if (const u32 n = ++corrected; n <= 20 || n % 100 == 0) {
+                LOG_WARNING(Render_Vulkan,
+                            "FIX-GCN-001: vertex attribute {} baked as {}, the draw had {} "
+                            "({} corrected so far, {})",
+                            slot, vk::to_string(attribute.format),
+                            vk::to_string(key.vertex_buffer_formats[slot]), n,
+                            preloading ? "stored pipeline" : "new pipeline");
+            }
+            attribute.format = key.vertex_buffer_formats[slot];
+        }
+    }
 
     const vk::PipelineVertexInputDivisorStateCreateInfo divisor_state = {
         .vertexBindingDivisorCount = static_cast<u32>(sdata.divisors.size()),
