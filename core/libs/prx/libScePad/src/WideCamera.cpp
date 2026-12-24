@@ -1,5 +1,5 @@
 // Ultrawide for GT7 (CUSA24769): the race camera's view is set up with a 16:9 aspect
-// (eboot 0x1e890eb: mov dword [rbx+0x9e894], 1.7777778f), as GT Sport's is (0x5e717f, patched by
+// (eboot 0x1e890eb in 1.71: mov dword [rbx+0x9e894], 1.7777778f), as GT Sport's is (0x5e717f, patched by
 // the renderer as GTS-009). With GPU.aspect_ratio set (the renderer then stretches the picture over
 // the window), that constant becomes the window's shape so the camera sees more to the sides
 // instead of the picture being stretched. The bytes are checked first: any other game or version
@@ -26,21 +26,33 @@
 
 namespace {
 
-// Where GT7 1.00 stores the 16:9 aspect: the instruction's bytes, and where its float is in them.
+// Where GT7 stores the 16:9 aspect: the instruction's bytes, and where its float is in them.
 struct AspectStore {
     std::uint64_t address;
     std::uint8_t code[10];
     std::size_t size;
     std::size_t immediate;
 };
-constexpr AspectStore AspectStores[] = {
-    // The race camera's setup: mov dword [rbx+0x9e894], 1.7777778f
-    {0x1e890eb, {0xc7, 0x83, 0x94, 0xe8, 0x09, 0x00, 0x39, 0x8e, 0xe3, 0x3f}, 10, 6},
-    // The view's setup every frame (0x20a78f0), which sets it again: mov dword [rdi+0x34], 1.7777778f
-    {0x20a7938, {0xc7, 0x47, 0x34, 0x39, 0x8e, 0xe3, 0x3f}, 7, 3},
-    // The 16:9 constant the scene's projection takes its aspect from (0x1eee849, the camera
-    // code at 0x1efa937-0x1efb7e4, the aspect getter at 0x1b4c3f0, 0x2086de2, 0x2148905).
-    {0x3f4f510, {0x39, 0x8e, 0xe3, 0x3f}, 4, 0},
+// FIX-GT7-327: each update's three places, in the same order. With 1.71's alone, 1.73 drew its race
+// view for 16:9 on every screen: a 16:10 one showed it stretched in height, without the taller view below.
+constexpr AspectStore AspectStores[][3] = {
+    {
+        // 1.71. The race camera's setup: mov dword [rbx+0x9e894], 1.7777778f
+        {0x1e890eb, {0xc7, 0x83, 0x94, 0xe8, 0x09, 0x00, 0x39, 0x8e, 0xe3, 0x3f}, 10, 6},
+        // The view's setup every frame (0x20a78f0), which sets it again: mov dword [rdi+0x34], 1.7777778f
+        {0x20a7938, {0xc7, 0x47, 0x34, 0x39, 0x8e, 0xe3, 0x3f}, 7, 3},
+        // The 16:9 constant the scene's projection takes its aspect from (0x1eee849, the camera
+        // code at 0x1efa937-0x1efb7e4, the aspect getter at 0x1b4c3f0, 0x2086de2, 0x2148905).
+        {0x3f4f510, {0x39, 0x8e, 0xe3, 0x3f}, 4, 0},
+    },
+    {
+        // 1.73. The race camera's setup: the field moved to +0x9ea84.
+        {0x1ca47c5, {0xc7, 0x83, 0x84, 0xea, 0x09, 0x00, 0x39, 0x8e, 0xe3, 0x3f}, 10, 6},
+        // The view's setup every frame (0x1e972a0), the same code.
+        {0x1e972e8, {0xc7, 0x47, 0x34, 0x39, 0x8e, 0xe3, 0x3f}, 7, 3},
+        // The constant (read at 0x1d0ab25, 0x1d16ff7-0x1d17eb1, 0x19bb330, 0x1e75e72, 0x1f39875).
+        {0x41bf640, {0x39, 0x8e, 0xe3, 0x3f}, 4, 0},
+    },
 };
 
 // A value of the runtime's settings (user\custom_configs\CUSA24769.json, GameSerial.hpp) as written, or "".
@@ -110,6 +122,7 @@ float DisplayAspect() {
 // camera overlay (F4) changes the race view while the game runs. A factor of 1 leaves y as it is.
 //
 // FIX-GT7-314: 1.73 has the same two stores, with the same registers and frame offsets, at 0x1cfb592.
+// Its adjuster (vtable 0x145942008, projection 0x1424d3900) scales the rows in the same way.
 constexpr std::uint64_t RaceViewSites[] = {0x1edf2b8, 0x1cfb592};  // 1.71, 1.73
 constexpr std::uint8_t RaceViewCode[16] = {
     0xc5, 0xfa, 0x11, 0x85, 0x30, 0xf0, 0xff, 0xff,  // vmovss [rbp-0xfd0], xmm0  (x)
@@ -229,22 +242,27 @@ void InstallWideCamera() {
     const float aspect = base != nullptr ? DisplayAspect() : 0.0f;
     int patched = 0;
     if (aspect > 0.0f) {
-        for (const AspectStore& store : AspectStores) {
-            std::uint8_t* code = base + 0x10000 + store.address;
-            MEMORY_BASIC_INFORMATION info;
-            if (VirtualQuery(code, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT ||
-                std::memcmp(code, store.code, store.size) != 0) {
-                continue;  // not GT7 1.00 (GT Sport's camera is the renderer's GTS-009)
+        for (const auto& update : AspectStores) {
+            for (const AspectStore& store : update) {
+                std::uint8_t* code = base + 0x10000 + store.address;
+                MEMORY_BASIC_INFORMATION info;
+                // GT Sport's program ends before the constants' places: what is there may not be readable.
+                if (VirtualQuery(code, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT ||
+                    (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
+                    std::memcmp(code, store.code, store.size) != 0) {
+                    continue;  // not this update (GT Sport's camera is the renderer's GTS-009)
+                }
+                DWORD old = 0;
+                if (!VirtualProtect(code + store.immediate, 4, PAGE_EXECUTE_READWRITE, &old)) continue;
+                std::memcpy(code + store.immediate, &aspect, 4);
+                VirtualProtect(code + store.immediate, 4, old, &old);
+                FlushInstructionCache(GetCurrentProcess(), code, store.size);
+                ++patched;
             }
-            DWORD old = 0;
-            if (!VirtualProtect(code + store.immediate, 4, PAGE_EXECUTE_READWRITE, &old)) continue;
-            std::memcpy(code + store.immediate, &aspect, 4);
-            VirtualProtect(code + store.immediate, 4, old, &old);
-            FlushInstructionCache(GetCurrentProcess(), code, store.size);
-            ++patched;
+            if (patched > 0) break;  // the running update
         }
         std::fprintf(stderr, "[patch] GT7 ultrawide: aspect %.3f at %d of %d places\n", aspect, patched,
-            static_cast<int>(sizeof(AspectStores) / sizeof(AspectStores[0])));
+            static_cast<int>(sizeof(AspectStores[0]) / sizeof(AspectStores[0][0])));
         std::fflush(stderr);
     }
     const bool taller = patched > 0 && aspect < 16.0f / 9.0f;

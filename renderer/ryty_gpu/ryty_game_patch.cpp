@@ -101,6 +101,9 @@ float RytyDisplayAspect();
 bool RytyRaceRunning();     // GAME-006
 bool RytyRaceStartSignal(); // GAME-006
 }
+namespace Gt7Mirror {
+void RaceFrame(); // FIX-GT7-328
+}
 
 namespace {
 
@@ -6379,6 +6382,7 @@ void PS4_SYSV_ABI Gt7OrgRaceHook(void* self) {
     g_gt7_org_race_ms.store(GetTickCount64(), std::memory_order_relaxed);
     g_gt7_org_race_calls.fetch_add(1, std::memory_order_relaxed);
     NoteGt7Race(open, open ? "org_race's gate is open" : "org_race's gate is closed");
+    Gt7Mirror::RaceFrame();
     // GAME-006: G is the race's context P; +0xb8 the start requested (countdown), +0x75 started,
     // +0x118 the session phase (0 open, 1 start requested, 2 finished, 3 none), +0x11c the race
     // number. The race's parameter ([[R+0x30]], R = holder): race type at +0 (3 = DEMO, the
@@ -9649,6 +9653,21 @@ void Apply(u8* game, u32 setting, u32 scene_width, u32 scene_height) {
                          "%ux%u scene\n", wanted.width, wanted.height, wanted.scale, wanted.angle,
                  scene_width, scene_height);
 }
+
+// FIX-GT7-328: where the menus and the track of a taller screen have one layout (16:10 since FIX-GT7-278,
+// DLAA), no change of it sets the mirror: 1920x1200 showed it 142 lines high instead of 128, with the 800:128
+// camera stretched over it. The race module's hook sets it there. 1.73 only: 1.71 stays as it was.
+struct InRaces {
+    u8* game = nullptr; // null: not wanted
+    u32 setting = 0, scene_width = 0, scene_height = 0;
+};
+InRaces g_in_races; // written before the game's threads start
+
+void RaceFrame() {
+    if (g_in_races.game) {
+        Apply(g_in_races.game, g_in_races.setting, g_in_races.scene_width, g_in_races.scene_height);
+    }
+}
 } // namespace Gt7Mirror
 
 namespace Gt7NativeMenu {
@@ -10062,6 +10081,14 @@ void Install(u8* base) {
                               : !(opt && opt[0] == '0') && !(menus && menus[0] == '0');
     if (!enabled || !g_gt7_race_hook_installed.load()) return;
     at = &kSites[g_gt7_race_site - kGt7RaceSites]; // FEAT-GT7-316: the update org_race was found in
+    const auto mirror_in_races = [base] { // FIX-GT7-328
+        const u8* const code = base + at->screen_constant; // mov rcx, (height << 32) | width
+        if (at != &kSites[1] || !ReadableRange(code, 10) || code[0] != 0x48 || code[1] != 0xb9) return;
+        u32 w{}, h{};
+        std::memcpy(&w, code + 2, 4);
+        std::memcpy(&h, code + 6, 4);
+        if (u64(w) * 9 < u64(h) * 16) Gt7Mirror::g_in_races = {base, at->mirror, w, h};
+    };
     const char* dlaa = std::getenv("RYGT_NATIVE_DLAA");
     const auto& layout = Vulkan::RytyUpscale::DlssLayout();
     if (dlss && !layout.Wide() && dlaa && std::string_view(dlaa) == "1") {
@@ -10069,6 +10096,7 @@ void Install(u8* base) {
         native_dlaa = true;
         Native::NearCode near_code{base};
         Rewards::Install(near_code, base);
+        mirror_in_races();
         return;
     }
     const u32 target_config = at->target_config, apply_config = at->apply_config;
@@ -10087,6 +10115,7 @@ void Install(u8* base) {
         const float aspect = Vulkan::RytyDisplayAspect();
         const char* tall_menus = std::getenv("RYGT_GT7_TALL_MENUS");
         const bool taller = u64(w) * 9 < u64(h) * 16;
+        if (taller && !Gt7MenuLayout::NativeTallMenus(aspect, tall_menus)) mirror_in_races();
         if (h < 360 || h > 2160 || w > 7680 || w % 16 || !Gt7MenuLayout::Shaped(w, h) ||
             (taller && !Gt7MenuLayout::NativeTallMenus(aspect, tall_menus)) || u64(w) * h > 3840 * 2160 ||
             std::abs(aspect - float(w) / h) > .01f) return;
