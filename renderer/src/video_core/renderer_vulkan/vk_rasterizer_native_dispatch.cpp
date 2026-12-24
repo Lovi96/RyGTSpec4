@@ -539,12 +539,16 @@ void NativeRenderer::ReadFillShader(const Shader::Info& cs, DrawBindings& b) {
     // headlight shadow maps were never cleared and kept the nearest depth of every frame since
     // the race began, so the lights lit only what no object ever covered (the middle of the road).
     // SHADGT_NATIVE_GT7_FILLS=0: as before.
-    constexpr u64 FillShaderGt7 = 0xabe484108a360b66;
+    // FIX-GT7-324: only the low half of its hash is compared. The high half is shared by a game
+    // version's library shaders and changed from 1.71 (0xabe48410) to 1.73 (0x34c21991), so on
+    // 1.73 every fill was missed again: the low-resolution effect layer, which shares its memory
+    // with other passes, was drawn into without being cleared.
+    constexpr u32 FillShaderGt7Low = 0x8a360b66;
     static const bool gt7_fills = [] {
         const char* env = std::getenv("SHADGT_NATIVE_GT7_FILLS");
         return !(env && env[0] == '0');
     }();
-    if ((cs.pgm_hash != FillShader && !(gt7_fills && cs.pgm_hash == FillShaderGt7)) ||
+    if ((cs.pgm_hash != FillShader && !(gt7_fills && u32(cs.pgm_hash) == FillShaderGt7Low)) ||
         cs.buffers.size() < 2) {
         return;
     }
