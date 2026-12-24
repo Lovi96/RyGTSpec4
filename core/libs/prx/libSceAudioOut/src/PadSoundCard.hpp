@@ -16,4 +16,23 @@ struct PadSoundCard {
 // cannot be opened (logged). SDL's audio must be initialized.
 PadSoundCard OpenPadSoundCard(Uint16 samples);
 
+// A DualSense sends its sound card's sound to its headphone jack, plugged or not, until it is told
+// to use its speaker. Call Update() now and then: the speaker plays while nothing is in the jack.
+class PadSpeakerRoute {
+public:
+    void Update();
+    // Back to the jack, as the controller starts.
+    void Close();
+
+private:
+    bool Open();
+    bool ReadJack(int timeoutMs);
+    bool Send(bool speaker);
+
+    SDL_hid_device* m_device = nullptr;
+    int m_failedOpens = 0;
+    bool m_headphones = false;
+    int m_speaker = -1;   // what was last sent; -1 for nothing yet
+};
+
 #endif

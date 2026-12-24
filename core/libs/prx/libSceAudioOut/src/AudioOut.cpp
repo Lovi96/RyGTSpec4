@@ -102,12 +102,14 @@ struct Port {
     std::uint32_t traceBlocks = 0;
     PadSoundCard pad;                       // PORT_TYPE_PADSPK: the controller's sound card, when there is one
     std::uint64_t nextPadProbe = 0;
+    std::uint64_t nextPadRoute = 0;
     std::vector<float> padFrames;
 };
 
 static std::mutex g_mutex;
 static Port g_ports[PORTS_MAX];
 static bool g_sdlInitialized = false;
+static PadSpeakerRoute g_padRoute;
 
 static bool ensureSdlAudio() {
     if (g_sdlInitialized) {
@@ -160,11 +162,13 @@ static int padSpeakerPercent() {
 }
 
 static void closePadCard(Port& port) {
-    if (port.pad.device != 0 && SDL_WasInit(SDL_INIT_AUDIO) != 0) {
+    if (port.pad.device == 0) return;
+    if (SDL_WasInit(SDL_INIT_AUDIO) != 0) {
         SDL_ClearQueuedAudio(port.pad.device);
         SDL_CloseAudioDevice(port.pad.device);
     }
     port.pad = {};
+    g_padRoute.Close();
 }
 
 // Follows the controller being plugged in and pulled out.
@@ -183,6 +187,10 @@ static bool updatePadCard(Port& port) {
             if (port.device != 0) SDL_ClearQueuedAudio(port.device);
             std::fprintf(stderr, "[audioout] FEAT-RT-174 the controller speaker's sounds play on '%s'\n", port.pad.name.c_str());
         }
+    }
+    if (port.pad.device != 0 && now >= port.nextPadRoute) {
+        port.nextPadRoute = now + PAD_PROBE_INTERVAL_US;
+        g_padRoute.Update();
     }
     return port.pad.device != 0;
 }
