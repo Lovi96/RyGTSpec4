@@ -286,12 +286,13 @@ void Loop() {
 } // namespace
 
 namespace {
-// FEAT-SGT-322: SHADGT_PREPARE_SHADERS: 1 on, 0 off, unset: on a fresh store (Start).
+// FEAT-SGT-322: SHADGT_PREPARE_SHADERS: 1 on, auto: on a fresh store (Start), else off. (Unset was auto, which put the tour's
+// hooks and menu script into every game: races' loads hung now and then, FIX-SGT-426. The cause is not known.)
 enum class TourMode { Off, On, Auto };
 TourMode Mode() {
     static const TourMode mode = [] {
         const char* env = std::getenv("SHADGT_PREPARE_SHADERS");
-        return !env || !env[0] ? TourMode::Auto : env[0] == '1' ? TourMode::On : TourMode::Off;
+        return !env ? TourMode::Off : env[0] == '1' ? TourMode::On : env[0] == 'a' ? TourMode::Auto : TourMode::Off;
     }();
     return mode;
 }

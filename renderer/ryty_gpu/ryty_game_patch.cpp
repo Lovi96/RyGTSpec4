@@ -1521,10 +1521,10 @@ PrepareTour::Choices g_prepare_choices; // FEAT-SGT-129: read with the tour's sw
 // queue a few at a time while the scene loads (PrepareFeedFrom). Off when the queue's hook can't go
 // in (InstallPrepareTour); 0: a part per car change, as before.
 bool g_prepare_one_run = false;
-// FEAT-SGT-322: SHADGT_PREPARE_SHADERS unset: the tour a fresh store runs by itself.
+// FEAT-SGT-322: SHADGT_PREPARE_SHADERS=auto: the tour a fresh store runs by itself.
 bool PrepareAuto() {
     const char* prepare = std::getenv("SHADGT_PREPARE_SHADERS");
-    return !prepare || !prepare[0];
+    return prepare && prepare[0] == 'a';
 }
 // FEAT-SGT-324: the loads the one run left out, a pending store's tour having started them before.
 std::atomic<u32> g_prepare_skipped{0};
@@ -3934,7 +3934,7 @@ void InstallGt7ScriptDump(u8* base) {
     }
     g_arcade_memory = !(memory && memory[0] == '0');
     // FEAT-SGT-127: wanted with the preparation's capture; InstallPrepareTour keeps it only if its
-    // load hooks go in. FEAT-SGT-322: SHADGT_PREPARE_SHADERS unset, the hooks and the script's code go
+    // load hooks go in. FEAT-SGT-322: SHADGT_PREPARE_SHADERS=auto, the hooks and the script's code go
     // in too, and the store decides later whether the tour runs (kPrepareOffFile).
     g_prepare_tour = Vulkan::ShaderCapture::Wanted();
     if (g_prepare_tour) { // FEAT-SGT-129

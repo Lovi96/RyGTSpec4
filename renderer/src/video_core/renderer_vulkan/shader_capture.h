@@ -19,16 +19,16 @@
 // the game draws them. The code stays on this PC. Without the switch nothing runs.
 namespace Vulkan::ShaderCapture {
 
-/// Whether the preparation runs. SHADGT_PREPARE_SHADERS=1: from the start. FEAT-SGT-322: unset, it
+/// Whether the preparation runs. SHADGT_PREPARE_SHADERS=1: from the start. FEAT-SGT-322: auto, it
 /// is decided at Start, from the shader store (TourDecided). False in builds where the capture can't
-/// run (not Ryty on Windows), and with SHADGT_PREPARE_SHADERS=0.
+/// run (not Ryty on Windows), and with SHADGT_PREPARE_SHADERS=0 or unset.
 bool Enabled();
 
-/// FEAT-SGT-322: whether the preparation may run in this game: SHADGT_PREPARE_SHADERS is 1, or unset
+/// FEAT-SGT-322: whether the preparation may run in this game: SHADGT_PREPARE_SHADERS is 1, or auto
 /// (then Start decides). The tour's hooks go in when it is.
 bool Wanted();
 
-/// FEAT-SGT-322: SHADGT_PREPARE_SHADERS unset, the preparation runs on a fresh shader store only: one
+/// FEAT-SGT-322: SHADGT_PREPARE_SHADERS=auto, the preparation runs on a fresh shader store only: one
 /// with fewer than 500 stored pipelines when the game starts, which `store_dir`/rygt-prepare.txt
 /// then marks "pending" until the whole tour has run (NoteTourDone: "done"). A store whose
 /// preparation is pending runs it again at the next starts, however many pipelines it holds then.

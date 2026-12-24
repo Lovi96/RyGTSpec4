@@ -3038,10 +3038,11 @@ namespace RyGT
                 // object sets, and GT7 runs without shader objects.
                 AddOption(shaders, "Precompile shaders on the splash screen", "GPU", "precompile_shaders", false);
                 shaders.Controls.Add(Hint("The splash screen waits until every stored shader is built: up to 15 minutes after a driver or ryGT update."));
-                // FEAT-SGT-400: the preparation tour (SHADGT_PREPARE_SHADERS). On, the launcher sets
-                // nothing and the renderer runs it with a new shader store only (FEAT-SGT-322); off sets 0.
-                AddOption(shaders, "Prepare shaders with a new shader store", "GPU", "prepare_shaders", true);
-                shaders.Controls.Add(Hint("Behind the menus, the game loads every car and track once so dealerships and races compile no shaders later. Pauses during races."));
+                // FEAT-SGT-400: the preparation tour (SHADGT_PREPARE_SHADERS). On, the launcher sets auto and
+                // the renderer runs it with a new shader store only (FEAT-SGT-322); off sets nothing. Off by
+                // default: with its code in the game, the load of a race hangs now and then.
+                AddOption(shaders, "Prepare shaders with a new shader store (experimental)", "GPU", "prepare_shaders", false);
+                shaders.Controls.Add(Hint("Behind the menus, the game loads every car and track once so dealerships and races compile no shaders later. Pauses during races. A race may hang while it loads."));
             }
             // What the game does while a new shader compiles during play (GPU.compile_mode): GT Sport
             // slows down by default, GT7 keeps going.

@@ -1695,11 +1695,12 @@ namespace RyGT
                         start.EnvironmentVariables["SHADGT_DLSSG_FRAMES"] = DlssgFrames(root).ToString();
                     if (!start.EnvironmentVariables.ContainsKey("SHADGT_UPSCALE_QUALITY"))
                         start.EnvironmentVariables["SHADGT_UPSCALE_QUALITY"] = GpuSetting(root, "upscale_quality") as string ?? "auto";
-                    // FEAT-SGT-400 from the Shaders page: the preparation tour. Unset (on), the renderer
-                    // runs it with a new shader store only (FEAT-SGT-322); only off is set, so the
-                    // Advanced page can still force it on.
-                    if (GpuSetting(root, "prepare_shaders") is bool && !(bool)GpuSetting(root, "prepare_shaders"))
-                        start.EnvironmentVariables["SHADGT_PREPARE_SHADERS"] = "0";
+                    // FEAT-SGT-400 from the Shaders page: the preparation tour. On, the renderer runs it with a
+                    // new shader store only (FEAT-SGT-322); off sets nothing, which is off, so the Advanced page
+                    // can still force it on.
+                    if (GpuSetting(root, "prepare_shaders") is bool && (bool)GpuSetting(root, "prepare_shaders") &&
+                        !start.EnvironmentVariables.ContainsKey("SHADGT_PREPARE_SHADERS"))
+                        start.EnvironmentVariables["SHADGT_PREPARE_SHADERS"] = "auto";
                     // Texture sharpness from the Graphics page (detail levels added to every sampler's bias).
                     start.EnvironmentVariables["RYGT_TEXTURE_LOD_BIAS"] = GpuSetting(root, "texture_lod_bias") as string ?? "0";
                     // FEAT-SGT-476: shadow distance from the Graphics page; the game default sets nothing.
