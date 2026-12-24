@@ -145,12 +145,12 @@ void TidyStores(const std::stop_token& stop, BlobPack* pack, std::filesystem::pa
         }
         const auto start = std::chrono::steady_clock::now();
         const bool gone = Prune::Remove(path, stop);
-        LOG_WARNING(Render, "FIX-SGT-442: {} {} ({} s); a game keeps {} shader stores and driver "
-                            "caches (SHADGT_STORE_KEEP)",
+        LOG_WARNING(Render, "FIX-SGT-442: {} {} ({} s); a game keeps {} driver caches and {} shader "
+                            "stores (SHADGT_STORE_KEEP)",
                     gone ? "deleted" : "could not delete all of", path.string(),
                     std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start)
                         .count(),
-                    Prune::KeepCount());
+                    Prune::KeepCount(), Prune::KeepStores());
     }
 }
 
@@ -405,7 +405,7 @@ void DataBase::Open() {
         }
         tidy_worker = std::jthread{TidyStores, pack.get(), cache_path};
         RemoveLater(Prune::ExtraShaderStores(cache_path.parent_path(), game_info.GameSerial(),
-                                             cache_path, Prune::KeepCount()));
+                                             cache_path, Prune::KeepStores()));
     }
     io_worker = std::jthread{ProcessIO};
     opened = true;
@@ -416,8 +416,8 @@ void DataBase::RemoveLater(std::vector<std::filesystem::path>&& paths) {
         return;
     }
     for (const auto& path : paths) {
-        LOG_WARNING(Render, "FIX-SGT-442: {} is beyond the {} kept for this game; deleting it",
-                    path.filename().string(), Prune::KeepCount());
+        LOG_WARNING(Render, "FIX-SGT-442: {} is beyond the ones kept for this game ({} driver caches, {} stores); deleting it",
+                    path.filename().string(), Prune::KeepCount(), Prune::KeepStores());
     }
     {
         std::scoped_lock lock{removals_mutex};

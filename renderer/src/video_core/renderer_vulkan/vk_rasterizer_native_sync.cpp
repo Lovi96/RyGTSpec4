@@ -1421,8 +1421,7 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, b
             }
         }
         if (!depth_only_read) note(targets->depth); // PERF-GT7-426: attached for reading, nothing stored
-        // (Not kept after a draw that only read its depth: the next one may write it.)
-        KeepPass(*targets, !each_draw && !depth_only_read); // FEAT-SGT-089
+        KeepPass(*targets, !each_draw && !depth_only_read); // FEAT-SGT-089 (only a pass whose writes were all noted)
     }
     for (const auto* entry : b.stored) {
         note(entry);

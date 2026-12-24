@@ -631,8 +631,8 @@ void NativeRenderer::EvictImages() {
     // that goes idle in between is kept when eviction meets it, while the budget allows.
     // Entries are keys only, never read through: one may be gone by the end of a walk.
     auto& kept_textures = kept_texture_cache;
-    // PERF-SGT-474: one a frame (a full walk: 64 frames); 3 before (SHADGT_LEAN=0).
-    const u32 kept_shards = Common::LeanOn() ? 1 : 3;
+    // PERF-SGT-474, PERF-GT7-767: one a frame (a full walk: 64 frames); 3 was 0.4 % of the recorder.
+    constexpr u32 kept_shards = 1;
     // VRAM-PRESSURE-001: a device allocation failed (a heavy track's 257 MB buffer on an 8 GB
     // card, 17 failures and then an abort, while up to 805 MB of idle textures were kept).
     // This pass keeps none of them, so the next attempt finds the room.

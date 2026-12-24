@@ -9,7 +9,7 @@
 
 namespace RytyRig {
 
-// Starts what the switches ask for. base: the game's executable (GT7 1.71).
+// Starts what the switches ask for. base: the game's executable (GT7 1.71 or 1.73).
 void Install(std::uint8_t* base);
 // Around the game's update of its Simulator Interface packet, on its thread.
 void BeforeUpdate();

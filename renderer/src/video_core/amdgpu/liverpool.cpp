@@ -1,5 +1,6 @@
 #include <map>
 #include "common/read_once.h"
+#include "common/vr_switch.h"
 #include "common/debug_environment.h"
 #include "common/geometry_trace.h"
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
@@ -1076,7 +1077,7 @@ void Liverpool::SeenPlanFrame() {
 // 0:00) and, with the draws recognised, in GT Sport (0.25 ms paused, nothing in motion).
 void Liverpool::InitLead() {
     lead = {};
-    lead.most[0] = 128;
+    lead.most[0] = Common::VrAsked() ? 0 : 128; // (a race in a headset: not measured, as before)
     if (const char* at = std::getenv("SHADGT_DRAW_PIPE_LEAD"); at && *at) {
         u32 count = 0;
         while (*at && count < lead.most.size()) {
@@ -1343,6 +1344,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     const u64 draw_tag = std::exchange(decode_draw_tag, 0); // FEAT-SGT-080
     if (direct_draw && rasterizer->SelectsPipelinesAhead() && !prepared_draw) {
         seen_regs.frame = u32(frames_decoded);
+        // (PERF-GT7-384 and PERF-GT7-396's selections take part only where SelectSeenAhead does not: RepeatsDraws.)
         selected = compute       ? rasterizer->SelectComputePipelineAhead()
                    : seen_select ? rasterizer->SelectSeenAhead(draw_tag, seen_regs)
                                  : rasterizer->SelectPipelineAhead(nullptr, repeats, pipeline_state);
@@ -1496,18 +1498,19 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         return !(env && env[0] == '0');
     }();
     const bool comes_back = return_jobs && !staged && !expected && !capture;
-    // FEAT-SGT-091: and the first two stages' user data. The job itself asks for it as it installs the
+    // FEAT-SGT-091, PERF-GT7-424: and the first stages' user data. The job itself asks for it as it installs the
     // stages (PERF-GT7-122), which was too late: its first V# still took 0.35 ms a frame to arrive.
-    std::array<std::pair<const void*, size_t>, 2> data_hints{};
+    std::array<std::pair<const void*, size_t>, 3> data_hints{};
     if (const auto* const chosen = staged ? staged->selected.get() : selected.get();
-        chosen && !compute && (Common::BufferParts() & Common::BufferPlans)) {
+        chosen && ((!compute && (Common::BufferParts() & Common::BufferPlans)) || Vulkan::Rasterizer::RepeatsDraws())) {
+        const u32 most = vertices_hint.first ? 2 : 3; // (the third one's place is the vertex V#s')
         u32 hints = 0;
         for (const auto& stage : chosen->stages) {
             if (!stage.present || stage.flattened.empty()) continue;
             if (stage.same_run) continue; // FEAT-SGT-094: not read
             data_hints[hints] = {stage.flattened.data(),
                                  std::min<size_t>(stage.flattened.size() * sizeof(u32), 1024)};
-            if (++hints == data_hints.size()) break;
+            if (++hints == most) break;
         }
     }
     DrawPipe::Work job{[this, delta = std::move(delta), repeats, cs, cb_extent = last_cb_extent,
@@ -1590,10 +1593,10 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     }
     job.SetPrefetchHint(0, front_hint.first, front_hint.second);
     job.SetPrefetchHint(5, stages_hint.first, stages_hint.second);
-    job.SetPrefetchHint(4, vertices_hint.first, vertices_hint.second);
+    if (vertices_hint.first) job.SetPrefetchHint(4, vertices_hint.first, vertices_hint.second);
     job.SetPrefetchHint(1, delta_hint, delta_hint_bytes);
     for (u32 i = 0; i < data_hints.size(); ++i) {
-        job.SetPrefetchHint(2 + i, data_hints[i].first, data_hints[i].second);
+        if (data_hints[i].first) job.SetPrefetchHint(2 + i, data_hints[i].first, data_hints[i].second);
     }
     draw_pipe->Push(std::move(job), kind, std::move(prepare), std::move(order));
     if (read_ahead_states && !compute) {

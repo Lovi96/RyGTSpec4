@@ -556,6 +556,7 @@ void DrawPipe::RunFast() {
             fast.pop_front();
             fast_after.store(fast.empty() ? ~u64{0} : fast.front().after, std::memory_order_release);
         }
+        ++t_recorder_jobs; // FEAT-SGT-094: no two draws stand side by side with this one between them
         work();
         ++fast_ran;
         std::scoped_lock lk{mutex};
@@ -791,13 +792,13 @@ void DrawPipe::Run(std::stop_token stop) {
                 }
                 batch.front().PrefetchHints();
             }
+            ++t_recorder_jobs; // FEAT-SGT-094
             static Common::SlowStage slow{Common::SlowSetting("SHADGT_SLOW_RECORDER")}; // DIAG-GT7-322
             slow.Begin();
 #ifdef RYGT_VR_DEV
             g_job_kind = 0;
             const u64 tsc = __rdtsc();
 #endif
-            ++t_recorder_jobs; // FEAT-SGT-094
             work();
 #ifdef RYGT_VR_DEV
             job_kinds[g_job_kind == 0 ? 0 : u64{g_job_kind} << 32 | g_job_width << 16 | g_job_height].Add(__rdtsc() - tsc);

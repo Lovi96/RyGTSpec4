@@ -4,7 +4,7 @@ Two ways, chosen by what each program can take.
 
 ## The game's own output
 
-GT7 1.71 has the console's Simulator Interface complete, and RyGT's network layer gives it real sockets. Nothing was
+GT7 1.71 (and 1.73, same packet) has the console's Simulator Interface complete, and RyGT's network layer gives it real sockets. Nothing was
 added for it. Tested on 2026-12-23 with stand-ins for both programs at once, 90 packets a second in a race.
 
 | Asks at | Answers to | Packet | Used by |
@@ -27,8 +27,11 @@ service's +0x1dc. Fields: `Decode` in `renderer/ryty_gpu/ryty_rig_core.h`.
 - **SimHub** (`RYGT_RIG_SIMHUB`): its "external sim" datagram to UDP 33760 on this PC. The definition file is
   `loader/launcher-gt7/rygt-gt7.simdef`; its field list, the `Fields` table and `Datagram` must stay the same, in the
   same order, or SimHub refuses the datagram: raise the layout's version and the signature in the tests with it.
+  SimHub looks which game runs only when a process starts or ends, and reads a new registration a few seconds after it
+  was written: the launcher registers when it opens and when the switch is set, not only at the game's start (FIX-GT7-851).
 - **Simucube Tuner** (`RYGT_RIG_PEDAL`): its open sc-api: shared memory names the ports and values, TCP registers, UDP
   carries the values. Only telemetry is asked for: RyGT never moves the pedal itself, its profile's effects do.
+  `RYGT_RIG_PEDAL_NO_REVS` sends the engine as standing still (FEAT-GT7-850): no engine rumble.
 
 At rest (paused, loading, menus, replays, no packet for 250 ms, the end of the game) both get zeros.
 

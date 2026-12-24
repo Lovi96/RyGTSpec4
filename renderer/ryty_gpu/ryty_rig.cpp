@@ -16,6 +16,7 @@
 #include "common/types.h"
 #include "ryty_rig.h"
 #include "ryty_rig_core.h"
+#include "ryty_gpu/ryty_vr_places.h"
 
 namespace RytyRig {
 namespace {
@@ -27,6 +28,10 @@ std::string Setting(const char* name) {
     const char* value = std::getenv(name);
     return value && std::strcmp(value, "0") != 0 ? value : "";
 }
+
+// FEAT-GT7-821: 1.73 has the code this file changes elsewhere. Any other version: 1.71's places, whose
+// check fails there.
+bool Is173() { return Vulkan::RytyVr::Places::Running() == Vulkan::RytyVr::Places::Update::V173; }
 
 // ---- The latest packet, from the game's thread ----
 
@@ -120,8 +125,11 @@ class TunerSender {
 public:
     void Start(const std::string& setting) {
         name = setting == "1" ? ScApi::CoreName : setting;
+        no_revs = !Setting("RYGT_RIG_PEDAL_NO_REVS").empty();
+        if (no_revs) std::fprintf(stderr, "[rig] Simucube Tuner gets no engine revs\n");
     }
-    void Send(const Car& car, double now) {
+    void Send(Car car, double now) {
+        if (no_revs) car.rpm = 0; // FEAT-GT7-850: as at rest: no engine rumble, whatever the pedal's profile says
         if (tcp != INVALID_SOCKET && now >= next_look) {
             next_look = now + 0.5;
             if (!Alive()) {
@@ -161,7 +169,7 @@ private:
     ScApi::Group group;
     std::size_t known{};
     double next_try{}, next_look{};
-    bool refused{};
+    bool refused{}, no_revs{};
 
     void Close() {
         if (tcp != INVALID_SOCKET) closesocket(tcp);
@@ -342,7 +350,7 @@ void Run(std::size_t which, std::string setting) {
 // Its traction control reading goes into the packet (flag 0x800, state 2: at work); the ABS one stands
 // beside it in the car's class but is left out. The update picks the player's car and asks it for the
 // first at one place (InstallAbs): the second is asked there too.
-constexpr int TcsSlot = 0x270, AbsSlot = 0x278;
+int g_tcs_slot = 0x270; // the ABS one is the next, then two for the trace; 1.73: 0x280 (FEAT-GT7-821)
 using CarReading = int(PS4_SYSV_ABI*)(void*);
 u8* g_base{};
 Aids g_aids;
@@ -351,19 +359,19 @@ u8 g_raw_aids[4]{};
 int PS4_SYSV_ABI AskCar(void* car) {
     const u8* const table = Read<u8*>(static_cast<const u8*>(car), 0);
     const auto ask = [&](int slot) { return Read<CarReading>(table, slot)(car); };
-    const int state = ask(TcsSlot);
-    g_aids.abs = ask(AbsSlot);
+    const int state = ask(g_tcs_slot);
+    g_aids.abs = ask(g_tcs_slot + 8);
     if (g_trace) {
         g_raw_aids[0] = static_cast<u8>(state);
         g_raw_aids[1] = static_cast<u8>(g_aids.abs);
-        g_raw_aids[2] = static_cast<u8>(ask(0x280));
-        g_raw_aids[3] = static_cast<u8>(ask(0x288));
+        g_raw_aids[2] = static_cast<u8>(ask(g_tcs_slot + 0x10));
+        g_raw_aids[3] = static_cast<u8>(ask(g_tcs_slot + 0x18));
         static const u8* known{};
         if (table != known) {
             known = table;
             std::fprintf(stderr, "[rig] the car's class: %llx, ABS from %llx\n",
                          static_cast<unsigned long long>(table - g_base),
-                         static_cast<unsigned long long>(Read<u8*>(table, AbsSlot) - g_base));
+                         static_cast<unsigned long long>(Read<u8*>(table, g_tcs_slot + 8) - g_base));
         }
     }
     return state;
@@ -390,8 +398,9 @@ bool Write(u8* at, T value) {
 
 void InstallAbs(u8* base) {
     g_base = base;
-    u8* const call = base + 0x1d11883; // call [rax+0x270], six bytes
-    if (!Is(call, {0xff, 0x90, 0x70, 0x02, 0, 0, 0x31, 0xc9, 0x83, 0xf8, 0x02})) {
+    if (Is173()) g_tcs_slot = 0x280;
+    u8* const call = base + (Is173() ? 0x1b2c663 : 0x1d11883); // call [rax+g_tcs_slot], six bytes
+    if (!Is(call, {0xff, 0x90, static_cast<u8>(g_tcs_slot & 255), 0x02, 0, 0, 0x31, 0xc9, 0x83, 0xf8, 0x02})) {
         std::fputs("[rig] the ABS state was not found: it is judged by the wheels\n", stderr);
         return;
     }
@@ -415,14 +424,19 @@ void InstallAbs(u8* base) {
 // hears a race nobody drives. The two it listens on, then the two it answers to.
 bool MovePorts(u8* base, int by) {
     constexpr struct {
-        u32 at;
+        u32 at[2]; // 1.71, 1.73
         u8 code;
         u16 port;
-    } Places[] = {{0x1d13eb2, 0xbe, 33739}, {0x1d13ee1, 0xbe, 33741}, {0x1d13f66, 0xba, 33740}, {0x1d13f86, 0xba, 33742}};
+    } Places[] = {{{0x1d13eb2, 0x1b2ec92}, 0xbe, 33739},
+                  {{0x1d13ee1, 0x1b2ecc1}, 0xbe, 33741},
+                  {{0x1d13f66, 0x1b2ed46}, 0xba, 33740},
+                  {{0x1d13f86, 0x1b2ed66}, 0xba, 33742}};
+    const int version = Is173() ? 1 : 0;
     for (const auto& p : Places)
-        if (!Is(base + p.at, {p.code, static_cast<u8>(p.port & 255), static_cast<u8>(p.port >> 8), 0, 0})) return false;
+        if (!Is(base + p.at[version], {p.code, static_cast<u8>(p.port & 255), static_cast<u8>(p.port >> 8), 0, 0}))
+            return false;
     for (const auto& p : Places)
-        if (!Write(base + p.at + 1, static_cast<u32>(p.port + by))) return false;
+        if (!Write(base + p.at[version] + 1, static_cast<u32>(p.port + by))) return false;
     return true;
 }
 

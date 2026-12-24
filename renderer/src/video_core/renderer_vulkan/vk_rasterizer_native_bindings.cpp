@@ -3771,14 +3771,13 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
             pipeline.IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
         const vk::DescriptorSet heap_set = heap->Set();
         const vk::PipelineLayout layout = pipeline.GetLayout();
-        auto& bound = s.bind->binding_commands;
         if (std::exchange(s.binding_commands_stale, false)) {
-            bound.Invalidate();
+            s.bind->binding_commands.Invalidate();
         }
-        bound.Prepare(layout, u32(bind_point), 0, s.pipelines.InvalidationEpoch());
-        if (!bound.SameSet(0, heap_set)) {
+        s.bind->binding_commands.Prepare(layout, u32(bind_point), 0, s.pipelines.InvalidationEpoch());
+        if (!s.bind->binding_commands.SameSet(0, heap_set)) {
             s.cmd.bindDescriptorSets(bind_point, layout, 0, heap_set, {});
-            bound.NoteSet(0, heap_set);
+            s.bind->binding_commands.NoteSet(0, heap_set);
         }
         s.cmd.pushConstants(layout, stage_flags, 0u, sizeof(b.push), &b.push);
     };

@@ -446,7 +446,7 @@ bool NativeRenderer::PassIsKept(const AmdGpu::Regs& regs, const GraphicsPipeline
     if (depth_used != m.depth_used ||
         (depth_used && m.depth_flags != (u32(control.depth_enable) |
                                          (u32(control.stencil_enable) << 1) |
-                                         (u32(control.depth_write_enable) << 2)))) {
+                                         (u32(!OneDepthView() && control.depth_write_enable) << 2)))) { // PERF-GT7-702
         return no(Native::MemoPassMemo);
     }
     if (depth_used &&

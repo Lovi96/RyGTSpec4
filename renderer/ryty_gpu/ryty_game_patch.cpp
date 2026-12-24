@@ -59,6 +59,7 @@
 #include "ryty_gpu/native/cascade_side.h"
 #include "ryty_gpu/native/entry_hook.h"
 #include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_places.h" // FEAT-GT7-821
 #include "ryty_gpu/ryty_wheel.h"
 #include "ryty_gpu/ryty_rig.h"
 #include "ryty_gpu/ryty_sophy.h"
@@ -170,6 +171,19 @@ constexpr MiscField kMiscFields[] = {
 constexpr u64 kMiscCtor = 0x6c7370;
 constexpr u64 kMiscCtorCalls[] = {0x10de5b9, 0x6c712a, 0x6c8faa};
 constexpr u64 kTextRvaShift = 0x10000;
+
+// FEAT-GT7-821: GT7's update 1.73 has the same code at other addresses. A place or a run of bytes that
+// differs is given for both updates; any game but 1.73 gets 1.71's, whose bytes are checked as before.
+bool Gt7Is173() {
+    return Vulkan::RytyVr::Places::Running() == Vulkan::RytyVr::Places::Update::V173;
+}
+struct Gt7Place {
+    u64 v171, v173;
+    operator u64() const { return Gt7Is173() ? v173 : v171; }
+};
+std::span<const u8> Gt7Bytes(std::span<const u8> v171, std::span<const u8> v173) {
+    return Gt7Is173() ? v173 : v171;
+}
 
 using MiscCtorFn = void(PS4_SYSV_ABI*)(void*);
 MiscCtorFn g_misc_ctor = nullptr;
@@ -534,9 +548,9 @@ bool RedirectCall(u8* base, u8* stub, u64 call_rva, u64 target_rva, void* hook, 
 // already given; each new one is added. GT7's BuildCarFromEntry (0x1aa0880) looks the entry's car
 // label up; the answer is swapped there, one new car for each car the game picked, and the entry's
 // colours are left to the new car's default. The player's own car (from the garage) goes another way.
-constexpr u64 kGt7EntryCarCall = 0x1aa090d;   // in BuildCarFromEntry: the car code of a label
-constexpr u64 kGt7CarOfLabel = 0x14dbce0;     // {bool, const s32*} (const std::string* label)
-constexpr u64 kGt7CarLabels = 0x14e91b0;      // const std::vector<std::string>* ()
+constexpr Gt7Place kGt7EntryCarCall{0x1aa090d, 0x2e294ee};   // in BuildCarFromEntry: the car code of a label
+constexpr Gt7Place kGt7CarOfLabel{0x14dbce0, 0x2b6f0d0};     // {bool, const s32*} (const std::string* label)
+constexpr Gt7Place kGt7CarLabels{0x14e91b0, 0x2b7c850};      // const std::vector<std::string>* ()
 struct Gt7CarCode {
     u64 known;
     const s32* code;
@@ -548,11 +562,11 @@ Gt7CarLabelsFn g_gt7_car_labels = nullptr;
 
 // The same for the player's own car: SHADGT_PLAYER_CAR=<car code>. The race takes a copy of the
 // garage's car (BuildEntries, 0x1aaaa1f); it becomes a new car of that code, in its default colour.
-constexpr u64 kGt7PlayerCarCall = 0x1aaaac6;   // in BuildEntries, on the player's car
-constexpr u64 kGt7PlayerCarTarget = 0x1aaafe0; // (car, float, float)
-constexpr u64 kGt7SetCarCode = 0x225f990;      // (car, code)
-constexpr u64 kGt7DefaultColour = 0x226ec20;   // s32 (car)
-constexpr u64 kGt7SetColour = 0x226e670;       // (car, colour)
+constexpr Gt7Place kGt7PlayerCarCall{0x1aaaac6, 0x2e3351e};   // in BuildEntries, on the player's car
+constexpr Gt7Place kGt7PlayerCarTarget{0x1aaafe0, 0x2e33a40}; // (car, float, float)
+constexpr Gt7Place kGt7SetCarCode{0x225f990, 0x2aa45a0};      // (car, code)
+constexpr Gt7Place kGt7DefaultColour{0x226ec20, 0x2ab36a0};   // s32 (car)
+constexpr Gt7Place kGt7SetColour{0x226e670, 0x2ab30f0};       // (car, colour)
 using Gt7PlayerCarFn = void*(PS4_SYSV_ABI*)(void*, float, float);
 u8* g_gt7_base = nullptr;
 s32 g_gt7_player_car = 0;
@@ -661,9 +675,13 @@ void InstallGt7RivalCars(u8* base) {
     }
     // Any car may race on snow and dirt: the entry's rules (0x1ab6xxx) no longer find a wrong tire there.
     // The menu's own question first: CourseUtil's IsTireValid(...) says yes: mov byte [rdi], 1; ret.
-    Apply(base, Patch{0x1090340 + kTextRvaShift, {0x55, 0x48, 0x89, 0xe5}, {0xc6, 0x07, 0x01, 0xc3}, "DIAG-GT7-808 any tire is valid"});
-    Apply(base, Patch{0x1ab67f4 + kTextRvaShift, {0x75, 0x11}, {0xeb, 0x11}, "DIAG-GT7-808 any tire on dirt"});
-    Apply(base, Patch{0x1ab6818 + kTextRvaShift, {0x0f, 0x84, 0xb3, 0x04, 0x00, 0x00}, {0x90, 0x90, 0x90, 0x90, 0x90, 0x90},
+    Apply(base, Patch{Gt7Place{0x1090340, 0x1145ff0} + kTextRvaShift, {0x55, 0x48, 0x89, 0xe5},
+                      {0xc6, 0x07, 0x01, 0xc3}, "DIAG-GT7-808 any tire is valid"});
+    Apply(base, Patch{Gt7Place{0x1ab67f4, 0x2e3f05f} + kTextRvaShift, {0x75, 0x11}, {0xeb, 0x11},
+                      "DIAG-GT7-808 any tire on dirt"});
+    const u8 far_off = Gt7Is173() ? 0xbf : 0xb3; // of the jump's distance
+    Apply(base, Patch{Gt7Place{0x1ab6818, 0x2e3f083} + kTextRvaShift, {0x0f, 0x84, far_off, 0x04, 0x00, 0x00},
+                      {0x90, 0x90, 0x90, 0x90, 0x90, 0x90},
                       "DIAG-GT7-808 any tire on snow"});
     g_gt7_car_of_label = reinterpret_cast<Gt7CarOfLabelFn>(base + kGt7CarOfLabel + kTextRvaShift);
     g_gt7_car_labels = reinterpret_cast<Gt7CarLabelsFn>(base + kGt7CarLabels + kTextRvaShift);
@@ -1142,9 +1160,9 @@ void InstallScriptPatches(u8* base) {
 // the time it was loaded in stderr. Since version 15 a script's body is encrypted: the loader reads
 // the "ADCH015" header and 16 bytes, makes a decrypting stream from them and reads through it. What
 // that stream's read returns is saved, so this sees what the game itself gets.
-constexpr u64 kGt7MakeScriptStream = 0x2bec690;     // void make(Stream** out, Stream** in, u8* iv)
-constexpr u64 kGt7MakeScriptStreamCall = 0x2b7e712; // its call in the script loader
-constexpr u64 kGt7ScriptStreamRead = 0x2beb2f0;     // u64 read(Stream*, u8* to, u64 size)
+constexpr Gt7Place kGt7MakeScriptStream{0x2bec690, 0x294bc10};     // void make(Stream** out, Stream** in, u8* iv)
+constexpr Gt7Place kGt7MakeScriptStreamCall{0x2b7e712, 0x28dbcd3}; // its call in the script loader
+constexpr Gt7Place kGt7ScriptStreamRead{0x2beb2f0, 0x294a870};     // u64 read(Stream*, u8* to, u64 size)
 constexpr u8 kGt7ScriptStreamReadStart[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41,
                                             0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x78};
 using MakeScriptStreamFn = void(PS4_SYSV_ABI*)(void**, void*, void*);
@@ -2443,15 +2461,19 @@ constexpr s32 kTourPagePriority = -10;
 // 0x1839b61, its byte 4 at 0x1839b67) keeps bit 32 (0xff): one byte, written while the game runs,
 // either value a whole instruction; 0xfe again at its release.
 void SetTourFaceCull(bool keep_covered) {
-    static constexpr u64 kCullMask = 0x1839b61;
-    static constexpr u8 kExpected[] = {0x48, 0xb9, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xff,
-                                       0x48, 0x21, 0x88, 0x4c, 0x02, 0x00, 0x00};
+    static constexpr Gt7Place kCullMask{0x1839b61, 0x16d3f41};
+    static constexpr u8 kExpected171[] = {0x48, 0xb9, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xff,
+                                          0x48, 0x21, 0x88, 0x4c, 0x02, 0x00, 0x00};
+    // FEAT-GT7-821: the flags are at +0x240 in 1.73
+    static constexpr u8 kExpected173[] = {0x48, 0xb9, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xff,
+                                          0x48, 0x21, 0x88, 0x40, 0x02, 0x00, 0x00};
     static u8* const mask_byte = []() -> u8* {
+        const auto expected = Gt7Bytes(kExpected171, kExpected173);
         u8* at = reinterpret_cast<u8*>(GetModuleHandleA(nullptr)) + kCullMask;
         MEMORY_BASIC_INFORMATION info{};
         if (!VirtualQuery(at, &info, sizeof(info)) || info.State != MEM_COMMIT ||
-            at + sizeof(kExpected) > static_cast<u8*>(info.BaseAddress) + info.RegionSize ||
-            std::memcmp(at, kExpected, sizeof(kExpected)) != 0) {
+            at + expected.size() > static_cast<u8*>(info.BaseAddress) + info.RegionSize ||
+            std::memcmp(at, expected.data(), expected.size()) != 0) {
             return nullptr;
         }
         return at + 6;
@@ -4013,22 +4035,22 @@ void InstallGt7ScriptDump(u8* base) {
 // the file <marker>.stopped remembers the first time), so a load that never finishes can't hold back
 // the parts after it. The reward screen loads nothing the hooks see: a minute after its marker is
 // written, the preparation is over.
-constexpr u64 kGt7LoadLodCarJump = 0x21c1457;
-constexpr u64 kGt7LoadLodCarWithInteriorJump = 0x21c146a;
-constexpr u64 kGt7LoadInteriorWithLodCarJump = 0x21c147d;
-constexpr u64 kGt7CarCommand = 0x208d0d0; // void (scene, args, model type, interior, x)
+constexpr Gt7Place kGt7LoadLodCarJump{0x21c1457, 0x1fb2ab7};
+constexpr Gt7Place kGt7LoadLodCarWithInteriorJump{0x21c146a, 0x1fb2aca};
+constexpr Gt7Place kGt7LoadInteriorWithLodCarJump{0x21c147d, 0x1fb2add};
+constexpr Gt7Place kGt7CarCommand{0x208d0d0, 0x1e7c2d0}; // void (scene, args, model type, interior, x)
 // FEAT-SGT-385: loadCar's tail jump (type 1, with interior: the showroom's model), to the same command.
-constexpr u64 kGt7LoadCarJump = 0x21c143d;
-constexpr u64 kGt7LoadCourseJump = 0x21bd872;
-constexpr u64 kGt7LoadCourseWithCrowdJump = 0x21be3c5;
-constexpr u64 kGt7LoadCourseHandler = 0x21bd880; // void (scene, args, crowd)
+constexpr Gt7Place kGt7LoadCarJump{0x21c143d, 0x1fb2a9d};
+constexpr Gt7Place kGt7LoadCourseJump{0x21bd872, 0x1faeed2};
+constexpr Gt7Place kGt7LoadCourseWithCrowdJump{0x21be3c5, 0x1fafa25};
+constexpr Gt7Place kGt7LoadCourseHandler{0x21bd880, 0x1faeee0}; // void (scene, args, crowd)
 constexpr double kPrepareRewardSeconds = 60.0;
 // FEAT-SGT-318: MSceneFace.execCommand's call that queues a command (eboot 1.71 0xbbfcde, to
 // 0x2179500): (queue, 0, text, 0, -1), the queue being the scene's (scene + 0x238) + 0x38 (as the
 // caller computes it). The queue keeps its own copy of the text and drops what comes past 1,023
 // waiting commands; its count of them is at queue + 0x20.
-constexpr u64 kGt7SceneQueueCall = 0xbbfcde;
-constexpr u64 kGt7SceneQueuePush = 0x2179500;
+constexpr Gt7Place kGt7SceneQueueCall{0xbbfcde, 0xc3222e};
+constexpr Gt7Place kGt7SceneQueuePush{0x2179500, 0x1f6a940};
 constexpr u64 kGt7SceneQueueOwner = 0x238;
 constexpr u64 kGt7SceneQueueOffset = 0x38;
 constexpr u64 kGt7SceneQueueCount = 0x20;
@@ -4041,13 +4063,17 @@ QueuePushFn g_queue_push = nullptr;
 // FEAT-SGT-325: MSceneFace's other command calls: another call of the same push (eboot 0xbbfbec,
 // with a = 2), and one into the scene's second queue (0xbbfd53 to 0x21793b0: (owner + 0x70, 0,
 // text, 0, -1)).
-constexpr u64 kGt7SceneQueueCallOther = 0xbbfbec;
-constexpr u64 kGt7SceneQueueCallSecond = 0xbbfd53;
-constexpr u64 kGt7SceneQueuePushSecond = 0x21793b0;
+constexpr Gt7Place kGt7SceneQueueCallOther{0xbbfbec, 0xc3213c};
+constexpr Gt7Place kGt7SceneQueueCallSecond{0xbbfd53, 0xc322a3};
+constexpr Gt7Place kGt7SceneQueuePushSecond{0x21793b0, 0x1f6a7f0};
 QueuePushFn g_queue_push_second = nullptr;
 // FEAT-SGT-326: the scene's command runner and its calls (PrepareExecCommand).
-constexpr u64 kGt7SceneExec = 0x208ad70;
-constexpr std::array<u64, 5> kGt7SceneExecCalls{0x208b38c, 0x208c570, 0x2098402, 0x2098d5c, 0x21dfce8};
+constexpr Gt7Place kGt7SceneExec{0x208ad70, 0x1e79f70};
+constexpr std::array<Gt7Place, 5> kGt7SceneExecCalls{{{0x208b38c, 0x1e7a58c},
+                                                      {0x208c570, 0x1e7b770},
+                                                      {0x2098402, 0x1e879e2},
+                                                      {0x2098d5c, 0x1e88054},
+                                                      {0x21dfce8, 0x1fd1d08}}};
 using CarCommandFn = void(PS4_SYSV_ABI*)(void*, void*, u32, u8, u8);
 using CourseCommandFn = void(PS4_SYSV_ABI*)(void*, void*, s32);
 CarCommandFn g_car_command = nullptr;
@@ -5678,8 +5704,8 @@ void PrepareWatch() {
 // 0xbc8d40: (string*, const char*)); that call is redirected here. The handler is the setup's return
 // address, four words above this call's own on the stack; the log names it by its GT7.exe address,
 // as the command list does. Only the text is read.
-constexpr u64 kGt7ArgsCopyCall = 0x3028e29;
-constexpr u64 kGt7ArgsCopy = 0xbc8d40;
+constexpr Gt7Place kGt7ArgsCopyCall{0x3028e29, 0x31494d9};
+constexpr Gt7Place kGt7ArgsCopy{0xbc8d40, 0xc3b1e0};
 constexpr size_t kSceneCommandLogMax = 20000;
 using ArgsCopyFn = void(PS4_SYSV_ABI*)(void*, const char*);
 ArgsCopyFn g_args_copy = nullptr;
@@ -6211,8 +6237,8 @@ bool Gt7RenderWaitNow() {
 // read's start until the pump has finished it. The pump starts one chunk on each loader
 // that has its stream. The update holds the work's own lock around the call and the workers take
 // another one, so running the pump again here is what the next frame's update would do.
-constexpr u64 kGt7ShapePumpCall = 0x269874e;
-constexpr u64 kGt7ShapePump = 0x2698fb0;
+constexpr Gt7Place kGt7ShapePumpCall{0x269874e, 0x23f16ce};
+constexpr Gt7Place kGt7ShapePump{0x2698fb0, 0x23f1f30};
 using ShapePumpFn = void(PS4_SYSV_ABI*)(void*);
 ShapePumpFn g_gt7_shape_pump = nullptr;
 u32 g_gt7_shape_pump_budget_ms = 0;
@@ -6637,7 +6663,7 @@ void InstallGtsRaceStartSignal(u8* base) {
 // SHADGT_GT7_OCCLUSION=cpu applies GAME-003.
 // FEAT-GT7-300: on by default for a headset. There the recorder's time per draw is the limit, not the
 // GPU's, and the answers read back from the GPU cost a wait each: 36 pictures a second became 41.
-constexpr u64 kGt7OcclusionMode = 0x363f2b0;
+constexpr Gt7Place kGt7OcclusionMode{0x363f2b0, 0x37d1360};
 constexpr u8 kGt7OcclusionModeCode[] = {
     0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x1d,
     0x20, 0xfa, 0xf2, 0x01, 0x48, 0x8d, 0x3d, 0xff, 0xd9, 0xbe, 0x00, 0x48,
@@ -6648,19 +6674,30 @@ constexpr u8 kGt7OcclusionModeCode[] = {
     0x71, 0x00, 0x0f, 0x0b, 0xb8, 0x63, 0x73, 0x00, 0x00, 0x33, 0x45, 0xd0,
     0x0f, 0xb6, 0x4d, 0xd2, 0x66, 0x09, 0xc1, 0x74, 0xd3, 0x31, 0xc0, 0x81,
     0x7d, 0xd0, 0x63, 0x70, 0x75, 0x00, 0x75, 0xc8, 0xeb, 0xcb};
+constexpr u8 kGt7OcclusionModeCode173[] = { // FEAT-GT7-821: only the distances differ
+    0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x1d,
+    0x80, 0x98, 0x1c, 0x02, 0x48, 0x8d, 0x3d, 0x66, 0x4c, 0xce, 0x00, 0x48,
+    0x8d, 0x75, 0xd0, 0xba, 0x20, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x03, 0x48,
+    0x89, 0x45, 0xf0, 0xe8, 0x64, 0xe9, 0xcc, 0xff, 0x85, 0xc0, 0x75, 0x1c,
+    0xb8, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x0b, 0x48, 0x3b, 0x4d, 0xf0,
+    0x75, 0x07, 0x48, 0x83, 0xc4, 0x28, 0x5b, 0x5d, 0xc3, 0xe8, 0x06, 0x6f,
+    0x7f, 0x00, 0x0f, 0x0b, 0xb8, 0x63, 0x73, 0x00, 0x00, 0x33, 0x45, 0xd0,
+    0x0f, 0xb6, 0x4d, 0xd2, 0x66, 0x09, 0xc1, 0x74, 0xd3, 0x31, 0xc0, 0x81,
+    0x7d, 0xd0, 0x63, 0x70, 0x75, 0x00, 0x75, 0xc8, 0xeb, 0xcb};
 constexpr u64 kGt7OcclusionModeOne = 0x31; // the 1 of "mov eax, 1"
 
 void InstallGt7CpuOcclusion(u8* base) {
     const u64 rva = kGt7OcclusionMode + kTextRvaShift;
     const u8* const code = base + rva;
-    if (!ReadableRange(code, sizeof(kGt7OcclusionModeCode)) ||
-        std::memcmp(code, kGt7OcclusionModeCode, sizeof(kGt7OcclusionModeCode)) != 0) {
+    const auto expected = Gt7Bytes(kGt7OcclusionModeCode, kGt7OcclusionModeCode173);
+    if (!ReadableRange(code, expected.size()) ||
+        std::memcmp(code, expected.data(), expected.size()) != 0) {
         // GT Sport, or a GT7 version this address is not for.
         char name[MAX_PATH]{};
         GetModuleFileNameA(nullptr, name, sizeof(name));
         if (std::string_view{name}.ends_with("GT7.exe") || std::string_view{name}.ends_with("Gran Turismo 7.exe")) { // FEAT-RT-082
             std::fprintf(stderr, "[patch] GAME-003: the occlusion choice is not where version 1.71 "
-                                 "has it, GT7 picks its occlusion culling itself\n");
+                                 "or 1.73 has it, GT7 picks its occlusion culling itself\n");
         }
         return;
     }
@@ -6682,10 +6719,10 @@ void InstallGt7CpuOcclusion(u8* base) {
 // SHADGT_GT7_JOB_IDLE_US of idling without a break (500), the thread sleeps
 // SHADGT_GT7_JOB_SLEEP_US (250) on a high-resolution timer per pass, until work comes. Any work
 // (a pass more than 50 us after the last) starts the count again. SHADGT_GT7_JOB_IDLE_US=0: off.
-constexpr u64 kGt7JobIdleBackEdge = 0x333d085; // cmp byte [r14+0x1a],0 ; je loop head
+constexpr Gt7Place kGt7JobIdleBackEdge{0x333d085, 0x345d2d5}; // cmp byte [r14+0x1a],0 ; je loop head
 constexpr u8 kGt7JobIdleBackEdgeCode[] = {0x41, 0x80, 0x7e, 0x1a, 0x00, 0x0f, 0x84, 0x50, 0xff,
                                           0xff, 0xff};
-constexpr u64 kGt7JobIdleResume = 0x333cfe2; // the loop head after its PAUSE
+constexpr Gt7Place kGt7JobIdleResume{0x333cfe2, 0x345d232}; // the loop head after its PAUSE
 // push rax..r11 (volatile), pushfq; align; save xmm0-5; mov rax,<hook>; call rax; restore;
 // pause; jmp qword [rip] (the resume address follows the stub).
 constexpr u8 kGt7JobIdleStub[] = {
@@ -7503,15 +7540,18 @@ void InstallUi4kImagesGt7(u8* base) {
             return;
         }
     }
+    // FEAT-GT7-821: the flag's distance from its first writer, 1.73's and 1.71's
+    const u8 far_1 = Gt7Is173() ? 0xdd : 0xed, far_2 = Gt7Is173() ? 0x48 : 0x1d;
+    const u8 far_3 = Gt7Is173() ? 0x10 : 0xae, far_4 = Gt7Is173() ? 0x05 : 0x04;
     const Patch patches[] = {
-        {0x181bc7c, {0x20, 0xd0, 0x88, 0x05, 0xed, 0x1d, 0xae, 0x04},
-         {0xb0, 0x01, 0x88, 0x05, 0xed, 0x1d, 0xae, 0x04},
+        {Gt7Place{0x181bc7c, 0x16b638c}, {0x20, 0xd0, 0x88, 0x05, far_1, far_2, far_3, far_4},
+         {0xb0, 0x01, 0x88, 0x05, far_1, far_2, far_3, far_4},
          "DLSS-GT7-005 4K interface images (1/2)"},
-        {0x18f3751, {0x20, 0xca, 0x40, 0x38, 0xd6, 0x0f, 0x85, 0xc2, 0x02, 0x00, 0x00},
+        {Gt7Place{0x18f3751, 0x1792bb1}, {0x20, 0xca, 0x40, 0x38, 0xd6, 0x0f, 0x85, 0xc2, 0x02, 0x00, 0x00},
          {0xb2, 0x01, 0x40, 0x38, 0xd6, 0x0f, 0x85, 0xc2, 0x02, 0x00, 0x00},
          "DLSS-GT7-005 4K interface images (2/2)"},
     };
-    constexpr u64 flag_rva = 0x62fda71;
+    const u64 flag_rva = Gt7Place{0x62fda71, 0x67bac71};
     // Both writers and the flag are checked before anything changes: another executable must not
     // get half of this.
     for (const Patch& patch : patches) {
@@ -8167,10 +8207,11 @@ void InstallSceneHistoryOrigins(u8* base) {
 // composition) read it from there, so the targets keep their size and nothing else is patched.
 // One scale for both axes: SHADGT_SCENE_HEIGHT / 1080 (the width must be 16:9 of it).
 namespace Gt7SceneScale {
-constexpr u64 kSettingsMake = 0x27a2990; // exe RVA
-constexpr u64 kSettingsSlot = 0x6415300; // exe RVA of the pointer the maker stores
+constexpr Gt7Place kSettingsMake{0x27a2990, 0x25006f0}; // exe RVA
+constexpr Gt7Place kSettingsSlot{0x6415300, 0x68cc460}; // exe RVA of the pointer the maker stores
 constexpr u8 kMakePrologue[]{0x55, 0x48, 0x89, 0xe5, 0x53, 0x50}; // push rbp; mov rbp,rsp; push rbx; push rax
 constexpr u8 kMakeStore[]{0x48, 0x89, 0x1d, 0x37, 0x29, 0xc7, 0x03}; // 0x27a29c2: mov [rip+..], rbx
+constexpr u8 kMakeStore173[]{0x48, 0x89, 0x1d, 0x37, 0xbd, 0x3c, 0x04}; // FEAT-GT7-821: 0x2500722
 constexpr u8 kScaleRead[]{0xc5, 0xfa, 0x10, 0x40, 0x28};                // vmovss xmm0, [rax+0x28]
 using MakeFn = void(PS4_SYSV_ABI*)();
 MakeFn g_make{};
@@ -8212,9 +8253,11 @@ void Install(u8* base) {
     const auto matches = [&](u64 rva, std::span<const u8> expected) {
         return std::memcmp(base + rva, expected.data(), expected.size()) == 0;
     };
-    if (!matches(kSettingsMake, kMakePrologue) || !matches(0x27a29c2, kMakeStore) ||
-        !matches(0x1eef329, kScaleRead) || !matches(0x20aad4f, kScaleRead) ||
-        !matches(0x371a6e9, kScaleRead)) {
+    if (!matches(kSettingsMake, kMakePrologue) ||
+        !matches(Gt7Place{0x27a29c2, 0x2500722}, Gt7Bytes(kMakeStore, kMakeStore173)) ||
+        !matches(Gt7Place{0x1eef329, 0x1d0b603}, kScaleRead) ||
+        !matches(Gt7Place{0x20aad4f, 0x1e9a02f}, kScaleRead) ||
+        !matches(Gt7Place{0x371a6e9, 0x38a8779}, kScaleRead)) {
         std::fprintf(stderr, "[patch] FEAT-GT7-194: render settings code differs (another GT7 "
                              "version); scene render scale not applied\n");
         return;
@@ -8435,13 +8478,13 @@ void InstallGt7SkipIntro(u8* base) {
 // data and compare. SHADGT_DIAG_CIPHER=1: calls, MB and time a second on stderr.
 namespace Gt7Cipher {
 
-constexpr u64 kXor = 0x3326e10;         // void xor(Cipher* self, u8* data, s64 size, u64 offset)
-constexpr u64 kLoop = 0x3326f4b;        // keystream merge and the byte loop
-constexpr u64 kJoin = 0x3326e50;        // the block computation, after the seek
-constexpr u64 kResume = 0x3326e5f;      // after the three loads moved to the stub
-constexpr u64 kEpilogue = 0x3327092;    // stack check and return
-constexpr u64 kDefaultSeek = 0x2bec400; // vtable +0x8 that the code inlines
-constexpr u64 kDefaultNext = 0x2bec410; // vtable +0x10 that the code inlines
+constexpr Gt7Place kXor{0x3326e10, 0x3446eb0};         // void xor(Cipher* self, u8* data, s64 size, u64 offset)
+constexpr Gt7Place kLoop{0x3326f4b, 0x3446feb};        // keystream merge and the byte loop
+constexpr Gt7Place kJoin{0x3326e50, 0x3446ef0};        // the block computation, after the seek
+constexpr Gt7Place kResume{0x3326e5f, 0x3446eff};      // after the three loads moved to the stub
+constexpr Gt7Place kEpilogue{0x3327092, 0x3447132};    // stack check and return
+constexpr Gt7Place kDefaultSeek{0x2bec400, 0x294ba40}; // vtable +0x8 that the code inlines
+constexpr Gt7Place kDefaultNext{0x2bec410, 0x294ba50}; // vtable +0x10 that the code inlines
 
 constexpr u8 kEntryBytes[] = {
     0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83,
@@ -8465,6 +8508,30 @@ constexpr u8 kTailBytes[] = {
     0xfa, 0x6f, 0x4f, 0x18, 0xc5, 0xfa, 0x6f, 0x57, 0x28, 0xc5, 0xfa, 0x6f, 0x5f, 0x38, 0xb8,
     0x0a, 0x00, 0x00, 0x00, 0xc5, 0xf9, 0x6f, 0xfb, 0xc5, 0xf9, 0x6f, 0xea, 0xc5, 0xf9, 0x6f,
     0xf1, 0xc5, 0xf9, 0x6f, 0xe0, 0xe9, 0xbe, 0xfe, 0xff, 0xff, 0xe8, 0xb4, 0x18, 0xa3, 0x00,
+    0x0f, 0x0b};
+// FEAT-GT7-821: the same code in 1.73; only the distances differ.
+constexpr u8 kEntryBytes173[] = {
+    0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83,
+    0xec, 0x48, 0x4c, 0x8b, 0x35, 0x28, 0x3d, 0x55, 0x02, 0x4c, 0x8d, 0x0d, 0x71, 0x4b, 0x50,
+    0xff, 0x49, 0x8b, 0x06, 0x48, 0x89, 0x45, 0xd0, 0x48, 0x89, 0xc8, 0x4c, 0x8b, 0x07, 0x48,
+    0xc1, 0xe8, 0x06, 0x4d, 0x8b, 0x40, 0x08, 0x4d, 0x39, 0xc8, 0x0f, 0x85, 0xa1, 0x02, 0x00,
+    0x00, 0x89, 0x47, 0x38, 0xc5, 0xfa, 0x6f, 0x47, 0x08, 0xc5, 0xfa, 0x6f, 0x4f, 0x18, 0xc5,
+    0xfa, 0x6f, 0x57, 0x28, 0xc5, 0xfa, 0x6f, 0x5f, 0x38, 0xc5, 0x7a, 0x6f, 0x0d, 0x04, 0x93,
+    0xd6, 0x00, 0xc5, 0x79, 0x6f, 0x15, 0x0c, 0x51, 0xd7, 0x00};
+constexpr u8 kLoopBytes173[] = {
+    0xc5, 0xd9, 0xfe, 0xc0, 0x48, 0x85, 0xd2, 0xc5, 0xc9, 0xfe, 0xc9, 0xc5, 0xd1, 0xfe, 0xd2,
+    0xc5, 0xc1, 0xfe, 0xdb, 0xc5, 0xfa, 0x7f, 0x45, 0x90, 0xc5, 0xfa, 0x7f, 0x4d, 0xa0, 0xc5,
+    0xfa, 0x7f, 0x55, 0xb0, 0xc5, 0xfa, 0x7f, 0x5d, 0xc0, 0x0f, 0x8e, 0x1a, 0x01, 0x00, 0x00,
+    0x48, 0x01, 0xf2, 0x83, 0xe1, 0x3f, 0x4c, 0x8d, 0x3d, 0x2b, 0x4a, 0x50, 0xff, 0x8a, 0x44,
+    0x0d, 0x90, 0x30, 0x06, 0x48, 0x83, 0xf9, 0x3f, 0x0f, 0x83, 0x15, 0x01, 0x00, 0x00, 0x48,
+    0xff, 0xc1, 0x48, 0xff, 0xc6, 0x48, 0x39, 0xd6, 0x72, 0xe5, 0xe9, 0xed, 0x00, 0x00, 0x00};
+constexpr u8 kTailBytes173[] = {
+    0x49, 0x8b, 0x06, 0x48, 0x3b, 0x45, 0xd0, 0x75, 0x4c, 0x48, 0x83, 0xc4, 0x48, 0x5b, 0x41,
+    0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, 0x5d, 0xc3, 0x48, 0x8b, 0x07, 0x48, 0x8b, 0x40,
+    0x10, 0x4c, 0x39, 0xf8, 0x75, 0x5b, 0xff, 0x47, 0x38, 0xc5, 0xfa, 0x6f, 0x47, 0x08, 0xc5,
+    0xfa, 0x6f, 0x4f, 0x18, 0xc5, 0xfa, 0x6f, 0x57, 0x28, 0xc5, 0xfa, 0x6f, 0x5f, 0x38, 0xb8,
+    0x0a, 0x00, 0x00, 0x00, 0xc5, 0xf9, 0x6f, 0xfb, 0xc5, 0xf9, 0x6f, 0xea, 0xc5, 0xf9, 0x6f,
+    0xf1, 0xc5, 0xf9, 0x6f, 0xe0, 0xe9, 0xbe, 0xfe, 0xff, 0xff, 0xe8, 0x24, 0x11, 0xb8, 0x00,
     0x0f, 0x0b};
 
 using XorFn = void(PS4_SYSV_ABI*)(void*, u8*, s64, u64);
@@ -8782,11 +8849,14 @@ void Install(u8* base) {
         return;
     }
     u8* const entry = base + kXor + kTextRvaShift;
+    const auto same = [&](u64 place, std::span<const u8> bytes) {
+        return std::memcmp(base + place + kTextRvaShift, bytes.data(), bytes.size()) == 0;
+    };
     MEMORY_BASIC_INFORMATION info{};
     if (!VirtualQuery(entry, &info, sizeof(info)) || info.State != MEM_COMMIT ||
-        std::memcmp(entry, kEntryBytes, sizeof(kEntryBytes)) != 0 ||
-        std::memcmp(base + kLoop + kTextRvaShift, kLoopBytes, sizeof(kLoopBytes)) != 0 ||
-        std::memcmp(base + kEpilogue + kTextRvaShift, kTailBytes, sizeof(kTailBytes)) != 0) {
+        !same(kXor, Gt7Bytes(kEntryBytes, kEntryBytes173)) ||
+        !same(kLoop, Gt7Bytes(kLoopBytes, kLoopBytes173)) ||
+        !same(kEpilogue, Gt7Bytes(kTailBytes, kTailBytes173))) {
         if (asked) {
             std::fprintf(stderr, "[patch] PERF-GT7-113: original bytes differ, not applied\n");
         }
@@ -9201,29 +9271,43 @@ void InstallGtsProOutputLock(u8* base) {
 // copies), which a resume keeps on every kernel. The registers end with the same low halves as
 // before (xmm0 = block[0..16), xmm1 = block[16..32)); their upper halves are dead (xmm0 is
 // loaded again and xmm1 is not read before both functions return). Applied only where all four
-// sites hold GT7 1.71's bytes. SHADGT_GT7_JOB_XMM_COPY=0 turns it off.
+// sites hold GT7 1.71's or 1.73's bytes. SHADGT_GT7_JOB_XMM_COPY=0 turns it off.
 namespace Gt7JobXmmCopy {
 
+enum class Job : u8 { Rbx, R12, R13 }; // the register that holds the job
 struct Site {
     u64 rva;
-    bool r12; // the job in r12 (else rbx)
+    Job job;
 };
-constexpr Site kSites[] = {{0x220f22b, true}, {0x220f522, false}, {0x239b2eb, true}, {0x239b54b, false}};
+constexpr Site kSites171[] = {
+    {0x220f22b, Job::R12}, {0x220f522, Job::Rbx}, {0x239b2eb, Job::R12}, {0x239b54b, Job::Rbx}};
+constexpr Site kSites173[] = { // FEAT-GT7-821
+    {0x20c4569, Job::R13}, {0x20c47ec, Job::Rbx}, {0x20012a9, Job::R13}, {0x20015a2, Job::Rbx}};
 // vmovups ymm0,[rbp-0x60]; vmovups ymm1,[rbp-0x50]; vmovups [job+8],ymm0; vmovups [job+0x18],ymm1
 constexpr u8 kR12Bytes[] = {0xc5, 0xfc, 0x10, 0x45, 0xa0, 0xc5, 0xfc, 0x10, 0x4d, 0xb0, 0xc4, 0xc1,
                             0x7c, 0x11, 0x44, 0x24, 0x08, 0xc4, 0xc1, 0x7c, 0x11, 0x4c, 0x24, 0x18};
 constexpr u8 kRbxBytes[] = {0xc5, 0xfc, 0x10, 0x45, 0xa0, 0xc5, 0xfc, 0x10, 0x4d, 0xb0,
                             0xc5, 0xfc, 0x11, 0x43, 0x08, 0xc5, 0xfc, 0x11, 0x4b, 0x18};
+constexpr u8 kR13Bytes[] = {0xc5, 0xfc, 0x10, 0x45, 0xa0, 0xc5, 0xfc, 0x10, 0x4d, 0xb0, 0xc4,
+                            0xc1, 0x7c, 0x11, 0x45, 0x08, 0xc4, 0xc1, 0x7c, 0x11, 0x4d, 0x18};
+
+std::span<const u8> BytesOf(const Site& site) {
+    if (site.job == Job::Rbx) {
+        return kRbxBytes;
+    }
+    return site.job == Job::R12 ? std::span<const u8>{kR12Bytes} : std::span<const u8>{kR13Bytes};
+}
 
 void Install(u8* base) {
     const char* env = std::getenv("SHADGT_GT7_JOB_XMM_COPY");
     if (env && env[0] == '0') {
         return;
     }
-    for (const Site& site : kSites) {
-        const u8* bytes = site.r12 ? kR12Bytes : kRbxBytes;
-        const size_t size = site.r12 ? sizeof(kR12Bytes) : sizeof(kRbxBytes);
-        if (!ReadableRange(base + site.rva, size) || std::memcmp(base + site.rva, bytes, size) != 0) {
+    const std::span<const Site> sites = Gt7Is173() ? kSites173 : kSites171;
+    for (const Site& site : sites) {
+        const auto bytes = BytesOf(site);
+        if (!ReadableRange(base + site.rva, bytes.size()) ||
+            std::memcmp(base + site.rva, bytes.data(), bytes.size()) != 0) {
             // GT Sport, or another GT7 build: silent unless the switch was set.
             if (env && env[0]) {
                 std::fprintf(stderr, "[patch] FIX-GT7-201: original bytes differ, not applied\n");
@@ -9239,11 +9323,13 @@ void Install(u8* base) {
     std::vector<u8> code;
     std::vector<size_t> starts;
     const auto bytes = [&](std::initializer_list<u8> list) { code.insert(code.end(), list); };
-    for (const Site& site : kSites) {
+    for (const Site& site : sites) {
         starts.push_back(code.size());
         const auto store = [&](u8 reg, u8 disp) { // vmovups [job+disp], xmm<reg>
-            if (site.r12) {
+            if (site.job == Job::R12) {
                 bytes({0xc4, 0xc1, 0x78, 0x11, static_cast<u8>(0x44 | (reg << 3)), 0x24, disp});
+            } else if (site.job == Job::R13) { // no SIB byte
+                bytes({0xc4, 0xc1, 0x78, 0x11, static_cast<u8>(0x45 | (reg << 3)), disp});
             } else {
                 bytes({0xc5, 0xf8, 0x11, static_cast<u8>(0x43 | (reg << 3)), disp});
             }
@@ -9255,8 +9341,7 @@ void Install(u8* base) {
         bytes({0xc5, 0xf8, 0x10, 0x4d, 0xc0}); // vmovups xmm1, [rbp-0x40]
         store(1, 0x28);
         bytes({0xc5, 0xf8, 0x10, 0x4d, 0xb0}); // vmovups xmm1, [rbp-0x50] (as the game leaves it)
-        const u64 back = reinterpret_cast<u64>(base + site.rva + (site.r12 ? sizeof(kR12Bytes)
-                                                                           : sizeof(kRbxBytes)));
+        const u64 back = reinterpret_cast<u64>(base + site.rva + BytesOf(site).size());
         bytes({0xff, 0x25, 0, 0, 0, 0}); // jmp [rip] -> after the game's four instructions
         for (int i = 0; i < 8; ++i) code.push_back(static_cast<u8>(back >> (8 * i)));
     }
@@ -9269,21 +9354,20 @@ void Install(u8* base) {
     }
     FlushInstructionCache(GetCurrentProcess(), stubs, code.size());
     int applied = 0;
-    for (size_t i = 0; i < std::size(kSites); ++i) {
-        const Site& site = kSites[i];
-        const u8* original = site.r12 ? kR12Bytes : kRbxBytes;
-        const size_t size = site.r12 ? sizeof(kR12Bytes) : sizeof(kRbxBytes);
+    for (size_t i = 0; i < sites.size(); ++i) {
+        const Site& site = sites[i];
+        const auto original = BytesOf(site);
         const auto distance = reinterpret_cast<intptr_t>(stubs + starts[i]) -
                               reinterpret_cast<intptr_t>(base + site.rva + 5);
         if (distance < INT32_MIN || distance > INT32_MAX) {
             continue;
         }
         // jmp stub; int3 for the rest (nothing branches into these instructions).
-        std::vector<u8> replacement(size, 0xcc);
+        std::vector<u8> replacement(original.size(), 0xcc);
         replacement[0] = 0xe9;
         const s32 relative = static_cast<s32>(distance);
         std::memcpy(replacement.data() + 1, &relative, sizeof(relative));
-        applied += Apply(base, Patch{site.rva, std::vector<u8>(original, original + size),
+        applied += Apply(base, Patch{site.rva, std::vector<u8>(original.begin(), original.end()),
                                      replacement, "FIX-GT7-201 frame-job copy with XMM moves"})
                        ? 1
                        : 0;
@@ -9315,26 +9399,35 @@ namespace Gt7RaceContextGuard {
 
 // mov rbx,[r13+0x60] (control block); mov r15,[r13+0x58] (pointer); test rbx,rbx; jz kNoRef.
 // The two loads (8 bytes) become a jmp to the stub.
-constexpr u64 kLoad = 0x1eaa889;
+constexpr Gt7Place kLoad{0x1eaa889, 0x1cc6a09};
 constexpr u8 kLoadBytes[] = {0x49, 0x8b, 0x5d, 0x60, 0x4d, 0x8b, 0x7d, 0x58, 0x48,
                              0x85, 0xdb, 0x0f, 0x84, 0xa1, 0x03, 0x00, 0x00};
+constexpr u8 kLoadBytes173[] = {0x49, 0x8b, 0x5d, 0x60, 0x4d, 0x8b, 0x7d, 0x58, 0x48,
+                                0x85, 0xdb, 0x0f, 0x84, 0x58, 0x03, 0x00, 0x00};
 constexpr size_t kLoadsSize = 8;
 // With a control block: a reference taken (lea r14,[rbx+8]; ... call), the read, the release.
-constexpr u64 kRefPath = 0x1eaa89a;
+constexpr Gt7Place kRefPath{0x1eaa89a, 0x1cc6a1a};
 constexpr u8 kRefPathBytes[] = {0x4c, 0x8d, 0x73, 0x08, 0x4c, 0x89, 0xf7, 0xbe, 0x01, 0x00, 0x00,
                                 0x00, 0x31, 0xd2, 0xe8, 0x33, 0xab, 0xeb, 0x01, 0x45, 0x8b, 0x3f};
+constexpr u8 kRefPathBytes173[] = {0x4c, 0x8d, 0x73, 0x08, 0x4c, 0x89, 0xf7, 0xbe, 0x01, 0x00, 0x00,
+                                   0x00, 0x31, 0xd2, 0xe8, 0xd3, 0xe1, 0x30, 0x02, 0x45, 0x8b, 0x3f};
 // Without one: mov r15d,[r15] (the read that faulted); jmp kResume.
-constexpr u64 kNoRef = 0x1eaac3b;
+constexpr Gt7Place kNoRef{0x1eaac3b, 0x1cc6d72};
 constexpr u8 kNoRefBytes[] = {0x45, 0x8b, 0x3f, 0xe9, 0x88, 0xfc, 0xff, 0xff};
+constexpr u8 kNoRefBytes173[] = {0x45, 0x8b, 0x3f, 0xe9, 0xd1, 0xfc, 0xff, 0xff};
 // cmp r15d,10: where both paths go on.
-constexpr u64 kResume = 0x1eaa8cb;
+constexpr Gt7Place kResume{0x1eaa8cb, 0x1cc6a4b};
 constexpr u8 kResumeBytes[] = {0x41, 0x83, 0xff, 0x0a};
 // The function's end, also reached from other paths: rbx reloaded with the stack guard's address,
 // guard check against [rbp-0x30], add rsp,0x18, pops of rbx, r12-r15 and rbp, ret.
-constexpr u64 kEnd = 0x1eaaae8;
+constexpr Gt7Place kEnd{0x1eaaae8, 0x1cc6b8b};
 constexpr u8 kEndBytes[] = {0x48, 0x8b, 0x1d, 0xf1, 0x41, 0x6d, 0x03, 0x48, 0x8b, 0x03, 0x48,
                             0x3b, 0x45, 0xd0, 0x75, 0x5b, 0x48, 0x83, 0xc4, 0x18, 0x5b, 0x41,
                             0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, 0x5d, 0xc3};
+// FEAT-GT7-821: 1.73 takes the stack guard's address from r12, set before kLoad; the stub and Skipped() keep r12.
+constexpr u8 kEndBytes173[] = {0x49, 0x8b, 0x04, 0x24, 0x48, 0x3b, 0x45, 0xd0, 0x0f, 0x85,
+                               0xf1, 0x00, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x18, 0x5b, 0x41,
+                               0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, 0x5d, 0xc3};
 
 std::atomic<u64> g_skipped{0};
 
@@ -9350,8 +9443,8 @@ void PS4_SYSV_ABI Skipped(const void* control_block) {
     }
 }
 
-bool Matches(u8* base, u64 rva, const u8* bytes, size_t size) {
-    return ReadableRange(base + rva, size) && std::memcmp(base + rva, bytes, size) == 0;
+bool Matches(u8* base, u64 rva, std::span<const u8> bytes) {
+    return ReadableRange(base + rva, bytes.size()) && std::memcmp(base + rva, bytes.data(), bytes.size()) == 0;
 }
 
 void Install(u8* base) {
@@ -9359,11 +9452,11 @@ void Install(u8* base) {
     if (env && env[0] == '0') {
         return;
     }
-    if (!Matches(base, kLoad, kLoadBytes, sizeof(kLoadBytes)) ||
-        !Matches(base, kRefPath, kRefPathBytes, sizeof(kRefPathBytes)) ||
-        !Matches(base, kNoRef, kNoRefBytes, sizeof(kNoRefBytes)) ||
-        !Matches(base, kResume, kResumeBytes, sizeof(kResumeBytes)) ||
-        !Matches(base, kEnd, kEndBytes, sizeof(kEndBytes))) {
+    if (!Matches(base, kLoad, Gt7Bytes(kLoadBytes, kLoadBytes173)) ||
+        !Matches(base, kRefPath, Gt7Bytes(kRefPathBytes, kRefPathBytes173)) ||
+        !Matches(base, kNoRef, Gt7Bytes(kNoRefBytes, kNoRefBytes173)) ||
+        !Matches(base, kResume, kResumeBytes) ||
+        !Matches(base, kEnd, Gt7Bytes(kEndBytes, kEndBytes173))) {
         // GT Sport, or another GT7 build: silent unless the switch was set.
         if (env && env[0]) {
             std::fprintf(stderr, "[patch] FIX-GT7-162: original bytes differ, not applied\n");
@@ -9384,7 +9477,7 @@ void Install(u8* base) {
         bytes({0xff, 0x25, 0, 0, 0, 0});
         imm64(reinterpret_cast<u64>(base + rva));
     };
-    code.insert(code.end(), kLoadBytes, kLoadBytes + kLoadsSize); // the game's two loads
+    code.insert(code.end(), kLoadBytes, kLoadBytes + kLoadsSize); // the game's two loads (the same in 1.73)
     bytes({0x4d, 0x85, 0xff});       // test r15, r15
     bytes({0x74, 0x00});             // jz empty (set below)
     const size_t jz_empty = code.size() - 1;
@@ -9394,8 +9487,9 @@ void Install(u8* base) {
     bytes({0x45, 0x8b, 0x3f});       // no_ref: mov r15d, [r15]   (the game's kNoRef read)
     jump(kResume);
     const size_t empty = code.size();
-    // The function's end reloads rbx and pops every callee-saved register from its frame, so the
-    // stub may use rbx to keep rsp across a 16-byte aligned call of Skipped(control block).
+    // The function's end reloads rbx (1.73's doesn't read it) and pops every callee-saved register
+    // from its frame, so the stub may use rbx to keep rsp across a 16-byte aligned call of
+    // Skipped(control block).
     bytes({0x48, 0x89, 0xdf});       // mov rdi, rbx
     bytes({0x48, 0x89, 0xe3});       // mov rbx, rsp
     bytes({0x48, 0x83, 0xe4, 0xf0}); // and rsp, -16
@@ -9454,9 +9548,12 @@ static void Install(u8* base) {
 
     // GT7's GTEngine::CarSign implements MENU::IRender3D. Its render method draws
     // the rank, logo and name together using the race camera's projection.
-    static constexpr std::array<u8, 12> adapter{
+    static constexpr std::array<u8, 12> adapter171{
         0x48, 0x81, 0xc7, 0x60, 0xff, 0xff, 0xff, 0xe9, 0xf4, 0xe9, 0xff, 0xff};
-    const auto* thunk = base + 0x371b990;
+    static constexpr std::array<u8, 12> adapter173{ // FEAT-GT7-821
+        0x48, 0x81, 0xc7, 0x60, 0xff, 0xff, 0xff, 0xe9, 0x04, 0xea, 0xff, 0xff};
+    const auto& adapter = Gt7Is173() ? adapter173 : adapter171;
+    const auto* thunk = base + Gt7Place{0x371b990, 0x38a9a10};
     if (!ReadableRange(thunk, adapter.size()) || std::memcmp(thunk, adapter.data(), adapter.size()) != 0) {
         std::fputs("[native] GT7 CarSign: unrecognized render method\n", stderr);
         return;
@@ -9465,7 +9562,7 @@ static void Install(u8* base) {
         0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
     static Native::NearCode code{base};
     render_original = reinterpret_cast<Render>(Native::HookEntry(
-        code, base, 0x370a390, prologue, reinterpret_cast<void*>(&RenderLabel), "GT7 CarSign"));
+        code, base, Gt7Place{0x370a390, 0x3898420}, prologue, reinterpret_cast<void*>(&RenderLabel), "GT7 CarSign"));
 }
 } // namespace Gt7CarSign
 
@@ -10306,6 +10403,13 @@ constexpr std::array<Site, 2> kSites{{
     {0x26c445a, 0xa90ef0, 1, {S::RbpModel, S::R13, S::R14, S::R15, S::None}, "shape draw, sub-view loop"},
     {0x26c3d73, 0xa90ef0, 2, {S::RbpModel, S::R13, S::None, S::None, S::None}, "shape draw, batch runs"},
 }};
+// FEAT-GT7-821: 1.73 keeps the same kinds of values in other registers and frame slots. A batch's last run, which
+// jumps into the first call in 1.71, has a call of its own there. The fifth value of forms 8 and 9 is [rbp-0x280].
+constexpr std::array<Site, 3> kSites173{{
+    {0x241c46a, 0xafafb0, 1, {S::RbpModel173, S::R12, S::R15, S::R13, S::None}, "shape draw, sub-view loop"},
+    {0x242318f, 0xafafb0, 1, {S::RbpModel173, S::R12, S::R15, S::R14, S::None}, "shape draw, last batch run"},
+    {0x241bd8b, 0xafafb0, 2, {S::RbpModel173, S::RbpItem173, S::None, S::None, S::None}, "shape draw, batch runs"},
+}};
 
 void Install(u8* base) {
     const int form = DrawIdentity::g_form = DrawIdentity::AskedForm();
@@ -10327,7 +10431,8 @@ void Install(u8* base) {
         return;
     }
     u32 used = 0, applied = 0;
-    for (const Site& site : kSites) {
+    const auto sites = Gt7Is173() ? std::span<const Site>{kSites173} : std::span<const Site>{kSites};
+    for (const Site& site : sites) {
         u8* const call = base + site.call + kTextRvaShift;
         u8* const target = base + site.target + kTextRvaShift;
         s32 rel = 0;
@@ -10338,7 +10443,9 @@ void Install(u8* base) {
             continue;
         }
         auto src = site.src;
-        if (site.site == 1 && form >= 8) src[4] = form == 8 ? S::R12 : S::RbpR12; // free100
+        if (site.site == 1 && form >= 8) { // free100
+            src[4] = Gt7Is173() ? S::RbpR14_173 : (form == 8 ? S::R12 : S::RbpR12);
+        }
         const std::vector<u8> code = S::Build(src, slot, site.site, reinterpret_cast<u64>(target)); // RyGT's own code
         if (used + code.size() > 0x1000) break;
         u8* const stub = stubs + used;
@@ -10362,14 +10469,14 @@ void Install(u8* base) {
 }
 } // namespace Gt7DrawIdentity
 
-// FEAT-GT7-462: GT7's Power Pack for players who own it. The PS4 game 1.71 has all of it, but asks
+// FEAT-GT7-462: GT7's Power Pack for players who own it. The PS4 game (1.71, 1.73) has all of it, but asks
 // the store whether it is owned, which cannot answer here, and shows its ship on the world map only
 // after Menu Book 9. SHADGT_GT7_POWER_PACK=1 answers both; the other buildings keep their own state.
 // All three places are checked before the first is changed. Memory only, no file is touched.
 namespace Gt7PowerPack {
-constexpr u64 kOwned = 0x3b56e20;     // bool: the entitlement is there
-constexpr u64 kOwnedFlag = 0x3caa673; // mov bl, [rbx+0x29]: the flag the store service keeps
-constexpr u64 kStatus = 0x3b7ff90;    // int (const std::string& building): 0 hidden, 1 appears, 2 shown
+constexpr Gt7Place kOwned{0x3b56e20, 0x3d9c8a0};     // bool: the entitlement is there
+constexpr Gt7Place kOwnedFlag{0x3caa673, 0x3f06973}; // mov bl, [rbx+0x29]: the flag the store service keeps
+constexpr Gt7Place kStatus{0x3b7ff90, 0x3dc6170};    // int (const std::string& building): 0 hidden, 1 appears, 2 shown
 constexpr u8 kOwnedBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53};
 constexpr u8 kOwnedFlagBytes[] = {0x8a, 0x5b, 0x29};
 constexpr u8 kStatusBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
@@ -10407,7 +10514,7 @@ void Install(u8* base) {
     };
     if (!matches(kOwned, kOwnedBytes) || !matches(kOwnedFlag, kOwnedFlagBytes) ||
         !matches(kStatus, kStatusBytes)) {
-        std::fprintf(stderr, "[patch] FEAT-GT7-462: not GT7 1.71, the Power Pack is left alone\n");
+        std::fprintf(stderr, "[patch] FEAT-GT7-462: neither GT7 1.71 nor 1.73, the Power Pack is left alone\n");
         return;
     }
     static Native::NearCode code{base};
@@ -10422,6 +10529,118 @@ void Install(u8* base) {
 }
 } // namespace Gt7PowerPack
 
+// FIX-GT7-825: RyGT's libSceWebBrowserDialog up to the nightly of 2026-12-17 throws a C++ exception when the game ends a web
+// page that isn't open, or one that has finished, and the game closes: GT7 1.73 does so when the Power Pack is opened. RyGT's
+// source has the cure (FIX-RT-171), the released library not yet: the same functions here, put over the library's.
+// SHADGT_GT7_DIALOG_FIX=0: the library's own.
+namespace DialogFix {
+constexpr int kNotInitialized = int(0x80B80003u), kAlreadyInitialized = int(0x80B80004u), kNotFinished = int(0x80B80005u),
+              kBusy = int(0x80B80007u), kNull = int(0x80B8000Du);
+enum Status { None, Initialized, Running, Finished };
+std::atomic<int> g_web{None};
+
+int PS4_SYSV_ABI WebInitialize() {
+    int expected = None;
+    return g_web.compare_exchange_strong(expected, Initialized) ? 0 : kAlreadyInitialized;
+}
+int PS4_SYSV_ABI WebTerminate() {
+    return g_web.exchange(None) == None ? kNotInitialized : 0;
+}
+int PS4_SYSV_ABI WebStatus() {
+    return g_web.load();
+}
+int PS4_SYSV_ABI WebOpen(const void* param) {
+    const int status = g_web.load();
+    if (status == None) return kNotInitialized;
+    if (status == Running) return kBusy;
+    if (!param) return kNull;
+    g_web = Finished; // nothing is shown: closed at once, as by the player
+    return 0;
+}
+int PS4_SYSV_ABI WebClose() {
+    return g_web.load() == None ? kNotInitialized : 0;
+}
+int PS4_SYSV_ABI WebResult(s32* result) {
+    const int status = g_web.load();
+    if (status == None) return kNotInitialized;
+    if (!result) return kNull;
+    if (status != Finished) return kNotFinished;
+    *result = 1; // closed by the player
+    return 0;
+}
+
+/// "mov rax, to; jmp rax" over the library's function. False: the library has no such function.
+bool Over(HMODULE library, const char* nid, const void* to) {
+    u8* const code = reinterpret_cast<u8*>(GetProcAddress(library, nid));
+    if (!code || !ReadableRange(code, 12)) return false;
+    u8 jump[12]{0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0};
+    std::memcpy(jump + 2, &to, 8);
+    DWORD old = 0, ignored = 0;
+    if (!VirtualProtect(code, sizeof(jump), PAGE_EXECUTE_READWRITE, &old)) return false;
+    std::memcpy(code, jump, sizeof(jump));
+    VirtualProtect(code, sizeof(jump), old, &ignored);
+    FlushInstructionCache(GetCurrentProcess(), code, sizeof(jump));
+    return true;
+}
+template <class F>
+const void* P(F* function) {
+    return reinterpret_cast<const void*>(function);
+}
+/// True: done, or nothing to do.
+bool Web() {
+    const HMODULE library = GetModuleHandleA("libSceWebBrowserDialog.prx");
+    if (!library) return false;
+    const u32 done = Over(library, "jqb7HntFQFc", P(&WebInitialize)) + Over(library, "ocHtyBwHfys", P(&WebTerminate)) +
+                     Over(library, "h1dR-t5ISgg", P(&WebStatus)) + Over(library, "FraP7debcdg", P(&WebOpen)) +
+                     Over(library, "PSK+Eik919Q", P(&WebClose)) + Over(library, "vCaW0fgVQmc", P(&WebResult));
+    std::fprintf(stderr, "[patch] FIX-GT7-825: closing a web page can't end the game (%u of 6 functions)\n", done);
+    return true;
+}
+void Install() {
+    const char* const env = std::getenv("SHADGT_GT7_DIALOG_FIX");
+    if (!Common::IsGt7() || (env && env[0] == '0') || Web()) return;
+    std::thread([] { // the library is loaded with the game's own, or when the game asks for it
+        for (u32 i = 0; i < 36000 && !Web(); ++i) Sleep(100);
+    }).detach();
+}
+} // namespace DialogFix
+
+// FEAT-GT7-824: PERF-GT7-261 for GT7 1.73. libSceNet lets 1.71's failed online requests be made again at once, without RyGT
+// online; its list has 1.71's five places only, and 1.73 waited 1.6 to 1.8 s a request at the start and at each return to the
+// map. The same loops: "jle over the sleep" becomes "nop; jmp". RYGT_GT7_RETRY_WAIT=1 keeps the game's waits.
+static void InstallGt7RetryWaits(u8* module) {
+    if (!Gt7Is173()) return;
+    const auto on = [](const char* name) {
+        const char* const env = std::getenv(name);
+        return env && env[0] == '1';
+    };
+    if (on("RYGT_GT7_RETRY_WAIT") || on("RYGT_ONLINE")) return;
+    if (std::FILE* const settings = std::fopen("CUSA24769.RyGT.ini", "r")) { // the game's folder is the current one
+        char line[1024];
+        bool online = false;
+        while (std::fgets(line, sizeof(line), settings)) online |= std::strncmp(line, "online=1", 8) == 0;
+        std::fclose(settings);
+        if (online) return;
+    }
+    constexpr struct { u64 at; u8 over[4]; } kWaits[]{
+        {0x2e609eb, {0x0c, 0xf8, 0xff, 0xff}}, {0x2e65dba, {0x74, 0xfd, 0xff, 0xff}}, {0x2e67c87, {0xa7, 0xfb, 0xff, 0xff}},
+        {0x2e6af50, {0x7c, 0xf7, 0xff, 0xff}}, {0x3212773, {0x05, 0xfb, 0xff, 0xff}},
+    };
+    u32 done = 0;
+    for (const auto& wait : kWaits) {
+        u8* const code = module + kTextRvaShift + wait.at;
+        if (!ReadableRange(code, 6) || code[0] != 0x0f || code[1] != 0x8e || std::memcmp(code + 2, wait.over, 4) != 0) continue;
+        DWORD old = 0, ignored = 0;
+        if (!VirtualProtect(code, 2, PAGE_EXECUTE_READWRITE, &old)) continue;
+        code[0] = 0x90, code[1] = 0xe9;
+        VirtualProtect(code, 2, old, &ignored);
+        FlushInstructionCache(GetCurrentProcess(), code, 2);
+        ++done;
+    }
+    std::fprintf(stderr, "[patch] FEAT-GT7-824: without RyGT online, GT7's failed requests are made again at once (%u of %zu places)\n",
+                 done, std::size(kWaits));
+}
+
 // FEAT-GT7-317
 bool Gt7RaceRate::Installed() {
     return Gt7RaceRateHooks::g_installed;
@@ -10431,6 +10650,13 @@ u32 Gt7RaceRate::Refreshes() {
 }
 
 void RytyApplyGamePatches() {
+    // FEAT-GT7-821: which update of GT7 runs, before the first patch asks. Only where 1.73's place is mapped.
+    if (const u8* const game = reinterpret_cast<const u8*>(GetModuleHandleA(nullptr)) + kTextRvaShift;
+        Common::IsGt7() && ReadableRange(game + 0x3563b40, 20)) {
+        Vulkan::RytyVr::Places::Detect(game);
+    }
+    InstallGt7RetryWaits(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-GT7-824
+    DialogFix::Install(); // FIX-GT7-825
     Gt7CarSign::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     Gt7DrawIdentity::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-SGT-079 (free80)
     InstallPhotoExport();
@@ -10532,6 +10758,11 @@ bool RytyGt7ReplayReady() {
            !Gt7NativeMenu::Rewards::active_stage.load(std::memory_order_acquire);
 }
 // GAME-006: the race runs (from its start countdown to its finish), and whether a hook reads it.
+/// DIAG-GT7-811: the car the player's entry gets when it is built next (the hook of SHADGT_PLAYER_CAR).
+void RytyGt7SetPlayerCar(s32 code) {
+    g_gt7_player_car = code;
+}
+
 bool RytyRaceRunning() {
     return g_race_running.load(std::memory_order_relaxed);
 }

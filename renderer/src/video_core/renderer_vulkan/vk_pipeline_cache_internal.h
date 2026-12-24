@@ -1340,6 +1340,7 @@ struct PipelineCache::PipelineBuild {
     bool preloading{};
     bool race{}; ///< PERF-GT7-810: preloaded for a race
     std::atomic<bool> stored_first{}; ///< PERF-GT7-810: moved to the stored lane once (WaitForStored)
+    std::atomic<u32> stored_waited_us{}; ///< PERF-GT7-810: what draws have waited for it (WaitForStored)
     // FEAT-GTS-470: a precompile build of only the stage libraries (PrecompileLibrariesOnly).
     bool libraries_only{};
     bool try_whole_binary{}; // PERF-SGT-471: a released RDNA2 pipeline, checked before queueing.

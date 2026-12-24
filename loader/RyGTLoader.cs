@@ -5099,6 +5099,7 @@ namespace RyGT
             autoPlay = args.Contains("--play"); // FEAT-RT-078
             var launcher = new LoaderForm(forced, null, false); // FIX-RT-076: --game opens that game
             mainForm = launcher; // FIX-RT-074: GameEnded closes it, hidden or not
+            launcher.Shown += delegate { launcher.AnnounceRig(); }; // FIX-GT7-851
             Application.Run(launcher);
             return sessionExitCode; // FIX-RT-074: 0 unless RecompLauncher's game session ended otherwise
         }

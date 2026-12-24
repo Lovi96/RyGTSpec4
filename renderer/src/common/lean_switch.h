@@ -4,6 +4,7 @@
 #pragma once
 
 #include "common/read_once.h"
+#include "common/vr_switch.h"
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -23,7 +24,7 @@ inline bool LeanOn() {
     static constinit Common::ReadOnce<bool> env_once;
     const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_LEAN");
-        return !(v && v[0] == '0');
+        return v && *v ? v[0] != '0' : !VrAsked();
     });
     return env && g_lean.load();
 }

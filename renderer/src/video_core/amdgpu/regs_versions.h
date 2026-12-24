@@ -15,6 +15,7 @@
 #endif
 
 #include "common/read_once.h"
+#include "common/vr_switch.h"
 #include "common/types.h"
 #include "video_core/amdgpu/regs.h"
 
@@ -204,7 +205,7 @@ inline bool StateVersionsOn() {
     static constinit Common::ReadOnce<bool> env_once;
     const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_STATE_VERSIONS");
-        return !(v && v[0] == '0');
+        return v && *v ? v[0] != '0' : !Common::VrAsked();
     });
     return env && g_state_versions.load(std::memory_order_relaxed);
 }
@@ -215,7 +216,7 @@ inline bool KeepPassOn() {
     static constinit Common::ReadOnce<bool> env_once;
     const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_KEEP_PASS");
-        return !(v && v[0] == '0');
+        return v && *v ? v[0] != '0' : !Common::VrAsked();
     });
     return env && g_keep_pass.load(std::memory_order_relaxed);
 }

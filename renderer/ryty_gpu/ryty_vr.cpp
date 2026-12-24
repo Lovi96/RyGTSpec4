@@ -5,6 +5,7 @@
 
 #include "ryty_gpu/ryty_vr_ab.h"
 #include "ryty_gpu/ryty_vr_probe.h"
+#include "ryty_gpu/ryty_vr_places.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_vr_programs.h"
 
@@ -65,6 +66,7 @@ namespace Vulkan {
 // ryty_game_patch.cpp
 bool RytyGt7RaceOnTrack(); // a race, from its countdown to its finish, its pause menu included
 u64 RytyGt7RaceFrames(); // the race module's frames so far
+void RytyGt7SetPlayerCar(s32 code); // DIAG-GT7-811
 }
 
 #ifdef RYGT_VR_DEV
@@ -132,14 +134,26 @@ constexpr bool Dev(const char*) {
 }
 #endif
 
+using Places::At; // FEAT-GT7-820: an address of 1.71 -> of the update that runs
+/// For what is no address: offsets in the game's objects and bytes of ours that differ in 1.73.
+bool Is173() {
+    return Places::Running() == Places::Update::V173;
+}
+
 // GT7 1.71 (CUSA24769), addresses in its eboot.
 constexpr u64 kPoseGetter = 0x3456bf0;
 constexpr u64 kSwitch = 0x30550c0;
-constexpr u64 kEyeFov = 0x640c1b0;      // left eye, then right: left, right, up, down tangents
-constexpr u64 kFovHeight = 0x640c1d0;   // (up - down) / 2
-constexpr u64 kEyePictures = 0x62df3e0; // three descriptors of 0x40 bytes, used in turn
-constexpr u64 kManager = 0x6da01e8;     // -> object, +0xc8 -> the frame manager
-constexpr u64 kVrOn = 0x62df608, kVrFlat = 0x62df609, kNoHeadset = 0x62df60a;
+// Variables read in every frame: the running update's own addresses once MovePlaces was called.
+u64 kEyeFov = 0x640c1b0;      // left eye, then right: left, right, up, down tangents
+u64 kFovHeight = 0x640c1d0;   // (up - down) / 2
+u64 kEyePictures = 0x62df3e0; // three descriptors of 0x40 bytes, used in turn
+u64 kManager = 0x6da01e8;     // -> object, +0xc8 -> the frame manager
+u64 kVrOn = 0x62df608, kVrFlat = 0x62df609, kNoHeadset = 0x62df60a;
+void MovePlaces() {
+    for (u64* const place : {&kEyeFov, &kFovHeight, &kEyePictures, &kManager, &kVrOn, &kVrFlat, &kNoHeadset}) {
+        *place = At(*place);
+    }
+}
 // In the frame manager: the requests its loop takes, and the state that guards them.
 constexpr u64 kState = 0x160, kDisplayRequest = 0x164, kNoHeadsetRequest = 0x174;
 
@@ -267,7 +281,7 @@ bool BuildsEarly() {
 
 template <typename... Args>
 u64 CallGame(u64 address, Args... args) {
-    return reinterpret_cast<u64(PS4_SYSV_ABI*)(Args...)>(g_late.game + address)(args...);
+    return reinterpret_cast<u64(PS4_SYSV_ABI*)(Args...)>(g_late.game + At(address))(args...);
 }
 
 /// Submit thread: what the game does when a frame is finished. `wait`: for the GPU; else only if it is done.
@@ -319,13 +333,13 @@ void CompleteLate(bool wait) {
         CallGame(0x1782690, frame);
     }
     u8* const game = l.game;
-    CallGame(0x3d57ef0, game + 0x68471e8); // 0x333c0f0, with the numbers of this frame
-    std::memcpy(game + 0x6847240, l.numbers, sizeof(l.numbers));
-    CallGame(0x3d57fd0, game + 0x68471f0);
-    CallGame(0x3d57f10, game + 0x68471e8);
+    CallGame(0x3d57ef0, game + At(0x68471e8)); // 0x333c0f0, with the numbers of this frame
+    std::memcpy(game + At(0x6847240), l.numbers, sizeof(l.numbers));
+    CallGame(0x3d57fd0, game + At(0x68471f0));
+    CallGame(0x3d57f10, game + At(0x68471e8));
     CallGame(0x3025db0, l.context); // 0x305436a to 0x30543a2
     CallGame(0x304d780, u64{3});
-    CallGame(0x304cdb0, game + 0x67f2870, game + 0x304ced0);
+    CallGame(0x304cdb0, game + At(0x67f2870), game + At(0x304ced0));
     void* const object = *static_cast<void**>(l.loop);
     (*reinterpret_cast<u64(PS4_SYSV_ABI***)(void*)>(object))[0xa8 / 8](object);
     CallGame(0x30628d0);
@@ -375,7 +389,7 @@ void PS4_SYSV_ABI LateNumbersHook() {
         CallGame(0x333c0f0);
         return;
     }
-    std::memcpy(g_late.numbers, g_late.game + 0x6847230, sizeof(g_late.numbers));
+    std::memcpy(g_late.numbers, g_late.game + At(0x6847230), sizeof(g_late.numbers));
     g_late.waiting = true;
 }
 /// Submit thread: the rest of the completion. Not 0: later.
@@ -433,7 +447,7 @@ u64 PS4_SYSV_ABI SubmitTickHook(int ticks, u64 from) {
     static u64 frames = 0, early = 0;
     static auto since = std::chrono::steady_clock::now();
     ++frames;
-    early += *reinterpret_cast<volatile u64*>(g_late.game + 0x6d8c830) - from < u64(std::max(ticks, 0));
+    early += *reinterpret_cast<volatile u64*>(g_late.game + At(0x6d8c830)) - from < u64(std::max(ticks, 0));
     if (words != was) {
         const auto now = std::chrono::steady_clock::now();
         const double seconds = std::chrono::duration<double>(now - since).count();
@@ -579,12 +593,32 @@ u64 PS4_SYSV_ABI PoseHook(GamePoses* out, s32 index, u64 time) {
     return 1;
 }
 
+/// Whether the game has the code this file knows at `address` of 1.71: `bytes` there, or in 1.73 what the table has.
 bool Matches(const u8* game, u64 address, std::span<const u8> bytes, const char* name) {
-    if (std::memcmp(game + address, bytes.data(), bytes.size()) == 0) {
+    const std::span<const u8> expected = Places::Bytes(address, bytes);
+    if (!expected.empty() && std::memcmp(game + At(address), expected.data(), expected.size()) == 0) {
         return true;
     }
-    Log("%s at %#llx is not GT7 1.71's: VR is off", name, static_cast<unsigned long long>(address));
+    if (Places::Running() == Places::Update::V173) {
+        Log("%s (%#llx in 1.71) is not known in 1.73: what needs it is off", name, static_cast<unsigned long long>(address));
+    } else {
+        Log("%s at %#llx is not GT7 1.71's: VR is off", name, static_cast<unsigned long long>(address));
+    }
     return false;
+}
+
+/// Native::HookEntry and CountEntry at an address of 1.71. The moved instructions are the running update's own.
+void* Hook(Native::NearCode& code, u8* exe_base, u64 address, std::span<const u8> prologue, void* hook, const char* name) {
+    const std::span<const u8> expected = Places::Bytes(address, prologue);
+    if (expected.empty()) {
+        Log("%s (%#llx in 1.71) is not known in 1.73: not hooked", name, static_cast<unsigned long long>(address));
+        return nullptr;
+    }
+    return Native::HookEntry(code, exe_base, At(address), expected, hook, name);
+}
+std::atomic<u64>* Count(Native::NearCode& code, u8* exe_base, u64 address, std::span<const u8> prologue, const char* name) {
+    const std::span<const u8> expected = Places::Bytes(address, prologue);
+    return expected.empty() ? nullptr : Native::CountEntry(code, exe_base, At(address), expected, name);
 }
 
 /// SHADGT_VR_FOVEATION, on unless 0.
@@ -1336,7 +1370,12 @@ private:
             Log("headset thread: %llu refreshes passed, %llu used; taking a picture %.1f ms, at most %.1f, over 6 ms %u times",
                 static_cast<unsigned long long>(refresh - refresh_told), static_cast<unsigned long long>(take_count),
                 take_sum / std::max(take_count, 1u), take_most, take_long);
+            Log("headset's software: frame start %.1f ms, at most %.1f; frame end %.1f ms, at most %.1f; refresh told %.2f to %.2f ms; %u frames not shown (headset not in use)",
+                wait_sum / std::max(take_count, 1u), wait_most, end_sum / std::max(take_count, 1u), end_most,
+                period_least * 1e-6, period_most * 1e-6, not_shown);
         }
+        wait_sum = wait_most = end_sum = end_most = period_least = period_most = 0;
+        not_shown = 0;
         refresh_told = refresh;
         take_sum = take_most = 0;
         take_long = take_count = 0;
@@ -2399,11 +2438,15 @@ private:
         if (!SmoothInside()) {
             AwaitPicture();
         }
+        const auto waits_from = std::chrono::steady_clock::now();
         if (!Ok(xrWaitFrame(session, &wait, &state), "xrWaitFrame") ||
             !Ok(xrBeginFrame(session, &begin), "xrBeginFrame")) {
             lost = true;
             return;
         }
+        // DIAG-GT7-815: how long the headset's software holds this thread, and whether it shows the pictures at all.
+        const double waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waits_from).count();
+        wait_sum += waited, wait_most = std::max(wait_most, waited), not_shown += !state.shouldRender;
         if (KeyPressed(VK_HOME, home_down) || g_recentre_asked.exchange(false, std::memory_order_relaxed)) {
             recentre = true;
         }
@@ -2418,7 +2461,25 @@ private:
         }
         // Refreshes so far, the missed ones too.
         const double period = state.predictedDisplayPeriod > 0 ? double(state.predictedDisplayPeriod) : 1e9 / 90;
-        refresh += last_time == 0 ? 1 : u64(std::max(1.0, std::round(double(state.predictedDisplayTime - last_time) / period)));
+        // FIX-GT7-814: a frame counts as one refresh, and one more as soon as the late parts of the frames before it make up a
+        // whole one. Rounded each by itself, frames 1.44 refreshes long (a headset in use, the card full) counted as one
+        // each: 695 in 10 s for 900. The race's steps ran ahead of the count, and finished pictures waited for refreshes
+        // long gone. The length is the shortest told: a late runtime tells a longer one.
+        refresh_length = refresh_length == 0 ? period : std::min(refresh_length, period);
+        period_least = period_least == 0 ? period : std::min(period_least, period);
+        period_most = std::max(period_most, period);
+        u64 whole = 1;
+        if (last_time != 0) {
+            refresh_part += double(state.predictedDisplayTime - last_time) / refresh_length - 1.0;
+            if (refresh_part >= 1.0) {
+                whole += u64(refresh_part);
+                refresh_part -= std::floor(refresh_part);
+            } else if (refresh_part <= -1.0) {
+                whole = 0;
+                refresh_part = std::max(refresh_part + 1.0, -1.0);
+            }
+        }
+        refresh += whole;
         last_time = state.predictedDisplayTime;
         const auto taking = std::chrono::steady_clock::now();
         TakePicture();
@@ -2537,9 +2598,12 @@ private:
         end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
         end.layerCount = layer_count;
         end.layers = layer_count != 0 ? layers.data() : nullptr;
+        const auto ends_from = std::chrono::steady_clock::now();
         if (!Ok(xrEndFrame(session, &end), "xrEndFrame") && ++failed_frames > 100) {
             lost = true;
         }
+        const double ended = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ends_from).count();
+        end_sum += ended, end_most = std::max(end_most, ended);
     }
 
     /// Stereo in a race and its pause menu, the normal picture elsewhere. The race module also runs behind
@@ -2609,6 +2673,10 @@ private:
     u64 refresh = 0;              ///< refreshes so far (GFX-GT7-368)
     u64 shown_at = 0;             ///< the refresh the newest picture was first shown at
     XrTime last_time = 0;
+    double refresh_length = 0, refresh_part = 0; ///< ns; how late the frames since the last whole refresh were (FIX-GT7-814)
+    double period_least = 0, period_most = 0;    ///< ns a refresh, as told since the last report
+    double wait_sum = 0, wait_most = 0, end_sum = 0, end_most = 0; ///< ms in the headset's software (DIAG-GT7-815)
+    u32 not_shown = 0;                           ///< frames it does not show: nobody wears it
     u64 refresh_told = 0;
     u64 judged = 0;               ///< the last picture whose lag was noted
     std::array<s64, 90> lags{};   ///< refreshes between pictures' steps and the GPU finishing them
@@ -3272,7 +3340,7 @@ void SetEyeSize(u8* game) {
         !Matches(game, kHeight, height, "the eye height")) {
         return;
     }
-    u8* const start = game + kConstants;
+    u8* const start = game + At(kConstants);
     constexpr size_t size = kHeight + 8 - kConstants;
     DWORD old = 0;
     if (!VirtualProtect(start, size, PAGE_EXECUTE_READWRITE, &old)) {
@@ -3287,7 +3355,7 @@ void SetEyeSize(u8* game) {
     const u64 pixels = u64{EyePixels()} * EyePixels();
     if (pixels > 2048 * 2048) {
         DWORD was = 0;
-        u8* const code = game + kProBlock;
+        u8* const code = game + At(kProBlock);
         constexpr size_t length = kBlock + 5 - kProBlock;
         if (Matches(game, kProBlock, pro_block, "the block of a Pro's race pictures") &&
             Matches(game, kBlock, block, "the block of the race's pictures") &&
@@ -3295,8 +3363,8 @@ void SetEyeSize(u8* game) {
             const u32 bytes = static_cast<u32>(
                 (std::min<u64>(0x0b000000 * pixels / (1344 * 1512), 0x7f000000) + 0x1fffff) & ~0x1fffffull);
             const u32 pro_bytes = std::max(bytes, 0x1bb00000u);
-            std::memcpy(game + kProBlock + 1, &pro_bytes, sizeof(pro_bytes));
-            std::memcpy(game + kBlock + 1, &bytes, sizeof(bytes));
+            std::memcpy(game + At(kProBlock) + 1, &pro_bytes, sizeof(pro_bytes));
+            std::memcpy(game + At(kBlock) + 1, &bytes, sizeof(bytes));
             VirtualProtect(code, length, was, &was);
             FlushInstructionCache(GetCurrentProcess(), code, length);
             Log("%u MiB for the race's pictures", bytes >> 20);
@@ -3307,8 +3375,8 @@ void SetEyeSize(u8* game) {
     const s32 to_width = static_cast<s32>(kConstants) - static_cast<s32>(kWidth + 8);
     const s32 to_height = static_cast<s32>(kConstants + 4) - static_cast<s32>(kHeight + 8);
     std::memcpy(start, constants.data(), sizeof(constants));
-    std::memcpy(game + kWidth + 4, &to_width, sizeof(to_width));
-    std::memcpy(game + kHeight + 4, &to_height, sizeof(to_height));
+    std::memcpy(game + At(kWidth) + 4, &to_width, sizeof(to_width));
+    std::memcpy(game + At(kHeight) + 4, &to_height, sizeof(to_height));
     VirtualProtect(start, size, old, &old);
     FlushInstructionCache(GetCurrentProcess(), start, size);
     Log("eye pictures of %ux%u asked for", EyePixels(), EyePixels());
@@ -3326,7 +3394,7 @@ void SkipEmptyReflections(Native::NearCode& code, u8* game) {
         return;
     }
     u8* const cave = code.Alloc(32);
-    u8* const at = game + kTest;
+    u8* const at = game + At(kTest);
     DWORD old = 0;
     if (!cave || !VirtualProtect(at, test.size(), PAGE_EXECUTE_READWRITE, &old)) {
         return;
@@ -3336,13 +3404,13 @@ void SkipEmptyReflections(Native::NearCode& code, u8* game) {
         std::memcpy(from, &distance, sizeof(distance));
     };
     std::memcpy(cave, test.data(), test.size());
-    jump(cave + 9, game + kLeave);
+    jump(cave + 9, game + At(kLeave));
     // cmp qword ptr [rax+0xe8], 0; je kLeave; jmp kGoOn
     static constexpr std::array<u8, 10> data{0x48, 0x83, 0xb8, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x84};
     std::memcpy(cave + 13, data.data(), data.size());
-    jump(cave + 23, game + kLeave);
+    jump(cave + 23, game + At(kLeave));
     cave[27] = 0xe9;
-    jump(cave + 28, game + kGoOn);
+    jump(cave + 28, game + At(kGoOn));
     at[0] = 0xe9;
     jump(at + 1, cave);
     VirtualProtect(at, test.size(), old, &old);
@@ -3364,7 +3432,7 @@ void LeanInterface(u8* game) {
         return;
     }
     for (const u64 address : {kPanels, kMarks}) {
-        u8* const at = game + address;
+        u8* const at = game + At(address);
         DWORD old = 0;
         if (VirtualProtect(at, 2, PAGE_EXECUTE_READWRITE, &old)) {
             at[0] = 0xb0, at[1] = 0x01; // mov al, 1
@@ -3422,13 +3490,13 @@ void SetRaceRate(u32 rate) {
     *g_since_tick = 0;
     for (const u64 at : kStepConstants) {
         DWORD old = 0;
-        if (VirtualProtect(g_game + at, 4, PAGE_EXECUTE_READWRITE, &old)) {
-            std::memcpy(g_game + at, &g_step_seconds, 4);
-            VirtualProtect(g_game + at, 4, old, &old);
-            FlushInstructionCache(GetCurrentProcess(), g_game + at, 4);
+        if (VirtualProtect(g_game + At(at), 4, PAGE_EXECUTE_READWRITE, &old)) {
+            std::memcpy(g_game + At(at), &g_step_seconds, 4);
+            VirtualProtect(g_game + At(at), 4, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), g_game + At(at), 4);
         }
     }
-    if (u8* const scale = *reinterpret_cast<u8**>(g_game + 0x58faaf0)) {
+    if (u8* const scale = *reinterpret_cast<u8**>(g_game + At(0x58faaf0))) {
         *reinterpret_cast<float*>(scale + 0x20) = rate / 60.0f;
     }
     SetEffectsRate(Dev("fxfast") ? 60 : rate);
@@ -3439,15 +3507,17 @@ void SetRaceRate(u32 rate) {
 /// Word "autodrive": the game's own driver takes the player's car (0x1eab2b0, what its /race/auto_drive calls),
 /// so that a test races among the other cars. Kind 0 is the player, 1 the computer.
 std::atomic<bool> g_race_runs{false}; // its clock; before it, in the menu, a change of driver stops the start
+bool g_drive_again = false; ///< DIAG-GT7-811: the player's car is another one now, the computer has to take it again
 void AutoDrive(u8* race) {
     static int taken = -1, tries = 0;
+    if (std::exchange(g_drive_again, false)) taken = -1, tries = 0;
     const bool want = Dev("autodrive");
     if (want == (taken >= 0) || (want && (!g_race_runs || ++tries % 45 != 1))) return;
     static constexpr std::array<u8, 17> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x48};
     static const bool known = Matches(g_game, 0x1eab2b0, entry, "the change of driver");
-    u8* const entries = known ? *reinterpret_cast<u8**>(race + 0x33608) : nullptr;
+    u8* const entries = known ? *reinterpret_cast<u8**>(race + (Is173() ? 0x33b00 : 0x33608)) : nullptr;
     if (!entries) return;
-    const auto change = reinterpret_cast<void(PS4_SYSV_ABI*)(u8*, int, int, bool)>(g_game + 0x1eab2b0);
+    const auto change = reinterpret_cast<void(PS4_SYSV_ABI*)(u8*, int, int, bool)>(g_game + At(0x1eab2b0));
     if (!want) {
         change(race, taken, 0, false), taken = -1;
         return;
@@ -3455,7 +3525,7 @@ void AutoDrive(u8* race) {
     std::string kinds;
     int player = -1;
     for (int slot = 0; slot < 32; ++slot) {
-        u8* const at = race + 0x99cd8 + 0x20 * slot; // +4: its entry, +0x10: its object
+        u8* const at = race + (Is173() ? 0x99f18 : 0x99cd8) + 0x20 * slot; // +4: its entry, +0x10: its object
         u8* const object = *reinterpret_cast<u8**>(at + 0x10);
         const int entry_index = *reinterpret_cast<s16*>(at + 4);
         if (!object || entry_index < 0 || entry_index >= 64) continue;
@@ -3465,7 +3535,7 @@ void AutoDrive(u8* race) {
                  (ask(0x88) ? "x" : "") + (ask(0x90) ? "+ " : "- ");
     }
     // The drivers themselves: which kind drives each slot now, and which it has.
-    if (u8* const holder = *reinterpret_cast<u8**>(race + 0x2558)) {
+    if (u8* const holder = *reinterpret_cast<u8**>(race + (Is173() ? 0x2560 : 0x2558))) {
         if (u8* const drivers = *reinterpret_cast<u8**>(holder + 0x90)) {
             for (int slot = 0; slot < 16; ++slot) {
                 const int now = *reinterpret_cast<s8*>(drivers + 0x608 + slot);
@@ -3490,12 +3560,154 @@ void AutoDrive(u8* race) {
 #endif
 
 #ifdef RYGT_VR_DEV
+/// DIAG-GT7-811 "cockpits": the player's car becomes the next one of a list, again and again in one race, by the game's own
+/// steps of RequestChangePlayerCarOnly (0x36c7b20): the car leaves (the entry set's function at +0x2a0); the race mode's
+/// callback (0x36c07d0) has the entry built anew (0x1aaa460, with the hook at 0x1aaaac6) and loaded.
+/// SHADGT_COCKPIT_CARS=<file "code label">, _DONE=<file of codes>, _FAILED=<file of codes>, _MS (4000, the least time),
+/// _MOST_MS (15000), _RETRY_S (240). Ends with "cockpits: all shown" or "cockpits: gives up": then the script ends the game.
+void Cockpits(u8* race) {
+    if (!Dev("cockpits")) return;
+    static constexpr std::array<u8, 16> context_code{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x30, 0x4c};
+    static constexpr std::array<u8, 16> leave_code{0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x0f, 0xb6, 0x1e, 0x48, 0x83, 0xfb, 0x01, 0x77, 0x27};
+    static constexpr std::array<u8, 16> retry_code{0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0xe8, 0x35, 0x9e, 0xff, 0xff, 0x48, 0x8b, 0x58, 0x28, 0x48};
+    static constexpr std::array<u8, 16> done_code{0x83, 0xbf, 0xa4, 0x01, 0x00, 0x00, 0x03, 0x74, 0x01, 0xc3, 0x48, 0x8b, 0x47, 0x30, 0x48, 0x8b};
+    static const bool known = Matches(g_game, 0x3943770, context_code, "the race's context") &&
+                              Matches(g_game, 0x1a9a710, leave_code, "the car's leave") &&
+                              Matches(g_game, 0x3949930, retry_code, "Retry") &&
+                              Matches(g_game, 0x36c3420, done_code, "the car change's end");
+    static bool over = false;
+    if (!known || over) return;
+    const auto number = [](const char* name, int other) { const char* const e = std::getenv(name); return e && *e ? std::atoi(e) : other; };
+    static const u64 hold = u64(number("SHADGT_COCKPIT_MS", 4000)), most = u64(number("SHADGT_COCKPIT_MOST_MS", 15000));
+    static const u64 retry_after = 1000 * u64(number("SHADGT_COCKPIT_RETRY_S", 240));
+    static const char* const done_path = std::getenv("SHADGT_COCKPIT_DONE");
+    static const char* const failed_path = std::getenv("SHADGT_COCKPIT_FAILED");
+    const auto note = [](const char* path, s32 code) {
+        if (std::FILE* const f = path ? std::fopen(path, "a") : nullptr) std::fprintf(f, "%d\n", code), std::fclose(f);
+    };
+    static std::vector<s32> left = [] {
+        std::vector<s32> all, done;
+        s32 code = 0;
+        for (const char* const path : {done_path, failed_path}) {
+            if (std::FILE* const f = path ? std::fopen(path, "r") : nullptr) {
+                while (std::fscanf(f, "%d", &code) == 1) done.push_back(code);
+                std::fclose(f);
+            }
+        }
+        if (const char* const path = std::getenv("SHADGT_COCKPIT_CARS")) {
+            if (std::FILE* const f = std::fopen(path, "r")) {
+                while (std::fscanf(f, "%d %*s", &code) == 1) if (std::find(done.begin(), done.end(), code) == done.end()) all.push_back(code);
+                std::fclose(f);
+            }
+        }
+        Log("cockpits: %zu cars to show", all.size());
+        return all;
+    }();
+
+    const auto at = [](u8* p, u64 where) { return p ? *reinterpret_cast<u8**>(p + where) : nullptr; };
+    u8* const context = reinterpret_cast<u8*(PS4_SYSV_ABI*)()>(g_game + At(0x3943770))(); // as the game's own callers
+    u8* const sequence = at(context, 0x28); // GTRaceApp::Sequence::Impl
+    if (!sequence || at(at(sequence, 0xd8), 0) != race) return;
+    u8* const mode = at(sequence, 0xc0); // GTRaceMode::OfflineMode::Impl
+    u8* const entries = at(at(at(sequence, 0xa8), 0x18), 0); // GTRaceApp::EntrySet
+    u8* const players = at(at(at(sequence, 0xa8), 0x90), 0); // +0x204: the first player's racer
+    if (!mode || at(mode, 0) != g_game + At(0x550e308) || !entries || !players) return; // image offset 0x551e308
+    auto& state = *reinterpret_cast<volatile int*>(mode + 0x1a4); // 3 a change runs, 4 the page before the race, 6 the race
+    auto* const flags = reinterpret_cast<volatile u8*>(mode);
+    const bool busy = reinterpret_cast<volatile u8*>(sequence)[0xa0] != 0;
+    const u64 now = GetTickCount64();
+    // The game's own wait for the car (session +0x18, +0xda) can be over before the loading has begun: that byte is still
+    // set from the race's start and only cleared by the race's next update. So the racer itself is asked too.
+    const auto car_there = [&] {
+        u8* const session = at(race, Is173() ? 0x2560 : 0x2558);
+        u8* const cars = at(at(session, 0x48), 0x19b8);
+        u8* const loads = at(session, 0x18);
+        const int id = *reinterpret_cast<int*>(players + 0x204);
+        if (!cars || !loads || id < 0 || id >= 0x30) return false;
+        u8* const racer = cars + 0x10 + 0xad0 * u64(id);
+        return loads[0xda] != 0 && racer[0x10] != 0 && racer[0x2c] == 1 && racer[0x42a] != 0 && at(racer, 0x30) != nullptr;
+    };
+
+    enum { Wait, Changing, Showing };
+    static int step = Wait, shown = 0;
+    static s32 car = 0;
+    static bool begun = false;                               // the first race ran
+    static u64 since = 0, waits = 0, there = 0, quiet = 0, race_from = 0;
+    const auto give_up = [&](const char* why) {
+        Log("cockpits: gives up at car %d, %d shown: %s; state %d busy %d step %p", car, shown, why, int(state), int(busy),
+            static_cast<void*>(at(sequence, 0x88)));
+        if (car) note(failed_path, car);
+        over = true;
+    };
+    switch (step) {
+    case Wait: // the race runs for 3 s first
+        if (!g_race_runs || state != 6 || busy || !car_there()) {
+            since = now;
+            if (!waits) waits = now;
+            if (begun && now - waits > 60000) give_up("no race");
+            return;
+        }
+        if (now - since < 3000) return;
+        if (begun) g_drive_again = true;
+        begun = true, race_from = now, step = Showing, since = now - most; // the race's first car has been shown
+        return;
+    case Changing:
+        if (now - since > 30000) return give_up("the car did not come");
+        if (busy || state == 3 || !car_there()) { there = 0; return; }
+        if (!there) there = now;
+        if (now - there < 300) return;
+        state = 6; // the game may have set 4 (the page before the race); it was a race: Pause and Retry ask for that
+        g_drive_again = true;
+        Log("cockpits: car %d ready after %llu ms", car, static_cast<unsigned long long>(now - since));
+        step = Showing, since = now, quiet = 0;
+        return;
+    case Showing: {
+        // At least `hold`, then until no program has been built for 0.7 s (a new car's 100-200 take 3-10 s).
+        if (::Vulkan::ShaderWork::building.load(std::memory_order_relaxed) != 0) quiet = 0;
+        else if (!quiet) quiet = now;
+        const u64 time = now - since;
+        if (time < hold || (time < most && (!quiet || now - quiet < 700))) return;
+        if (car) note(done_path, car), car = 0, ++shown;
+        if (state != 6 || busy) { since = waits = now, step = Wait; return; } // the race ended by itself
+        if (left.empty()) {
+            Log("cockpits: all shown (%d)", shown);
+            over = true;
+            return;
+        }
+        if (now - race_from > retry_after) { // before the race is over: the game's own Retry
+            const bool ok = reinterpret_cast<bool(PS4_SYSV_ABI*)(u8*)>(g_game + At(0x3949930))(context + 0x28);
+            Log("cockpits: retry %d", int(ok));
+            if (!ok) return give_up("no retry");
+            step = Wait, since = waits = now;
+            return;
+        }
+        u8* const leave = at(entries, 0x2a0); // a std::function<bool(u8)>'s object; its call is the third of its table
+        if (!leave || !entries[0x3b8]) return give_up("no function to leave");
+        const u8 player = 0;
+        car = left.front(), left.erase(left.begin());
+        Vulkan::RytyGt7SetPlayerCar(car); // before the entry is built
+        // First what the callback asks for, then the leave: with another thread the callback could come before it, find
+        // state 6, and the player would be gone for good. The mode's "a racer has ended" (0x36c1e70) also skips state 3.
+        flags[0x1b5] = 0; // the first player
+        flags[0x1b4] = 1; // only the player's car
+        state = 3;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (!(*reinterpret_cast<bool(PS4_SYSV_ABI***)(void*, const u8*)>(leave))[2](leave, &player)) {
+            state = 6, flags[0x1b4] = 0, flags[0x1b5] = 0xff;
+            return give_up("the leave was refused");
+        }
+        step = Changing, since = now, there = 0;
+        return;
+    }
+    }
+}
+
 /// DIAG-GT7-809: a line when the player's car starts another lap. The game's lap record of a car (0x1f2b780): +0x74 its lap,
 /// 0 before the line; +0x60 the metres along it.
 void NoteLap(u8* race) {
     static int last = 0;
     const auto at = [](u8* p, u64 where) { return p ? *reinterpret_cast<u8**>(p + where) : nullptr; };
-    u8* const session = at(race, 0x2558);
+    u8* const session = at(race, Is173() ? 0x2560 : 0x2558);
     u8* const cars = at(at(session, 0x48), 0x19b8);
     u8* const players = at(at(session, 0x540), 0x310);
     if (!cars || !players) return;
@@ -3510,10 +3722,19 @@ void NoteLap(u8* race) {
 /// 0x1ee71c0 sets up a frame's steps: their length (+0x10) and number.
 void PS4_SYSV_ABI RaceStepsHook(u8* race, int steps) {
 #ifdef RYGT_VR_DEV
-    // DIAG-GT7-809 "carsweep" (collecting shaders): the race three times faster, so a run sees the whole lap. Not
-    // more than 12 steps a picture: the game takes any number, but a slow picture must not make the next one slower.
+    // DIAG-GT7-809 "carsweep" (collecting shaders): the race three times faster (SHADGT_SWEEP_SPEED), so a run sees the
+    // whole lap, after 12 s at its own speed: at the start the whole field is near. Not more than four pictures' worth of
+    // steps at once: the game takes any number, but a slow picture must not make the next one slower.
     const int real_steps = steps; // the headset's pictures go by these
-    if (g_race_runs && steps > 0 && Dev("carsweep")) steps = std::max(steps, std::min(steps * 3, 12));
+    static const int sweep_speed = [] {
+        const char* const env = std::getenv("SHADGT_SWEEP_SPEED");
+        return env && *env ? std::clamp(std::atoi(env), 1, 20) : 3;
+    }();
+    static u64 sweep_since = 0;
+    if (!g_race_runs) sweep_since = 0;
+    else if (sweep_since == 0) sweep_since = GetTickCount64();
+    if (g_race_runs && steps > 0 && GetTickCount64() - sweep_since > 12000 && Dev("carsweep"))
+        steps = std::max(steps, std::min(steps, 4) * sweep_speed);
     if (g_race_runs) NoteLap(race);
 #else
     const int real_steps = steps;
@@ -3527,6 +3748,7 @@ void PS4_SYSV_ABI RaceStepsHook(u8* race, int steps) {
 #endif
 #ifdef RYGT_VR_DEV
     AutoDrive(race);
+    Cockpits(race);
     if (g_race_runs) g_run_steps += u64(std::max(steps, 0));
 #endif
     g_steps_taken.fetch_add(u64(std::max(real_steps, 0)), std::memory_order_relaxed);
@@ -3535,7 +3757,7 @@ void PS4_SYSV_ABI RaceStepsHook(u8* race, int steps) {
         SetRaceRate(wanted ? wanted : 60);
     }
     if (g_race_rate != 60) {
-        *reinterpret_cast<float*>(*reinterpret_cast<u8**>(race + 0x2e8b8) + 0x10) = g_step_seconds;
+        *reinterpret_cast<float*>(*reinterpret_cast<u8**>(race + (Is173() ? 0x2e8d8 : 0x2e8b8)) + 0x10) = g_step_seconds;
     }
 }
 
@@ -3609,13 +3831,13 @@ void HookRaceSteps(Native::NearCode& code, u8* exe_base, u8* game) {
     std::memcpy(cave + 82, after.data(), after.size());
     FlushInstructionCache(GetCurrentProcess(), cave, 128);
 
-    g_race_steps = reinterpret_cast<RaceSteps>(Native::HookEntry(
+    g_race_steps = reinterpret_cast<RaceSteps>(Hook(
         code, exe_base, 0x1ee71c0, entry, reinterpret_cast<void*>(&RaceStepsHook), "GT7 race step"));
     if (!g_race_steps) {
         return;
     }
     const auto call = [&](u64 where, size_t size, const u8* to) {
-        u8* const at = game + where;
+        u8* const at = game + At(where);
         DWORD old = 0;
         if (!VirtualProtect(at, size, PAGE_EXECUTE_READWRITE, &old)) {
             return;
@@ -3662,12 +3884,12 @@ bool MphReadable(const void* at, size_t size) {
 /// The volume object (PDISTD::FileSystemMPH, vtable 0x54dcd50, its indexer at +0x58): looked for
 /// behind the file manager's device list (the singleton at 0x67f3980, the list at +0x20).
 u8* MphFindVolume(const u8* indexer) {
-    u8* const vtable = g_mph_game + 0x54dcd50;
+    u8* const vtable = g_mph_game + At(0x54dcd50);
     const auto is_volume = [&](u8* at) {
         return MphReadable(at, 0x70) && *reinterpret_cast<u8**>(at) == vtable &&
                *reinterpret_cast<const u8**>(at + 0x58) == indexer;
     };
-    u8* const manager = g_mph_game + 0x67f3980;
+    u8* const manager = g_mph_game + At(0x67f3980);
     if (!MphReadable(manager, 0x40)) {
         return nullptr;
     }
@@ -3766,11 +3988,11 @@ void MphLookupLog(Native::NearCode& code, u8* exe_base) {
         Log("DIAG-GT7-461: cannot write %s", path);
         return;
     }
-    g_mph_index = reinterpret_cast<MphIndex>(Native::HookEntry(
+    g_mph_index = reinterpret_cast<MphIndex>(Hook(
         code, exe_base, 0x31849d0, pushes, reinterpret_cast<void*>(&MphIndexHook), "GT7 volume index"));
-    g_mph_stat = reinterpret_cast<MphStat>(Native::HookEntry(
+    g_mph_stat = reinterpret_cast<MphStat>(Hook(
         code, exe_base, 0x3180180, pushes, reinterpret_cast<void*>(&MphStatHook), "GT7 volume stat"));
-    g_mph_lookup = reinterpret_cast<MphLookup>(Native::HookEntry(
+    g_mph_lookup = reinterpret_cast<MphLookup>(Hook(
         code, exe_base, 0x317ff60, lookup, reinterpret_cast<void*>(&MphLookupHook), "GT7 volume lookup"));
     Log("DIAG-GT7-461: volume paths to %s (index %d, stat %d, lookup %d)", path, g_mph_index != nullptr,
         g_mph_stat != nullptr, g_mph_lookup != nullptr);
@@ -3788,7 +4010,7 @@ bool PS4_SYSV_ABI MakeTargetHook(u64* out, u32 width, u32 height, u32 format, u3
         const u64* const stack = static_cast<const u64*>(__builtin_frame_address(0));
         for (u32 i = 0, found = 0; i < 700 && found < 14; ++i) {
             const u8* const at = reinterpret_cast<const u8*>(stack[i]);
-            if (at < g_game + 0x400000 || at >= g_game + 0x3a00000 || (at[-5] != 0xe8 && at[-2] != 0xff && at[-3] != 0xff && at[-6] != 0xff)) continue;
+            if (at < g_game + 0x400000 || at >= g_game + 0x3d00000 || (at[-5] != 0xe8 && at[-2] != 0xff && at[-3] != 0xff && at[-6] != 0xff)) continue;
             char text[24];
             std::snprintf(text, sizeof(text), " %llx", static_cast<unsigned long long>(at - g_game));
             from += text, ++found;
@@ -3827,10 +4049,10 @@ void OpenTracks(u8* game) {
     for (const u64 where : {0x172f5c0ull, 0x172f770ull, 0x3a0a450ull}) { // place, kind of event, event
         DWORD old = 0;
         if (!Matches(game, where, entry, "an open track") ||
-            !VirtualProtect(game + where, yes.size(), PAGE_EXECUTE_READWRITE, &old)) continue;
-        std::memcpy(game + where, yes.data(), yes.size());
-        VirtualProtect(game + where, yes.size(), old, &old);
-        FlushInstructionCache(GetCurrentProcess(), game + where, yes.size());
+            !VirtualProtect(game + At(where), yes.size(), PAGE_EXECUTE_READWRITE, &old)) continue;
+        std::memcpy(game + At(where), yes.data(), yes.size());
+        VirtualProtect(game + At(where), yes.size(), old, &old);
+        FlushInstructionCache(GetCurrentProcess(), game + At(where), yes.size());
     }
 }
 #endif
@@ -3872,7 +4094,7 @@ void FinerCars(Native::NearCode& code, u8* game) {
     make(cave + 64, many, {0x41, 0xf6, 0x40, 0x34, 0x01});
     FlushInstructionCache(GetCurrentProcess(), cave, 128);
     const auto patch = [&](u64 where, size_t size, const u8* to) {
-        u8* const p = game + where;
+        u8* const p = game + At(where);
         DWORD old = 0;
         if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) return;
         const s32 d = s32(to - (p + 5));
@@ -3900,11 +4122,12 @@ void LeanSideViews(Native::NearCode& code, u8* game) {
     u8* at = cave + 32;
     const auto put = [&](std::initializer_list<int> bytes) { for (int b : bytes) *at++ = u8(b); };
     const auto rel = [&](const u8* to) { const s32 d = s32(to - (at + 4)); std::memcpy(at, &d, 4); at += 4; };
+    const int cube = Is173() ? 0xac : 0x9c, object = Is173() ? 0xb0 : 0xa0; // 1.73 keeps these 0x10 nearer to rbp
     u8* const do_lod = at;
     put({0x48, 0x89, 0x1d}), rel(cave + 16);                           // mov [settings], rbx
     put({0x41, 0x83, 0xfb, 0x04, 0x75, 0x08});                         // cmp r11d, 4; jne +8
     put({0xc5, 0xf2, 0x59, 0x0d}), rel(cave);                          // vmulss xmm1, xmm1, [word 0]
-    put({0x80, 0xbd, 0x9c, 0xfe, 0xff, 0xff, 0x00, 0x74, 0x08});       // cmp byte [rbp-0x164], 0; je +8
+    put({0x80, 0xbd, cube, 0xfe, 0xff, 0xff, 0x00, 0x74, 0x08});       // cmp byte [rbp-0x164], 0; je +8
     put({0xc5, 0xf2, 0x59, 0x0d}), rel(cave + 4);                      // vmulss xmm1, xmm1, [word 1]
 #ifdef RYGT_VR_DEV
     constexpr bool live = true; // words "eyefine" and "eyemid"
@@ -3925,13 +4148,13 @@ void LeanSideViews(Native::NearCode& code, u8* game) {
         std::memcpy(cave + 28, &inverse, 4);
         put({0x45, 0x85, 0xdb, 0x75, 0x14});                   // test r11d, r11d; jne +20
         put({0xc5, 0xea, 0x59, 0x15}), rel(cave + 28);         // vmulss xmm2, xmm2, [1 / limit]
-        put({0xc5, 0xea, 0x5f, 0x15}), rel(game + 0x3d599c4);  // vmaxss xmm2, xmm2, [1.0]
+        put({0xc5, 0xea, 0x5f, 0x15}), rel(game + At(0x3d599c4));  // vmaxss xmm2, xmm2, [1.0]
         put({0xc5, 0xf2, 0x59, 0xca});                         // vmulss xmm1, xmm1, xmm2
     }
-    for (u8 b : lod) *at++ = b;
+    for (u8 b : Places::Bytes(0x1c35188, lod)) *at++ = b;
     // GFX-GT7-431: the eyes' views have the number's lowest bit set, others not.
     put({0x41, 0x83, 0xfb, 0x00, 0x75, 0x0e});                         // cmp r11d, 0; jne to the and
-    put({0x80, 0xbd, 0x9c, 0xfe, 0xff, 0xff, 0x00, 0x75, 0x05});       // cmp byte [rbp-0x164], 0; jne to the and
+    put({0x80, 0xbd, cube, 0xfe, 0xff, 0xff, 0x00, 0x75, 0x05});       // cmp byte [rbp-0x164], 0; jne to the and
     put({0x80, 0x4e, 0x34, 0x01, 0xc3});                               // or byte [rsi+0x34], 1; ret
     put({0x80, 0x66, 0x34, 0xfe, 0xc3});                               // and byte [rsi+0x34], 0xfe; ret
     u8* const do_mirror_far = at;
@@ -3939,7 +4162,7 @@ void LeanSideViews(Native::NearCode& code, u8* game) {
     put({0xc5, 0xda, 0x59, 0x25}), rel(cave + 8), put({0xc3});         // vmulss xmm4, xmm4, [word 2]; ret
     u8* const do_mirror_world = at;
     put({0xc5, 0xfa, 0x10, 0x4b, 0x44, 0xc5, 0xf2, 0x59, 0x0d}), rel(cave + 8); // xmm1 = [rbx+0x44] * word 2
-    put({0x48, 0x8b, 0xbd, 0xa0, 0xfe, 0xff, 0xff, 0xe9}), rel(game + 0x1c36fcc); // mov rdi, [rbp-0x160]; jmp
+    put({0x48, 0x8b, 0xbd, object, 0xfe, 0xff, 0xff, 0xe9}), rel(game + At(0x1c36fcc)); // mov rdi, [rbp-0x160]; jmp
     u8* const do_env_far = at;
     for (u8 b : env_far) *at++ = b;
     put({0xc5, 0xd2, 0x59, 0x2d}), rel(cave + 12), put({0xc3});        // vmulss xmm5, xmm5, [word 3]; ret
@@ -3948,7 +4171,7 @@ void LeanSideViews(Native::NearCode& code, u8* game) {
     put({0xc5, 0xf2, 0x59, 0x0d}), rel(cave + 12), put({0xc3});        // vmulss xmm1, xmm1, [word 3]; ret
     FlushInstructionCache(GetCurrentProcess(), cave, 256);
     const auto patch = [&](u64 where, size_t size, u8 op, const u8* to) { // op: 0xe8 call, 0xe9 jmp
-        u8* const p = game + where; DWORD old = 0;
+        u8* const p = game + At(where); DWORD old = 0;
         if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) return;
         const s32 d = s32(to - (p + 5));
         p[0] = op; std::memcpy(p + 1, &d, 4); std::memset(p + 5, 0x90, size - 5);
@@ -4003,7 +4226,7 @@ void PS4_SYSV_ABI BuildPoolHook(u8* manager, void* memory) {
     }
     const u64 more = std::min<u64>(missing, spare.size());
     if (more != 0) {
-        reinterpret_cast<void(PS4_SYSV_ABI*)(u8*, u64)>(g_pool_game + 0xd62ab0)(manager + 8, have + more); // reserve
+        reinterpret_cast<void(PS4_SYSV_ABI*)(u8*, u64)>(g_pool_game + At(0xd62ab0))(manager + 8, have + more); // reserve
         u8* const end = pointer(manager + 0x18);
         std::memcpy(end, spare.data(), more * 8);
         const u64 now = reinterpret_cast<u64>(end) + more * 8;
@@ -4053,7 +4276,7 @@ void Ps5Textures(Native::NearCode& code, u8* game) {
     g_course_misc = cave, g_course_limits = cave + 8;
     g_texture_reach = reinterpret_cast<float*>(cave + 16);
     const auto patch = [&](u64 where, size_t size, const u8* to) {
-        u8* const p = game + where;
+        u8* const p = game + At(where);
         DWORD old = 0;
         if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) return;
         const s32 d = s32(to - (p + 5));
@@ -4088,12 +4311,12 @@ void NoGameJitter(Native::NearCode& code, u8* game) {
     at = cave + 8;
     u8* const go = at;
     is(cave, 0), put(std::array<u8, 2>{0x74, 0x12});            // je read
-    is(game + 0x62df608, 1), put(std::array<u8, 2>{0x75, 0x09}); // jne read
-    is(game + 0x62df609, 0), put(std::array<u8, 2>{0x74, 0x08}); // je done
+    is(game + kVrOn, 1), put(std::array<u8, 2>{0x75, 0x09}); // jne read
+    is(game + kVrFlat, 0), put(std::array<u8, 2>{0x74, 0x08}); // je done
     put(width);                                                  // read: vmovss xmm0, [rax + 0x1694]
-    *at++ = 0xe9, rel(game + 0x35835db);                         // done: jmp back
+    *at++ = 0xe9, rel(game + At(0x35835db));                         // done: jmp back
     FlushInstructionCache(GetCurrentProcess(), cave, 64);
-    u8* const p = game + 0x35835d3;
+    u8* const p = game + At(0x35835d3);
     DWORD old = 0;
     if (!VirtualProtect(p, 8, PAGE_EXECUTE_READWRITE, &old)) return;
     const s32 d = s32(go - (p + 5));
@@ -4124,7 +4347,7 @@ void SmoothGlow(Native::NearCode& code, u8* game) {
                                              0x80, 0x3d, 0xdc, 0xf5, 0xb2, 0x03, 0x00};
     if (GlowShare() >= 1.0f || !Matches(game, 0x27b001e, load, "the glow's share")) return;
     u8* const place = code.Alloc(16);
-    u8* const at = game + 0x27b0022;
+    u8* const at = game + At(0x27b0022);
     DWORD old = 0;
     if (!place || !VirtualProtect(at, 4, PAGE_EXECUTE_READWRITE, &old)) return;
     g_glow_share = reinterpret_cast<float*>(place);
@@ -4152,8 +4375,8 @@ bool MoreRaceRoom(u8* game, u32 mib, const char* what) {
     static constexpr std::array<u8, 2> codes{0xb9, 0xb8};
     std::array<u32, 2> sizes{};
     for (size_t i = 0; i < places.size(); ++i) {
-        std::memcpy(&sizes[i], game + places[i] + 1, sizeof(u32));
-        if (game[places[i]] != codes[i] || u64{sizes[i]} + (u64{mib} << 20) > 0x7fe00000) {
+        std::memcpy(&sizes[i], game + At(places[i]) + 1, sizeof(u32));
+        if (game[At(places[i])] != codes[i] || u64{sizes[i]} + (u64{mib} << 20) > 0x7fe00000) {
             Log("no more room for the race's pictures: %s stays as it was", what);
             return false;
         }
@@ -4162,7 +4385,7 @@ bool MoreRaceRoom(u8* game, u32 mib, const char* what) {
     for (size_t i = 0; i < places.size(); ++i) {
         std::array<u8, 4> bytes;
         std::memcpy(bytes.data(), &sizes[i], sizeof(u32));
-        if (!Overwrite(game + places[i] + 1, bytes)) return false;
+        if (!Overwrite(game + At(places[i]) + 1, bytes)) return false;
     }
     Log("%u MiB more for the race's pictures (%s): %u, on a Pro %u", mib, what, sizes[1] >> 20, sizes[0] >> 20);
     return true;
@@ -4199,16 +4422,16 @@ void HookEffectsClock(Native::NearCode& code, u8* game) {
     static_assert(sizeof(EffectsClock) == 40);
     g_effects_clock = new (start) EffectsClock{};
     u8* const load = start + 48; // mov eax, [fixed]; ret
-    const s32 back = static_cast<s32>(start + offsetof(EffectsClock, fixed) - (load + 6)), there = static_cast<s32>(load - (game + kFixed + 5));
+    const s32 back = static_cast<s32>(start + offsetof(EffectsClock, fixed) - (load + 6)), there = static_cast<s32>(load - (game + At(kFixed) + 5));
     load[0] = 0x8b, load[1] = 0x05, load[6] = 0xc3;
     std::memcpy(load + 2, &back, 4);
     FlushInstructionCache(GetCurrentProcess(), load, 7);
     std::array<u8, 5> call{0xe8};
     std::memcpy(call.data() + 1, &there, 4);
-    if (!Overwrite(game + kFixed, call)) return;
+    if (!Overwrite(game + At(kFixed), call)) return;
     for (const Place& place : places) {
-        const s32 distance = static_cast<s32>(start + place.member - (game + place.at + 4));
-        if (!Overwrite(game + place.at, std::bit_cast<std::array<u8, 4>>(distance))) return;
+        const s32 distance = static_cast<s32>(start + place.member - (game + At(place.at) + 4));
+        if (!Overwrite(game + At(place.at), std::bit_cast<std::array<u8, 4>>(distance))) return;
     }
     Log("spray, smoke and sparks go by real time");
 }
@@ -4229,7 +4452,7 @@ void PuddleRate(u8* game) {
     const u64 plus = rate == 30 ? 0x3f49a68 : 0x3f4f468, minus = rate == 30 ? 0x3f4f450 : 0x3f4fbac;
     const auto value = [&](u64 at) {
         float f;
-        std::memcpy(&f, game + at, 4);
+        std::memcpy(&f, game + At(at), 4);
         return f;
     };
     const float period = 1.0f / static_cast<float>(rate);
@@ -4238,8 +4461,8 @@ void PuddleRate(u8* game) {
         if (!Matches(game, load.at, std::bit_cast<std::array<u8, 4>>(load.was), "the splashes' period")) return;
     }
     for (const Load& load : loads) {
-        const s32 distance = static_cast<s32>((load.minus ? minus : plus) - (load.at + 4));
-        if (!Overwrite(game + load.at, std::bit_cast<std::array<u8, 4>>(distance))) return;
+        const s32 distance = static_cast<s32>(At(load.minus ? minus : plus) - (At(load.at) + 4));
+        if (!Overwrite(game + At(load.at), std::bit_cast<std::array<u8, 4>>(distance))) return;
     }
     Log("a wheel in standing water throws %d splashes a second", rate);
 }
@@ -4267,7 +4490,7 @@ void CarCubeRange(Native::NearCode& code, u8* game) {
     if (!cave) return;
     const float metres = CarCubeRangeWanted();
     std::memcpy(cave, &metres, 4);
-    if (Overwrite(game + 0x259801b, std::bit_cast<std::array<u8, 4>>(static_cast<s32>(cave - (game + 0x259801f))))) {
+    if (Overwrite(game + At(0x259801b), std::bit_cast<std::array<u8, 4>>(static_cast<s32>(cave - (game + At(0x259801f)))))) {
         Log("cars mirror the live surroundings up to %g m", metres);
     }
 #ifdef RYGT_VR_DEV
@@ -4288,7 +4511,7 @@ void FinerCube(u8* game) {
     static constexpr std::array<u8, 16> size{0x45, 0x85, 0xf6, 0xb8, 0x00, 0x01, 0x00, 0x00, 0x48, 0x8d, 0x75, 0xb4, 0x41, 0x0f, 0x4f, 0xc6};
     static constexpr std::array<u8, 16> finer{0xb8, 0x00, 0x02, 0x00, 0x00, 0x48, 0x8d, 0x75, 0xb4, 0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00};
     if (!Matches(game, 0x27bab16, size, "the reflections' size") || !MoreRaceRoom(game, 40, "finer reflections")) return;
-    if (Overwrite(game + 0x27bab16, finer)) Log("reflection cube of 512x512");
+    if (Overwrite(game + At(0x27bab16), finer)) Log("reflection cube of 512x512");
 }
 
 /// GFX-GT7-801 (SHADGT_VR_SPRAY_SIZE): the game draws spray, smoke and dust into a small picture an eye and picks one of six sizes anew for each
@@ -4375,7 +4598,7 @@ void HoldSpraySize(Native::NearCode& code, u8* exe_base, u8* game) {
     static constexpr std::array<u8, 9> reads{0xc4, 0xc1, 0x7a, 0x10, 0x85, 0x98, 0x02, 0x00, 0x00}; // vmovss xmm0, [r13+0x298]
     if (!Matches(game, 0x5947c30, sizes, "the spray's sizes") || !Matches(game, 0x34ae3c2, reads, "the spray's size")) return;
     g_sort_particles = reinterpret_cast<SortParticles>(
-        Native::HookEntry(code, exe_base, 0x34ac050, entry, reinterpret_cast<void*>(&SortParticlesHook), "GT7 particles' order"));
+        Hook(code, exe_base, 0x34ac050, entry, reinterpret_cast<void*>(&SortParticlesHook), "GT7 particles' order"));
     if (g_sort_particles) Log("the small picture of spray changes its size slowly");
 }
 
@@ -4409,10 +4632,10 @@ u64 PS4_SYSV_ABI EffectsPrepHook(u8* self, void* a, void* b, void* c) {
 void WatchEffects(Native::NearCode& code, u8* exe_base) {
     static constexpr std::array<u8, 13> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
     static constexpr std::array<u8, 6> splash{0x8b, 0x8e, 0x9c, 0x00, 0x00, 0x00};
-    g_puddle_splashes = Native::CountEntry(code, exe_base, 0x34c5c60, splash, "GT7 puddle splash");
-    g_tyre_puffs = Native::CountEntry(code, exe_base, 0x26221b0, entry, "GT7 tyre puffs");
+    g_puddle_splashes = Count(code, exe_base, 0x34c5c60, splash, "GT7 puddle splash");
+    g_tyre_puffs = Count(code, exe_base, 0x26221b0, entry, "GT7 tyre puffs");
     g_effects_prep = reinterpret_cast<EffectsPrep>(
-        Native::HookEntry(code, exe_base, 0x349ebe0, entry, reinterpret_cast<void*>(&EffectsPrepHook), "GT7 effects' time"));
+        Hook(code, exe_base, 0x349ebe0, entry, reinterpret_cast<void*>(&EffectsPrepHook), "GT7 effects' time"));
 }
 #endif
 
@@ -4436,7 +4659,7 @@ void LargerMirrors(u8* game) {
         !MoreRaceRoom(game, scale == 2.0f ? 72 : 32, "larger mirrors")) {
         return;
     }
-    if (!Overwrite(game + 0x5904e10, std::bit_cast<std::array<u8, 4>>(scale))) return;
+    if (!Overwrite(game + At(0x5904e10), std::bit_cast<std::array<u8, 4>>(scale))) return;
     mirror_width = static_cast<u32>(1024 * scale), mirror_height = static_cast<u32>(256 * scale);
     Log("car mirrors of %ux%u an eye", mirror_width, mirror_height);
 }
@@ -4471,21 +4694,21 @@ void FineBloom(Native::NearCode& code, u8* game) {
     put({0x75, 0x04});                                           // jne over the addition
     put({0xc5, 0xfa, 0x58, 0xc0});                               // vaddss xmm0, xmm0, xmm0
     for (size_t i = 6; i < radius.size(); ++i) cave[at++] = radius[i]; // mov eax, [rax+0x34]; lea r9, [rbp-0xda0]
-    put({0xe9}), distance(game + kBack, 0);
+    put({0xe9}), distance(game + At(kBack), 0);
     u8* const reach = cave + at;       // in place of the halving; 0x27ad9db comes here in stereo only
     put({0x45, 0x01, 0xe4});           // add r12d, r12d
-    put({0xe9}), distance(game + kFull, 0);
+    put({0xe9}), distance(game + At(kFull), 0);
     FlushInstructionCache(GetCurrentProcess(), cave, at);
 
     std::array<u8, 10> jump{0xe9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90};
-    const s32 to = static_cast<s32>(cave - (game + kCave + 5));
+    const s32 to = static_cast<s32>(cave - (game + At(kCave) + 5));
     std::memcpy(jump.data() + 1, &to, 4);
     std::array<u8, 6> past{0x0f, 0x84, 0, 0, 0, 0}; // je reach
-    const s32 to_reach = static_cast<s32>(reach - (game + kJump + 6));
+    const s32 to_reach = static_cast<s32>(reach - (game + At(kJump) + 6));
     std::memcpy(past.data() + 2, &to_reach, 4);
-    if (!Overwrite(game + kJump, past)) return;
-    if (!Overwrite(game + kCave, jump)) { // both or neither
-        Overwrite(game + kJump, std::span{halve}.subspan(9));
+    if (!Overwrite(game + At(kJump), past)) return;
+    if (!Overwrite(game + At(kCave), jump)) { // both or neither
+        Overwrite(game + At(kJump), Places::Bytes(kHalve, halve).subspan(9));
         return;
     }
     Log("the glow is made from a picture as fine as on a monitor");
@@ -4516,8 +4739,8 @@ void FogSlices(Native::NearCode& code, u8* exe_base, u8* game) {
     static constexpr std::array<u8, 9> always{0xb8, 0x30, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90}; // mov eax, 48
     if (!Matches(game, 0x1bd6650, entry, "the fog's setup") || !Matches(game, 0x1bd6701, count, "the fog's slices")) return;
     g_fog_setup = reinterpret_cast<decltype(g_fog_setup)>(
-        Native::HookEntry(code, exe_base, 0x1bd6650, entry, reinterpret_cast<void*>(&FogSetupHook), "GT7 fog setup"));
-    if (env[0] == '1' && MoreRaceRoom(game, 16, "finer fog") && Overwrite(game + 0x1bd6701, always)) {
+        Hook(code, exe_base, 0x1bd6650, entry, reinterpret_cast<void*>(&FogSetupHook), "GT7 fog setup"));
+    if (env[0] == '1' && MoreRaceRoom(game, 16, "finer fog") && Overwrite(game + At(0x1bd6701), always)) {
         Log("the light in the fog has 48 slices");
     }
 }
@@ -4534,7 +4757,7 @@ void FullStands(u8* game) {
         return;
     }
     const auto nops = [&](u64 where, size_t size) {
-        u8* const p = game + where;
+        u8* const p = game + At(where);
         DWORD old = 0;
         if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) return;
         std::memset(p, 0x90, size);
@@ -4571,7 +4794,7 @@ void FullGrass(u8* game) {
         !Matches(game, 0x2248e95, load, "the loaded grass's share")) {
         return;
     }
-    if (!PutCode(game + 0x23a446f, nop) || !PutCode(game + 0x2248e95, nop)) return;
+    if (!PutCode(game + At(0x23a446f), nop) || !PutCode(game + At(0x2248e95), nop)) return;
     g_thick_grass = wanted > 1.0f ? std::min(wanted, 1.5f) : 0.0f;
     Log("the grass is as on a monitor, density %g", g_thick_grass > 0.0f ? g_thick_grass : 1.0f);
 }
@@ -4580,7 +4803,7 @@ void FullGrass(u8* game) {
 /// The game compares it itself and sets its grass up anew (0x23a44af).
 void ThickGrass() {
     if (g_thick_grass <= 0.0f || !g_game) return;
-    u8* const preset = *reinterpret_cast<u8**>(g_game + 0x5906d40);
+    u8* const preset = *reinterpret_cast<u8**>(g_game + At(0x5906d40));
     if (!preset) return;
     static u8* held{};
     static float own{};
@@ -4602,7 +4825,7 @@ void FarTrees(u8* game) {
     static constexpr std::array<u8, 4> ask{0x34, 0x01, 0x84, 0xc2}; // xor al, 1; test dl, al
     static constexpr std::array<u8, 4> yes{0xb0, 0x01, 0x31, 0xd2}; // mov al, 1; xor edx, edx
     if (!env || env[0] != '1' || !Matches(game, 0x23a3dea, ask, "the trees' distances")) return;
-    if (PutCode(game + 0x23a3dea, yes)) Log("the trees take the Pro's distances");
+    if (PutCode(game + At(0x23a3dea), yes)) Log("the trees take the Pro's distances");
 }
 
 /// GFX-GT7-732 (SHADGT_VR_MIRROR_GLARE=1): the glare of lamps is left out of the car's mirrors in stereo only
@@ -4613,7 +4836,7 @@ void MirrorGlare(u8* game) {
                                             0x3d, 0xca, 0x5f, 0xdf, 0x03, 0x01, 0x75, 0x0d};
     static constexpr std::array<u8, 1> always{0xeb}; // je -> jmp
     if (!env || env[0] != '1' || !Matches(game, 0x24e9630, ask, "the mirrors' glare")) return;
-    if (PutCode(game + 0x24e9635, always)) Log("the mirrors show the glare of lamps");
+    if (PutCode(game + At(0x24e9635), always)) Log("the mirrors show the glare of lamps");
 }
 
 /// GFX-GT7-732 (SHADGT_VR_FAR_HEADLIGHTS=1): seen from the cockpit, other cars' headlights light the road less far (course
@@ -4626,13 +4849,13 @@ void FarHeadlights(u8* game) {
     static constexpr std::array<u8, 6> none{0x0f, 0x84, 0x95, 0xfc, 0xff, 0xff};
     static constexpr std::array<u8, 8> far_first{0xc5, 0xfa, 0x10, 0x81, 0x24, 0x1a, 0x00, 0x00};
     static constexpr std::array<u8, 8> far_second{0xc5, 0xfa, 0x10, 0x81, 0x28, 0x1a, 0x00, 0x00};
-    static constexpr std::array<u8, 6> keep{0x90, 0xe9, 0x95, 0xfc, 0xff, 0xff}; // je -> jmp
+    const std::array<u8, 6> keep{0x90, 0xe9, u8(Is173() ? 0xbc : 0x95), 0xfc, 0xff, 0xff}; // je -> jmp
     if (!env || env[0] != '1' || !Matches(game, 0x235db91, first, "the other cars' headlights") ||
         !Matches(game, 0x235db9e, second, "the other cars' headlights") ||
         !Matches(game, 0x235dc34, none, "the other cars' headlights in VR")) {
         return;
     }
-    if (PutCode(game + 0x235db91, far_first) && PutCode(game + 0x235db9e, far_second) && PutCode(game + 0x235dc34, keep)) {
+    if (PutCode(game + At(0x235db91), far_first) && PutCode(game + At(0x235db9e), far_second) && PutCode(game + At(0x235dc34), keep)) {
         Log("the other cars' headlights reach as far as from outside");
     }
 }
@@ -4646,10 +4869,11 @@ void SmoothWet(u8* game) {
     static constexpr std::array<u8, 6> three{0x0f, 0x85, 0x5b, 0x03, 0x00, 0x00};
     static constexpr std::array<u8, 6> nop{0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00};
     if (!env || env[0] != '1' || !Matches(game, 0x23d73f4, one, "the wet road's meshes") ||
-        !Matches(game, 0x23d786f, two, "the wet road's meshes") || !Matches(game, 0x276f152, three, "the wet road's meshes")) {
+        !Matches(game, 0x23d786f, two, "the wet road's meshes") ||
+        (!Is173() && !Matches(game, 0x276f152, three, "the wet road's meshes"))) { // 1.73 calls the second one there
         return;
     }
-    if (PutCode(game + 0x23d73f4, nop) && PutCode(game + 0x23d786f, nop) && PutCode(game + 0x276f152, nop)) {
+    if (PutCode(game + At(0x23d73f4), nop) && PutCode(game + At(0x23d786f), nop) && (Is173() || PutCode(game + At(0x276f152), nop))) {
         Log("smooth meshes in the wet too");
     }
 }
@@ -4704,19 +4928,19 @@ void DarkGain(Native::NearCode& code, u8* game) {
 #endif
     put(most);
     put(std::array<u8, 4>{0xc5, 0xfa, 0x58, 0x05}), rel(&place->stops); // vaddss xmm0, xmm0, [stops]
-    *at++ = 0xe9, rel(game + 0x1bffc5d);
+    *at++ = 0xe9, rel(game + At(0x1bffc5d));
     const u8* const go_ceiling = at;
     put(ceiling);
     put(std::array<u8, 4>{0xc5, 0xc0, 0x59, 0x3d}), rel(place->times); // vmulps xmm7, xmm7, [times]
-    *at++ = 0xe9, rel(game + 0x1bf4da1);
+    *at++ = 0xe9, rel(game + At(0x1bf4da1));
     FlushInstructionCache(GetCurrentProcess(), cave, 192);
     const auto jump = [&](u64 where, size_t size, const u8* to) {
         std::array<u8, 8> bytes;
         bytes.fill(0x90);
-        const s32 d = s32(to - (game + where + 5));
+        const s32 d = s32(to - (game + At(where) + 5));
         bytes[0] = 0xe9;
         std::memcpy(bytes.data() + 1, &d, 4);
-        return PutCode(game + where, std::span{bytes}.first(size));
+        return PutCode(game + At(where), std::span{bytes}.first(size));
     };
     if (!jump(0x1bffc56, most.size(), go_most) || !jump(0x1bf4d99, ceiling.size(), go_ceiling)) return;
     g_dark_gain = place;
@@ -4737,7 +4961,7 @@ void LogGain() {
     s32 mix;
     std::memcpy(&mix, set + 0x68, 4);
     const bool vr = g_game[kVrOn] != 0;
-    const float vr_range = f(g_game, 0x632f734), vr_offset = f(g_game, 0x632f738);
+    const float vr_range = f(g_game, At(0x632f734)), vr_offset = f(g_game, At(0x632f738));
     const float range = vr ? vr_range : f(set, 0xa4), offset = vr ? vr_offset : f(set, 0xd0);
     Log("gain: stereo %d, %g stops more; exposure: aim %g inside %g, speed %g, gain EV %g to %g, start %g, mix %d: %g %g %g %g",
         int(InStereo()), g_dark_gain->stops, f(set, 0xc), f(set, 0x10), f(set, 0x14), f(set, 0x34), f(set, 0x30),
@@ -4779,11 +5003,11 @@ void WetRoad(u8* game) {
     static constexpr std::array<u8, 17> third{0x80, 0xbf, 0xc2, 0x19, 0x00, 0x00, 0x00, 0x0f, 0x84,
                                               0x81, 0xfc, 0xff, 0xff, 0xc5, 0xf8, 0x28, 0xc1};
     if (!Matches(game, 0x23d76cf, first, "the wet road (1)") || !Matches(game, 0x23d7ad0, first, "the wet road (2)") ||
-        !Matches(game, 0x276f4ca, third, "the wet road (3)")) {
+        (!Is173() && !Matches(game, 0x276f4ca, third, "the wet road (3)"))) { // 1.73 calls the second one there
         return;
     }
     const auto nops = [&](u64 where, size_t size) {
-        u8* const p = game + where;
+        u8* const p = game + At(where);
         DWORD old = 0;
         if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) return false;
         std::memset(p, 0x90, size);
@@ -4791,7 +5015,7 @@ void WetRoad(u8* game) {
         FlushInstructionCache(GetCurrentProcess(), p, size);
         return true;
     };
-    if (nops(0x23d76d6, 2) && nops(0x23d7ad7, 2) && nops(0x276f4d1, 6)) Log("no smooth meshes in the wet, on any course");
+    if (nops(0x23d76d6, 2) && nops(0x23d7ad7, 2) && (Is173() || nops(0x276f4d1, 6))) Log("no smooth meshes in the wet, on any course");
 }
 
 /// GFX-GT7-363 (SHADGT_VR_GAME_TAA, test): the game's own temporal anti-aliasing in VR. Its post-effect
@@ -4809,7 +5033,7 @@ void GameTaa(u8* game) {
         return;
     }
     const auto nops = [&](u64 where, size_t size) {
-        u8* const p = game + where;
+        u8* const p = game + At(where);
         DWORD old = 0;
         if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) return;
         std::memset(p, 0x90, size);
@@ -4826,11 +5050,11 @@ void GameTaa(u8* game) {
 /// GFX-GT7-731: the game's switches the course's values go with. hs trees: on a Pro without 4K, in stereo with SHADGT_VR_TREES=1.
 void LogGameValues(const char* when) {
     if (!g_game) return;
-    const u8* const preset = *reinterpret_cast<u8**>(g_game + 0x5906d40);
+    const u8* const preset = *reinterpret_cast<u8**>(g_game + At(0x5906d40));
     float density = -1.0f;
     if (preset) std::memcpy(&density, preset + 0x184, sizeof(density));
     Log("game values %s: stereo %d, Pro %u, 4K %u, glare %u, in mirrors %u, grass density %g row %d", when, int(InStereo()),
-        g_game[0x62df250], g_game[0x62e5518], g_game[0x63c07e1], g_game[0x63c07e2], density, preset ? preset[0x188] : -1);
+        g_game[At(0x62df250)], g_game[At(0x62e5518)], g_game[At(0x63c07e1)], g_game[At(0x63c07e2)], density, preset ? preset[0x188] : -1);
 }
 
 /// The course's values for both consoles, whenever the course has changed.
@@ -5109,7 +5333,7 @@ void CompleteFramesLate(Native::NearCode& code, u8* exe_base, u8* game) {
         return;
     }
     g_late.game = game;
-    g_late.build = reinterpret_cast<decltype(g_late.build)>(Native::HookEntry(
+    g_late.build = reinterpret_cast<decltype(g_late.build)>(Hook(
         code, exe_base, 0x304f4a0, build, reinterpret_cast<void*>(&LateBuildHook), "GT7 frame build"));
     if (!g_late.build) {
         return;
@@ -5124,18 +5348,18 @@ void CompleteFramesLate(Native::NearCode& code, u8* exe_base, u8* game) {
         at += 8;
     };
     u8* const do_end = at;
-    put({0x4c, 0x8b, 0x25}), rel(game + 0x62e55c0);             // mov r12, [the frame in flight]
+    put({0x4c, 0x8b, 0x25}), rel(game + At(0x62e55c0));             // mov r12, [the frame in flight]
     put({0x4c, 0x89, 0xe7}), host(&LateEndHook);                // mov rdi, r12
-    put({0xff, 0xd0, 0xe9}), rel(game + 0x1796c27);             // call rax; jmp
+    put({0xff, 0xd0, 0xe9}), rel(game + At(0x1796c27));             // call rax; jmp
     u8* const do_release = at;
     put({0x4c, 0x89, 0xe7}), host(&LateKeepHook);
-    put({0xff, 0xd0, 0x84, 0xc0, 0x0f, 0x85}), rel(game + 0x1796dfd); // call rax; test al, al; jne
-    put({0x49, 0x8b, 0x44, 0x24, 0x48, 0xe9}), rel(game + 0x1796c72); // mov rax, [r12+0x48]; jmp
+    put({0xff, 0xd0, 0x84, 0xc0, 0x0f, 0x85}), rel(game + At(0x1796dfd)); // call rax; test al, al; jne
+    put({0x49, 0x8b, 0x44, 0x24, 0x48, 0xe9}), rel(game + At(0x1796c72)); // mov rax, [r12+0x48]; jmp
     u8* const do_context = at;
     put({0x48, 0x89, 0xde, 0x57, 0x48, 0x83, 0xec, 0x08}), host(&LateContextHook); // mov rsi, rbx; push rdi; sub rsp, 8
     put({0xff, 0xd0, 0x48, 0x83, 0xc4, 0x08, 0x5f});            // call rax; add rsp, 8; pop rdi
-    put({0x84, 0xc0, 0x0f, 0x85}), rel(game + 0x30543a7);       // test al, al; jne
-    put({0xe8}), rel(game + 0x3025db0), put({0xe9}), rel(game + 0x305436f);
+    put({0x84, 0xc0, 0x0f, 0x85}), rel(game + At(0x30543a7));       // test al, al; jne
+    put({0xe8}), rel(game + At(0x3025db0)), put({0xe9}), rel(game + At(0x305436f));
     u8* const do_pop = at;
     host(&LatePopHook), put({0xff, 0xe0});                      // jmp rax
     u8* const do_wait = at;
@@ -5149,7 +5373,7 @@ void CompleteFramesLate(Native::NearCode& code, u8* exe_base, u8* game) {
     FlushInstructionCache(GetCurrentProcess(), cave, 256);
     bool patched = true;
     const auto patch = [&](u64 where, size_t size, u8 op, const u8* to) { // op: 0xe8 call, 0xe9 jmp
-        u8* const p = game + where;
+        u8* const p = game + At(where);
         DWORD old = 0;
         if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) {
             patched = false;
@@ -5198,7 +5422,7 @@ void SkipPasses(Native::NearCode& code, u8* exe_base, u8* game) {
             return;
         }
     }
-    g_draw_pass = reinterpret_cast<DrawPass>(Native::HookEntry(
+    g_draw_pass = reinterpret_cast<DrawPass>(Hook(
         code, exe_base, 0x3641e80, entry, reinterpret_cast<void*>(&DrawPassHook), "GT7 pass draw"));
     if (!g_draw_pass) {
         return;
@@ -5224,10 +5448,10 @@ void SkipPasses(Native::NearCode& code, u8* exe_base, u8* game) {
     }
     for (const u64 a : at) {
         DWORD old = 0;
-        if (VirtualProtect(game + a, 4, PAGE_EXECUTE_READWRITE, &old)) {
-            std::memcpy(game + a, all.data(), 4);
-            VirtualProtect(game + a, 4, old, &old);
-            FlushInstructionCache(GetCurrentProcess(), game + a, 4);
+        if (VirtualProtect(game + At(a), 4, PAGE_EXECUTE_READWRITE, &old)) {
+            std::memcpy(game + At(a), all.data(), 4);
+            VirtualProtect(game + At(a), 4, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), game + At(a), 4);
         }
     }
     g_skip_passes[0] |= 0x10000040;
@@ -5308,10 +5532,11 @@ void NoteFrame(u64 now_ns) {
 /// True for a task of the particle system in a frame that keeps the last frame's particles. All of its steps
 /// rest together: each one waits for the card's answer to the one before, and the first swaps their memory.
 bool EffectsRest(void** task, u64 function) {
-    static constexpr std::array<u64, 6> steps{0x349dbb0, 0x349dbd0, 0x349dcb0, 0x349dd90, 0x349de70, 0x349df50};
-    if (function == 0x349d9b0) { // the first one of the frame
+    static const std::array<u64, 6> steps{At(0x349dbb0), At(0x349dbd0), At(0x349dcb0), At(0x349dd90), At(0x349de70), At(0x349df50)};
+    static const u64 first_step = At(0x349d9b0);
+    if (function == first_step) { // the first one of the frame
         static std::atomic<u32> rested{};
-        const bool stereo = g_task_game[0x62df608] && !g_task_game[0x62df609];
+        const bool stereo = g_task_game[kVrOn] && !g_task_game[kVrFlat];
         const u32 before = rested.load(std::memory_order_relaxed);
         if (stereo && before + 1 < g_effects_every) {
             rested = before + 1;
@@ -5382,15 +5607,15 @@ void LeanEffects(Native::NearCode& code, u8* exe_base, u8* game) {
     static constexpr std::array<u8, 6> no_probes{0xb2, 0x00, 0x0f, 0x1f, 0x40, 0x00};
     static constexpr std::array<u8, 6> all_probes{0xb2, 0x01, 0x0f, 0x1f, 0x40, 0x00}; // GFX-GT7-732
     if (wanted("SHADGT_VR_NO_VIRTUAL_PROBES") && Matches(game, 0x235fca1, probes, "the virtual probes' switch") &&
-        write(game + 0x235fca1, no_probes.data(), no_probes.size())) {
+        write(game + At(0x235fca1), no_probes.data(), no_probes.size())) {
         Log("no virtual light probes in stereo");
     } else if (wanted("SHADGT_VR_VIRTUAL_PROBES") && Matches(game, 0x235fca1, probes, "the virtual probes' switch") &&
-               write(game + 0x235fca1, all_probes.data(), all_probes.size())) {
+               write(game + At(0x235fca1), all_probes.data(), all_probes.size())) {
         Log("virtual light probes in stereo on every course");
     }
     static constexpr std::array<u8, 13> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
     if (waits) {
-        g_wait_jobs = reinterpret_cast<WaitJobs>(Native::HookEntry(
+        g_wait_jobs = reinterpret_cast<WaitJobs>(Hook(
             code, exe_base, 0x302bcb0, entry, reinterpret_cast<void*>(&WaitJobsHook), "GT7 wait for jobs"));
     }
     if (rate == 1 && !tasks) {
@@ -5441,13 +5666,13 @@ void LeanEffects(Native::NearCode& code, u8* exe_base, u8* game) {
     put({0xc5, 0xfa, 0x59, 0x05}), factor();          // vmulss xmm0, xmm0, [factor]
     put({0xc5, 0xfa, 0x11, 0x44, 0x24, 0x28, 0xc3});  // vmovss [rsp+0x28], xmm0; ret
     FlushInstructionCache(GetCurrentProcess(), cave, 128);
-    if (rate > 1 && !call(game + 0x349ece8, do_step, step.size())) {
+    if (rate > 1 && !call(game + At(0x349ece8), do_step, step.size())) {
         return;
     }
     g_time_tasks = tasks;
     g_effects_every = rate;
-    call(game + 0x3060ac7, do_1, run_1.size());
-    call(game + 0x3060beb, do_2, run_2.size());
+    call(game + At(0x3060ac7), do_1, run_1.size());
+    call(game + At(0x3060beb), do_2, run_2.size());
     if (rate > 1) {
         Log("the particles are simulated every %u frames", rate);
     }
@@ -5587,11 +5812,11 @@ void LeanShadowsAndProbes(Native::NearCode& code, u8* exe_base, u8* game) {
     };
     g_shadow_near = u32(std::clamp(number("SHADGT_VR_SHADOW_NEAR"), 0.0f, 4.0f));
     if (g_shadow_near || g_count_passes) {
-        g_draw_shadows = reinterpret_cast<DrawShadows>(Native::HookEntry(
+        g_draw_shadows = reinterpret_cast<DrawShadows>(Hook(
             code, exe_base, 0x36453d0, entry, reinterpret_cast<void*>(&DrawShadowsHook), "GT7 shadow slices"));
     }
     if (number("SHADGT_VR_PROBE_HALF") == 1.0f) {
-        g_update_probes = reinterpret_cast<UpdateProbes>(Native::HookEntry(
+        g_update_probes = reinterpret_cast<UpdateProbes>(Hook(
             code, exe_base, 0x358a170, entry, reinterpret_cast<void*>(&UpdateProbesHook), "GT7 light probes"));
     }
     const u32 most = u32(std::clamp(number("SHADGT_VR_SHADOW_SLICES"), 0.0f, 4.0f));
@@ -5622,7 +5847,7 @@ void LeanShadowsAndProbes(Native::NearCode& code, u8* exe_base, u8* game) {
     put({0xc5, 0xfa, 0x11, 0x46, 0x7c, 0xc3});             // vmovss [rsi+0x7c], xmm0; ret
     FlushInstructionCache(GetCurrentProcess(), cave, 128);
     const auto patch = [&](u64 where, size_t size, const u8* to) {
-        u8* const p = game + where;
+        u8* const p = game + At(where);
         DWORD old = 0;
         if (!VirtualProtect(p, size, PAGE_EXECUTE_READWRITE, &old)) {
             return;
@@ -5647,6 +5872,11 @@ void InstallGamePatches(u8* exe_base) {
         return;
     }
     u8* const game = exe_base + Native::kEbootToExe;
+    if (Places::Detect(game) == Places::Update::None) {
+        Log("neither GT7 1.71 nor 1.73: VR is off");
+        return;
+    }
+    MovePlaces();
     static constexpr std::array<u8, 20> getter{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41,
                                                0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48,
                                                0x81, 0xec, 0x48, 0x06, 0x00, 0x00};
@@ -5666,7 +5896,7 @@ void InstallGamePatches(u8* exe_base) {
         return;
     }
     for (const u64 surface : surfaces) {
-        u8* const offset = game + surface + 3;
+        u8* const offset = game + At(surface) + 3;
         DWORD old = 0;
         if (!VirtualProtect(offset, 1, PAGE_EXECUTE_READWRITE, &old)) {
             Log("the game's code cannot be changed: VR is off");
@@ -5678,7 +5908,7 @@ void InstallGamePatches(u8* exe_base) {
     }
     static Native::NearCode code{exe_base};
     g_pose_getter = reinterpret_cast<PoseGetter>(
-        Native::HookEntry(code, exe_base, kPoseGetter, std::span{getter}.first(13),
+        Hook(code, exe_base, kPoseGetter, std::span{getter}.first(13),
                           reinterpret_cast<void*>(&PoseHook), "GT7 head pose"));
     if (g_pose_getter) {
         SetEyeSize(game);
@@ -5695,7 +5925,7 @@ void InstallGamePatches(u8* exe_base) {
         if (CourseTextures() > 0.0f) {
             g_pool_game = game; // (its first instructions are the pose getter's)
             g_build_pool = reinterpret_cast<BuildPool>(
-                Native::HookEntry(code, exe_base, 0x271c610, std::span{getter}.first(13),
+                Hook(code, exe_base, 0x271c610, std::span{getter}.first(13),
                                   reinterpret_cast<void*>(&BuildPoolHook), "GT7 course textures' memory"));
         }
         GameTaa(game);
@@ -5725,7 +5955,7 @@ void InstallGamePatches(u8* exe_base) {
     CompleteFramesLate(code, exe_base, game);
 #ifdef RYGT_VR_DEV
         g_make_target = reinterpret_cast<MakeTarget>(
-            Native::HookEntry(code, exe_base, 0x178df80, std::span{getter}.first(6),
+            Hook(code, exe_base, 0x178df80, std::span{getter}.first(6),
                               reinterpret_cast<void*>(&MakeTargetHook), "GT7 render targets"));
 #endif
 #ifdef RYGT_VR_DEV
@@ -6139,7 +6369,7 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
                         g_car_lod[1] = 1.0f;
                     }
                     const float low = Dev("carlow") ? 3.4f : Dev("carmix") ? 2.0f : 1.0f;
-                    auto* const borders = reinterpret_cast<volatile float*>(g_late.game + 0x63c5680);
+                    auto* const borders = reinterpret_cast<volatile float*>(g_late.game + At(0x63c5680));
                     static bool told = false;
                     if (!std::exchange(told, true)) Log("cars' borders %g %g %g", borders[0], borders[1], borders[2]);
                     borders[0] = 3.0f * low, borders[1] = 20.0f * low, borders[2] = 500.0f * low;

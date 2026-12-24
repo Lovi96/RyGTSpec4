@@ -182,6 +182,7 @@ ryty_add_library(ryty_gpu libSceVideoOut
         ryty_gpu/ryty_xess.cpp
         # GT7 in a headset through OpenXR (ryty_vr.h).
         ryty_gpu/ryty_vr.cpp
+        ryty_gpu/ryty_vr_places.cpp
         ryty_gpu/ryty_vr_focus.cpp
         # PERF-GT7-321: and what of it serves a monitor as well.
         ryty_gpu/gt7_scene.cpp

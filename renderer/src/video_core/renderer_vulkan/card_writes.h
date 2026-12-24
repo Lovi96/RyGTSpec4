@@ -70,6 +70,7 @@ inline VAddr g_copy_begin = 0;
 inline u64 g_copy_size = 0;
 inline u64 (*g_done_tick)() = nullptr; ///< how far the GPU is, as last known; 0: not known
 inline u64 g_draw_count = 0;
+inline u32 g_not_read = 0; ///< TellLargest: draws the GPU is not done with whose arguments lie outside the copy
 
 inline void NoteDraw(u64 frame, u64 vertex_program, VAddr arguments, u64 tick) {
     g_draws[g_draw_count++ % g_draws.size()] = {frame, vertex_program, arguments, tick};
@@ -88,12 +89,16 @@ u32 TellLargest(Read&& read, Say&& say) {
     };
     std::array<Found, 8> most{};
     u32 seen = 0;
+    g_not_read = 0;
     const u64 done = g_done_tick ? g_done_tick() : 0, count = std::min<u64>(g_draw_count, g_draws.size());
     for (u64 back = 0; back < count; ++back) {
         Found f{.draw = g_draws[(g_draw_count - 1 - back) % g_draws.size()]};
         if (f.draw.tick <= done) break;
         const u64 at = f.draw.arguments - g_copy_begin;
-        if (!g_copy || f.draw.arguments < g_copy_begin || at + 20 > g_copy_size || !read(f.words.data(), g_copy + at, 20)) continue;
+        if (!g_copy || f.draw.arguments < g_copy_begin || at + 20 > g_copy_size || !read(f.words.data(), g_copy + at, 20)) {
+            ++g_not_read;
+            continue;
+        }
         ++seen;
         f.work = u64{f.words[0]} * f.words[1];
         for (Found& m : most) {

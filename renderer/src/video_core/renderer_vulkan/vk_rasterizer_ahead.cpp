@@ -228,6 +228,9 @@ bool Rasterizer::RepeatSelection(SelectedPipeline& selected, bool& other_texture
         auto* const info = const_cast<Shader::Info*>(stages[stage]);
         out.present = info != nullptr;
         out.seed.reset();
+        out.run = 0; // FEAT-SGT-094, PERF-SGT-490: SelectSeenAhead's alone
+        out.same_run = false;
+        out.contents = {};
         if (!info) continue;
         const auto* const program = regs.ProgramForStage(u32(info->hw_stage));
         const RepeatRules* const rules = last.rules[stage];
@@ -505,6 +508,9 @@ bool Rasterizer::RememberedSelection(SelectedPipeline& selected, u64 state) {
             const Shader::Info* const info = stages[stage];
             out.present = info != nullptr;
             out.seed.reset();
+            out.run = 0; // FEAT-SGT-094, PERF-SGT-490
+            out.same_run = false;
+            out.contents = {};
             last_selection.rules[stage] = info ? choice.repeat_rules[stage] : nullptr;
             if (!info) {
                 continue;
@@ -903,8 +909,10 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectComputePipelineAhead() {
         return nullptr;
     }
     selected.keepalive[1] = pipeline_cache.KeepAlive(selected.compute);
+    selected.vertices.number = 0;
     if (selected.compute) {
         CopyComputeStage(selected.stages);
+        selected.NoteContents(); // the fast lane (PERF-GT7-398) hands it to the recorder as it is
     }
     return snapshot;
 }

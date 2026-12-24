@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdlib>
 #include "common/read_once.h"
+#include "common/vr_switch.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "common/bindless_switch.h"
 #include "common/buffer_parts.h"
@@ -354,6 +355,9 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
     static constinit Common::ReadOnce<bool> allowed_once;
     const bool allowed = allowed_once([] {
         if (Common::DiagnosticsBuilt || BindSplitDiagOn() || GridVramMode() != 0) return false;
+        // PERF-GT7-303: the plans read the game's per-frame memory where it lies, not the frame's copy; and in VR
+        // the full bind also gives the right eye's words (PERF-GT7-714) and the camera's jitter (GFX-GT7-366).
+        if (Common::VrAsked() || PerFrameShadow::Mode() != 0) return false;
         for (const char* name : {"SHADGT_BUFFER_BIND_MEMO", "SHADGT_NATIVE_MIRROR_STORAGE",
                                  "SHADGT_DIAG_INPLACE_BYTES", "SHADGT_NATIVE_READABLE_CUT"}) {
             if (std::getenv(name)) return false;

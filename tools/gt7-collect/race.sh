@@ -6,7 +6,7 @@ case "$r $to $lay" in "0 1 "*) want=snow;; "0 3 "*|"0 12 "*|"1 14 "*|"1 13 3") w
 if [ $want != $now ]; then [ $now = own ] && { rm -rf save-own; cp -r ab/user/savedata save-own; }; [ -d save-$want ] && { rm -rf ab/user/savedata; cp -r save-$want ab/user/savedata; echo $want > save.now; }; fi
 [ $want = own ] || set -- "$@" SHADGT_PLAYER_CAR=0
 . ./uenv.sh; echo "autodrive $WORDS" > vrtest/words; sed -i "s/\"race\": true/\"race\": false/" drive.json
-env $G SHADGT_ASYNC_BUILD_IDLE_S=0 $([ "$HMD" = flat ] && echo SHADGT_VR=0 SHADGT_VR_FOCUS=0) RYGT_WHEEL_DRY=1 SHADGT_VR_TRAIL=1 GO_SLOW=2 TRACK=any$r ${to:+TO=$to} LAYOUT=$lay TIME=$t SHADGT_PREWARM=1 SHADGT_VR_DEV_ALL_TRACKS=1 "$@" timeout 330 python go.py D:/RyGT-dev/$q.prx $([ "$HMD" = flat ] && echo 0 || echo 1) > go.out 2>go.err
+env $G SHADGT_ASYNC_BUILD_IDLE_S=0 $([ "$HMD" = flat ] && echo SHADGT_VR=0 SHADGT_VR_FOCUS=0 SHADGT_BINDLESS=0) RYGT_WHEEL_DRY=1 SHADGT_VR_TRAIL=1 GO_SLOW=2 TRACK=any$r ${to:+TO=$to} LAYOUT=$lay TIME=$t SHADGT_PREWARM=1 SHADGT_VR_DEV_ALL_TRACKS=1 "$@" timeout 330 python go.py D:/RyGT-dev/$q.prx $([ "$HMD" = flat ] && echo 0 || echo 1) > go.out 2>go.err
 L=$(python -c "import json;print(json.load(open('drive.json'))['log'].replace(chr(92),'/'))")
 grep -q '"race": true' drive.json || { echo "$id NO RACE: $(tail -2 go.out | tr '\n' ' ')"; cp $L/err.txt sweep/$id.err; python drive.py stop >/dev/null 2>&1; exit 0; }
 nvidia-smi --query-gpu=utilization.gpu,power.draw,memory.used --format=csv,noheader,nounits -lms 1000 > sweep/$id.gpu & N=$!

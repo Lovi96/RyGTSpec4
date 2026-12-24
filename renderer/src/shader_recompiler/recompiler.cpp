@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <cstdlib>
 #include <fmt/format.h>
 #include <magic_enum/magic_enum.hpp>
@@ -321,13 +322,13 @@ bool HasEmptyScopeBeforeElse(std::span<const u32> code) {
 
 // FIX-GT7-460: GT7 counts the instances of its draws on the GPU, and cs 0x542d1c1c copies the counts into the draws'
 // arguments as they are. A wrong count of billions keeps the GPU busy until the device is lost. Of these draws none
-// had more than 523 instances; one with 65536 or more, or 4194304 indices, now has none.
+// had more than 694 instances; one with 4096 or more, 4194304 indices or some 16.8 million in all now has none.
 // SHADGT_LIMIT_DRAW_COUNTS=<n>: the limit, 0 = none.
 static void LimitDrawCounts(IR::Program& program, const Info& info) {
     if (info.pgm_hash != 0x542d1c1c || !Common::IsGt7()) return;
     static const u32 limit = [] {
         const char* env = std::getenv("SHADGT_LIMIT_DRAW_COUNTS");
-        return env && *env ? static_cast<u32>(std::strtoul(env, nullptr, 0)) : 65536u;
+        return env && *env ? std::min(static_cast<u32>(std::strtoul(env, nullptr, 0)), 65536u) : 4096u;
     }();
     if (limit == 0) return;
     for (IR::Block* block : program.blocks) {
@@ -336,8 +337,11 @@ static void LimitDrawCounts(IR::Program& program, const Info& info) {
             IR::IREmitter ir{*block, it};
             const IR::Value data = it->Arg(2);
             const IR::U32 indices{ir.CompositeExtract(data, 0)}, instances{ir.CompositeExtract(data, 1)};
-            const IR::U1 sane = ir.LogicalAnd(ir.ILessThan(instances, ir.Imm32(limit), false),
+            // Each alone, and together: below 2^16 instances and 2^14 blocks of 256 indices the product fits in 32 bits.
+            const IR::U1 each = ir.LogicalAnd(ir.ILessThan(instances, ir.Imm32(limit), false),
                                               ir.ILessThan(indices, ir.Imm32(4194304u), false));
+            const IR::U32 blocks{ir.ShiftRightLogical(indices, ir.Imm32(8u))};
+            const IR::U1 sane = ir.LogicalAnd(each, ir.ILessThan(IR::U32{ir.IMul(instances, blocks)}, ir.Imm32(65536u), false));
             it->SetArg(2, ir.CompositeConstruct(indices, ir.Select(sane, instances, ir.Imm32(0u)),
                                                 ir.CompositeExtract(data, 2), ir.CompositeExtract(data, 3)));
         }

@@ -1425,9 +1425,9 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
         const char* env = std::getenv("SHADGT_EVICT_SCAN_SHARDS");
         return env && *env ? std::clamp<u32>(u32(std::strtoul(env, nullptr, 10)), 1, NumShards) : 0u;
     }();
-    // PERF-GTS-407: 8 shards a frame unless set. PERF-SGT-474: 2. GT7's replay drops one picture a
+    // PERF-GTS-407: 8 shards a frame unless set; PERF-GT7-767: 4. PERF-SGT-474: 2. GT7's replay drops one picture a
     // frame, and each shard is still looked at every 32 frames, for pictures idle for 120.
-    const u32 scan_shards = set_shards != 0 ? set_shards : Common::LeanOn() ? 2u : 8u;
+    const u32 scan_shards = set_shards != 0 ? set_shards : Common::LeanOn() ? 2u : 4u;
     const u32 visits = bounded ? scan_shards : NumShards;
     if (bounded) eviction_shard_cursor = (first + visits + (first + visits >= NumShards ? 1 : 0)) % NumShards; // others together each round
     for (u32 i = 0; i < visits; ++i) {

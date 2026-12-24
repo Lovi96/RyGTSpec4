@@ -27,7 +27,7 @@ class UniqueFunction {
     public:
         virtual ~CallableBase() = default;
         /// PERF-GT7-126: memory the callable will read that lies behind its captures' pointers.
-        /// (FEAT-SGT-091, PERF-SGT-491: six, for a draw's stages, their user data and its vertex V#s)
+        /// (FEAT-SGT-091, PERF-SGT-491, PERF-GT7-424: six, for a draw's stages, their user data and its vertex V#s)
         const void* hint_at[MaxHints]{};
         std::uint32_t hint_bytes[MaxHints]{};
         bool runs_again = false; ///< PERF-GT7-722

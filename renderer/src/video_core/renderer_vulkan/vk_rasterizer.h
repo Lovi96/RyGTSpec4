@@ -160,7 +160,6 @@ public:
     /// PERF-047: on the command thread, for a direct draw it is decoding. Nothing for draws the
     /// recorder filters out or whose pipeline depends on the recorder's state (quad lists).
     /// PERF-GT7-031: `indirect`: for an indirect draw, with its parameters.
-    /// PERF-GT7-384: `repeats`: only user data was written since the draw before it.
     /// PERF-SGT-484: `capture`: what a full selection leaves for a record of it, taken under the lookup lock:
     /// the infos it matched (pinned) and their fetch layouts, before another thread's lookup.
     struct SeenCapture {
@@ -173,6 +172,7 @@ public:
         const GraphicsPipeline* compare{};
         bool also_fits{};
     };
+    /// PERF-GT7-384: `repeats`: only user data was written since the draw before it.
     SelectedPipelinePtr SelectPipelineAhead(
         const DrawIndirectParams* indirect = nullptr, bool repeats = false, u64 state = 0,
         SeenCapture* capture = nullptr);
@@ -797,7 +797,8 @@ private:
     /// present: SelectedPipeline's, when `stages` are its own.
     bool InstallDrawStages(const Pipeline* pipeline,
                            std::array<SelectedStage, Shader::MaxStageTypes>& stages,
-                           bool validate, u32 present = SelectedPipeline::AllStages, bool fetch_lists = false);
+                           bool validate, u32 present = SelectedPipeline::AllStages,
+                           bool fetch_lists = false);
     ShadowInfo& ShadowOf(const Shader::Info* canonical, const Shader::Info* seed);
     /// The user data of the infos the pipeline cache just selected (under its lock).
     /// PERF-055: the compute stage of the pipeline just looked up, in its pipeline slot.

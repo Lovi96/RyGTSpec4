@@ -3,6 +3,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -14,6 +15,7 @@
 
 #include "common/assert.h"
 #include "common/bindless_switch.h"
+#include "common/vr_switch.h"
 #include "common/logging/log.h"
 #include "common/types.h"
 #include "core/memory.h"
@@ -71,8 +73,9 @@ public:
             const char* vr = std::getenv("SHADGT_VR"); // tested in VR races only
             const int asked = env && *env ? std::atoi(env) : vr && vr[0] == '1' ? 2 : 0;
             // Bindless draws find most buffers by the area they lie in (FEAT-SGT-091) and would miss what the GPU wrote into
-            // this copy, instance counts too. They have one of their own (FrameCopy).
-            return Common::BindlessOn() ? 0 : asked;
+            // this copy, instance counts too. They have one of their own (FrameCopy). Not so in a headset: no draw finds its
+            // buffers by areas there, and the game's next frame is built over memory the card would still read (FIX-GT7-443).
+            return Common::BindlessOn() && !Common::VrAsked() ? 0 : asked;
         }();
         return mode;
     }
@@ -124,7 +127,10 @@ public:
         if (Mode() >= 2 && Usable(address, size) && Refresh(offset, size, frame)) {
             // PERF-GT7-769: over what the last frame's draws may still read.
             if (const u64 of = LastDrawn(offset >> PageBits, last, frame)) AwaitDrawn(of, frame);
-            owned.push_back({offset, offset + size, frame, frame, Hash(address, size)});
+            // PERF-GT7-818: an older range inside this one says nothing more: its bytes are this write's now. GT7 1.73's SUGO
+            // writes the same large ranges again and again, and each was compared for each page.
+            std::erase_if(owned, [&](const Owned& o) { return o.begin >= offset && o.end <= offset + size; });
+            owned.push_back({offset, offset + size, frame, frame, Hash(address, size), fresh_epoch});
             for (u64 page = offset >> PageBits; page <= last; ++page) pages[page].owned = true;
             ++writes;
             return std::pair{buffer.Handle(), offset};
@@ -146,6 +152,7 @@ private:
     };
     struct Owned {
         u64 begin, end, frame, last, hash; ///< last: the frame that read it last
+        u32 checked = 0;                   ///< the epoch in which the game's bytes were last found unchanged (PERF-GT7-818)
         bool told = false;
     };
 
@@ -159,7 +166,8 @@ private:
         return true;
     }
 
-    static u64 Hash(VAddr address, u64 size) {
+    u64 Hash(VAddr address, u64 size) {
+        hashed += size;
         return XXH3_64bits(reinterpret_cast<const void*>(address), size);
     }
 
@@ -308,9 +316,7 @@ private:
             fresh[page / 64] |= u64{1} << (page % 64);
             ++copies;
         }
-#ifdef SHADGT_DIAGNOSTICS
-        Report(frame);
-#endif
+        if (frame >= report_frame + 600) Report(frame);
         return CopyPart(run_from, run_to);
     }
 
@@ -351,7 +357,10 @@ private:
         std::erase_if(owned, [&](Owned& o) {
             const bool old = o.last + 1 < frame;
             if (o.begin >= to || o.end <= from) return old && Finished(o.last);
-            const bool changed = !old && Hash(begin + o.begin, o.end - o.begin) != o.hash;
+            // PERF-GT7-818: once an epoch, not for each page of the range: what the game writes after an epoch's start is due in
+            // the next one, as for a page copied already. A range of 1 MB was read 256 times each time it was looked at.
+            const bool changed = !old && o.checked != fresh_epoch && Hash(begin + o.begin, o.end - o.begin) != o.hash;
+            if (!old && !changed) o.checked = fresh_epoch;
             if (!old && !changed) {
                 if (o.frame + 1 < frame && !o.told && !Finished(o.last)) { // lost before KeepForNext
                     o.told = true;
@@ -408,17 +417,23 @@ private:
         }
     }
     std::array<u64, (Capacity >> 21)> poisoned{};
+#endif
 
+    /// SHADGT_DIAG_FRAME_COPY=1: a line every 600 frames.
     void Report(u64 frame) {
-        if (frame < report_frame + 300) return;
+        static const bool on = [] {
+            const char* env = std::getenv("SHADGT_DIAG_FRAME_COPY");
+            return env && env[0] == '1';
+        }();
         const double n = double(frame - report_frame);
-        LOG_WARNING(Render_Vulkan, "PERF-GT7-303: {:.0f} reads, {:.0f} writes, {:.0f} page copies ({:.2f} MB) in {:.0f} parts a frame, {} ranges held",
-                    reads / n, writes / n, copies / n, copies / n * PageBytes / 1e6, parts / n, owned.size());
-        reads = writes = copies = parts = 0;
+        u64 bytes = 0, widest = 0;
+        for (const Owned& o : owned) bytes += o.end - o.begin, widest = std::max(widest, o.end - o.begin);
+        if (on) std::fprintf(stderr, "[frame copy] a frame: %.0f reads, %.0f writes, %.0f page copies (%.2f MB) in %.0f parts, %.2f MB of the card's ranges compared; held: %zu ranges, %.2f MB, the largest %.2f\n",
+                     reads / n, writes / n, copies / n, copies / n * PageBytes / 1e6, parts / n, hashed / n / 1e6, owned.size(), bytes / 1e6, widest / 1e6);
+        reads = writes = copies = parts = hashed = 0;
         report_frame = frame;
     }
     u64 report_frame = 0;
-#endif
 
     const VAddr begin;
     CommandRing* const ring;
@@ -437,7 +452,7 @@ private:
     std::vector<std::pair<u64, u64>> kept;
     std::thread::id owner;
     bool usable = false;
-    u64 reads = 0, writes = 0, copies = 0, parts = 0;
+    u64 reads = 0, writes = 0, copies = 0, parts = 0, hashed = 0;
 };
 
 } // namespace Vulkan

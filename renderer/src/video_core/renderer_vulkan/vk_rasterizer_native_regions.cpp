@@ -1880,7 +1880,8 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         plan.download_only = reuse_full_download && !plan.remapped && plan.downloads.size() == 1 &&
                              plan.downloads.front().first == page &&
                              plan.downloads.front().second == page + page_bytes;
-        if (plan.remapped) { // PERF-GT7-717, PERF-SGT-473: the others come from the upload memory
+        // PERF-SGT-473, PERF-GT7-717: only a remapped page is copied from its import, the others from the upload memory.
+        if (plan.remapped) {
             auto whole = direct->PlanLeasedParts(page, page_bytes, 4, 4);
             if (!whole) {
                 UNREACHABLE_MSG("native region refresh page preflight failed");
@@ -1928,21 +1929,16 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     // SHADGT_NATIVE_UPLOAD_VRAM=1 reading it reads video memory back, uncached. 1.75% of the
     // recorder's CPU time in a race at Tokyo was in those calls, from dispatches alone. The
     // bytes compared and uploaded are the same as before.
-    // PERF-SGT-473: read here to find out, before anything is taken off the lists below, that they can
+    // PERF-SGT-473 (lean): read here to find out, before anything is taken off the lists below, that they can
     // be: one byte of a page tells. Each is read whole only where it is compared and copied, after
     // it is watched again.
+    // PERF-GT7-717 (otherwise): they are read once, after they are watched (below); a read before that was thrown away.
     std::unique_ptr<u8[]> cpu_copy;
     if (!lean) cpu_copy = std::make_unique_for_overwrite<u8[]>(pages.size() * 4096);
     alignas(64) std::array<u8, 4096> page_copy;
-    for (size_t i = 0; i < pages.size(); ++i) {
-        if (refresh[i].remapped && !refresh[i].cpu_whole) continue;
-        const u64 bytes = std::min<u64>(4096, region.end - pages[i]);
-        if (!Core::RytyMemory::GuardedCopy(lean ? page_copy.data() : cpu_copy.get() + i * 4096,
-                reinterpret_cast<const void*>(pages[i]), lean ? 1 : bytes)) {
-            if (refresh[i].remapped) { // FIX-SGT-254: a remapped page nothing can read: zeros
-                std::memset(cpu_copy.get() + i * 4096, 0, bytes); // (never lean)
-                continue;
-            }
+    for (size_t i = 0; lean && i < pages.size(); ++i) {
+        if (refresh[i].remapped) continue; // (lean: no page comes whole from the CPU's copy)
+        if (!Core::RytyMemory::GuardedCopy(page_copy.data(), reinterpret_cast<const void*>(pages[i]), 1)) {
             UNREACHABLE_MSG("native region refresh cannot safely read guest page");
             return;
         }
@@ -2025,12 +2021,12 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     }
     if (held_mode >= HeldMode::On && !in_async && !writebacks.empty()) ++held_stats.late; // PERF-GT7-720
     GlobalBarrier();
+    s.buffers_written = true;
     GpuNote(s, [&](std::string& note) { // DIAG-GT7-749
         size_t only = 0;
         for (size_t i = 0; i < pages.size(); ++i) only += refresh[i].download_only;
         note += fmt::format(" pages {:x}: {:x} x{} ({} only the card's)", region.begin, pages.front(), pages.size(), only);
     });
-    s.buffers_written = true;
     // One protection operation per contiguous run, instead of one per dirty page. All pages
     // are watched before comparing guest bytes, so writes racing with the comparison still
     // fault and remain pending for the next use.

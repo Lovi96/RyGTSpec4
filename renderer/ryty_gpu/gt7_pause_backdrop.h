@@ -7,8 +7,13 @@ namespace Vulkan::Gt7PauseBackdrop {
 
 // FIX-GT7-287: GT7 samples the scene into a small target before blurring a pause
 // button's background. With split HUD, the display still holds the undimmed scene.
-constexpr u64 FragmentHash = 0xabe484107e4ac039ull;
-constexpr u64 VertexHash = 0xabe4841096315de1ull;
+// FIX-GT7-816: the high half belongs to a game version's library shaders: 0xabe48410 in 1.71,
+// 0x34c21991 in 1.73. Compared with IsLibraryShader.
+constexpr u32 FragmentHash = 0x7e4ac039u;
+constexpr u32 VertexHash = 0x96315de1u;
+constexpr bool IsLibraryShader(u64 hash, u32 low) {
+    return u32(hash) == low && (hash >> 32 == 0xabe48410u || hash >> 32 == 0x34c21991u);
+}
 constexpr u32 CaptureWidth = 150;
 constexpr u32 CaptureHeight = 64;
 constexpr float Brightness = 0.45f;

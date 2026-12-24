@@ -1782,9 +1782,12 @@ struct DrawHook<Member> {
         u32 trail = 0;
         if (CardTrail::On()) { // DIAG-GT7-737
             static thread_local u32 many = 0;
-            const bool ends = (++many & 7) == 0;
+            // A draw with its arguments in memory notes its end each time, and where they are (offset in their buffer).
+            constexpr bool indirect = std::is_same_v<std::tuple_element_t<0, std::tuple<Args...>>, VkBuffer>;
+            const bool ends = (++many & 7) == 0 || indirect;
             const std::tuple<Args...> all{args...};
             u32 first = 0, second = 0;
+            if constexpr (indirect) first = static_cast<u32>(std::get<1>(all));
             if constexpr (std::is_same_v<std::tuple_element_t<0, std::tuple<Args...>>, u32>) first = std::get<0>(all), second = std::get<1>(all);
             const List& list = ListOf(cmd);
             trail = CardTrail::Begin(cmd, 'D', BoundIn(cmd).pipelines[0], first, second,

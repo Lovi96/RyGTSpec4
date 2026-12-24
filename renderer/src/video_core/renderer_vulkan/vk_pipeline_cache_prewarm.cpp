@@ -700,6 +700,20 @@ void PipelineCache::IdlePrewarm(bool splash) {
     }
     std::scoped_lock lk{lookup_mutex};
     InstallPrewarmed(splash);
+    // PERF-GT7-812: a whole pass made the modules and metadata of every stored pipeline and gave them back
+    // only after the splash: 23 GB for 150,000 pipelines (GT7). Now every few seconds
+    // those no pipeline and no queued build uses go; one that is needed again is read again.
+    static const bool free_during = [] {
+        const char* env = std::getenv("SHADGT_PRECOMPILE_FREE");
+        return !(env && env[0] == '0');
+    }();
+    if (free_during && splash && PrecompileHoldsGame() && prewarm_loaded.size() >= 6000) {
+        static std::chrono::steady_clock::time_point freed_at{};
+        if (const auto now = std::chrono::steady_clock::now(); now - freed_at >= std::chrono::seconds{3}) {
+            freed_at = now;
+            ReleasePrewarmModules(true);
+        }
+    }
 }
 
 // FEAT-GTS-470 (opt-in, SHADGT_PRECOMPILE_LIBRARIES_ONLY=1): past the pipelines the precompile

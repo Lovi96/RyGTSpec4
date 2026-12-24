@@ -788,6 +788,10 @@ The glass of the left eye was then painted in blocks of 4x4 pixels: at the edge 
 two layers only, which spared the right eye's. `RenderState::full_detail` leaves the rates out for draws that show the mirror picture.
 `SHADGT_VR_MIRROR_FULL=0`: as before.
 
+GT7 1.73 (FIX-GT7-823, 2026-12-23): there the left eye's mirrors are drawn into a one-layer picture (102a1c0000) and the right eye's into the two-layer one
+at the same address; 1.71 draws both into the two-layer one. The rule above asked for a source of two layers, so the left mirrors showed only sky smears.
+It now also takes any resolve into a mirror-sized picture. DIAG-GT7-822 (development builds) lists each kind of resolve and what the glass reads.
+
 ### The recorder's last publication (FIX-GT7-748, 2026-12-22)
 
 Found by a review of everything since build 612, never seen happen: with PERF-GT7-714 the recorder waits up to 5 us for the right eye's draw, and did so after its batch counted as
@@ -1262,3 +1266,16 @@ MIRROR_SCALE=1.5 88.9 / 85; EYE_PIXELS=1536 87.2 / 82. High Speed Ring in rain: 
 Better: `SHADGT_VR_TREES`, `SHADGT_VR_GRASS` (does nothing on the six courses looked at: they ask for full grass already), `SHADGT_VR_MIRROR_GLARE`, `SHADGT_VR_FAR_HEADLIGHTS`, `SHADGT_VR_VIRTUAL_PROBES`,
 `SHADGT_VR_SMOOTH_WET`, `SHADGT_VR_DARK_GAIN=<stops>`, `SHADGT_VR_MIRROR_SCALE=1.5|2`, `SHADGT_VR_BLOOM_FINE=1`, `SHADGT_VR_FOG=1`, `SHADGT_GT7_SHADOW_MAP_SIZE=2048`. Faster: `SHADGT_VR_SKY_HALF=1`,
 `SHADGT_VR_SHADOW_TILE=1|2`, `SHADGT_VR_WET_ROAD=1` (visible), `SHADGT_VR_PLAIN_TWINS=1`.
+
+### GT7 1.73 on the Varjo (2026-12-23)
+
+- Works: stereo, sharp view, mirrors, head pose, Sophy, the Power Pack, the 90 Hz race step.
+- Rainy Suzuka in the pack: 62 pictures/s, as 1.71 with the same build. The first drive on a track builds what only 1.73 uses
+  (some 270 pipelines there, about 12 a second); the second had 160 left. 1.71's shader store works: copy `shaders` whole.
+- 1.73 has no texture limit for Suzuka (course +0x1abc: -1, 1.71: 3); the offset is the same.
+- A 1.71 save must be converted (`SaveImport173.Change`, a fresh 1.73 save as the template): unconverted, 1.73 starts a new game and writes over it.
+- FIX-GT7-825: opening the Power Pack closed the game (`St11logic_error: sceWebBrowserDialogTerminate: not initialized or still running`): RyGT's
+  `libSceWebBrowserDialog.prx` of 2026-12-17 throws; the source has the cure (FIX-RT-171), the released library not. The renderer puts right ones over
+  its six functions, for 1.71 too. Log: "closing a web page can't end the game (6 of 6 functions)". `SHADGT_GT7_DIALOG_FIX=0`: the library's.
+- FEAT-GT7-824: 1.73's five retry waits, in the renderer. `RYGT_GT7_RETRY_WAIT=1`: the game's waits.
+- Still off: the flat race view's own field of view (FEAT-GT7-202/258), the preparation tour, the game log.

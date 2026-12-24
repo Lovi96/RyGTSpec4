@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// FEAT-GT7-464: Gran Turismo Sophy drives the computer cars of the PS4 game (GT7 1.71).
+// FEAT-GT7-464: Gran Turismo Sophy drives the computer cars of the PS4 game (GT7 1.71 or 1.73).
 #pragma once
 
 #include <array>

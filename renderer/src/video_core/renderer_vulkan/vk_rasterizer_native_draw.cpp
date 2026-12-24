@@ -610,7 +610,7 @@ static bool Gt7WideNow() {
 // too. Learned from first draws alone, a page was wide or not by what had been visited before it:
 // GT Auto's workshop draws its interface first, so it stayed a 16:9 picture until a camera shot
 // of its Learn More talk, or the livery editor, had drawn the scene first.
-static std::unordered_set<u64> g_gt7_scene_shaders{0xdf75f23bull, 0xabe484107e4ac039ull,
+static std::unordered_set<u64> g_gt7_scene_shaders{0xdf75f23bull, 0xabe484107e4ac039ull, 0x34c219917e4ac039ull, // 1.71, 1.73 (FIX-GT7-816)
                                                    0x48b1d92full};
 
 // PERF-GTS-493: a one-off picture skipped in a race (its pipeline was not built yet), kept until a
@@ -880,6 +880,9 @@ void NativeRenderer::YieldToMappingChanges() {
 // pipeline, targets, state, vertices, textures and unchanged buffers, nothing looked up again.
 static int DrawRepeatMode() {
     static const int mode = [] {
+        // PERF-GT7-318: draws bound without sets, or recognised before their pipeline is looked up, have upstream's
+        // ways of their own for the draws that come again (SelectSeenAhead, FEAT-SGT-083 to 095).
+        if (Common::BindlessOn() || Rasterizer::SeenSelectOn()) return 0;
         const char* env = std::getenv("SHADGT_DRAW_REPEAT");
         return env && env[0] == '0' ? 0 : env && env[0] == 'c' ? 2 : 1;
     }();
@@ -891,9 +894,7 @@ bool Rasterizer::ChecksRepeats() {
 }
 
 bool Rasterizer::RepeatsDraws() {
-    // A draw is recorded from the one before by its descriptor writes; bindless makes none. There the recognised draws
-    // do that work (FEAT-SGT-080, 095).
-    return DrawRepeatMode() != 0 && !Common::BindlessOn();
+    return DrawRepeatMode() != 0;
 }
 
 namespace {
@@ -3279,6 +3280,19 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                                                     entry->info.resources.layers);
         });
 #ifdef RYGT_VR_DEV
+    if (targets.state.full_detail && !whole_step) { // DIAG-GT7-822: the pictures the mirrors' glass reads
+        static std::mutex told_mutex;
+        static std::set<std::pair<u64, const void*>> told;
+        const Shader::Info* const ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        for (const Native::ImageEntry* const entry : b.sampled) {
+            if (!entry || !RytyVr::IsMirrorPicture(entry->info.size.width, entry->info.size.height, entry->info.resources.layers)) continue;
+            std::scoped_lock told_lock{told_mutex};
+            if (told.size() >= 40 || !told.insert({ps ? ps->pgm_hash : 0, entry}).second) continue;
+            std::fprintf(stderr, "[vr] DIAG-GT7-822 glass ps %llx reads %llx %ux%u layers %u samples %u %s, written %llu, frame %u\n", (unsigned long long)(ps ? ps->pgm_hash : 0),
+                         (unsigned long long)entry->info.guest_address, entry->info.size.width, entry->info.size.height, entry->info.resources.layers, entry->info.num_samples,
+                         vk::to_string(entry->info.pixel_format).c_str(), (unsigned long long)entry->write_version.load(), u32(frame));
+        }
+    }
     if (targets.state.num_layers == 2 && targets.state.width == targets.state.height && RytyVr::InStereo() && !regs.depth_control.depth_enable) {
         // DIAG-GT7-744: draws in the eyes' passes without a depth test, once for each kind: do they take the shading rates?
         const Shader::Info* const ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
@@ -5138,7 +5152,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
 #ifdef RYTY_GPU
         const auto* pause_fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-        if (pause_fs && pause_fs->pgm_hash == Gt7PauseBackdrop::FragmentHash &&
+        if (pause_fs && Gt7PauseBackdrop::IsLibraryShader(pause_fs->pgm_hash, Gt7PauseBackdrop::FragmentHash) &&
             pipeline->GetGraphicsKey().blend_controls[0] == Gt7PauseBackdrop::AttenuateColor() &&
             (!regs.blend_control[0].enable || regs.color_buffers[0].info.blend_bypass) &&
             targets.state.width == Gt7PauseBackdrop::CaptureWidth &&

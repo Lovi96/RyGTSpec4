@@ -102,7 +102,11 @@ struct SameTexelProgram {
 // (x, y, [69] + 6 * [70]) of mip [68] and store that texel of cs_img4[[68]]; cs_img0 to 2 are
 // sampled with textureLod; no buffer write, no atomic. The run rules above apply unchanged.
 constexpr SameTexelProgram SameTexelPrograms[] = {{0xa8d4b6cd, 65, 66, 67, 6, 3, 4},
-                                                  {0x6cb79b73, 68, 69, 70, 6, 3, 4}};
+                                                  {0x6cb79b73, 68, 69, 70, 6, 3, 4},
+                                                  // PERF-GT7-817: the same two in GT7 1.73 (the mip count of a probe shares a
+                                                  // word with another value there; loads, pictures and stores are the same)
+                                                  {0xa48a68ef, 65, 66, 67, 6, 3, 4},
+                                                  {0x4b4e6dc4, 68, 69, 70, 6, 3, 4}};
 
 bool IsSameTexelProgram(u64 program) {
     return std::ranges::find(SameTexelPrograms, program, &SameTexelProgram::program) !=
@@ -1054,6 +1058,20 @@ void NativeRenderer::DispatchDirect() {
         s.sky_faces = (run_barrier ? 0 : s.sky_faces) | 1u << *sky_face;
     }
     s.sky_cube = s.sky_faces ? b.stored[0] : nullptr;
+#ifdef RYGT_VR_DEV
+    if (RyVr::g_times_on.load(std::memory_order_relaxed)) { // DIAG-GT7-819: what orders it after the one before
+        std::string buffers;
+        const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
+        for (const auto& desc : cs.buffers) {
+            if (desc.IsSpecial()) continue;
+            const auto sharp = desc.GetSharp(cs);
+            buffers += fmt::format(" {}{:x}+{:x}", desc.is_written ? "W" : "r", VAddr(sharp.base_address), sharp.GetSize());
+        }
+        std::fprintf(stderr, "[ascb] q%d %llx %s%s%s%s%s async %d%s\n", int(AmdGpu::t_guest_dispatch.queue), (unsigned long long)program, run_barrier ? "BARRIER" : "none",
+                     AmdGpu::t_guest_dispatch.unsynced ? " unsynced" : "", recorded ? " recorded" : "", writebacks.empty() ? "" : " writebacks",
+                     s.run_commands == s.commands && s.run_serial == s.resource_recording_serial ? "" : " serial", int(in_async), buffers.c_str());
+    }
+#endif
     if (run_barrier) {
         if (!ComputeBarrier(s, recorded)) GlobalBarrier(); // PERF-GT7-319
     } else {
@@ -1086,7 +1104,7 @@ void NativeRenderer::DispatchDirect() {
     };
     static const bool cull_watch = std::getenv("RYGT_CULL_WATCH") != nullptr;
     if (cull_watch && !in_async) {
-        if (CullWatch::Is(program) || program == CullWatch::Fill) CullWatch::Order(program, run_barrier, AmdGpu::t_guest_dispatch.unsynced);
+        if (CullWatch::Is(program) || u32(program) == u32(CullWatch::Fill)) CullWatch::Order(program, run_barrier, AmdGpu::t_guest_dispatch.unsynced);
         if (program == CullWatch::Cull) {
             if (CullWatch::g_none) CullWatch::Read(CullWatch::g_none->Mapped(), r.scheduler.GetWorkSemaphore()->KnownGpuTick(), frame);
             CullWatch::Reused(*r.scheduler.GetWorkSemaphore(), frame);
@@ -1282,7 +1300,7 @@ void NativeRenderer::DispatchDirect() {
         const char* env = std::getenv("SHADGT_GT7_FILL_TRANSFER");
         return env && env[0] == '1';
     }();
-    if (gt7_fill && !transferred && !b.region_writeback && cs.pgm_hash == 0xabe484108a360b66 && b.fill_pattern &&
+    if (gt7_fill && !transferred && !b.region_writeback && u32(cs.pgm_hash) == 0x8a360b66u && b.fill_pattern &&
         (*b.fill_pattern)[0] == (*b.fill_pattern)[1] && b.fill_size >= 1_MB && (b.fill_address & 3) == 0 &&
         (b.fill_size & 3) == 0 && cs_program.dim_y == 1 && cs_program.dim_z == 1 && cs_program.start_x == 0 &&
         cs_program.num_thread_x.full == 256 && u64(cs_program.dim_x) * 2048 >= b.fill_size &&
@@ -1670,7 +1688,10 @@ void NativeRenderer::ResolveDraw(const AmdGpu::Regs& regs) {
         return !(env && env[0] == '0');
     }();
     if (resolve_layers && RytyVr::InStereo() && dst->info.resources.layers == 1 && dst->info.resources.levels == 1 &&
-        src->info.resources.layers == 2 && dst_desc.view_info.range.base.layer == 0) {
+        (src->info.resources.layers == 2 ||
+         // FIX-GT7-823: GT7 1.73 draws the left eye's mirrors into a picture of one layer, 1.71 both eyes' into one of two.
+         RytyVr::IsMirrorPicture(dst->info.size.width, dst->info.size.height, 2)) &&
+        dst_desc.view_info.range.base.layer == 0) {
         const auto& one = dst->info;
         if (Native::ImageEntry* both = registry->FindExisting(one.guest_address, [&](const Native::ImageEntry& entry) {
                 const auto& c = entry.info;
@@ -1683,6 +1704,30 @@ void NativeRenderer::ResolveDraw(const AmdGpu::Regs& regs) {
             dst = both;
         }
     }
+#ifdef RYGT_VR_DEV
+    if (RytyVr::InStereo()) { // DIAG-GT7-822: each kind of resolve in a race once, and what lies at its result's address
+        static std::mutex told_mutex;
+        static std::set<std::array<u64, 4>> told;
+        const std::array<u64, 4> kind{src->info.guest_address, dst->info.guest_address,
+            u64(src_desc.view_info.range.base.layer) << 32 | dst_desc.view_info.range.base.layer,
+            u64(src->info.resources.layers) << 32 | dst->info.resources.layers};
+        std::scoped_lock told_lock{told_mutex};
+        if (told.size() < 60 && told.insert(kind).second) {
+            const auto tell = [](const char* what, const Native::ImageEntry& entry) {
+                const auto& i = entry.info;
+                std::fprintf(stderr, "[vr] DIAG-GT7-822   %s %llx %ux%u samples %u layers %u pitch %u tiles %u %s, written %llu, reused %u, cpu %u, used %u\n", what,
+                             (unsigned long long)i.guest_address, i.size.width, i.size.height, i.num_samples, i.resources.layers, i.pitch, u32(i.tile_mode),
+                             vk::to_string(i.pixel_format).c_str(), (unsigned long long)entry.write_version.load(), u32(entry.reused.load()), u32(entry.from_cpu),
+                             u32(entry.last_use.load()));
+            };
+            std::fprintf(stderr, "[vr] DIAG-GT7-822 resolve, frame %u: layer %u to %u, extents %u and %u, names %ux%u and %ux%u\n", u32(frame),
+                         src_desc.view_info.range.base.layer, dst_desc.view_info.range.base.layer, src_desc.view_info.range.extent.layers,
+                         dst_desc.view_info.range.extent.layers, src_desc.info.size.width, src_desc.info.size.height, dst_desc.info.size.width, dst_desc.info.size.height);
+            tell("from", *src), tell("to", *dst);
+            registry->FindExisting(dst->info.guest_address, [&](const Native::ImageEntry& entry) { tell("there", entry); return false; });
+        }
+    }
+#endif
     // GT7-UW: a resolve of a picture drawn with depth this frame (a race's minimaps are drawn
     // with MSAA and resolved before the HUD shows them) passes that on to its result.
     if (HudSplitOn()) {

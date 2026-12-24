@@ -21,7 +21,7 @@ using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using s32 = std::int32_t;
 
-// GT7 1.71 fills this much for every update: its type "C" packet, before it is encrypted.
+// GT7 1.71 and 1.73 fill this much for every update: its type "C" packet, before it is encrypted.
 constexpr std::size_t PacketSize = 0x170;
 using Packet = std::array<u8, PacketSize>;
 

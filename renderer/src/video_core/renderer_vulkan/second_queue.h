@@ -10,14 +10,21 @@
 #include <vector>
 
 #include "common/types.h"
+#include "common/vr_switch.h"
 
 namespace Vulkan {
 
 /// PERF-SGT-496 (SHADGT_ASYNC_COMPUTE): jobs of the game's compute queues on the card's compute-only queue, beside the
 /// draws instead of between them. 0 (or unset): off; 1: on; 2: in turns of 16 frames, with a line comparing them every 10 s.
+/// It needs bindless, which is off in a headset unless asked for (vr_switch.h): off there too then, with all that goes by it
+/// (the card's queues, the buffers' sharing, OcclusionMode).
 inline int SecondQueueMode() {
     static const int mode = [] {
         const char* env = std::getenv("SHADGT_ASYNC_COMPUTE");
+        if (Common::VrAsked()) {
+            const char* const bindless = std::getenv("SHADGT_BINDLESS");
+            if (!(bindless && bindless[0] == '1')) return 0;
+        }
         return env && env[0] >= '0' && env[0] <= '2' && env[1] == '\0' ? env[0] - '0' : 0;
     }();
     return mode;

@@ -10,6 +10,7 @@
 
 #pragma once
 #include "common/read_once.h"
+#include "common/vr_switch.h"
 #include "ryty_gpu/native/layer_hash.h"
 #include "ryty_gpu/native/pending_image_work.h"
 #include "ryty_gpu/native/picture_ids.h"
@@ -865,7 +866,7 @@ inline bool RangeMemosOn() {
     static constinit Common::ReadOnce<bool> env_once;
     const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_RANGE_MEMOS");
-        return !(v && v[0] == '0');
+        return v && *v ? v[0] != '0' : !Common::VrAsked();
     });
     return env && g_range_memos.load(std::memory_order_relaxed);
 }
@@ -959,7 +960,7 @@ inline bool VertexRecordsOn() {
     static constinit Common::ReadOnce<bool> env_once;
     const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_VERTEX_RECORDS");
-        return !(v && v[0] == '0');
+        return v && *v ? v[0] != '0' : !Common::VrAsked();
     });
     return env && g_vertex_records.load(std::memory_order_relaxed);
 }

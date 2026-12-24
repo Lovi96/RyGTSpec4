@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // FEAT-GT7-793: ryty_rig.cpp without the game: a made-up drive (10 s: driving, braking with a locked wheel, a
 // pause, a hang, driving, the end) for rig_listen.py. It refuses the real programs' port and name.
-//   clang++ -std=c++20 -I. -Isrc -Iryty_gpu tools/rig/rig_drive.cpp ryty_gpu/ryty_rig.cpp -lws2_32 -o rig_drive.exe
+//   clang++ -std=c++20 -DNOMINMAX -I. -Isrc -Iryty_gpu tools/rig/rig_drive.cpp ryty_gpu/ryty_rig.cpp -lws2_32 -o rig_drive.exe
 #include "ryty_rig.h"
 #include "ryty_rig_core.h"
+#include "ryty_vr_places.h"
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+
+Vulkan::RytyVr::Places::Update Vulkan::RytyVr::Places::Running() { return Update::None; } // no game here
 
 int main() {
     const char* simhub = std::getenv("RYGT_RIG_SIMHUB");

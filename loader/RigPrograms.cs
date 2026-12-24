@@ -8,8 +8,10 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -20,7 +22,7 @@ namespace RyGT
     {
         /// The switches, kept with GT7's other variables (the Advanced page shows them too). The first two are the
         /// renderer's; the launcher itself reads the others.
-        public const string SimHub = "RYGT_RIG_SIMHUB", Pedal = "RYGT_RIG_PEDAL",
+        public const string SimHub = "RYGT_RIG_SIMHUB", Pedal = "RYGT_RIG_PEDAL", PedalNoRevs = "RYGT_RIG_PEDAL_NO_REVS",
                             Qubic = "RYGT_RIG_QUBIC", Sensit = "RYGT_RIG_SENSIT";
 
         // ---- SimHub ----
@@ -57,11 +59,10 @@ namespace RyGT
                 return "SimHub: GT7 is no longer registered.";
             }
             string definition = Path.Combine(root, @"user\simhub\" + DefinitionName);
-            Directory.CreateDirectory(Path.GetDirectoryName(definition));
-            File.WriteAllBytes(definition, Definition());
-            Directory.CreateDirectory(Path.GetDirectoryName(link));
-            File.WriteAllText(link, definition, new UTF8Encoding(false));
-            return "SimHub: GT7 is registered (" + definition + ").";
+            // Written only when they change: SimHub reads them while it runs.
+            bool changed = WriteChanged(definition, Definition());
+            changed |= WriteChanged(link, new UTF8Encoding(false).GetBytes(definition));
+            return "SimHub: GT7 is " + (changed ? "" : "already ") + "registered (" + definition + ").";
         }
 
         // ---- Qubic Manager ----
@@ -95,7 +96,48 @@ namespace RyGT
             return "Qubic Manager was asked for its Gran Turismo 7 profile.";
         }
 
+        static bool WriteChanged(string path, byte[] data)
+        {
+            if (File.Exists(path) && File.ReadAllBytes(path).SequenceEqual(data)) return false;
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            File.WriteAllBytes(path, data);
+            return true;
+        }
+
+        /// When the launcher opens and when a switch is set. FIX-GT7-851: SimHub looks which game runs only in the
+        /// moment a program starts, and reads a new registration seconds after it was written: made at the first
+        /// start of the game it came too late, and that whole drive had no wind.
+        public static void Announce(string root, List<EnvVar> env, Action<string> log)
+        {
+            if (On(env, SimHub)) Try(log, delegate { return RegisterSimHub(root, LocalAppData(), true); });
+        }
+
         // ---- Sensit Cockpit ----
+
+        const string CockpitAddress = "http://127.0.0.1:4884/settings/games/gt7";
+
+        /// The device IP Cockpit has for GT7, from its settings page: "" none, null: not found on the page.
+        public static string CockpitIp(string page)
+        {
+            var field = Regex.Match(page, "<input[^>]*\\bname=\"ip\"[^>]*>");
+            if (!field.Success) return null;
+            var value = Regex.Match(field.Value, "\\bvalue=\"([^\"]*)\"");
+            return value.Success ? value.Groups[1].Value.Trim() : "";
+        }
+
+        /// FIX-GT7-851: without an address Cockpit asks at a placeholder (192.0.2.1), and the seat stays still although GT7
+        /// is forced on. An empty one becomes this PC; one the player entered (a console) stays. ask: answers a page, given
+        /// the form to send or null.
+        public static string PointCockpitHere(Func<string, string> ask)
+        {
+            string ip = CockpitIp(ask(null));
+            if (ip == null) return "Sensit Cockpit: its GT7 settings were not understood. Set the device IP to 127.0.0.1 there (Settings > Games > Gran Turismo 7).";
+            if (ip == "127.0.0.1") return null;
+            if (ip.Length > 0) return "Sensit Cockpit listens to GT7 at " + ip + ", not on this PC. For RyGT set the device IP to 127.0.0.1 there (Settings > Games > Gran Turismo 7).";
+            ask("ip=127.0.0.1");
+            return CockpitIp(ask(null)) == "127.0.0.1" ? "Sensit Cockpit: GT7's device IP was empty and is now 127.0.0.1 (this PC)."
+                : "Sensit Cockpit did not take GT7's device IP. Set it to 127.0.0.1 there (Settings > Games > Gran Turismo 7).";
+        }
 
         const string CockpitSwitch = "http://127.0.0.1:4884/games/gt7/force-active";
 
@@ -121,14 +163,23 @@ namespace RyGT
             return "Sensit Cockpit did not switch Gran Turismo 7 " + (on ? "on." : "off.");
         }
 
-        static string PressCockpit()
+        static string PressCockpit() { return AskCockpit(CockpitSwitch, ""); }
+
+        /// form: what to send, or null to read the page.
+        public static string AskCockpit(string address, string form)
         {
-            var request = (HttpWebRequest)WebRequest.Create(CockpitSwitch);
-            request.Method = "POST";
-            request.ContentLength = 0;
+            var request = (HttpWebRequest)WebRequest.Create(address);
             request.Timeout = request.ReadWriteTimeout = 3000;
             request.Proxy = null;
-            request.Headers["HX-Request"] = "true";
+            if (form != null)
+            {
+                byte[] data = Encoding.ASCII.GetBytes(form);
+                request.Method = "POST";
+                request.ContentType = "application/x-www-form-urlencoded";
+                request.ContentLength = data.Length;
+                request.Headers["HX-Request"] = "true";
+                if (data.Length > 0) using (var body = request.GetRequestStream()) body.Write(data, 0, data.Length);
+            }
             using (var response = request.GetResponse())
             using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8)) return reader.ReadToEnd();
         }
@@ -160,6 +211,7 @@ namespace RyGT
                 try
                 {
                     if (qubic) Try(log, ActivateQubic);
+                    if (sensit) Try(log, delegate { return PointCockpitHere(form => AskCockpit(form == null ? CockpitAddress : CockpitAddress + "/device-ip", form)); });
                     if (sensit) Try(log, delegate
                     {
                         bool done = false;
@@ -202,6 +254,13 @@ namespace RyGT
 
     partial class LoaderForm
     {
+        /// The window is open (not for snapshots and tests, which only draw it).
+        internal void AnnounceRig()
+        {
+            if (state.Ready(GameKind.GT7))
+                RigPrograms.Announce(state.RootOf(GameKind.GT7), SettingsOf(GameKind.GT7).Env, delegate { });
+        }
+
         void BuildRigPage()
         {
             var page = NewPage("Rig", "Rig", "Belt tensioners, motion, haptic seats, wind, shakers and pedals: GT7's data for the programs that run them. " +
@@ -216,20 +275,22 @@ namespace RyGT
 
             var seat = Section(page, "Haptic seat: Sensit Cockpit");
             seat.Controls.Add(RigSwitch(RigPrograms.Sensit, "Switch Sensit Cockpit to Gran Turismo 7 when the game starts (experimental)"));
-            seat.Controls.Add(Hint("Once, in Cockpit: Settings > Games > Gran Turismo 7: set the device IP to 127.0.0.1; then, on its Gran Turismo 7 page, turn on the " +
-                "effects you want. With this switch the launcher presses Cockpit's Force Active button for GT7, and lets go when the game ends, if the launcher is still open then. " +
+            seat.Controls.Add(Hint("Once, in Cockpit, on its Gran Turismo 7 page: turn on the effects you want; at first only wheel slip is on. " +
+                "With this switch the launcher sets GT7's device IP in Cockpit to this PC if it is empty, presses Cockpit's Force Active button for GT7, and lets go when the game ends, if the launcher is still open then. " +
                 "If a new Cockpit version no longer takes it, press Force Active there yourself."));
 
             var simhub = Section(page, "Wind, shakers and dashboards: SimHub");
             simhub.Controls.Add(RigSwitch(RigPrograms.SimHub, "Send the car's data to SimHub"));
             simhub.Controls.Add(Hint("SimHub 9.11.5 or later. The launcher registers the game there as \"Gran Turismo 7 (RyGT)\" and SimHub picks it when GT7 runs. " +
                 "SimHub then drives everything you have set up in it: fans, bass shakers, dashboards. Its own \"Gran Turismo 7\" is for a console and is not needed. " +
-                "Game update 1.71 only."));
+                "Game updates 1.71 and 1.73."));
 
             var pedal = Section(page, "Simucube ActivePedal: Simucube Tuner");
             pedal.Controls.Add(RigSwitch(RigPrograms.Pedal, "Send the car's data to Simucube Tuner"));
+            pedal.Controls.Add(RigSwitch(RigPrograms.PedalNoRevs, "No engine rumble on the pedal in GT7"));
             pedal.Controls.Add(Hint("For the pedal's own effects: ABS, revs, traction control, wheel lock and G forces, as its profile in Tuner sets them. " +
-                "Keep Tuner running. Don't let SimHub drive the pedal's effects at the same time. Game update 1.71 only."));
+                "Keep Tuner running. Don't let SimHub drive the pedal's effects at the same time. " +
+                "Without engine rumble Tuner does not get the engine's revs from GT7, so shift lights that Tuner drives stay dark. Game updates 1.71 and 1.73."));
         }
 
         /// A switch kept as one of GT7's variables: 1 on, without the entry off. The Advanced page shows the same
@@ -252,6 +313,7 @@ namespace RyGT
                 if (row.Checked) s.Env.Add(new EnvVar { Enabled = true, Name = name, Value = "1" });
                 try { s.Save(); }
                 catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
+                RigPrograms.Announce(root, s.Env, delegate { }); // FIX-GT7-851
             };
             return row;
         }

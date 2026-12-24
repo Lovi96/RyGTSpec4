@@ -1,4 +1,4 @@
-# GT7 with a sim rig (game update 1.71)
+# GT7 with a sim rig (game updates 1.71 and 1.73)
 
 GT7 in RyGT gives its data to the programs that run belt tensioners, motion, haptic seats, fans, shakers and
 force feedback pedals. The switches are on the launcher's **Rig** page (choose GT7 first); all are off at first and
@@ -18,7 +18,8 @@ Qubic Manager knows GT7 on the console, and RyGT answers it as the console does.
 
 ## Haptic seat: Sensit Cockpit
 
-1. In Cockpit: *Settings > Games > Gran Turismo 7*: device IP `127.0.0.1`.
+1. In Cockpit: *Settings > Games > Gran Turismo 7*: device IP `127.0.0.1`. Without it Cockpit does not
+   reach the game and the seat stays still. The launcher's switch (3.) fills it in when it is empty; a console's address stays.
 2. On its *Gran Turismo 7* page turn on the effects you want. In the profile it comes with, only wheel slip is on.
 3. Press **Force Active** there each time, or switch on *Switch Sensit Cockpit to Gran Turismo 7 when the game starts*:
    the launcher then presses it at the start and lets go at the end (leave the launcher open). This is experimental: it uses Cockpit's own page,
@@ -29,7 +30,8 @@ Cockpit takes the port that SimHub's own console reader needs. That does no harm
 ## Wind, shakers and dashboards: SimHub
 
 SimHub 9.11.5 or later. Switch on *Send the car's data to SimHub*. The launcher registers the game as
-**Gran Turismo 7 (RyGT)**, and SimHub picks it when GT7 runs. If it does not, choose it in SimHub's list of games.
+**Gran Turismo 7 (RyGT)** as soon as the switch is on, and SimHub picks it when GT7 starts. If it does not, choose it in
+SimHub's list of games.
 SimHub's own *Gran Turismo 7* is for a console on the network and is not needed.
 
 SimHub then drives everything that is set up and switched on in it, not only the fans.
@@ -39,6 +41,10 @@ SimHub then drives everything that is set up and switched on in it, not only the
 Switch on *Send the car's data to Simucube Tuner* and keep Tuner (3.2 or later) running. The pedal plays the effects
 that its profile in Tuner has on: ABS, revs, traction control, wheel lock, G forces. Set them there. Don't let SimHub
 drive the same pedal at the same time.
+
+*No engine rumble on the pedal in GT7* keeps the engine's revs from Tuner, in GT7 only; every other effect stays. Shift
+lights that Tuner drives get no revs then either. To have no rumble in any game, switch the RPM effect off in the pedal's
+profile in Tuner instead.
 
 ## If something does not move
 

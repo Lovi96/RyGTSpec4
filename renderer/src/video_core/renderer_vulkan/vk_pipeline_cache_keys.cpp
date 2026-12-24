@@ -240,8 +240,8 @@ bool PipelineCache::RefreshGraphicsKey() {
     }
     const auto* fs = S().infos[u32(Shader::SwStage::Fragment)];
     const auto* vs = S().infos[u32(Shader::SwStage::Vertex)];
-    if (fs && vs && fs->pgm_hash == Gt7PauseBackdrop::FragmentHash &&
-        vs->pgm_hash == Gt7PauseBackdrop::VertexHash && key.mrt_mask == 1 &&
+    if (fs && vs && Gt7PauseBackdrop::IsLibraryShader(fs->pgm_hash, Gt7PauseBackdrop::FragmentHash) &&
+        Gt7PauseBackdrop::IsLibraryShader(vs->pgm_hash, Gt7PauseBackdrop::VertexHash) && key.mrt_mask == 1 &&
         key.num_color_attachments == 1 && key.num_samples == 1 && !db_enabled &&
         key.logic_op == AmdGpu::ColorControl::LogicOp::Copy &&
         !key.blend_controls[0].enable &&

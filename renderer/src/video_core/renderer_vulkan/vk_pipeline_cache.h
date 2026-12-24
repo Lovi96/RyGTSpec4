@@ -422,6 +422,8 @@ private:
     static bool RacePreloadOn();
     void RacePreloadThread(std::stop_token stop);
     void PreloadRace(std::stop_token stop, u64 session, RacePreload::Programs& programs);
+    void LogRacePreload(size_t programs, size_t passes, double pass_ms, u64 pass_bytes,
+                        std::chrono::steady_clock::time_point since);
     void LoadRaceSet(std::stop_token stop, u64 session, std::span<const u64> wanted,
                      std::chrono::steady_clock::time_point since, std::string_view what);
     void QueueRacePreload(const std::shared_ptr<PipelineBuild>& build);
@@ -438,6 +440,7 @@ private:
         double held_ms{}, longest_ms{};
         std::chrono::steady_clock::time_point last{};
         std::atomic<u32> in_flight{};
+        std::atomic<bool> commit_short{}; ///< TrimUnusedPipelines: an allocation is about to fail
         std::atomic<u64> build_us{}, waited{}, waited_us{}, left_out{};
         std::atomic<u64> lists_waited{}, lists_left_out{}; ///< draws, for a program's stored list
     } race_preload;
@@ -855,7 +858,9 @@ private:
     /// program; a normal start lists only the ones its draws use). Dropped with the modules when
     /// nothing uses them; a draw lists them from the store again (GetProgram).
     std::vector<u64> prewarm_programs;
-    void ReleasePrewarmModules();
+    void ReleasePrewarmModules(bool interim = false); ///< interim: during the start screen (PERF-GT7-812)
+    /// Batches of retired pipelines that wait for the GPU before they reach the cleanup worker.
+    std::atomic<u32> deferred_retirements{};
     /// FIX-SGT-396: pipelines or builds went since the last release of idle store-read modules.
     bool stored_modules_dirty{};
     void ReleaseIdleStoredModules();

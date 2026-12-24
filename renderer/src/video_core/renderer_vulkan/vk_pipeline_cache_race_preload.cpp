@@ -17,6 +17,8 @@
 
 namespace Vulkan {
 
+bool RytyGt7RaceOnTrack(); // ryty_game_patch.cpp: countdown to finish, the pause menu included
+
 namespace {
 u32 EnvU32(const char* name, u32 fallback) {
     const char* env = std::getenv(name);
@@ -60,21 +62,33 @@ void PipelineCache::LoadRaceSet(std::stop_token stop, u64 session, std::span<con
     auto& store = Storage::DataBase::Instance();
     auto& race = race_preload;
     const auto over = [&] { return stop.stop_requested() || RacePreload::Over(session); };
-    static const u32 most = EnvU32("SHADGT_RACE_PRELOAD_MAX", 12000);
+    static const u32 most = EnvU32("SHADGT_RACE_PRELOAD_MAX", [] {
+        MEMORYSTATUSEX ram{};
+        ram.dwLength = sizeof(ram);
+        return GlobalMemoryStatusEx(&ram) && ram.ullTotalPhys > (u64{30} << 30) ? 16000u : 12000u;
+    }());
     static const u32 width = std::clamp(EnvU32("SHADGT_RACE_PRELOAD_WORKERS",
         std::max(2u, std::thread::hardware_concurrency() / 2)), 1u, 32u);
     static const u32 width_in_play = std::clamp(EnvU32("SHADGT_RACE_PRELOAD_PLAY_WORKERS", 2), 1u, width);
     const auto start = steady_clock::now();
 
     std::vector<u64> missing;
-    size_t in_memory = 0, not_stored = 0;
+    size_t in_memory = 0, not_stored = 0, cut = 0;
     {
         std::scoped_lock lk{lookup_mutex};
         for (const u64 hash : wanted) {
-            if (race.pinned.size() >= most) break;
-            if (!race.pinned.insert(hash).second) continue; // asked for by an earlier set
-            race.live.contains(hash) ? void(++in_memory) : missing.push_back(hash);
+            if (race.pinned.contains(hash)) continue; // asked for by an earlier set
+            const bool here = race.live.contains(hash);
+            if (!here && race.loaded + missing.size() >= most) { // only what is loaded counts
+                ++cut;
+                continue;
+            }
+            race.pinned.insert(hash);
+            here ? void(++in_memory) : missing.push_back(hash);
         }
+    }
+    if (cut != 0) {
+        LOG_WARNING(Render_Vulkan, "PERF-GT7-810: {}: {} not loaded, the limit of {} is reached", what, cut, most);
     }
     // Written by the command thread's catch-up otherwise; it starts no workers after the splash.
     {
@@ -165,7 +179,7 @@ void PipelineCache::LoadRaceSet(std::stop_token stop, u64 session, std::span<con
     };
     const auto install = [&](size_t, std::unique_ptr<PrewarmRecord> record) {
         if (over()) return;
-        if (!record) { ++refused; return; }
+        if (!record || race.commit_short.load(std::memory_order_relaxed)) { ++refused; return; }
         const bool play = narrow();
         // Each queued build holds copies of its shader infos: a bounded number of them.
         while (race.in_flight.load(std::memory_order_acquire) >= 512 && !over()) {
@@ -242,12 +256,16 @@ void PipelineCache::ReleaseRacePreload() {
         AdoptPrewarmed();
         for (auto it = pending_builds.begin(); it != pending_builds.end();) {
             const auto build = it->second;
-            if (!build || !build->race || build->required_waiters != 0 ||
-                !(CancelBuild(*build) || build->done.wait_for(std::chrono::seconds{0}) == std::future_status::ready)) {
+            if (!build || !build->race || build->required_waiters != 0) {
                 ++it;
                 continue;
             }
-            NoteReleased(it->first);
+            const bool finished = build->done.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
+            if (!finished && !CancelBuild(*build)) {
+                ++it;
+                continue;
+            }
+            if (finished && build->pipeline) NoteReleased(it->first);
             dropped.emplace_back(build);
             it = pending_builds.erase(it);
         }
@@ -323,6 +341,22 @@ static std::vector<RacePreload::Programs::Row> ReadStoredPrograms(const std::sto
     return rows;
 }
 
+void PipelineCache::LogRacePreload(size_t programs, size_t passes, double pass_ms, u64 pass_bytes,
+                                   std::chrono::steady_clock::time_point since) {
+    size_t wanted = 0;
+    {
+        std::scoped_lock lk{lookup_mutex};
+        wanted = race_preload.pinned.size();
+    }
+    const auto& race = race_preload; // the preload's thread is idle by now: a few numbers may lag
+    LOG_WARNING(Render_Vulkan,
+                "PERF-GT7-810: {} stored pipelines have their programs in memory ({} programs): {} were loaded, {} "
+                "loaded, the last {:.0f} ms after GAME-002; {} passes over the game's memory, the longest {:.0f} ms for {} "
+                "MB; lookup lock held {:.0f} ms, at most {:.2f} at once",
+                wanted, programs, race.in_memory, race.loaded, Ms(race.last - since), passes, pass_ms, pass_bytes >> 20,
+                race.held_ms, race.longest_ms);
+}
+
 void PipelineCache::PreloadRace(std::stop_token stop, u64 session, RacePreload::Programs& programs) {
     using namespace std::chrono;
     static const u32 width = std::clamp(EnvU32("SHADGT_RACE_PRELOAD_SCANNERS", 4), 1u, 16u);
@@ -335,8 +369,23 @@ void PipelineCache::PreloadRace(std::stop_token stop, u64 session, RacePreload::
         race.live.clear();
         race.live.reserve(graphics_pipelines.size());
         // Grown once here, not by a rehash in the middle of the loads (18 ms of the lookup lock).
-        graphics_pipelines.reserve(graphics_pipelines.size() + 12000);
-        prewarm_unclaimed.reserve(prewarm_unclaimed.size() + 12000);
+        graphics_pipelines.reserve(graphics_pipelines.size() + 16000);
+        prewarm_unclaimed.reserve(prewarm_unclaimed.size() + 16000);
+        // The last race's, not released yet: this race's now, released at its end.
+        size_t taken_back = 0;
+        for (auto it = prewarm_unclaimed.begin(); it != prewarm_unclaimed.end(); ++it) {
+            if (it->second.order != ~u64{0}) continue;
+            it.value().race = true;
+            ++taken_back;
+        }
+        if (taken_back != 0) {
+            prewarm_settle_queue.clear();
+            prewarm_settle_dirty = true; // rebuilt without them
+            race.modules.insert(race.modules.end(), prewarm_loaded.begin(), prewarm_loaded.end());
+            race.programs.insert(race.programs.end(), prewarm_programs.begin(), prewarm_programs.end());
+            prewarm_loaded.clear();
+            prewarm_programs.clear();
+        }
         for (const auto& [key, pipeline] : graphics_pipelines) {
             if (pipeline) race.live.insert(std::hash<GraphicsPipelineKey>{}(key));
         }
@@ -356,12 +405,18 @@ void PipelineCache::PreloadRace(std::stop_token stop, u64 session, RacePreload::
         programs.Reset();
         const auto [low, high] = Core::RytyMemory::GuestArena();
         steady_clock::time_point started{};
+        size_t seen_before = 0;
+        u32 quiet = 0;     // passes in a row that found no new program
+        bool first = true; // until the session's first race has run
         // The last programs came 5 s after GAME-002, some with the countdown: until 4 s into the race.
         while (!over()) {
             if (started == steady_clock::time_point{} && RytyRaceRunning()) started = steady_clock::now();
-            const bool last = started != steady_clock::time_point{} && steady_clock::now() - started > seconds{4};
+            const bool in_race = started != steady_clock::time_point{};
+            const bool last = in_race && steady_clock::now() - started > seconds{4};
+            const bool early = steady_clock::now() - since < seconds{12};
+            const bool settled = !in_race && !early && quiet >= 3; // the page before the race, a replay
             const auto begin = steady_clock::now();
-            const u64 bytes = programs.Sweep(low, high, started == steady_clock::time_point{} ? width : 1, [&](u64 key) {
+            const u64 bytes = programs.Sweep(low, high, first && !in_race && !settled ? width : 1, [&](u64 key) {
                 std::scoped_lock lk{mutex};
                 ready.push_back(key);
                 cv.notify_one();
@@ -369,10 +424,24 @@ void PipelineCache::PreloadRace(std::stop_token stop, u64 session, RacePreload::
             const double took = Ms(steady_clock::now() - begin);
             ++passes;
             if (took > pass_ms) pass_ms = took, pass_bytes = bytes;
-            if (last) break;
-            // Waiting in the pre-race menu: nothing new comes.
-            const auto pause = steady_clock::now() - since > seconds{12} ? milliseconds{1000} : milliseconds{50};
+            quiet = programs.Seen() == seen_before ? quiet + 1 : 0;
+            seen_before = programs.Seen();
+            if (last) {
+                LogRacePreload(programs.Seen(), passes, pass_ms, pass_bytes, since);
+                // Back on the page before the race another car can be chosen: once the race has been left
+                // for 3 s (a time trial's lap line is shorter), it is looked for on one thread.
+                for (auto left = steady_clock::now(); !over() && steady_clock::now() - left < seconds{3};) {
+                    if (RytyGt7RaceOnTrack()) left = steady_clock::now();
+                    std::this_thread::sleep_for(milliseconds{100});
+                }
+                started = {};
+                quiet = 0;
+                first = false;
+                continue;
+            }
+            const auto pause = early ? milliseconds{50} : settled ? milliseconds{10000} : milliseconds{1000};
             for (auto until = steady_clock::now() + pause; steady_clock::now() < until && !over();) {
+                if (started == steady_clock::time_point{} && RytyRaceRunning()) break; // the countdown's pass
                 std::this_thread::sleep_for(milliseconds{10});
             }
         }
@@ -380,7 +449,7 @@ void PipelineCache::PreloadRace(std::stop_token stop, u64 session, RacePreload::
         done = true;
         cv.notify_one();
     }};
-    size_t found = 0, batches = 0;
+    size_t batches = 0;
     while (!over()) {
         std::vector<u64> batch;
         {
@@ -390,16 +459,9 @@ void PipelineCache::PreloadRace(std::stop_token stop, u64 session, RacePreload::
             batch.swap(ready);
         }
         if (batch.empty()) continue;
-        found += batch.size();
         LoadRaceSet(stop, session, batch, since, fmt::format("batch {}", ++batches));
     }
     sweeper.join();
-    LOG_WARNING(Render_Vulkan,
-                "PERF-GT7-810: {} stored pipelines have their programs in memory ({} programs): {} were loaded, {} "
-                "loaded in {} batches, the last {:.0f} ms after GAME-002; {} passes over the game's memory, the longest "
-                "{:.0f} ms for {} MB; lookup lock held {:.0f} ms, at most {:.2f} at once",
-                found, programs.Seen(), race.in_memory, race.loaded, batches, Ms(race.last - since), passes, pass_ms,
-                pass_bytes >> 20, race.held_ms, race.longest_ms);
 }
 
 void PipelineCache::RacePreloadThread(std::stop_token stop) {
@@ -464,10 +526,15 @@ bool PipelineCache::WaitForStored(const std::shared_ptr<PipelineBuild>& build) {
     if (!build->started.load(std::memory_order_acquire) && !build->stored_first.exchange(true)) {
         QueueBuild(build, BuildQueue::Kind::Stored); // the job left in its old place does nothing
     }
+    if (build->stored_waited_us.load(std::memory_order_relaxed) >= 6000) { // no load takes this long: a compile
+        NoteStoredWait({}, false);
+        return false;
+    }
     const auto start = steady_clock::now();
     const bool built = build->done.wait_for(ReleasedRebuildWait()) == std::future_status::ready;
     const auto took = steady_clock::now() - start;
     NoteRebuildWaited(took);
+    build->stored_waited_us.fetch_add(u32(duration_cast<microseconds>(took).count()), std::memory_order_relaxed);
     NoteStoredWait(took, built);
     return built;
 }

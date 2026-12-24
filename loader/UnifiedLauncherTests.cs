@@ -1498,6 +1498,14 @@ namespace RyGT
             string text = File.ReadAllText(definition);
             Check(text.Contains(RigPrograms.SimHubId) && text.Contains("\"DefaultUDPPort\": 33760") && text.Contains("\"ProcessName\": \"Gran Turismo 7\""),
                   "The definition names the game, its port and its process");
+            // FIX-GT7-851: SimHub reads both while it runs, so what is right already is not written again.
+            var old = new DateTime(2020, 1, 1);
+            File.SetLastWriteTime(link, old);
+            File.SetLastWriteTime(definition, old);
+            Check(RigPrograms.RegisterSimHub(game, data, true).Contains("already") && File.GetLastWriteTime(link) == old && File.GetLastWriteTime(definition) == old,
+                  "SimHub: registered once more, nothing is written");
+            File.WriteAllText(definition, "old");
+            Check(!RigPrograms.RegisterSimHub(game, data, true).Contains("already") && File.ReadAllText(definition) == text, "SimHub: an older definition is replaced");
             Check(RigPrograms.RegisterSimHub(game, data, false) != null && !File.Exists(link), "SimHub: taken out again");
 
             var env = new List<EnvVar> { new EnvVar { Name = RigPrograms.Pedal, Value = "1" }, new EnvVar { Name = RigPrograms.SimHub, Value = "1", Enabled = false }, new EnvVar { Name = RigPrograms.Qubic, Value = "0" } };
@@ -1535,6 +1543,47 @@ namespace RyGT
             presses = 0;
             RigPrograms.SwitchCockpit(true, delegate { presses++; return "404"; }, out done);
             Check(!done && presses == 1, "An unknown answer is not pressed again");
+
+            // FIX-GT7-851: Cockpit without an address for GT7 does not reach it. The field as Cockpit 2.1.1 writes it.
+            string ip = "", asked = null;
+            int sent = 0;
+            Func<string, string> cockpit = delegate (string f)
+            {
+                if (f != null) { sent++; asked = f; ip = f.Substring(3); }
+                return "<input type=\"text\" class=\"x\" name=\"port\" value=\"33740\"/><input type=\"text\" name=\"ip\" id=\"ip\" value=\"" + ip + "\"\n placeholder=\"192.168.1.50\" hx-post=\"/settings/games/gt7/device-ip\" />";
+            };
+            Check(RigPrograms.PointCockpitHere(cockpit).Contains("is now") && sent == 1 && asked == "ip=127.0.0.1", "Cockpit's empty device IP becomes this PC");
+            Check(RigPrograms.PointCockpitHere(cockpit) == null && sent == 1, "This PC already: nothing is sent");
+            ip = "192.168.1.50";
+            Check(RigPrograms.PointCockpitHere(cockpit).Contains(ip) && sent == 1 && ip == "192.168.1.50", "A console's address stays");
+            ip = "";
+            Check(RigPrograms.PointCockpitHere(delegate (string f) { return cockpit(null); }).Contains("did not take"), "An address that was not taken is said");
+            Check(RigPrograms.PointCockpitHere(delegate (string f) { if (f != null) sent += 100; return "<html>404</html>"; }).Contains("not understood") && sent == 1, "An unknown page gets nothing sent");
+
+            // The request itself, to a stand-in on a port of its own.
+            var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            listener.Start();
+            string got = null;
+            var server = new System.Threading.Thread(delegate ()
+            {
+                using (var client = listener.AcceptTcpClient())
+                using (var stream = client.GetStream())
+                {
+                    var buffer = new byte[4096];
+                    got = "";
+                    while (!got.EndsWith("ip=127.0.0.1")) { int n = stream.Read(buffer, 0, buffer.Length); if (n <= 0) break; got += System.Text.Encoding.ASCII.GetString(buffer, 0, n);
+                        if (got.Contains("100-continue") && got.EndsWith("\r\n\r\n")) { var go = System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n"); stream.Write(go, 0, go.Length); } }
+                    var answer = System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    stream.Write(answer, 0, answer.Length);
+                }
+            });
+            server.IsBackground = true;
+            server.Start();
+            string reply = RigPrograms.AskCockpit("http://127.0.0.1:" + ((System.Net.IPEndPoint)listener.LocalEndpoint).Port + "/settings/games/gt7/device-ip", "ip=127.0.0.1");
+            server.Join(3000);
+            listener.Stop();
+            Check(reply == "ok" && got.StartsWith("POST /settings/games/gt7/device-ip ") && got.Contains("application/x-www-form-urlencoded") && got.Contains("HX-Request: true") && got.EndsWith("ip=127.0.0.1"),
+                  "Cockpit gets the address as its own page sends it");
         }
 
         static void SimucubeChecks(string root) // FIX-RT-169, FEAT-GT7-450

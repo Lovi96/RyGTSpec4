@@ -86,14 +86,14 @@ protected:
     const Instance& instance;
     vk::UniqueSemaphore semaphore;    ///< Timeline semaphore.
     // PERF-GT7-715: the recorder reads current_tick for every draw, other threads write gpu_tick: a cache line each.
-    alignas(64) std::atomic<u64> gpu_tick{0}; ///< Current known GPU tick.
-    /// FIX-SGT-481: last tick whose work the driver was given.
-    std::atomic<u64> submitted_tick{0};
+    alignas(64) std::atomic<u64> gpu_tick{0};     ///< Current known GPU tick.
     // PERF-SGT-496
     Semaphore* side{};            ///< the second queue's timeline
     std::atomic<u64> own_tick{0}; ///< how far this queue is by itself
     SideWork side_work;
     alignas(64) std::atomic<u64> current_tick{1}; ///< Current logical tick.
+    /// FIX-SGT-481: last tick whose work the driver was given.
+    alignas(64) std::atomic<u64> submitted_tick{0};
 };
 
 } // namespace Vulkan

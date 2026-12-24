@@ -1338,14 +1338,25 @@ bool Instance::CreateDevice() {
         },
     };
 
+    // PERF-GT7-813: in the headset the game's work on the card runs below the default priority, so the headset's own
+    // compositor gets its turn in time when the game keeps the card full. Rainy Suzuka, the compositor at work: 670 of 900
+    // refreshes used and 34 pictures/s seen before, 879 and 55 with it. SHADGT_VR_CARD_PRIORITY=default: as before.
+    vk::DeviceQueueGlobalPriorityCreateInfoKHR card_priority{.globalPriority = vk::QueueGlobalPriorityKHR::eLow};
+    const char* const in_headset = std::getenv("SHADGT_VR");
+    const char* const wanted_priority = std::getenv("SHADGT_VR_CARD_PRIORITY");
+    if (in_headset && in_headset[0] == '1' && !(wanted_priority && std::string_view{wanted_priority} == "default")) {
+        const bool added = add_extension(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
+        std::fprintf(stderr, "[vr] the game's work on the card: %s\n", added ? "low priority" : "no such priority here");
+        if (added) {
+            for (auto& info : queue_infos) {
+                info.pNext = &card_priority;
+            }
+        }
+    }
+
     const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
     vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
     vk13_features = feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
-    if (const char* const asked = std::getenv("SHADGT_BINDLESS"); RytyVr::Requested() && !(asked && asked[0] == '1')) {
-        // FEAT-GT7-300: in a headset the second eye's draws are recorded from the first one's descriptor writes
-        // (PERF-GT7-384, 714), and bindless makes none.
-        Common::RefuseBindless();
-    }
     if (Common::BindlessOn()) { // PERF-GTS-533: a game's default now, so any GPU may get here
         if (const char* const lacks =
                 BindlessHeap::Lacks(features, vk12_features, properties.limits, vk12_props)) {
@@ -2344,8 +2355,8 @@ void Instance::LogDeviceFault() const {
                          "DIAG-GT7-460:   frame {}, vs {:#x}, arguments {:#x}: {} indices, {} instances, first {} {} {}",
                          draw.frame, draw.vertex_program, draw.arguments, words[0], words[1], words[2], words[3], words[4]);
         });
-    LOG_CRITICAL(Render_Vulkan, "DIAG-GT7-460: the largest draws the card was not done with, above; {} could be read (all 0 or "
-                                "0xffffffff: the reset cleared them)", read);
+    LOG_CRITICAL(Render_Vulkan, "DIAG-GT7-460: the largest draws the card was not done with, above; {} could be read, {} not (all 0 or "
+                                "0xffffffff: the reset cleared them)", read, CardWrites::g_not_read);
     for (u64 back = 0; back < 24 && back < CardWrites::g_draw_count; ++back) {
         const auto& draw = CardWrites::g_draws[(CardWrites::g_draw_count - 1 - back) % CardWrites::g_draws.size()];
         LOG_CRITICAL(Render_Vulkan, "DIAG-GT7-458:   draw -{}: frame {}, vs {:#x}, arguments {:#x}", back, draw.frame,

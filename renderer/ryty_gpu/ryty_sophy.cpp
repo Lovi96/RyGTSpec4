@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// FEAT-GT7-464: Gran Turismo Sophy drives the computer cars of the PS4 game (GT7 1.71).
+// FEAT-GT7-464: Gran Turismo Sophy drives the computer cars of the PS4 game (GT7 1.71 or 1.73).
 //
 // SHADGT_GT7_SOPHY_DIR=<folder> turns it on (SHADGT_GT7_SOPHY=0 turns it off again). The folder holds three
 // files of the player's own PS5 copy of GT7 1.71, laid out as there: eboot.bin, contents\0\8\PMRUT (the agent's
@@ -8,7 +8,7 @@
 //
 // The PS4 game has what Sophy needs, left over from its development and unused in the shop version:
 //  - a record of every car's state and data, in the PS5 game's layout, and a function that fills them
-//    (kFill), which nothing calls;
+//    (Version::fill), which nothing calls;
 //  - a command entry for every car: throttle, brake and steering that replace the game's own driver.
 // Each frame of a race the records are filled. Ten times a second a copy of them goes to a thread of its
 // own, which asks Sophy; its answer is written to the command entries in the next frame. The player's car is
@@ -38,21 +38,27 @@
 #include "common/types.h"
 #include "ryty_gpu/native/entry_hook.h"
 #include "ryty_gpu/ryty_sophy.h"
+#include "ryty_gpu/ryty_vr_places.h"
 
 namespace RytySophy {
 namespace {
 
-// The PS4 game 1.71 (eboot addresses).
-constexpr u64 kFrame = 0x2364960;       // a per-frame update; the race's own is the call with kFrameObject
-constexpr u64 kFill = 0x1c9f110;        // (records*, race*, records + 0x18d10, float seconds): fills the records
-constexpr u64 kPlayerCar = 0x1f4b890;   // int (int, void*): the index of the player's car
-constexpr u64 kEngine = 0x6355c48;      // [[this]] is the game's main object
+// The PS4 game's code and variables (eboot addresses), and the fields of its main object that moved.
+struct Version {
+    u64 frame;      // a per-frame update; the race's own is the call with the object at engine_frame_list
+    u64 fill;       // (records*, race*, records + 0x18d10, float seconds): fills the records
+    u64 player_car; // int (int, void*): the index of the player's car
+    u64 engine;     // [[this]] is the game's main object
+    u64 engine_race, engine_service, engine_frame_list, engine_drivers; // in the main object
+};
+constexpr Version k171{0x2364960, 0x1c9f110, 0x1f4b890, 0x6355c48, 0x2558, 0x2e7a0, 0x9c3a8, 0x364e8};
+// FEAT-GT7-821: the bytes below and all other offsets in this file are the same in 1.73.
+constexpr Version k173{0x208a190, 0x1ab7aa0, 0x1d4cbf0, 0x6810688, 0x2560, 0x2e7c0, 0x9c5e8, 0x369e8};
+const Version* g_version = &k171; // set by Install, before anything reads it
 constexpr u8 kFrameBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
 constexpr u8 kFillBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec};
 constexpr u8 kPlayerCarBytes[] = {0x55, 0x48, 0x89, 0xe5, 0xb8, 0xff, 0xff, 0xff, 0xff, 0x85, 0xff, 0x7e, 0x2a, 0x48, 0x8b, 0x8e};
-// In the main object.
-constexpr u64 kEngineRace = 0x2558, kEngineService = 0x2e7a0, kEngineFrameList = 0x9c3a8;
-// In the records object ([[engine + kEngineService] + 8]).
+// In the records object ([[engine + engine_service] + 8]).
 constexpr u64 kSpecs = 0x470, kSpecsSize = kSpecSize * kMaxCars + kMaxCars; // the cars' data
 constexpr u64 kStates = 0x4540, kStatesHead = 0x6b0, kStateStride = 0x2d0;
 constexpr u64 kStatesSize = kStatesHead + kStateStride * kMaxCars;
@@ -371,7 +377,7 @@ void ClearEntry(u64 records, int car) {
 // ("T. Reyes (Sophy)": the standings of a race on a screen, the results) and Polyphony's own flag in place of the
 // country's (also in the tag over a car, which is all the headset shows). Both are in the engine's list of the race's
 // drivers, one entry a car, which the game's displays read again and again. They go back when Sophy lets the car go.
-constexpr u64 kEngineDrivers = 0x364e8, kDriverStride = 0x238, kDriverSlot = 0x11, kDriverName = 0x1c, kDriverCountry = 0x3c;
+constexpr u64 kDriverStride = 0x238, kDriverSlot = 0x11, kDriverName = 0x1c, kDriverCountry = 0x3c;
 constexpr std::size_t kDriverNameSize = 32;
 constexpr char kNameMark[] = " (Sophy)";
 constexpr std::size_t kNameMarkSize = sizeof(kNameMark) - 1;
@@ -380,7 +386,7 @@ char g_countries[kMaxCars][4] = {};                // the codes the flag replace
 
 void MarkName(int car, bool on) {
     if (!g_sign || car < 0 || car >= kMaxCars) return;
-    const u64 list = Ptr(Ptr(Ptr(Game(kEngine))) + kEngineDrivers);
+    const u64 list = Ptr(Ptr(Ptr(Game(g_version->engine))) + g_version->engine_drivers);
     if (!list) return;
     const u64 entry = list + car * kDriverStride;
     if (!Readable(entry, kDriverCountry + 4) || At<u8>(entry + kDriverSlot) != car) return;
@@ -437,10 +443,10 @@ void NewRace(u64 race, u64 course, u64 records) {
 
 void OnFrame() {
     // The game's objects. Any of them may be missing or half made outside a race.
-    const u64 engine = Ptr(Ptr(Game(kEngine)));
+    const u64 engine = Ptr(Ptr(Game(g_version->engine)));
     if (!engine) return;
-    const u64 race = Ptr(engine + kEngineRace);
-    const u64 records = Ptr(Ptr(engine + kEngineService) + 8);
+    const u64 race = Ptr(engine + g_version->engine_race);
+    const u64 records = Ptr(Ptr(engine + g_version->engine_service) + 8);
     const u64 course = race ? Ptr(Ptr(Ptr(race)) + 0x170) : 0;
     if (!race || !records || !course || !Readable(records, kFillWork + 0x100) || !Readable(race, 0x5a8)) {
         if (r.race) NewRace(0, 0, 0);
@@ -478,7 +484,8 @@ void OnFrame() {
     const double passed = std::clamp(now - r.last_frame, 1.0 / 500.0, 0.1);
     r.last_frame = now;
     // The records, as the PS5 game fills them every frame.
-    const s32 player = reinterpret_cast<PlayerCarFn>(Game(kPlayerCar))(At<s32>(grid + 0xd0), At<u64>(race + 0x540));
+    const auto player_car = reinterpret_cast<PlayerCarFn>(Game(g_version->player_car));
+    const s32 player = player_car(At<s32>(grid + 0xd0), At<u64>(race + 0x540));
     *reinterpret_cast<s32*>(records + kPlayerIndex) = player;
     // FIX-GT7-791: whatever happened before, no command may be there for the player's own car.
     if (player >= 0 && player < kMaxCars) {
@@ -494,7 +501,7 @@ void OnFrame() {
     // The cars' data is filled once only, and the first fill of a session comes before any car is there:
     // it is asked for again until every car in the race has its data.
     if (!r.specs_there) *reinterpret_cast<u8*>(records + kSpecsFilled) = 0;
-    reinterpret_cast<FillFn>(Game(kFill))(records, race, records + kFillWork, static_cast<float>(passed));
+    reinterpret_cast<FillFn>(Game(g_version->fill))(records, race, records + kFillWork, static_cast<float>(passed));
     if (!r.specs_there) {
         int with_data = 0, there = 0;
         for (int c = 0; c < kMaxCars; ++c) {
@@ -595,8 +602,8 @@ u64 PS4_SYSV_ABI FrameHook(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, __m128 x0, 
                            __m128 x4, __m128 x5, __m128 x6, __m128 x7) {
     const u64 result = g_frame_original(a, b, c, d, e, f, x0, x1, x2, x3, x4, x5, x6, x7);
     // Several objects share this function; the race's is the first in the main object's list.
-    const u64 engine = Ptr(Ptr(Game(kEngine)));
-    if (engine && a == Ptr(Ptr(Ptr(Ptr(engine + kEngineFrameList) + 0x40) + 8))) OnFrame();
+    const u64 engine = Ptr(Ptr(Game(g_version->engine)));
+    if (engine && a == Ptr(Ptr(Ptr(Ptr(engine + g_version->engine_frame_list) + 0x40) + 8))) OnFrame();
     return result;
 }
 
@@ -623,8 +630,10 @@ void Install(u8* exe_base) {
     const auto matches = [&](u64 va, const auto& bytes) {
         return Readable(Game(va), sizeof(bytes)) && std::memcmp(reinterpret_cast<const void*>(Game(va)), bytes, sizeof(bytes)) == 0;
     };
-    if (!matches(kFrame, kFrameBytes) || !matches(kFill, kFillBytes) || !matches(kPlayerCar, kPlayerCarBytes)) {
-        std::fprintf(stderr, "[sophy] FEAT-GT7-464: not GT7 1.71, Sophy is off\n");
+    if (Vulkan::RytyVr::Places::Running() == Vulkan::RytyVr::Places::Update::V173) g_version = &k173; // FEAT-GT7-821
+    if (!matches(g_version->frame, kFrameBytes) || !matches(g_version->fill, kFillBytes) ||
+        !matches(g_version->player_car, kPlayerCarBytes)) {
+        std::fprintf(stderr, "[sophy] FEAT-GT7-464: neither GT7 1.71 nor 1.73, Sophy is off\n");
         return;
     }
     if (const char* log = Common::DiagEnv("SHADGT_DIAG_GT7_SOPHY_LOG"); log && *log) { // DIAG-GT7-465
@@ -637,7 +646,8 @@ void Install(u8* exe_base) {
     CloseHandle(thread);
     static Native::NearCode code{exe_base};
     g_frame_original = reinterpret_cast<FrameFn>(
-        Native::HookEntry(code, exe_base, kFrame, kFrameBytes, reinterpret_cast<void*>(&FrameHook), "FEAT-GT7-464 race frame"));
+        Native::HookEntry(code, exe_base, g_version->frame, kFrameBytes, reinterpret_cast<void*>(&FrameHook),
+                          "FEAT-GT7-464 race frame"));
     if (g_frame_original) std::fprintf(stderr, "[sophy] FEAT-GT7-464: Sophy will drive the computer cars (PS5 game in %s)\n", ps5);
 }
 

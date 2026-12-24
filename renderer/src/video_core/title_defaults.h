@@ -5,6 +5,7 @@
 
 #include "common/game_title.h"
 #include "common/types.h"
+#include "common/vr_switch.h"
 
 namespace VideoCore {
 
@@ -97,7 +98,13 @@ constexpr TitleDefaults TitleDefaultsOf(Common::GameTitle title) {
 }
 
 inline const TitleDefaults& CurrentTitleDefaults() {
-    static const TitleDefaults defaults = TitleDefaultsOf(Common::CurrentGameTitle());
+    static const TitleDefaults defaults = [] {
+        TitleDefaults now = TitleDefaultsOf(Common::CurrentGameTitle());
+        if (Common::VrAsked()) { // FEAT-GT7-300: a race in a headset has its own ways (vr_switch.h)
+            now.bindless = now.recognise_draws = now.joined_mad = now.draw_markers = false;
+        }
+        return now;
+    }();
     return defaults;
 }
 
