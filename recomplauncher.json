@@ -21,17 +21,17 @@
     },
     {
       "id": "gt7_game",
-      "label": "Your GT7 game folder (CUSA24769)",
+      "label": "Your GT7 game folder (US CUSA24769 or Europe CUSA24767)",
       "formats": [{"type": "folder"}],
-      "check": {"file": "eboot.bin", "ids": ["CUSA24769"]}
+      "check": {"file": "eboot.bin", "ids": ["CUSA24769", "CUSA24767"]}
     },
     {
       "id": "gt7_update",
-      "label": "Your GT7 update 1.71 folder, if it's separate",
+      "label": "Your GT7 update 1.71 or 1.73 folder, if it's separate (same edition as the game)",
       "role": "update",
       "optional": true,
       "formats": [{"type": "folder"}],
-      "check": {"ids": ["CUSA24769"]}
+      "check": {"ids": ["CUSA24769", "CUSA24767"]}
     },
     {
       "id": "modules",

@@ -1124,7 +1124,7 @@ namespace RyGT
             string baseDir = settings.Game, updateDir = settings.Update;
             var layout = new GameLayout(baseDir, updateDir, root);
             settings.Save();
-            Log("Gran Turismo 7 (CUSA24769), update " + (layout.Update ?? "unknown") + " (APP_VER " + layout.Version + ")");
+            Log("Gran Turismo 7 (" + layout.Edition + "), update " + (layout.Update ?? "unknown") + " (APP_VER " + layout.Version + ")");
             // FEAT-GT7-275, FIX-GT7-276: select the eboot profile by update. Online play is a launch setting.
             bool update173 = Gt7Update173.Candidate(layout.Update);
             if (!update173) SaveImport173.Guard(root, false);

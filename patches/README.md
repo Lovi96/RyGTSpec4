@@ -20,6 +20,11 @@ describe the patch definitions as AI-generated and released without author
 attribution. They state that the patch XML came without explicit software
 license or redistribution terms. RyGT does not assign a license to that XML.
 
+Set up applies the group to two 1.71 executables. The CUSA24769 one used so far differs from
+the original in 28 places in its code, an earlier offline modification of unknown origin. The
+original one of CUSA24767 (FEAT-GT7-319) has none of them. The upstream README asks for the
+original executable, and none of the 589 entries jumps or calls into those places.
+
 ## Experimental GT7 1.73 setup
 
 The launcher uses only `patches/CUSA24769.xml` for GT7 1.71 and 1.73.
@@ -58,6 +63,10 @@ None matches both the address and the value of an optional 1.71 DLC, store
 rotation or debug entry. Equivalent effects on 1.73 remain unverified.
 No separate public source or explicit redistribution terms for the 1.73
 adaptation have been verified.
+
+The European edition (CUSA24767) uses the same 1.73 group (FEAT-GT7-315). The original
+bytes under its 70 entries are the same in both editions. Set up checks the European
+executable against its own fingerprints and accepts only the unmodified dump.
 
 Run **Set up** when switching game versions. The `Offline mode` patch applies to
 the working copy of `eboot.bin`. It leaves RyGT's [Online play](../loader/GT7-LAUNCHER.md#online)
