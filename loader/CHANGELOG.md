@@ -21,9 +21,9 @@ release here and `Version.cs` disagree.
   The bundled Offline mode patch is the same and is made for the original file.
 * FEAT-GT7-315: Set up accepts the European GT7 (CUSA24767) with update 1.73, with the same offline profile as
   the US edition. Folders, saves and settings keep the CUSA24769 name. Base game and update must be the same
-  edition. The Game page says which edition and update the selected
-  folders hold and which are supported. The home page and GT7 saves show the edition's title ID. The home page
-  is current after Set up.
+  edition. The Game page says which edition and update the selected folders hold and which are supported. The
+  home page and GT7 saves show the edition's title ID, and the home page is current after Set up. RecompLauncher
+  accepts the European folders too.
 * FEAT-GT7-312: GT7 1.73 checks the selected executable, offline profile and converted game on Play.
   Both versions use only patches/CUSA24769.xml. Play refreshes a changed MOZA placeholder.
   Updating from 5024430d preserves an unchanged stock 1.71 setup. Save conversion,

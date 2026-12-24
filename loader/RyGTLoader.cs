@@ -2713,14 +2713,7 @@ namespace RyGT
             home.PlayerLogo = null;
             if (target == GameKind.GT7)
             {
-                // FIX-RT-011: GT7's update from the game's param.sfo (01.71 -> UPDATE 1.71), else PS4.
-                // FIX-RT-147: the higher of VERSION and APP_VER, as Set up reads it.
-                // FEAT-GT7-315: with the title ID of the edition that is selected.
-                string update, edition = Gt7Edition(ready, out update);
-                home.Caption = Dark.Spaced(edition + "   " + (char)183 + "   " + (update != null ? "UPDATE " + update : "PS4"));
-                string release = ready ? Updater.ReleaseVersion(root) : null;
-                home.Version = "RyGT Launcher " + LauncherVersion.Value + "  " + (char)183 + "  RyGT" + (release == null ? "" : " " + Updater.Display(release)) +
-                               "  " + (char)183 + "  GT7" + (update != null ? " " + update : "") + " " + (char)183 + " " + edition;
+                ShowGt7Version(ready);
                 try { home.PlayerLogo = gameIcon ?? Icon.ToBitmap(); } catch { }
             }
             else
@@ -2731,6 +2724,27 @@ namespace RyGT
                                "  " + (char)183 + "  GT Sport 1.69 " + (char)183 + " CUSA03220";
             }
             if (fadePictures) home.ReplacePictures(LoadBackgrounds());
+            home.PerformLayout();
+            home.Invalidate(true);
+        }
+
+        /// The home view's caption and version line for GT7. FEAT-GT7-315: also after Set up and on the way back from
+        /// the settings, which can change the edition and update; the online ID beside them stays.
+        void ShowGt7Version(bool ready)
+        {
+            // FIX-RT-011: GT7's update from the game's param.sfo (01.71 -> UPDATE 1.71), else PS4.
+            // FIX-RT-147: the higher of VERSION and APP_VER, as Set up reads it.
+            // FEAT-GT7-315: with the title ID of the edition that is selected.
+            string update, edition = Gt7Edition(ready, out update);
+            home.Caption = Dark.Spaced(edition + "   " + (char)183 + "   " + (update != null ? "UPDATE " + update : "PS4"));
+            string release = ready ? Updater.ReleaseVersion(root) : null;
+            home.Version = "RyGT Launcher " + LauncherVersion.Value + "  " + (char)183 + "  RyGT" + (release == null ? "" : " " + Updater.Display(release)) +
+                           "  " + (char)183 + "  GT7" + (update != null ? " " + update : "") + " " + (char)183 + " " + edition;
+        }
+
+        void RefreshGt7Version()
+        {
+            ShowGt7Version(RootReady(GameKind.GT7));
             home.PerformLayout();
             home.Invalidate(true);
         }
@@ -3432,7 +3446,7 @@ namespace RyGT
                     busy = false;
                     RefreshState();
                     if (failure is OperationCanceledException) { status.Text = "Cancelled. Save unchanged."; return; }
-                    if (ok && target == game) ShowGameOnHome(false);
+                    if (ok && target == game && game == GameKind.GT7) RefreshGt7Version();
                     if (ok) status.Text = "Set up finished. Press Play.";
                     else
                     {
@@ -3585,7 +3599,7 @@ namespace RyGT
         public void ShowHome(bool animate = true)
         {
             if (home.Visible) return;
-            ShowGameOnHome(false); // FEAT-GT7-315: Set up or new folders can change the edition and update shown.
+            if (target == GameKind.GT7) RefreshGt7Version();
             Fade(settingsView, delegate { settingsView.Visible = false; home.Visible = true; }, home, animate);
         }
 
