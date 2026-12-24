@@ -29,6 +29,14 @@ release here and `Version.cs` disagree.
   When both versions are present, choose which garage to use or cancel. Show details
   lists file dates, sizes and media indicators. The conversion dialog explains how to
   create a fresh 1.73 save.
+* FEAT-GT7-319: Set up accepts GT7 1.71's original executable, as in the European edition (CUSA24767), and that
+  edition with update 1.71. Until now 1.71 needed one CUSA24769 executable that already carried other edits.
+  The bundled Offline mode patch is the same and is made for the original file.
+* FEAT-GT7-315: Set up accepts the European GT7 (CUSA24767) with update 1.73, with the same offline profile as
+  the US edition. Folders, saves and settings keep the CUSA24769 name. Base game and update must be the same
+  edition. The Game page says which edition and update the selected folders hold and which are supported. The
+  home page and GT7 saves show the edition's title ID, and the home page is current after Set up. RecompLauncher
+  accepts the European folders too.
 * FEAT-GT7-312: GT7 1.73 checks the selected executable, offline profile and converted game on Play.
   Both versions use only patches/CUSA24769.xml. Play refreshes a changed MOZA placeholder.
   Updating from 5024430d preserves an unchanged stock 1.71 setup. Save conversion,
@@ -49,6 +57,8 @@ release here and `Version.cs` disagree.
   and Extreme (8192). The game makes its real-time shadow cascades at that size (SHADGT_GT7_SHADOW_MAP_SIZE). While
   Extreme is selected, an accent line says it is very experimental, may lower the frame rate and uses about 1 GB
   more video memory.
+* FEAT-GT7-322: GT7's Graphics page has a Spectators option (On, Off). Off loads every track without its crowd,
+  which improves the frame rate a lot on start/finish straights; the game gets it as SHADGT_GT7_NO_SPECTATORS.
 * FIX-GT7-269: GT7's graphics page sends the selected DLSS frame multiplier and upscaling quality to the renderer.
 * FIX-RT-168: the Graphics page advises against AMD FSR for now. While an FSR upscaler or FSR frame generation is
   chosen, on GT7's page or GT Sport's, a warning line says several players report crashes with it, on NVIDIA

@@ -738,6 +738,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_ARCADE_MEMORY|flag|Runtime|on|0 = off; GT7 only|GT7 Arcade remembers the last course, weather and car across launches (FIX-GT7-060). 0 turns it off.",
     "RYGTSW1|SHADGT_CLIP_MINUTES|int|Runtime|15|minutes, 0 or more|Length in minutes of the clip kept by video capture (GTS-015). Only matters with SHADGT_REPLAY_VIDEO=1.",
     "RYGTSW1|SHADGT_DEBUG_BUILD|flag|Runtime|off|1 (first char) = on|Keeps the game's 'debug' VersionBuild, which shows developer layers in Scapes and Photo mode (GTS-012 off).",
+    "RYGTSW1|SHADGT_GT7_NO_SPECTATORS|flag|Rendering workarounds|off|1 = on; the Graphics page's Spectators sets it|GT7: tracks load without the crowds in the stands and along the track, which cost CPU and GPU time (FEAT-GT7-322).",
     "RYGTSW1|SHADGT_DEBUG_SETTINGS|flag|Runtime|off|1 (first char) = on|GT7 1.73: shows the game's Settings > Debug tab (tickets, cars...) as 1.71's former Debug Settings patch did; in-race debug menus stay hidden.",
     "RYGTSW1|SHADGT_GT7_SKIP_INTRO|flag|Runtime|on|0 = off|GT7 1.73: skips the PlayStation Studios clip and the opening movie, and a new save skips the first-start Music Rally (FEAT-GT7-311).",
     "RYGTSW1|SHADGT_DEBUG_MENU|flag|Runtime|on|0 = off|Keeps the quick-menu Debug Menu button and the Replays 'Export this Video' entry (GTS-013/016). 0 hides them.",

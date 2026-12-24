@@ -637,6 +637,11 @@ GraphicsPipeline::GraphicsPipeline(
     ASSERT_MSG(layout_result == vk::Result::eSuccess,
                "Failed to create graphics pipeline layout: {}", vk::to_string(layout_result));
     pipeline_layout = std::move(layout);
+    // FIX-SGT-494: bind with the same independent-sets flag used to build this pipeline.
+    auto* const heap = BindlessHeap::Get(device);
+    if (heap) {
+        shared_layout = heap->GraphicsLayout(layout_info);
+    }
     SetObjectName(device, *pipeline_layout, "Graphics PipelineLayout {}", debug_str);
 
     VertexInputs<AmdGpu::Buffer> guest_buffers;
@@ -1254,6 +1259,9 @@ GraphicsPipeline::GraphicsPipeline(
         ASSERT_MSG(result == vk::Result::eSuccess, "Failed to create graphics pipeline layout: {}",
                    vk::to_string(result));
         pipeline_layout = std::move(independent);
+        if (heap) {
+            shared_layout = heap->GraphicsLayout(layout_ci);
+        }
     }
 
     // Protect both library and whole-pipeline tessellation builds from the optimizer.
@@ -2505,7 +2513,6 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
         set_layouts = {};
         set_layouts[0] = heap->Layout();
         num_sets = 1;
-        shared_layout = heap->GraphicsLayout();
         return;
     }    // SHD-002: one set per stage, its bindings numbered from 0.
     std::array<boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32>,

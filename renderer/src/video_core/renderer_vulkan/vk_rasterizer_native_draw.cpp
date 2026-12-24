@@ -3137,7 +3137,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     if (g_gt7_title_frame != frame && Gt7WideMenusNow() && targets.colors[0] &&
         IsDisplayAddress(targets.colors[0]->info.guest_address)) { // FEAT-GT7-204 (F04): the title's logo
-        // The logo's file texture: 1520x559 on a 1440-row display, 1225x450 on a 1080-row one (both
+        // 1.71's logo, a file texture: 1520x559 on a 1440-row display, 1225x450 on a 1080-row one (both
         // measured). Another display size falls back to the 5400-frame start.
         for (const auto* sampled : b.sampled) {
             if (!sampled || !sampled->from_cpu) {
@@ -3146,7 +3146,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             const u32 w = sampled->info.size.width;
             const u32 h = sampled->info.size.height;
             if ((w == 1520 && h == 559) || (w == 1225 && h == 450) ||
-                (w == 1285 && h == 1080)) { // FEAT-GT7-316: 1.73's title art (on a 1440-row display)
+                (w == 1285 && h == 1080)) { // FEAT-GT7-316: 1.73's title art (1080, 1440 and 1520 rows)
                 g_gt7_title_frame = frame;
                 break;
             }

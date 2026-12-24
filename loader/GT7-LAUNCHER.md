@@ -7,7 +7,8 @@ It uses Windows' .NET Framework 4.x and does not require Python for setup or pla
 
 1. Extract the complete ryGT7 release to a writable folder, separate from the source game folders.
 2. Run `RyGTLauncher.exe`.
-3. Select your decrypted **Gran Turismo 7 base game, CUSA24769**. Select the folder containing
+3. Select your decrypted **Gran Turismo 7 base game**: US (CUSA24769) or Europe (CUSA24767), with
+   update 1.71 or 1.73. Select the folder containing
    `eboot.bin`, `sce_sys/param.sfo`, `sce_module`, and `contents` with `gt.idx` and the `gt*.vol` archives.
 4. If your update is already merged into that folder, leave **Update** empty. Otherwise select the
    extracted update folder containing its own `eboot.bin` and `sce_sys/param.sfo`.
@@ -127,6 +128,8 @@ Its source and retained credits are in `patches\README.md`. Set up reads only it
 Set up records the SHA-256 of the file it built `GT7.exe` with in `convert\CUSA24769\offline-patch.txt`; when
 the file is added, changed or removed afterwards, Play runs Set up again before starting the game
 (adding the file alone changed nothing, and the dealerships kept saying "Failed to get sales list").
+The patch goes only onto one of two 1.71 executables that Set up knows by their SHA-256: the CUSA24769 one
+used so far, or the original one of CUSA24767 (FEAT-GT7-319). Set up refuses any other.
 
 The patch's addresses are the console's (executable at 0x400000) and its injected code lies past the
 end of the code segment and the last data segment. Set up therefore extends those segments in the ELF

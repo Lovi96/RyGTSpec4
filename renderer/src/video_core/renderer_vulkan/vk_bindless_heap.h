@@ -105,12 +105,8 @@ public:
     vk::DescriptorSet Set() const {
         return set;
     }
-    /// The layout every bindless graphics (compute) pipeline is used with: the heap and the
-    /// push block. Each pipeline's own layout is made the same way, so they are compatible and
-    /// the heap stays bound across pipelines.
-    vk::PipelineLayout GraphicsLayout() const {
-        return graphics_layout;
-    }
+    /// FIX-SGT-494: share the heap binding across graphics pipelines with compatible layouts.
+    vk::PipelineLayout GraphicsLayout(const vk::PipelineLayoutCreateInfo& info);
     vk::PipelineLayout ComputeLayout() const {
         return compute_layout;
     }
@@ -172,6 +168,8 @@ private:
     vk::DescriptorPool pool{};
     vk::DescriptorSet set{};
     vk::PipelineLayout graphics_layout{};
+    std::once_flag independent_once;
+    vk::UniquePipelineLayout independent_graphics_layout;
     vk::PipelineLayout compute_layout{};
     /// Odd while handles are dropped; a thread's cache holds answers of one even value.
     std::atomic<u64> drop_sequence{0};

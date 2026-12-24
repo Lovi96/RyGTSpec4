@@ -925,6 +925,25 @@ int* APS5_VABI sceNetErrnoLoc(void) {
 // logger is found by its address in GT7.exe and recognised by its first bytes, so other games
 // and builds are left alone.
 #ifdef _WIN32
+// FEAT-GT7-326: where each GT7 update has the functions used here (ELF addresses). 1.73's were found by
+// comparing the code of the European 1.71 and 1.73; the functions and the objects they use are the same.
+struct Gt7Online {
+    const char* version;
+    std::uintptr_t logger;
+    std::uintptr_t report_api_failure, may_send, apply_auth, net_stack_init;  // hooked
+    std::uintptr_t sign_in, set_server;                                       // Client::Impl
+    std::uintptr_t allocate;
+    std::uintptr_t uri_init, uri_parser_init, uri_parse, uri_assign, uri_release;
+    std::uintptr_t server_info_vtables[3];  // of vegas::portal::ServerInfo, at +0, +8 and +0xf0
+};
+constexpr Gt7Online kGt7Online[] = {
+    {"1.71", 0x3372ac0, 0x2d6e950, 0x2d6ba90, 0x2d514f0, 0x33610b0, 0x2d4be00, 0x2d56de0, 0x3d55240,
+     0x312d0e0, 0x312b430, 0x312bb70, 0x312d640, 0x312d190, {0x54baa28, 0x54c34e0, 0x54ba9c8}},
+    {"1.73", 0x3497e70, 0x2e82d60, 0x2e7fec0, 0x2e656e0, 0x3486580, 0x2e5ffe0, 0x2e6b3b0, 0x3fc4a60,
+     0x324e0e0, 0x324c450, 0x324cba0, 0x324e640, 0x324e190, {0x58dcc50, 0x58e5708, 0x58dcbf0}},
+};
+static const Gt7Online* g_gt7 = nullptr;  // the running game's, once its logger is recognised
+
 using GuestVsnprintf = int(__attribute__((sysv_abi))*)(char*, std::size_t, const char*, __builtin_sysv_va_list);
 GuestVsnprintf g_guest_vsnprintf = nullptr;
 std::FILE* g_game_log = nullptr;
@@ -955,6 +974,12 @@ void game_log_line(const char* format, ...) {
     std::lock_guard<std::mutex> lk(g_game_log_mutex);
     std::fprintf(g_game_log, "[rygt] %s\n", text);
     std::fflush(g_game_log);
+}
+
+bool readable_code(const unsigned char* code, std::size_t size) {
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(code, &info, sizeof(info)) || info.State != MEM_COMMIT) return false;
+    return code + size <= static_cast<const unsigned char*>(info.BaseAddress) + info.RegionSize;
 }
 
 // Overwrites the start of a function in GT7 with "mov rax, destination; jmp rax" (12 bytes).
@@ -1169,29 +1194,29 @@ __attribute__((sysv_abi)) void* probe_apply_auth(void* client, void* call, void*
     // the token manager's callback does (Client::Impl::signIn(client)), and check again.
     if (code == 0xce210717u && !g_forced_sign_in.exchange(true)) {
         game_log_line("forcing Client::Impl::signIn");
-        // Called directly: Client::Impl::signIn (0x2d4be00) is not hooked.
-        const auto sign_in = reinterpret_cast<Sysv6>(reinterpret_cast<unsigned char*>(GetModuleHandleA(nullptr)) + 0x10000 + 0x2d4be00);
+        // Called directly: Client::Impl::signIn is not hooked.
+        const auto sign_in = reinterpret_cast<Sysv6>(reinterpret_cast<unsigned char*>(GetModuleHandleA(nullptr)) + 0x10000 + g_gt7->sign_in);
         sign_in(client, nullptr, nullptr, nullptr, nullptr, nullptr);
         result = g_apply_auth(client, call, requirement, d, e, f);
         code = static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(result));
         game_log_line("after forced sign-in: auth -> %#x", code);
         // GT7's login would take its server record from the portal, which needs a token this setup
         // does not have. Sport mode needs the record (static_file_uri for its agreement), so one is
-        // built here the way vegas::portal::ServerInfo's constructor (0x4611e0) does, with its
-        // url_variables left empty, and handed to Client::Impl::setServer (0x2d56de0).
+        // built here the way vegas::portal::ServerInfo's constructor (0x4611e0 in 1.71, 0x4c67a0 in
+        // 1.73) does, with its url_variables left empty, and handed to Client::Impl::setServer.
         {
             auto* const image = reinterpret_cast<unsigned char*>(GetModuleHandleA(nullptr)) + 0x10000;
             const auto guest = [image](std::uintptr_t offset) { return reinterpret_cast<Sysv6>(image + offset); };
-            const auto allocate = [&](std::uintptr_t size) { return static_cast<unsigned char*>(guest(0x3d55240)(reinterpret_cast<void*>(size), nullptr, nullptr, nullptr, nullptr, nullptr)); };
+            const auto allocate = [&](std::uintptr_t size) { return static_cast<unsigned char*>(guest(g_gt7->allocate)(reinterpret_cast<void*>(size), nullptr, nullptr, nullptr, nullptr, nullptr)); };
             const auto call = [&](std::uintptr_t offset, void* a, void* b = nullptr) { guest(offset)(a, b, nullptr, nullptr, nullptr, nullptr); };
             const auto put = [](unsigned char* at, std::uint64_t value) { std::memcpy(at, &value, sizeof(value)); };
             auto* const info = allocate(0x110);
             std::memset(info, 0, 0x110);
-            put(info, reinterpret_cast<std::uint64_t>(image + 0x4611f8 + 0x5059820 + 0x10));
-            put(info + 8, reinterpret_cast<std::uint64_t>(image + 0x4611ff + 0x50622d1 + 0x10));
+            put(info, reinterpret_cast<std::uint64_t>(image + g_gt7->server_info_vtables[0]));
+            put(info + 8, reinterpret_cast<std::uint64_t>(image + g_gt7->server_info_vtables[1]));
             for (const int capacity : {0x30, 0x58, 0xa0, 0xc8}) put(info + capacity, 0xf);
-            for (const int uri : {0x60, 0x70, 0xd0, 0xe0}) call(0x312d0e0, info + uri);
-            put(info + 0xf0, reinterpret_cast<std::uint64_t>(image + 0x4612a5 + 0x5059713 + 0x10));
+            for (const int uri : {0x60, 0x70, 0xd0, 0xe0}) call(g_gt7->uri_init, info + uri);
+            put(info + 0xf0, reinterpret_cast<std::uint64_t>(image + g_gt7->server_info_vtables[2]));
             auto* const head = allocate(0x70);
             for (const int link : {0, 8, 0x10}) put(head + link, reinterpret_cast<std::uint64_t>(head));
             head[0x18] = 1;
@@ -1202,13 +1227,13 @@ __attribute__((sysv_abi)) void* probe_apply_auth(void* client, void* call, void*
             const std::pair<int, char*> addresses[] = {{0x60, site}, {0x70, site}, {0xd0, assets}, {0xe0, assets}};
             for (const auto& [field, text] : addresses) {
                 void* uri = allocate(0x120);
-                call(0x312b430, uri);
-                call(0x312bb70, uri, text);
-                call(0x312d640, info + field, &uri);
-                call(0x312d190, uri);
+                call(g_gt7->uri_parser_init, uri);
+                call(g_gt7->uri_parse, uri, text);
+                call(g_gt7->uri_assign, info + field, &uri);
+                call(g_gt7->uri_release, uri);
             }
             game_log_line("setting the Vegas server record");
-            call(0x2d56de0, client, info);
+            call(g_gt7->set_server, client, info);
             game_log_line("server record set");
         }
     }
@@ -1233,12 +1258,12 @@ __attribute__((sysv_abi)) void* probe_net_stack_init(void* a, void* b, void* c, 
     g_##name = reinterpret_cast<Sysv6>(hook_gt7(address, reinterpret_cast<const void*>(&probe_##name)))
 
 void install_gt7_probes() {
-    g_report_api_failure = reinterpret_cast<Sysv6>(hook_gt7(0x2d6e950, reinterpret_cast<const void*>(&probe_api_failure)));
-    g_may_send = reinterpret_cast<Sysv6>(hook_gt7(0x2d6ba90, reinterpret_cast<const void*>(&probe_may_send)));
-    g_apply_auth = reinterpret_cast<Sysv6>(hook_gt7(0x2d514f0, reinterpret_cast<const void*>(&probe_apply_auth)));
+    g_report_api_failure = reinterpret_cast<Sysv6>(hook_gt7(g_gt7->report_api_failure, reinterpret_cast<const void*>(&probe_api_failure)));
+    g_may_send = reinterpret_cast<Sysv6>(hook_gt7(g_gt7->may_send, reinterpret_cast<const void*>(&probe_may_send)));
+    g_apply_auth = reinterpret_cast<Sysv6>(hook_gt7(g_gt7->apply_auth, reinterpret_cast<const void*>(&probe_apply_auth)));
     // The traced functions (RYGT_TRACE_PROBE) are not hooked: the relay keeps only rax and the six
     // register arguments, which breaks functions returning rax:rdx or taking stack arguments.
-    g_net_stack_init = reinterpret_cast<Sysv6>(hook_gt7(0x33610b0, reinterpret_cast<const void*>(&probe_net_stack_init)));
+    g_net_stack_init = reinterpret_cast<Sysv6>(hook_gt7(g_gt7->net_stack_init, reinterpret_cast<const void*>(&probe_net_stack_init)));
 }
 #undef RYGT_INSTALL_PROBE
 
@@ -1257,16 +1282,21 @@ void install_game_log() {
             }
         }
         if (!on) return;
-        constexpr std::uintptr_t LOGGER = 0x10000 + 0x3372ac0;  // ELF address 0x3372ac0 in .elf0
         static const unsigned char prologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
-        auto* target = reinterpret_cast<unsigned char*>(GetModuleHandleA(nullptr)) + LOGGER;
-        MEMORY_BASIC_INFORMATION region{};
-        if (!VirtualQuery(target, &region, sizeof(region)) || region.State != MEM_COMMIT) return;
-        if (std::memcmp(target, prologue, sizeof(prologue)) != 0) {
-            std::fprintf(stderr, "[online] GT7 game log: logger not found (%02x %02x %02x %02x %02x)\n",
-                target[0], target[1], target[2], target[3], target[4]);
+        // The start of the function that applies a call's security scheme, the same in 1.71 and 1.73.
+        static const unsigned char auth[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50,
+                                             0x4c, 0x8b, 0x2a, 0x48, 0x89, 0x75, 0xd0, 0x4d, 0x8b, 0x65, 0x18, 0x4d, 0x85, 0xe4};
+        auto* const image = reinterpret_cast<unsigned char*>(GetModuleHandleA(nullptr)) + 0x10000;
+        const auto starts_with = [image](std::uintptr_t elf_address, const unsigned char* bytes, std::size_t size) {
+            return readable_code(image + elf_address, size) && std::memcmp(image + elf_address, bytes, size) == 0;
+        };
+        for (const Gt7Online& gt7 : kGt7Online)
+            if (starts_with(gt7.logger, prologue, sizeof(prologue)) && starts_with(gt7.apply_auth, auth, sizeof(auth))) g_gt7 = &gt7;
+        if (!g_gt7) {
+            std::fprintf(stderr, "[online] GT7 game log: logger not found (not GT7 1.71 or 1.73)\n");
             return;
         }
+        auto* const target = image + g_gt7->logger;
         g_guest_vsnprintf = reinterpret_cast<GuestVsnprintf>(
             reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("libc.prx"), "Q2V+iqvjgC0")));  // vsnprintf
         if (!g_guest_vsnprintf) {
@@ -1276,7 +1306,7 @@ void install_game_log() {
         g_game_log = std::fopen("gt7_game.log", "w");
         if (!g_game_log) return;
         if (!write_jump(target, reinterpret_cast<const void*>(&gt7_log))) return;
-        std::fprintf(stderr, "[online] GT7 game log: writing gt7_game.log\n");
+        std::fprintf(stderr, "[online] GT7 game log: writing gt7_game.log (GT7 %s)\n", g_gt7->version);
         install_gt7_probes();
     });
 }
@@ -1289,7 +1319,7 @@ void install_game_log() {
 // while it starts and at each return to the world map. Each loop jumps over its sleep when the
 // delay is zero ("jle rel32"); here that jump is taken always ("nop; jmp rel32", same target), so
 // the five attempts fail one after the other. Only without RyGT online, and only where version
-// 1.71 has these instructions. RYGT_GT7_RETRY_WAIT=1 keeps the game's waits.
+// 1.71 or 1.73 has these instructions. RYGT_GT7_RETRY_WAIT=1 keeps the game's waits.
 struct RetryWait {
     std::uintptr_t elf_address;  // of the "jle rel32" over the sleep
     unsigned char target[4];     // its rel32
@@ -1297,13 +1327,10 @@ struct RetryWait {
 constexpr RetryWait kRetryWaits[] = {
     {0x2d4c80b, {0x0c, 0xf8, 0xff, 0xff}}, {0x2d51d8a, {0x74, 0xfd, 0xff, 0xff}}, {0x2d53ba7, {0xa7, 0xfb, 0xff, 0xff}},
     {0x2d56980, {0x7c, 0xf7, 0xff, 0xff}}, {0x30f21f3, {0x05, 0xfb, 0xff, 0xff}},
+    // FEAT-GT7-326: the same five in 1.73.
+    {0x2e609eb, {0x0c, 0xf8, 0xff, 0xff}}, {0x2e65dba, {0x74, 0xfd, 0xff, 0xff}}, {0x2e67c87, {0xa7, 0xfb, 0xff, 0xff}},
+    {0x2e6af50, {0x7c, 0xf7, 0xff, 0xff}}, {0x3212773, {0x05, 0xfb, 0xff, 0xff}},
 };
-
-bool readable_code(const unsigned char* code, std::size_t size) {
-    MEMORY_BASIC_INFORMATION info{};
-    if (!VirtualQuery(code, &info, sizeof(info)) || info.State != MEM_COMMIT) return false;
-    return code + size <= static_cast<const unsigned char*>(info.BaseAddress) + info.RegionSize;
-}
 
 void skip_offline_retry_waits() {
     static std::once_flag once;
@@ -1327,7 +1354,7 @@ void skip_offline_retry_waits() {
         }
         if (skipped != 0)
             std::fprintf(stderr, "[patch] PERF-GT7-261: without RyGT online, GT7's failed requests are made again at once (%d of %d places)\n",
-                skipped, static_cast<int>(std::size(kRetryWaits)));
+                skipped, static_cast<int>(std::size(kRetryWaits) / 2));
     });
 }
 

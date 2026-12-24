@@ -160,6 +160,22 @@ BindlessHeap* BindlessHeap::Get(vk::Device device) {
     return heap;
 }
 
+vk::PipelineLayout BindlessHeap::GraphicsLayout(const vk::PipelineLayoutCreateInfo& info) {
+    // FIX-SGT-494: set 0 is compatible only if both layouts agree on INDEPENDENT_SETS.
+    // Mixing them made the RX 6600 XT read zeros from the stage tables. Only create this
+    // variant when a pipeline requests it, so devices without GPL keep the plain layout.
+    if (!(info.flags & vk::PipelineLayoutCreateFlagBits::eIndependentSetsEXT)) {
+        return graphics_layout;
+    }
+    std::call_once(independent_once, [&] {
+        auto [result, made] = device.createPipelineLayoutUnique(info);
+        ASSERT_MSG(result == vk::Result::eSuccess, "Failed to create bindless graphics layout: {}",
+                   vk::to_string(result));
+        independent_graphics_layout = std::move(made);
+    });
+    return *independent_graphics_layout;
+}
+
 BindlessHeap::~BindlessHeap() {
     if (graphics_layout) device.destroyPipelineLayout(graphics_layout);
     if (compute_layout) device.destroyPipelineLayout(compute_layout);
