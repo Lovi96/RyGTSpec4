@@ -26,7 +26,7 @@ if errorlevel 1 exit /b 1
 
 "%CSC%" /nologo /target:exe /main:RyGT.UnifiedLauncherTests /resource:"%~dp0ryGT.ico",ryGT.ico /resource:"%~dp0launcher-gt7\rygt-gt7.simdef",rygt-gt7.simdef /out:"%OUT%\UnifiedLauncherTests.exe" %REFS% %SOURCES% "%~dp0UnifiedLauncherTests.cs"
 if errorlevel 1 exit /b 1
-"%OUT%\UnifiedLauncherTests.exe"
+"%OUT%\UnifiedLauncherTests.exe" "%~dp0..\recomplauncher.json"
 if errorlevel 1 exit /b 1
 
 "%CSC%" /nologo /target:exe /main:RyGT.GT7SetupTests /resource:"%~dp0ryGT.ico",ryGT.ico /resource:"%~dp0launcher-gt7\rygt-gt7.simdef",rygt-gt7.simdef /resource:"%~dp0trophy_assets\bronze.png",trophy.bronze.png /resource:"%~dp0trophy_assets\silver.png",trophy.silver.png /resource:"%~dp0trophy_assets\gold.png",trophy.gold.png /resource:"%~dp0trophy_assets\platinum.png",trophy.platinum.png /resource:"%~dp0trophy_assets\trophy.wav",trophy.trophy.wav /resource:"%~dp0trophy_assets\platinum.wav",trophy.platinum.wav /resource:"%~dp0trophy_assets\font.ttf",trophy.font.ttf /resource:"%~dp0trophy_assets\font-LICENSE.txt",trophy.font-LICENSE.txt /out:"%OUT%\GT7SetupTests.exe" %REFS% %SOURCES% "%~dp0GT7SetupTests.cs"

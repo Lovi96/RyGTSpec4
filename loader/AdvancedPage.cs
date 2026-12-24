@@ -98,7 +98,7 @@ namespace RyGT
             // Set by GT7's StartGame every time (from its own settings); the Advanced page would only
             // override them. The ones it sets only when an option is checked (RYGT_MANIFEST_*,
             // RYGT_COMPILE_PACK) stay listed.
-            "RYGT_LOG_DIRECTORY", "RYGT_NATIVE_INPLACE_RANGES", "RYGT_NATIVE_INPLACE_FROM", "SHADGT_FPS_LOCK",
+            "RYGT_LOG_DIRECTORY", "RYGT_NATIVE_INPLACE_RANGES", "RYGT_NATIVE_INPLACE_FROM", "SHADGT_FPS_LOCK", "SHADGT_RACE_RATE",
             "RYGT_DRIVER_CACHE_MAX_MB", "SHADGT_DLSSG_FRAMES",
             "SHADGT_UPSCALE_QUALITY", "RYGT_TEXTURE_LOD_BIAS", "RYGT_SYSTEM_LANGUAGE",
             // The Graphics page's DLSS "Texture detail" (FEAT-GT7-181) sets these for Reduced and Off.

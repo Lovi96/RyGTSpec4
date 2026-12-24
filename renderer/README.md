@@ -55,6 +55,19 @@ which the RyGT launcher sets from GT7's options (and its Advanced page, per game
   presentation below the refresh rate; it does not increase rendering throughput.
   `SHADGT_FAST_FLIPS=0` restores presentation on vblank ticks. The explicit `=1` override is still
   available; other rendering modes and frame generation keep their previous default.
+- Race rate (FEAT-GT7-317, `SHADGT_RACE_RATE`, the launcher's Race frame rate above 60; experimental,
+  GT7 1.71 only): GT7 takes one step of its race per vblank, always 1/59.94 s long, so 60 Hz was the
+  most it could show and a faster vblank only sped it up. With `61` to `240` an offline race shows up
+  to that many pictures a second at its normal speed. For them it takes 120, 180 or 240 steps a
+  second, each as much shorter. Its clock keeps ticks of 1/60 s, which lap times, rules and replays
+  count, and each tick has to end with a step: a replay gets its frames then. 90 fps are every second
+  one of 180 steps, 144 fps four out of five of 180. The way is flyingkangooroo's, from the VR work
+  (PR 405). Physics and computer drivers cost the CPU as much more as there are steps; a race the PC
+  cannot keep up with goes on with 60 fewer, down to the game's own 60. Motion is evenest at a rate
+  the renderer can hold: then every picture shows as many steps as the next. Menus, replays and online
+  races stay at 60, and `SHADGT_FPS_LOCK` does not hold such a race. A diagnostics build compares it
+  with the game's own 60 in one race: `SHADGT_DIAG_RACE_RATE=20` lets them take turns of 20 s and logs
+  the race clock, steps and pictures per second of each.
 
 ## Build
 

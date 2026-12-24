@@ -618,6 +618,13 @@ target_compile_features(shadps4_gt7_shape_pump_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_gt7_shape_pump_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_gt7_shape_pump_test)
 
+# FEAT-GT7-317: a GT7 race with more than 60 steps a second keeps its time.
+add_executable(shadgt_gt7_race_clock_test test_gt7_race_clock.cpp)
+target_include_directories(shadgt_gt7_race_clock_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_gt7_race_clock_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_gt7_race_clock_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_gt7_race_clock_test)
+
 add_executable(shadps4_menu_capture_compile_guard_test menu_capture_compile_guard_test.cpp)
 target_include_directories(shadps4_menu_capture_compile_guard_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_compile_features(shadps4_menu_capture_compile_guard_test PRIVATE cxx_std_23)

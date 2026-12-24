@@ -1364,6 +1364,43 @@ namespace RyGT
             Check(CustomEnvironment.Describe(new List<EnvVar>()) == null, "No line without custom variables");
         }
 
+        /// FEAT-GT7-317: GT7's race frame rates: the Graphics page's list and what it saves, what the renderer gets
+        /// for each, and RecompLauncher's list (recomplauncher.json), which has to offer the same.
+        static void RaceFrameRateChecks(string root, string recompLauncher)
+        {
+            foreach (object saved in new object[] { null, "120", true, 0, 45, 100, 1000, 120.0 })
+                Check(LoaderForm.OfferedRaceFrameRate(saved) == 30, "A race frame rate that is not offered counts as 30: " + saved);
+            string folder = Folder(root, "race-frame-rate"), config = GameInfo.GT7.ConfigPath(folder);
+            Put(Path.Combine(folder, "GT7.exe"), "MZ");
+            Put(config, "{\"GPU\":{\"race_fps_lock\":120}}");
+            using (var form = new LoaderForm(GameKind.GT7, folder))
+            {
+                var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
+                    .GetField("pages", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(form);
+                var list = (System.Windows.Forms.ComboBox)pages["Graphics"].Controls.Find("RaceFrameRate", true).Single();
+                Check(list.Items.Cast<string>().SequenceEqual(new[] { "30 fps (steady)", "60 fps", "90 fps", "120 fps", "144 fps", "240 fps" }),
+                      "The race frame rates offered");
+                Check((string)list.SelectedItem == "120 fps", "The saved race frame rate is selected");
+                for (int i = 0; i < list.Items.Count; ++i)
+                {
+                    int rate = LoaderForm.RaceFrameRates[i];
+                    list.SelectedIndex = i;
+                    Check(File.ReadAllText(config).Contains("\"race_fps_lock\":" + rate), list.SelectedItem + " is saved as " + rate);
+                    Check(LoaderForm.OfferedRaceFrameRate(rate) == rate, "A saved " + rate + " is kept");
+                    var environment = new System.Collections.Specialized.StringDictionary();
+                    LoaderForm.SetRaceFrameRate(environment, rate);
+                    Check(environment["SHADGT_FPS_LOCK"] == (rate == 30 ? "30" : "60") && environment["SHADGT_RACE_RATE"] == (rate > 60 ? rate : 60).ToString(),
+                          rate + " fps: the lock and the race's steps");
+                }
+            }
+            if (recompLauncher == null) return;
+            var settings = (object[])((Dictionary<string, object>)new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = int.MaxValue }
+                .DeserializeObject(File.ReadAllText(recompLauncher)))["settings"];
+            var choices = (object[])settings.Cast<Dictionary<string, object>>().Single(setting => (string)setting["id"] == "gt7_race_fps")["choices"];
+            Check(choices.Select(choice => (string)((Dictionary<string, object>)((Dictionary<string, object>)choice)["set"])["GPU/race_fps_lock"])
+                  .SequenceEqual(LoaderForm.RaceFrameRates.Select(rate => rate.ToString())), "RecompLauncher offers the same race frame rates");
+        }
+
         /// The Controls page's feel sliders (FEAT-RT-062), by key.
         static Dictionary<string, Slider> FeelSliders(LoaderForm form)
         {
@@ -1650,6 +1687,7 @@ namespace RyGT
                 SharedControlsChecks(root);
                 DumpChecks(root);
                 CustomEnvironmentLogChecks();
+                RaceFrameRateChecks(root, args.Length > 0 ? args[0] : null);
                 PlayerProfileChecks(root);
             }
             catch (Exception e) { Console.Error.WriteLine("FAIL: " + e); return 1; }

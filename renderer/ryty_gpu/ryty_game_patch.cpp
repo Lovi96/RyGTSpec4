@@ -25,6 +25,7 @@
 #include <cmath>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <cstdlib>
 #include <cstring>
@@ -33,6 +34,7 @@
 #include <functional>
 #include <intrin.h>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -79,6 +81,8 @@
 #include "core/file_format/psf.h"
 #include "common/ryty_param_sfo.h"
 #include "ryty_gpu/gt7_preset_options.h"
+#include "ryty_gpu/gt7_race_clock.h" // FEAT-GT7-317
+#include "ryty_gpu/gt7_race_rate.h"
 #include "ryty_gpu/ryty_gt7_hdr_status.h"
 
 namespace Vulkan {
@@ -6036,6 +6040,8 @@ std::atomic<bool> g_gt7_race_on_track{false}; // FEAT-GT7-300: GAME-006's race, 
 // it (PERF-GTS-494); SHADGT_RACE_START_SIGNAL=0 leaves the play state to the frame-time measure.
 std::atomic<bool> g_race_running{false};
 std::atomic<bool> g_gt7_race_paused{false}; // FIX-GT7-281: offline pause with the race HUD.
+/// FEAT-GT7-317: an offline race from its countdown to its finish, its pause menu included.
+std::atomic<bool> g_gt7_offline_race{false};
 std::atomic<bool> g_gt7_replay_ready{false}; // FIX-GT7-292: loaded replay outside a live start.
 std::atomic<bool> g_race_signal{false}; ///< GAME-006: a hook reads the start bytes
 /// FIX-SGT-241: for how many of the race module's frames in a row the race has been running.
@@ -6387,6 +6393,8 @@ void PS4_SYSV_ABI Gt7OrgRaceHook(void* self) {
                                   std::memory_order_relaxed);
         g_gt7_race_paused.store(open && paused && t.type != 3 && (t.requested || t.started),
                                 std::memory_order_relaxed);
+        g_gt7_offline_race.store(open && (t.requested || t.started) && t.type != 3 && !online,
+                                  std::memory_order_relaxed);
         // FIX-GT7-292: the automatic result replay and the player both reach
         // phase 3 with a loaded scene. The latter can retain the demo race type.
         g_gt7_replay_ready.store(open && t.phase == 3 && t.ready == 1 && !t.requested && !t.started,
@@ -6479,6 +6487,8 @@ void InstallGt7RaceSignal(u8* base) {
     std::fprintf(stderr, "[patch] GAME-002 GT7 race signal applied (org_race's gate)\n");
     if (RaceStartSignalOn()) StartRaceSignal(); // GAME-006
 }
+
+#include "ryty_gpu/gt7_race_rate.inl" // FEAT-GT7-317
 
 // FIX-GTS-531: a GT Sport replay never requests a start, so GAME-006 never counted it as running
 // and the renderer kept it out of play (FIX-GTS-516): each draw waited for its new pipeline
@@ -10356,6 +10366,14 @@ void Install(u8* base) {
 }
 } // namespace Gt7PowerPack
 
+// FEAT-GT7-317
+bool Gt7RaceRate::Installed() {
+    return Gt7RaceRateHooks::g_installed;
+}
+u32 Gt7RaceRate::Refreshes() {
+    return Gt7RaceRateHooks::g_refresh_rate.load(std::memory_order_acquire);
+}
+
 void RytyApplyGamePatches() {
     Gt7CarSign::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     Gt7DrawIdentity::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-SGT-079 (free80)
@@ -10395,6 +10413,7 @@ void RytyApplyGamePatches() {
     InstallGt7RaceSignal(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-002
     InstallGt7RivalCars(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));  // DIAG-GT7-808
     InstallGt7ShapePump(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));  // PERF-GT7-260
+    Gt7RaceRateHooks::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-GT7-317
     InstallGtsRaceStartSignal(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-006
     InstallGt7CpuOcclusion(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-003
     InstallGt7JobIdle(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));      // GAME-008

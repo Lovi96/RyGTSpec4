@@ -82,6 +82,15 @@ int Clamp(const std::string& text, int fallback, int low, int high) {
     return static_cast<int>(value < low ? low : value > high ? high : value);
 }
 
+/// A saved race frame rate, 30 unless it is one of those the launcher offers (RaceFrameRates in
+/// loader/Gt7Pages.cs).
+int RaceFrameRate(const std::string& text) {
+    for (const int rate : {60, 90, 120, 144, 240}) {
+        if (text == std::to_string(rate)) return rate;
+    }
+    return 30;
+}
+
 // FIX-RT-004: launchers built before FIX-RT-002 (RyGT7.exe, RyGTLauncher.exe and RyGTS.exe of
 // 2026-11-15) still pass GT7's old in-place list, which leaves 0x10201de000-0x1020235000 out. GT7's
 // depth pyramid moves visibility data there (more of it on tracks with rain), and those reads went
@@ -137,7 +146,11 @@ void Apply() {
     SetIfMissing("RYGT_NATIVE_INPLACE_RANGES", kInplaceRanges);
     SetIfMissing("RYGT_NATIVE_INPLACE_FROM", "e000000000");
     if (!root.empty()) SetIfMissing("RYGT_LOG_DIRECTORY", root + "logs\\" + GameSerial::GameSerial());
-    SetIfMissing("SHADGT_FPS_LOCK", Setting(config, "race_fps_lock") == "60" ? "60" : "30");
+    // FEAT-GT7-317: above 60 the race shows up to that many pictures a second, and the lock is for what stays
+    // at the game's own 60 then.
+    const int raceRate = RaceFrameRate(Setting(config, "race_fps_lock"));
+    SetIfMissing("SHADGT_FPS_LOCK", std::to_string(raceRate < 60 ? raceRate : 60));
+    SetIfMissing("SHADGT_RACE_RATE", std::to_string(raceRate > 60 ? raceRate : 60));
     const long cacheMb = Setting(config, "driver_cache_unlimited") == "true"
                              ? -1
                              : Clamp(Setting(config, "driver_cache_gb"), 5, 0, 100) * 1024L;
