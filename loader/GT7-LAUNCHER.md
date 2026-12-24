@@ -49,6 +49,11 @@ the player's game files after setup.
 - Before going back to an older launcher, restore the matching save with **GT7 saves**
   and run **Set up** with the matching game. Rolling back the launcher alone does not restore saves.
 
+## Mods that edit the converted executable
+
+Play leaves an edited `Gran Turismo 7.exe` alone (FIX-GT7-330). **Set up** always converts the game again, also
+when Play starts it because the dump, update or offline profile changed. Install such mods again after it.
+
 ## GT7 1.73 and Nightly updates
 
 Set up and Play use only `patches/CUSA24769.xml` for GT7 offline profiles.
