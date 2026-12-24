@@ -31,7 +31,7 @@ GT Sport:
 | Area | State |
 | --- | --- |
 | Boot, menus, car and track selection | Working |
-| Races | Working, about 42-60 fps depending on how many cars are on screen |
+| Races | Working, about 60-120 fps depending on how many cars are on screen (above 60: GT7's offline races, experimental) |
 | Race summary and results | Working |
 | Audio | Working |
 | Controllers | Working through SDL |
