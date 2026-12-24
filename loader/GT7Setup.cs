@@ -378,14 +378,22 @@ namespace RyGT
 
         internal static string State(string sourceHash, OfflinePatch profile, string exe)
         {
-            return Stamp + "-names171|" + sourceHash + "|" + profile.Identity() + "|" + FileHash(exe);
+            return Inputs(sourceHash, profile) + FileHash(exe);
+        }
+
+        static string Inputs(string sourceHash, OfflinePatch profile)
+        {
+            return Stamp + "-names171|" + sourceHash + "|" + profile.Identity() + "|";
         }
 
         internal static bool Current(string stamp, string game, string update, string folder, string exe)
         {
             if (!stamp.StartsWith(Stamp + "-names171|", StringComparison.Ordinal) || !File.Exists(exe)) return false;
             string source = Path.Combine(String.IsNullOrWhiteSpace(update) ? game : update, "eboot.bin");
-            return File.Exists(source) && stamp == State(FileHash(source), OfflinePatch.Load173(folder), exe);
+            // FIX-GT7-330: only the inputs of the conversion count. The converted executable's own hash stays in the
+            // record but is not compared: mods edit that file, and Play replaced them with a new conversion.
+            return File.Exists(source) &&
+                stamp.StartsWith(Inputs(FileHash(source), OfflinePatch.Load173(folder)), StringComparison.Ordinal);
         }
 
         internal static byte[] Load(string source, OfflinePatch patch, out string hash, Action<string> log, string folder)

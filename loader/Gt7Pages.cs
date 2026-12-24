@@ -1613,7 +1613,7 @@ namespace RyGT
                         // patches\CUSA24769.xml was added, changed or removed after Set up: GT7.exe is
                         // rebuilt with it first (the dealerships said "Failed to get sales list" otherwise).
                         SetStatus("GT7 files changed. Running Set up again...");
-                        Log("The GT7 executable, update or offline profile changed. Running Set up again.");
+                        Log("The GT7 dump, update or offline profile changed, or Set up has not finished. Running Set up again.");
                         setupLogPath = LogFiles.Prepare(root, "setup.log", info.TitleId);
                         RunSetupGt7();
                     }
