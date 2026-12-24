@@ -55,6 +55,7 @@
 #include "ryty_gpu/native/upload_cause.h"
 #include "ryty_gpu/native/local_tiled_source.h"
 #include "video_core/renderer_vulkan/async_mirror_buffer.h"
+#include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/descriptor_write_groups.h"
 #include "video_core/renderer_vulkan/upload_bytes_equal.h"
 #include "video_core/renderer_vulkan/immutable_upload_memo.h"
@@ -2425,8 +2426,7 @@ inline int OcclusionMode() {
     static const int mode = [] {
         const char* env = std::getenv("SHADGT_OCCLUSION_MODE");
         if (env && *env) return std::atoi(env);
-        const char* ring = std::getenv("SHADGT_VR_PARTICLE_QUEUE");
-        return ring && *ring && *ring != '0' ? 1 : 0;
+        return AsyncCompute::Asked() != '0' ? 1 : 0;
     }();
     return mode;
 }

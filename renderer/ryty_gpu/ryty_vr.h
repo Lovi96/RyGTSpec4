@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "ryty_gpu/gt7_stars.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 
 namespace Vulkan {
@@ -26,11 +27,6 @@ class Scheduler;
 
 namespace Vulkan::RytyVr {
 
-/// Around a draw's stars in the picture's units, -1 to 1 (PERF-GT7-336).
-struct StarBox {
-    float left = 0.0f, right = 0.0f, low = 0.0f, high = 0.0f;
-    bool known = false;
-};
 /// The box of the draw this thread records now.
 inline thread_local StarBox t_star_box;
 struct StarBoxScope {
@@ -108,11 +104,6 @@ inline u32 mirror_width = 1024, mirror_height = 256;
 inline bool IsMirrorPicture(u32 width, u32 height, u32 layers) {
     return width == mirror_width && height == mirror_height && layers == 2;
 }
-/// The game draws the night sky's 123160 stars at any hour, by day too, a few stars a draw: some 280 draws for
-/// each eye, most of them behind the viewer or under the ground. True: none of this draw's stars can be seen
-/// (SHADGT_VR_STAR_SKIP=0 draws them all, PERF-GT7-332). user_data: the vertex stage's, first: its first star.
-/// False: `seen` is around those that can be, if the sharp view wants to know.
-bool SkipStars(u64 vertex_shader, const u32* user_data, u32 first, u32 count, StarBox& seen);
 /// The next draw of these commands, replayed on this thread, is of stars inside `seen`: the sharp view leaves it
 /// out when that is outside its window (SHADGT_VR_STAR_SKIP_SHARP=0: never, PERF-GT7-336).
 void StarsNext(const StarBox& seen);
@@ -196,9 +187,6 @@ inline bool SkipMirrorDraw(u32, u32) {
 inline bool InStereo() {
     return false;
 }
-inline bool SkipStars(u64, const u32*, u32, u32, StarBox&) {
-    return false;
-}
 inline void StarsNext(const StarBox&) {}
 inline bool SkipGlowDraw(u32, u32, u64, u64, u32, u32, u64, u32) {
     return false;
@@ -223,5 +211,16 @@ inline std::optional<vk::RenderingFragmentShadingRateAttachmentInfoKHR> PassRate
 }
 
 #endif
+
+/// PERF-GT7-321: whether GT7's race code runs, on the monitor or in the headset: in stereo, or without a headset during a race
+/// or a replay. For what was made for the headset and serves a monitor as well: the short waits between the game's queues and
+/// the lanes past the graphics work. In the menus those queues carry other programs, with pictures. From any thread.
+bool SceneRuns();
+
+/// The game draws the night sky's 123160 stars at any hour, by day too, a few stars a draw: some 280 draws for
+/// each eye or for the monitor, most of them behind the viewer or under the ground. True: none of this draw's stars can be
+/// seen (SHADGT_VR_STAR_SKIP=0 draws them all, PERF-GT7-332). user_data: the vertex stage's, first: its first star.
+/// False: `seen` is around those that can be, if the sharp view wants to know.
+bool SkipStars(u64 vertex_shader, const u32* user_data, u32 first, u32 count, StarBox& seen);
 
 } // namespace Vulkan::RytyVr

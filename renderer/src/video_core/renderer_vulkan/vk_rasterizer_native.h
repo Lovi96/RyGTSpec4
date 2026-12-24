@@ -64,6 +64,7 @@
 #include "shader_recompiler/backend/bindings.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/amdgpu/cb_db_extent.h"
+#include "video_core/amdgpu/frame_turns.h"
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_depth.h"
 #include "video_core/amdgpu/regs_texture.h"
@@ -2796,6 +2797,8 @@ private:
     std::vector<RegionCopy> async_region_copies;
     void NoteRegionCopy(VAddr begin, VAddr end);
     void StartAsync();
+    void AsyncTurnsFrame();
+    AmdGpu::FrameTurns async_turns{2, 16}; ///< PERF-GT7-321: 0 all on the graphics queue, 1 with the lanes
     Stream& BeginAsync();
     void SwapAsync(bool to_async);
     bool AsyncRangeOk(VAddr address, u64 size, u64& wait);

@@ -328,7 +328,7 @@ static bool RecordedFenceAnswers(Vulkan::Rasterizer* rasterizer, const PM4CmdWai
         const char* env = std::getenv("SHADGT_WAIT_ON_FENCE");
         return !(env && env[0] == '0');
     }();
-    return on && Vulkan::RytyVr::InStereo() && SatisfiedByPendingFence(rasterizer, wait);
+    return on && Vulkan::RytyVr::SceneRuns() && SatisfiedByPendingFence(rasterizer, wait);
 }
 
 /// PERF-GT7-408 (SHADGT_WAIT_LATE_LABEL=0 off): a wait looks for a queued write of its label on every turn, not only
@@ -339,7 +339,7 @@ static bool LateLabels() {
         const char* env = std::getenv("SHADGT_WAIT_LATE_LABEL");
         return !(env && env[0] == '0');
     }();
-    return on && Vulkan::RytyVr::InStereo();
+    return on && Vulkan::RytyVr::SceneRuns();
 }
 
 static const char* dcb_task_name{"DCB_TASK"};
@@ -602,7 +602,7 @@ bool Liverpool::InFastLane() const {
     return on && curr_qid > 0 && curr_qid < 32 && !early_fences_mode && !draw_pipe->HasStage() &&
            (asc_lanes[curr_qid] != 0 ||
             ((Vulkan::AsyncCompute::guest_queues.load(std::memory_order_relaxed) & ~1u) >> curr_qid & 1)) &&
-           Vulkan::RytyVr::InStereo();
+           Vulkan::RytyVr::SceneRuns();
 }
 
 void Liverpool::Record(Common::UniqueFunction<void>&& work, const char* reason) {
@@ -1117,7 +1117,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             return;
         }
         if (regs.primitive_type == PrimitiveType::PatchPrimitive && regs.stage_enable.hs_en &&
-            regs.ls_hs_config.hs_input_control_points == 1 && Vulkan::RytyVr::InStereo()) {
+            regs.ls_hs_config.hs_input_control_points == 1 && Vulkan::RytyVr::SceneRuns()) {
             Vulkan::RytyVr::StarBox stars;
             if (Vulkan::RytyVr::SkipStars(SearchBinaryInfo(regs.ls_program.Address<const u32*>()).shader_hash,
                                           regs.ls_program.user_data.data(), regs.index_offset, regs.num_indices,
@@ -1810,7 +1810,7 @@ void Liverpool::RecordLabelWrite(VAddr address, std::vector<u8> value,
         return;
     }
     draw_pipe->Push(std::move(label_job), neutral ? DrawPipe::JobKind::Neutral : DrawPipe::JobKind::Barrier);
-    if (Vulkan::RytyVr::InStereo()) { // PERF-GT7-411: this job's place in the order
+    if (Vulkan::RytyVr::SceneRuns()) { // PERF-GT7-411: this job's place in the order
         std::scoped_lock lk{pending_labels_mutex};
         if (const auto it = pending_labels.find(address); it != pending_labels.end() && it->second.job == job) {
             it.value().after = draw_pipe->PushedJobs();
@@ -4322,7 +4322,7 @@ static bool OnlyRain(std::span<const u32> acb) {
             return low == u32(program.load(std::memory_order_relaxed) >> 8);
         });
     };
-    if (!on || acb.size() > 4096 || !Vulkan::RytyVr::InStereo()) {
+    if (!on || acb.size() > 4096 || !Vulkan::RytyVr::SceneRuns()) {
         return false;
     }
     constexpr u32 ProgramLow = 0x20c;

@@ -10211,7 +10211,7 @@ void Install(u8* base) {
             grow(site.pro, "FEAT-SGT-477 GT7 render target pool (Pro)") &&
             Apply(base, Patch{site.target, original, replacement,
                               "FEAT-SGT-477 GT7 shadow cascades"})) {
-            if (Vulkan::RytyVr::Requested()) Native::cascade_side = size; // GFX-GT7-733
+            Native::cascade_side = size; // GFX-GT7-733
             std::fprintf(stderr, "[patch] GT7 shadow cascades: %ux%u, pools +%llu MB\n", size,
                          size, static_cast<unsigned long long>(extra >> 20));
         }

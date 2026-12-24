@@ -8,6 +8,7 @@
 #include <optional>
 
 #include "common/assert.h"
+#include "common/game_title.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "ryty_gpu/ryty_vr_times.h"
@@ -21,6 +22,14 @@
 namespace Vulkan {
 
 static AsyncCompute* g_lists = nullptr;
+
+char AsyncCompute::Asked() {
+    static const char asked = [] {
+        const char* const env = std::getenv("SHADGT_VR_PARTICLE_QUEUE");
+        return env && (env[0] == '1' || env[0] == '2' || env[0] == '4') && Common::IsGt7() ? env[0] : '0';
+    }();
+    return asked;
+}
 
 AsyncCompute::AsyncCompute(const Instance& instance_, Semaphore& graphics_)
     : instance{instance_}, graphics{graphics_}, timeline{instance_} {

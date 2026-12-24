@@ -73,16 +73,16 @@ u32 CurrentAsyncQueue() {
     return queue < 32 && (AsyncQueues() >> queue & 1) ? queue : 0;
 }
 
-/// Only in a race's stereo: in the menus the queues carry other programs, with pictures.
+/// Only while a race or a replay runs (in the headset: in stereo): in the menus the queues carry other programs, with pictures.
 /// What a queue leaves with the graphics is noted all the time (async_after), so this may change at any point.
 bool AsyncOn() {
-    return AsyncCompute::enabled.load(std::memory_order_relaxed) && RytyVr::InStereo();
+    return AsyncCompute::enabled.load(std::memory_order_relaxed) && !AsyncCompute::resting.load(std::memory_order_relaxed) &&
+           RytyVr::SceneRuns();
 }
 } // namespace
 
 void NativeRenderer::StartAsync() {
-    const char* env = std::getenv("SHADGT_VR_PARTICLE_QUEUE");
-    if (!env || (env[0] != '1' && env[0] != '4') || !r.instance.GetAsyncComputeQueue() ||
+    if (AsyncCompute::Asked() == '0' || !r.instance.GetAsyncComputeQueue() ||
         !r.scheduler.CommandThreadRing() || ParallelRecordingRequested() || CpuWriteback()) {
         return;
     }
@@ -99,6 +99,21 @@ void NativeRenderer::StartAsync() {
     LOG_WARNING(Render_Vulkan,
                 "FEAT-GT7-300: guest compute queues {:#x} (0: the particles' ring) may use the card's compute queue",
                 AsyncQueues());
+}
+
+/// PERF-GT7-321 (SHADGT_VR_PARTICLE_QUEUE=2): the frames take turns, so that both ways are measured in one run. What a queue
+/// leaves with the graphics is noted all the time (async_after), so the turns may change between any two jobs.
+void NativeRenderer::AsyncTurnsFrame() {
+    if (!async || AsyncCompute::Asked() != '2') {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    AsyncCompute::resting.store(async_turns.Begin(frame, now) == 0, std::memory_order_relaxed);
+    if (const auto arms = async_turns.Take(now, std::chrono::seconds{10})) {
+        LOG_WARNING(Render_Vulkan, "PERF-GT7-321 in 10 s: ms a frame (frames): all on the graphics queue {:.3f} ({}), with the lanes on "
+                                   "the compute queue {:.3f} ({})",
+                    (*arms)[0].Mean(), (*arms)[0].frames, (*arms)[1].Mean(), (*arms)[1].frames);
+    }
 }
 
 void NativeRenderer::NoteRegionCopy(VAddr begin, VAddr end) {

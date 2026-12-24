@@ -927,7 +927,7 @@ void NativeRenderer::DispatchDirect() {
             on = false;
         }
     } tile_scope{tile_dispatch};
-    tile_dispatch = tile_mode == 1 && !in_async && RytyVr::InStereo() && cs_program.dim_z == 1 && cs_program.start_x == 0 &&
+    tile_dispatch = tile_mode == 1 && !in_async && RytyVr::SceneRuns() && cs_program.dim_z == 1 && cs_program.start_x == 0 &&
                     cs_program.start_y == 0 && cs_program.start_z == 0 && cs_program.num_thread_x.full == 8 &&
                     cs_program.num_thread_y.full == 8 && cs_program.num_thread_z.full == 1;
     std::optional<vk::Rect2D> shadow_tile;
@@ -951,7 +951,7 @@ void NativeRenderer::DispatchDirect() {
             const char* env = std::getenv("SHADGT_VR_SKY_HALF");
             return env && env[0] == '1';
         }();
-        if (sky_half && RytyVr::InStereo() && !b.stored.empty() && b.stored[0] &&
+        if (sky_half && RytyVr::SceneRuns() && !b.stored.empty() && b.stored[0] &&
             SkyRoundRests(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z, b.stored[0]->info.guest_address,
                           b.stored[0]->write_version.load(std::memory_order_relaxed) == 0, frame)) {
             NATIVE_DIAGNOSTIC(++stats.skipped);

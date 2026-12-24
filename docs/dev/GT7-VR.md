@@ -1246,6 +1246,14 @@ and the second at 0; every other count runs as before. `SHADGT_LOOP_LIMITS=0`: a
   (f13d135c) showed 1.8 ms a frame, but a race with them hidden every other turn (`abw.sh`, word `hide=`) gained 1.5 to 2.6 pictures/s; the falling rain showed up to 1.2 ms and gave 2.1 +-3.7. Only believe a cost after that test.
 - The game picks other rivals and another sky for each start of the same race, so two launches of High Speed Ring in rain differ by up to 20 pictures/s with the same build. Compare inside one race.
 
+### On a monitor (PERF-GT7-321, 2026-12-23)
+
+What serves a monitor as well asks `RytyVr::SceneRuns()` instead of `InStereo()`: without a headset that is GT7 in a race or a replay. It is in builds without OpenXR too (`gt7_scene.cpp`, `gt7_stars.h`).
+
+- On as in the headset, with the same switches: 401, 408, 411 (waits), 734 (`SHADGT_TARGET_ORDER`), 332 (`SHADGT_VR_STAR_SKIP`), 388 (only without DLSS, FSR 3 and frame generation in the presenter).
+- With `SHADGT_VR_PARTICLE_QUEUE=1`, off when unset: 318, 398, 399, 723, 756, and occlusion counts without a wait (351). `2`: the frames take turns of 16 with and without the compute queue, the times of both are logged every 10 s.
+- Left to the headset: a frame's end told early (395, 397, 769: tried on a monitor, flickers and gains nothing), the copy of the per-frame memory (303: no gain there; `SHADGT_GT7_FRAME_COPY=2` tries it), draws repeated from the one before and remembered choices (384, 396, 404, 714: they need descriptor sets, a monitor runs bindless), larger far shadows (454: `SHADGT_GT7_FAR_SHADOW` works there), and what is about two eyes.
+
 ### Switches to try, all off (GFX-GT7-731 to 735, PERF-GT7-734)
 
 Cost with release 813 (23 December, Varjo, last 45 s of a race, mean / least pictures/s). Red Bull Ring in rain: none 89.0 / 86; TREES, CROWD=2, BLOOM_FINE, VIRTUAL_PROBES, MIRROR_GLARE and FAR_HEADLIGHTS together 89.3 / 87; SHADOW_MAP_SIZE=2048 89.1 / 87;

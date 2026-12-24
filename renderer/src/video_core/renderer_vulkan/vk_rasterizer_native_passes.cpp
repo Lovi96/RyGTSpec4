@@ -1389,7 +1389,7 @@ void NativeRenderer::PassBarrier(std::source_location where) {
         const char* env = std::getenv("SHADGT_TARGET_ORDER");
         return !(env && env[0] == '0') && r.instance.GetVendorID() == 0x10DE;
     }();
-    if (order_only && RytyVr::InStereo() && RytyVr::Ab::Side('o')) {
+    if (order_only && RytyVr::SceneRuns() && RytyVr::Ab::Side('o')) {
         NATIVE_DIAGNOSTIC(++stats.passes_unblocked);
         return;
     }

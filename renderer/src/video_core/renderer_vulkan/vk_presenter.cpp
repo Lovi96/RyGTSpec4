@@ -1698,7 +1698,12 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     // PERF-GT7-388: in VR these passes only make the monitor's picture. They go into a list of their own, which
     // the command thread runs in its place: waiting for that thread here took 4 % of the recorder's time. The
     // monitor's picture is not scaled up by DLSS or FSR 3 then.
-    const bool own_list = RytyVr::InStereo() && !UiHires::Enabled();
+    // PERF-GT7-321: without a headset too, where the passes below neither scale the picture up with DLSS or FSR 3 nor make
+    // frames: those want the frame's own list.
+    const bool larger = frame->width > image_size.width || frame->height > image_size.height || RytyUpscale::NativeAA();
+    const bool plain = Common::IsGt7() && !RytyVr::Requested() && !EmulatorSettings.IsDlssEnabled() &&
+                       !(EmulatorSettings.IsFsr3Enabled() && larger) && !RytyFrameGen::Requested() && !IsHybridDlssGActive();
+    const bool own_list = (RytyVr::InStereo() || plain) && !UiHires::Enabled();
     const vk::CommandBuffer pass_cmdbuf = own_list ? BeginMonitorList() : draw_scheduler.DirectCommandBuffer();
     bool scaled = false;
     bool dlss_scaled = false;

@@ -39,6 +39,10 @@ public:
     static inline std::atomic<u32> cull_queue{0};
     static inline std::array<std::atomic<u64>, 4> rain_programs{}; ///< where they lie in guest memory
 
+    /// SHADGT_VR_PARTICLE_QUEUE in GT7, in the headset or on a monitor (PERF-GT7-321): '1' the card's compute queue; '2' that by
+    /// turns of 16 frames, to measure it; '4' lists of their own on the graphics queue (PERF-GT7-342); '0' neither.
+    static char Asked();
+
     AsyncCompute(const Instance& instance, Semaphore& graphics);
     /// PERF-GT7-342: the lists go to the graphics queue, between its own.
     bool SameQueue() const;
@@ -46,6 +50,8 @@ public:
 
     /// Switched by tests; lists and fences in flight finish as they were begun.
     static inline std::atomic<bool> enabled{true};
+    /// PERF-GT7-321: this turn's frames keep the work with the graphics.
+    static inline std::atomic<bool> resting{false};
 
     Semaphore& Timeline() {
         return timeline;

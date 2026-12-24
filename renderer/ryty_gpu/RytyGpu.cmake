@@ -183,6 +183,8 @@ ryty_add_library(ryty_gpu libSceVideoOut
         # GT7 in a headset through OpenXR (ryty_vr.h).
         ryty_gpu/ryty_vr.cpp
         ryty_gpu/ryty_vr_focus.cpp
+        # PERF-GT7-321: and what of it serves a monitor as well.
+        ryty_gpu/gt7_scene.cpp
         ryty_gpu/ryty_wheel.cpp
         # FEAT-GT7-464: Gran Turismo Sophy for the PS4 game's computer cars (ryty_sophy.h).
         ryty_gpu/ryty_sophy.cpp

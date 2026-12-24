@@ -32,6 +32,7 @@
 #include "video_core/renderer_vulkan/native_mode.h"
 #include "video_core/renderer_vulkan/sample_locations.h"
 #include "video_core/renderer_vulkan/vk_bindless_heap.h"
+#include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/image_allocation.h"
@@ -1275,36 +1276,38 @@ bool Instance::CreateDevice() {
                                    family_properties[queue_family_index].queueCount >= 4
                                ? 4u
                                : 1u;
+    // The family that computes but does not draw: the card runs its queues beside the draws.
+    u32 beside = ~0u;
+    for (u32 i = 0; i < u32(family_properties.size()); ++i) {
+        const auto flags = family_properties[i].queueFlags;
+        if ((flags & vk::QueueFlagBits::eCompute) && !(flags & vk::QueueFlagBits::eGraphics) &&
+            family_properties[i].queueCount != 0) {
+            beside = i;
+            break;
+        }
+    }
     u32 vr_queues = 0;
 #ifdef RYTY_GPU
+    if (const char lanes = AsyncCompute::Asked(); lanes == '1' || lanes == '2') { // PERF-GT7-318, 321
+        async_compute_family = beside;
+        if (beside == ~0u) {
+            LOG_WARNING(Render_Vulkan, "PERF-GT7-318: SHADGT_VR_PARTICLE_QUEUE is set, but this GPU has no compute-only queue");
+        }
+    } else if (lanes == '4') {
+        async_compute_family = queue_family_index; // PERF-GT7-342: the graphics queue itself
+    }
     // FEAT-GT7-300: one more for the headset's thread.
     if (RytyVr::WantsQueue() && family_properties[queue_family_index].queueCount > num_queues) {
         vr_queues = 1;
-        const char* const particles = std::getenv("SHADGT_VR_PARTICLE_QUEUE"); // PERF-GT7-318
-        for (u32 i = 0; particles && particles[0] == '1' && i < family_properties.size(); ++i) {
-            const auto flags = family_properties[i].queueFlags;
-            if ((flags & vk::QueueFlagBits::eCompute) && !(flags & vk::QueueFlagBits::eGraphics)) {
-                async_compute_family = i;
-                break;
-            }
-        }
-        if (particles && particles[0] == '4') {
-            async_compute_family = queue_family_index; // PERF-GT7-342: the graphics queue itself
-        }
         // PERF-GT7-369 (SHADGT_VR_COPY_QUEUE=0: off): NVIDIA's graphics queues take turns, so the finished
         // pictures' copies to the headset waited 3 to 13 ms behind the game's drawing. Its compute queues run
         // beside it. Only there: these pictures change queue families without a transfer of ownership.
         const char* const copies = std::getenv("SHADGT_VR_COPY_QUEUE");
-        for (u32 i = 0; driver_id == vk::DriverId::eNvidiaProprietary && !(copies && copies[0] == '0') &&
-                        i < family_properties.size(); ++i) {
-            const auto flags = family_properties[i].queueFlags;
-            if ((flags & vk::QueueFlagBits::eCompute) && !(flags & vk::QueueFlagBits::eGraphics)) {
-                const u32 at = async_compute_family == i ? 1 : 0;
-                if (family_properties[i].queueCount > at) {
-                    vr_copy_family = i;
-                    vr_copy_index = at;
-                }
-                break;
+        if (driver_id == vk::DriverId::eNvidiaProprietary && !(copies && copies[0] == '0') && beside != ~0u) {
+            const u32 at = async_compute_family == beside ? 1 : 0;
+            if (family_properties[beside].queueCount > at) {
+                vr_copy_family = beside;
+                vr_copy_index = at;
             }
         }
     }
@@ -1764,9 +1767,7 @@ bool Instance::CreateDevice() {
 
     graphics_queue = device->getQueue(queue_family_index, 0);
     present_queue = device->getQueue(queue_family_index, 0);
-    if (async_compute_family != ~0u) {
-        async_compute_queue = device->getQueue(async_compute_family, 0);
-    }
+    async_compute_queue = async_compute_family != ~0u ? device->getQueue(async_compute_family, 0) : vk::Queue{};
     framegen_queues.clear();
     for (u32 i = 1; i < num_queues; ++i) {
         framegen_queues.push_back(device->getQueue(queue_family_index, i));

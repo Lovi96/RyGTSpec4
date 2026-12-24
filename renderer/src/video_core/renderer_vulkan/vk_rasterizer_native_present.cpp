@@ -371,6 +371,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     BufferOrderFrame(); // PERF-SGT-120
     VertexRecordsFrame(); // FEAT-SGT-090
     BufferAreasFrame(); // FEAT-SGT-091
+    AsyncTurnsFrame(); // PERF-GT7-321
     TrimIdleChunks();
     {
         std::scoped_lock watch_lock{fill_watch_mutex};
