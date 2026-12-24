@@ -2186,6 +2186,7 @@ inline std::atomic<u64> gpu_notes_checked_from{~u64{0}};
 
 inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
     gpu_write_notes.fetch_add(1, std::memory_order_release); // FEAT-SGT-094
+    if (g_frame_copy) g_frame_copy->Written(address, size); // PERF-GT7-303
     if (!ComputePrefixSnapshotOn() || size == 0) return;
     const bool ranged = size > 16_MB || !Native::GpuWritePages::Covers(address, size);
     if (!ranged) { // PERF-SGT-472

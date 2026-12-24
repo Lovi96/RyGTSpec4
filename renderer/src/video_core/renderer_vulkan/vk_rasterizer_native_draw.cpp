@@ -5042,6 +5042,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         PhaseClock part{stats.record_ns[1]};
         if(!parallel_draw) BeginRendering(hud_black_state ? *hud_black_state : targets.state); // GT7-UW
     }
+    // PERF-GT7-303: behind the draw's stops and layout changes, which look at what was recorded since the last one.
+    if (frame_copy) frame_copy->Hand(s.cmd.Ring(), false);
 
     // DLSS-GT7-001 (GT7's temporal path; nothing elsewhere: the scale stays 1 and no shift is
     // asked for): the viewports and scissors of a record into the HUD's larger pictures, and of a

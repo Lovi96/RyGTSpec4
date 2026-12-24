@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common/assert.h"
+#include "common/bindless_switch.h"
 #include "common/logging/log.h"
 #include "common/types.h"
 #include "core/memory.h"
@@ -67,9 +68,11 @@ public:
     static int Mode() {
         static const int mode = [] {
             const char* env = std::getenv("SHADGT_GT7_FRAME_COPY");
-            if (env && *env) return std::atoi(env);
             const char* vr = std::getenv("SHADGT_VR"); // tested in VR races only
-            return vr && vr[0] == '1' ? 2 : 0;
+            const int asked = env && *env ? std::atoi(env) : vr && vr[0] == '1' ? 2 : 0;
+            // Bindless draws find most buffers by the area they lie in (FEAT-SGT-091) and would miss what the GPU wrote into
+            // this copy, instance counts too. They have one of their own (FrameCopy).
+            return Common::BindlessOn() ? 0 : asked;
         }();
         return mode;
     }

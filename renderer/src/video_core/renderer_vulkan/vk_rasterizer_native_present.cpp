@@ -46,6 +46,7 @@ void NativeRenderer::Splice(std::source_location where) {
     if (!writebacks.empty()) {
         GlobalBarrier(); // NAT-112: written back in this submission
     }
+    if (frame_copy) frame_copy->Hand(s.cmd.Ring(), true); // PERF-GT7-303: before the submission that reads it
     const bool wrapped = s.wrapped_list != nullptr; // FIX-188: Intel Arc (#65)
     GpuTimeEnd(s, r.scheduler.CurrentTick()); // DIAG-GT7-001
     if (!wrapped) {
@@ -374,6 +375,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     BufferAreasFrame(); // FEAT-SGT-091
     AsyncTurnsFrame(); // PERF-GT7-321
     SecondQueueFrame(); // PERF-SGT-496
+    FrameCopyFrame(); // PERF-GT7-303 (after it: where both mark the card's time, this one's turns count)
     TrimIdleChunks();
     {
         std::scoped_lock watch_lock{fill_watch_mutex};

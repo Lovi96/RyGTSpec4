@@ -518,6 +518,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     device->UseExternalTimeline(timeline.get(), [this] { return r.scheduler.CurrentTick(); });
     StartAsync(); // FEAT-GT7-300
     InitSecondQueue(); // PERF-SGT-496
+    InitFrameCopy(); // PERF-GT7-303
     LOG_INFO(Render_Vulkan, "DRAW-PREP: mask {} (1 range union, 2 region dedup, 4 thread-local stats, 8 batched diagnostic polling)", DrawPreparationMask());
     registry = std::make_unique<Native::ImageRegistry>(*device);
     {
@@ -994,6 +995,7 @@ NativeRenderer::~NativeRenderer() {
         r.scheduler.Finish();
         r.scheduler.SyncCommandThread();
     }
+    g_frame_copy = nullptr; // PERF-GT7-303
     if (binder) { // FEAT-SGT-022: its placeholders replayed, nothing points at it any more
         binder->WaitReplayed();
         binder.reset();
@@ -1199,6 +1201,7 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
         s.cmd.endRendering();
         s.rendering = false;
     }
+    if (frame_copy) frame_copy->Hand(s.cmd.Ring(), true); // PERF-GT7-303
     s.list->End();
     r.scheduler.CommandBuffer().executeCommands(s.cmd);
     device->MarkExecuted(s.list, {timeline.get(), tick});

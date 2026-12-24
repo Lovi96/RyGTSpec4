@@ -71,6 +71,7 @@
 #include "video_core/amdgpu/regs_depth.h"
 #include "video_core/amdgpu/regs_texture.h"
 #include "video_core/amdgpu/resource.h"
+#include "video_core/renderer_vulkan/frame_copy.h"
 #include "video_core/renderer_vulkan/second_queue.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
@@ -3042,7 +3043,7 @@ private:
     /// way: the same Vulkan buffer, its offset moving with the address. Good while its stamp is.
     struct alignas(64) BufferArea {
         enum Kind : u8 { Small, Sized, OpenView, OpenOther, OpenDirect, NoKind = 0xff };
-        enum Way : u8 { Copied, InMirror, InRegion, InView, PageTable };
+        enum Way : u8 { Copied, InMirror, InRegion, InView, PageTable, InCopy }; ///< InCopy: PERF-GT7-303 (FrameCopy)
         VAddr begin = 0;
         VAddr end = 0; ///< open-ended kinds: where the read ends, whatever its start
         u64 stamp = 0;
@@ -3245,6 +3246,24 @@ private:
     const RecordContext& Ctx() const {
         return main_record_context;
     }
+    /// PERF-GT7-303 for bindless draws (SHADGT_GT7_FRAME_COPY; off): GT7's per-frame memory is read from its copy in video memory.
+    struct FrameCopying {
+        static constexpr u64 TurnFrames = 16;
+        bool on = false;      ///< in this frame
+        bool turns = false;   ///< every other TurnFrames only, to measure it
+        bool counted = false; ///< the frame counts: not one of its turn's first
+        u32 arm = 0;
+        AmdGpu::FrameTurns taken{2, TurnFrames};
+        struct Counts {
+            u64 pages = 0;
+        };
+        std::array<Counts, 2> counts{};
+    } copying;
+    std::unique_ptr<Native::Rhi::Buffer> frame_copy_buffer;
+    std::unique_ptr<FrameCopy> frame_copy; ///< null: not asked for
+    void InitFrameCopy();
+    void FrameCopyFrame();
+    bool InFrameCopy(VAddr base, VAddr to) const; ///< whether [base, to) is read there now
     SecondQueue second; ///< PERF-SGT-496
     /// What the lanes wait for there: a signal of the game's that hangs on it (by queue), and where a lane overwrites what a list
     /// may still read. For the job asked about, and for the open list. Never a list that is open (see its source's head).
