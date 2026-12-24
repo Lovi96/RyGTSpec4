@@ -295,8 +295,8 @@ u32 FpsLock() {
     return fps_lock;
 }
 
-// The refreshes a second GT7 gets while a race is on the track, one for each of its steps: the headset's
-// (FEAT-GT7-300) or those of SHADGT_RACE_RATE (FEAT-GT7-317). 0: those of the settings.
+// The refreshes a second GT7 gets while a race is on the track: the headset's (FEAT-GT7-300) or at most
+// those of SHADGT_RACE_RATE (FEAT-GT7-317). 0: those of the settings.
 u32 RaceRefreshRate() {
 #ifdef RYTY_GPU
     const u32 headset = Vulkan::RytyVr::RaceRefreshRate();
@@ -959,6 +959,9 @@ void VideoOutDriver::VblankThread(std::stop_token token, std::chrono::nanosecond
         if (token.stop_requested()) {
             break;
         }
+#ifdef RYTY_GPU
+        next = Gt7RaceRate::Refresh(next); // FEAT-GT7-317: a race's refresh waits for the next picture
+#endif
         period = std::chrono::nanoseconds(1000000000 / RefreshRate());
         // Advance the deadline even when paused. Never replay paused time on resume.
         LimitVblankCatchUp(next, period);

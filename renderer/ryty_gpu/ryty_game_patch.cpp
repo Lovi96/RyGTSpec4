@@ -10648,6 +10648,9 @@ bool Gt7RaceRate::Installed() {
 u32 Gt7RaceRate::Refreshes() {
     return Gt7RaceRateHooks::g_refresh_rate.load(std::memory_order_acquire);
 }
+std::chrono::steady_clock::time_point Gt7RaceRate::Refresh(std::chrono::steady_clock::time_point due) {
+    return Installed() ? Gt7RaceRateHooks::Refresh(due) : due;
+}
 
 void RytyApplyGamePatches() {
     // FEAT-GT7-821: which update of GT7 runs, before the first patch asks. Only where 1.73's place is mapped.

@@ -10,7 +10,7 @@ release here and `Version.cs` disagree.
 ## Unreleased
 
 * FEAT-GT7-317: GT7's Race frame rate (Graphics page and RecompLauncher) also offers 90, 120, 144 and 240 fps.
-  Above 60 the race itself takes more steps a second (`SHADGT_RACE_RATE`), so it needs a fast processor.
+  Above 60 the race is worked out anew for every picture (`SHADGT_RACE_RATE`), so it needs a fast processor.
   Experimental, for offline races in GT7 1.71; a line under the setting says so.
 * FEAT-GT7-793: GT7 has a Rig page. It sends the car's data to SimHub (wind, bass shakers, dashboards) and to Simucube
   Tuner (the ActivePedal's own effects), registers GT7 with SimHub, and switches Qubic Manager (belt tensioners, motion)

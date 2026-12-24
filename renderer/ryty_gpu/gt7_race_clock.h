@@ -1,15 +1,16 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// FEAT-GT7-317 (SHADGT_RACE_RATE): the arithmetic of a GT7 race that takes more than its 60 steps a
-// second. The hooks that need it are in gt7_race_rate.inl; nothing here knows the game, so
-// tests/test_gt7_race_clock.cpp runs all of it.
+// FEAT-GT7-317 (SHADGT_RACE_RATE): the arithmetic of a GT7 race with 30 to 240 pictures a second instead of
+// the game's own 60, each of which shows a race step of its own. The hooks that need it are in
+// gt7_race_rate.inl; nothing here knows the game, so tests/test_gt7_race_clock.cpp runs all of it.
 
 #pragma once
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <optional>
 
@@ -17,166 +18,278 @@
 
 namespace Gt7RaceRate {
 
-/// GT7's own: one race step and one tick of the race's clock per vblank.
+/// GT7's own: 60 pictures a second, each with a race step and a tick of the race's clock.
 constexpr u32 NormalRate = 60;
+constexpr u32 LowestRate = 30;
 constexpr u32 HighestRate = 240;
 
-/// The seconds of a step as GT7 has them, 1.001/60 at 60 a second.
-constexpr float StepSeconds(u32 rate) {
-    return 1.001f / static_cast<float>(rate);
+/// Times are in seconds.
+constexpr double Tick = 1.0 / 60; ///< of the race's clock
+/// GT7 also counts a race's time in whole 1/3000 s, and this many come with a tick.
+constexpr u32 TickCounts = 50;
+
+/// How many race steps of that length a tick has. GT7 gets this as a float, and works out each car's step
+/// from it: its own, divided by them.
+constexpr float StepsATick(double length) {
+    return static_cast<float>(Tick / length);
 }
 
-/// What SHADGT_RACE_RATE asks for.
-struct Rate {
-    u32 steps = NormalRate; ///< of the race, a second. 60 leaves the game alone.
-    u32 pictures = 0;       ///< a second, at most. 0: one for every step.
-};
+/// What is left of a value that GT7 lets decay by a fixed share with each step, `share` with one of a tick.
+inline float Decay(float share, double length) {
+    return static_cast<float>(std::pow(static_cast<double>(share), length / Tick));
+}
 
-/// SHADGT_RACE_RATE: pictures a second, 61 to 240 (more counts as 240). Anything else: 60.
-///
-/// The race takes 120, 180 or 240 steps for them, so that one ends with every tick of its clock. That is
-/// when a replay gets its frames: with 90 steps a second they would be 11 and 22 ms apart, and its cars
-/// would jitter. If one of these numbers is a multiple of the pictures, it is that one, and each picture
-/// shows as many steps as the next: two of 180 for 90 pictures.
-inline Rate ParseRate(const char* text) {
+/// SHADGT_RACE_RATE: pictures a second at most, 30 to 240 (more counts as 240). 60 leaves the game alone, and
+/// so does anything else.
+inline u32 ParseRate(const char* text) {
     const long value = text ? std::strtol(text, nullptr, 10) : 0;
-    const u32 pictures = static_cast<u32>(std::clamp<long>(value, NormalRate, HighestRate));
-    u32 steps = (pictures + NormalRate - 1) / NormalRate * NormalRate;
-    for (u32 even = steps; even <= HighestRate; even += NormalRate) {
-        if (even % pictures == 0) {
-            steps = even;
-            break;
-        }
-    }
-    return {steps, pictures < steps ? pictures : 0};
+    return value < static_cast<long>(LowestRate) ? NormalRate : static_cast<u32>(std::min<long>(value, HighestRate));
 }
 
-/// Splits the race's clock over steps shorter than its ticks. The clock keeps ticks of 1/60 s, which
-/// lap times, rules and replays count, so some steps give none; what moves by the clock also needs the
-/// time since its last tick.
-class StepClock {
-public:
-    struct Step {
-        bool tick;    ///< the clock moves on by a tick with this step
-        u32 since;    ///< then this much has passed since its last one, in 1/3000 s (a tick has 50)
-        float length; ///< the next step's length, s
-    };
-
-    void Start(u32 steps_per_second) {
-        rate = steps_per_second;
-        since = rest = 0;
-    }
-
-    /// The last step ended with a tick, or there was none yet.
-    bool AtTick() const {
-        return since == 0;
-    }
-
-    /// How many steps there are to the end of the next tick.
-    u32 ToTick() const {
-        return (rate - since + NormalRate - 1) / NormalRate;
-    }
-
-    /// A step ends.
-    Step Next() {
-        // In units of 1/(60 * rate) s: a step has 60 of them, a tick has `rate`.
-        since += NormalRate;
-        const bool tick = since >= rate;
-        if (tick) {
-            since -= rate;
-        }
-        // The game also counts time in whole 1/3000 s, so the lengths are whole ones that leave
-        // nothing out in the long run.
-        rest = rest % rate + 3000;
-        return {tick, since * 50 / rate, static_cast<float>(rest / rate) * (1.001f / 3000)};
-    }
-
-private:
-    u32 rate = NormalRate;
-    u32 since = 0;
-    u32 rest = 0;
-};
-
-/// The race steps an update takes: one for each refresh since the update before. GT7 takes a single
-/// step however many refreshes have passed, so whenever an update came late the race lost time.
+/// How long the race's steps are: one for each picture, as long as the pictures are.
 ///
-/// An update never goes past a tick of the race's clock, though. The game knows no more than one in an
-/// update, and a replay gets its frame after it, which would be off by the steps beyond the tick. What
-/// is left over is for the next update.
-class StepPlan {
+/// How long one is shown is known only when it is over, and following each of them would give the physics
+/// steps that change all the time. So a step is as long as a picture at the wanted rate while they come at
+/// that rate, else about as long as the last ones were, with a little for what the race is behind the clock
+/// on the wall or ahead of it. Only a great change that lasts is taken over at once.
+///
+/// Every picture gets one update, and only one longer than the game's own step gets more, all of them equal:
+/// the game moves much by a fixed share with each update (the throttle in a gear change, for one), so
+/// pictures with one and with two would show it move by jumps.
+///
+/// The race's clock has ticks of 1/60 s, which lap times, rules and replays count. One comes with the end of
+/// the update it falls into, and what that is late for is carried on (SinceTick).
+class RacePace {
 public:
-    void Start() {
-        owed = lost = 0;
+    /// The shortest step: that of 240 pictures a second, and a little less for a race that is ahead of the
+    /// clock on the wall. The game's own of 16.7 ms is the longest, so the physics never get one that has not
+    /// been driven for hours.
+    static constexpr double Least = 1.0 / 256;
+    /// The most a picture adds: the race keeps its speed down to 15 pictures a second. After a longer stop it
+    /// goes on from where it is.
+    static constexpr double Most = 4 * Tick;
+
+    void Start(u32 pictures_a_second) {
+        *this = {};
+        picture = 1.0 / pictures_a_second;
+        ends_with_ticks = pictures_a_second % NormalRate == 0 || NormalRate % pictures_a_second == 0;
+        last.fill(picture);
+        base = picture;
+        Plan(picture);
     }
 
-    /// An update begins, `refreshes` after the one before, `to_tick` steps before the end of a tick.
-    u32 Update(u64 refreshes, u32 to_tick, u32 rate) {
-        const u64 due = owed + std::max<u64>(refreshes, 1);
-        // A long stop is not made up: the race goes on from where it is, as it does without this.
-        const u64 most = rate / 30;
-        lost = due - std::min(due, most);
-        const u64 steps = std::min<u64>(std::min(due, most), to_tick);
-        owed = due - lost - steps;
-        return static_cast<u32>(steps);
+    /// A picture begins, `passed` after the one before: how long the step of the next one is to be. An
+    /// update takes the PC about `work`, and `in_time` says whether the last one was ready when the screen was.
+    void Picture(double passed, double work, bool in_time) {
+        if (!started) {
+            started = true;
+            passed = picture; // the one before belonged to another rate
+        }
+        passed = std::min(passed, Most);
+        if (!taken) {
+            // The race takes no steps, as behind the pause menu. The game goes on with its own 60 updates a
+            // second, however long the pictures are, and later the race from where it is.
+            owed = stands ? std::clamp(owed + passed - step, 0.0, Most) : 0;
+            stands = true;
+            off = false;
+            last.fill(picture);
+            base = picture;
+            most = 1;
+            Plan(Tick * (1 + std::floor(owed / Tick + Rounding)));
+            return;
+        }
+        if (stands) {
+            stands = false;
+            owed = 0;
+        }
+        // Late updates say little about how long the next picture will be shown.
+        const double expected = in_time ? passed : std::min(passed, std::max(picture, work));
+        std::ranges::rotate(last, last.begin() + 1);
+        last.back() = expected;
+        owed = std::clamp(owed + passed - step, -2 * Most, 2 * Most);
+        if (std::ranges::max(last) <= picture + 0.00002) {
+            // Every picture is one equal step, but for a little where the race is off by more than a picture.
+            // Less is not made up for: that cannot be seen, a step of another length can. At 120, 180 and 240
+            // a second one can end with every tick, and the steps move there. So do those of 30, which are two of
+            // the game's own to a picture: a little less brings them there, where a little more would take three.
+            base = picture;
+            off = std::abs(owed) > (off ? picture / Calm : picture);
+            const double to_tick = std::round(since / picture) * picture - since;
+            Plan(picture + std::clamp(ends_with_ticks && !off ? to_tick : owed, -picture / Calm, picture / Calm));
+            return;
+        }
+        base += std::clamp(expected - base, -base / 4, base / 4) / Calm;
+        const auto [shortest, longest] = std::minmax({last[1], last[2], last[3]});
+        if (shortest > base * 1.2 || longest * 1.2 < base) {
+            base = (last[1] + last[2] + last[3]) / 3;
+        }
+        Plan(base + owed / Calm);
     }
 
-    /// The refreshes the last update gave up on.
-    u64 Lost() const {
-        return lost;
+    /// An update begins. The length of its step.
+    double Update() {
+        if (updates == 0) {
+            // As many as it takes for none to be longer than a tick. Near one or more whole ticks it keeps the
+            // number it has had: pictures with one and with two in turns would show.
+            const double least = std::ceil(left / Tick - Rounding);
+            updates = most > least && left > 0.97 * Tick * (most - 1) ? most : std::max(1.0, least);
+            most = updates;
+        }
+        update = left / updates;
+        left = updates > 1 ? left - update : 0;
+        --updates;
+        return update;
+    }
+
+    /// The race took no step in the last picture. The next one is to come as with the game's own 60.
+    bool StandsStill() const {
+        return stands;
+    }
+
+    /// The picture has all its updates.
+    bool Whole() const {
+        return left == 0;
+    }
+
+    /// Whether the update goes on past a tick: a replay's frame is due within its step.
+    bool PassesTick() const {
+        return since + update > Tick + Rounding;
+    }
+
+    /// Whether a tick of the race's clock comes with the update's step.
+    bool Ticks() const {
+        return since + update >= Tick - Rounding;
+    }
+
+    /// A step ends. True: a tick of the race's clock with it. What it is late for is carried on, and no more
+    /// than that: however many there are, no rounding adds up.
+    bool Step() {
+        taken = true;
+        const bool tick = Ticks();
+        since = AfterStep();
+        return tick;
+    }
+
+    /// The time since the race's clock last ticked, or rather was due to.
+    double SinceTick() const {
+        return since;
+    }
+
+    /// The same in whole 1/3000 s.
+    u32 Counts() const {
+        return Counted(since);
+    }
+
+    /// By how many of them the update's step takes the race on, those of its tick among them. What does not fill
+    /// one goes to a later step, so that all of them together are as many as the clock has.
+    u32 StepCounts() const {
+        return (Ticks() ? TickCounts : 0) + Counted(AfterStep()) - Counted(since);
+    }
+
+    /// How much of the update's step came after its tick.
+    double PastTick() const {
+        return since / update;
     }
 
 private:
-    u64 owed = 0;
-    u64 lost = 0;
+    static constexpr double Rounding = 1e-9;
+    static constexpr double Calm = 16; ///< pictures over which a step takes on another length
+
+    static u32 Counted(double time) {
+        return static_cast<u32>(time * TickCounts / Tick + 0.001);
+    }
+
+    /// What `since` is once the update's step is done.
+    double AfterStep() const {
+        const double after = since + update;
+        return !Ticks() ? after : after - Tick < Rounding ? 0 : after - Tick;
+    }
+
+    /// The next picture's step.
+    void Plan(double length) {
+        left = step = std::clamp(length, Least, Most);
+        updates = 0;
+        taken = false;
+    }
+
+    double picture = Tick; ///< at the wanted rate
+    bool ends_with_ticks = true;
+    bool started = false;
+    std::array<double, 4> last{}; ///< how long the last pictures were
+    double base = Tick; ///< how long they are about
+    double since = 0;   ///< the race's clock was due to tick
+    double owed = 0;    ///< what the race is behind the clock on the wall, or the pause menu
+    double step = 0;    ///< the picture's
+    double left = 0;    ///< of it, for further updates
+    double updates = 0; ///< how many those are; 0: not known yet
+    double most = 1;    ///< how many the picture has in all
+    double update = 0;  ///< the update's step
+    bool taken = false; ///< the race took the picture's step
+    bool off = false;   ///< it makes up for more than a picture, at the wanted rate
+    bool stands = false; ///< it took none in the last one
 };
 
-/// Whether the PC keeps up with the steps. An update that comes late takes more of them, up to a whole
-/// tick, and beyond that the race gets slower than the clock on the wall. More than 120 steps are too many
-/// before that. They are there for more different pictures, and each update gives one: where many come
-/// late, fewer steps give about as many pictures, and evener ones.
-class RateGuard {
-public:
-    void Start() {
-        seen = missed = updates = bad_seconds = 0;
+/// A frame of a replay shows the race as it was at a tick. That comes in the middle of a step, where the PC is
+/// slower than the wanted rate, so what is recorded stands between the states before the step and after it.
+/// Here `back` of the way from `after` to `before`.
+inline float Between(float before, float after, float back) {
+    const float way = before - after;
+    // There is no in-between in a jump: an angle that starts anew, a car put back on the track.
+    if (!(std::abs(way) <= std::max(0.5f, 0.1f * std::max(std::abs(before), std::abs(after))))) {
+        return after;
     }
-    /// An update came `refreshes` after the one before and gave up on `lost` of them. False: for three
-    /// seconds in a row this rate has been too much. A single long stop does not count as that.
-    bool Holds(u64 refreshes, u64 lost, u32 rate) {
-        seen += refreshes;
-        missed += lost;
-        ++updates;
-        if (seen >= rate) {
-            const bool slow = missed * 20 > seen;
-            const bool late = rate > 2 * NormalRate && updates * 10 < seen * 9;
-            bad_seconds = slow || late ? bad_seconds + 1 : 0;
-            seen = missed = updates = 0;
+    return after + way * back;
+}
+
+/// The same for a rotation (a quaternion). One that turns too far in a step, such as a wheel's, stays as it is.
+inline std::array<float, 4> Between(const std::array<float, 4>& before, const std::array<float, 4>& after, float back) {
+    float same = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        same += before[i] * after[i];
+    }
+    if (!(std::abs(same) > 0.9f && std::abs(same) < 1.1f)) {
+        return after;
+    }
+    std::array<float, 4> turned{};
+    float size = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        turned[i] = after[i] + (std::copysign(1.0f, same) * before[i] - after[i]) * back;
+        size += turned[i] * turned[i];
+    }
+    for (float& part : turned) {
+        part /= std::sqrt(size);
+    }
+    return turned;
+}
+
+/// Whether the PC is fast enough. Every picture takes an update of its own. Where the updates fill all of the
+/// time and still there are not many more pictures than the game's own 60, the race is better off with those,
+/// which are even.
+class KeepsUp {
+public:
+    /// The next race may try again.
+    void Start() {
+        *this = {};
+    }
+    /// An update ends, `passed` after the one before, and has worked for `work` of it. False: for three
+    /// seconds in a row the PC was too slow.
+    bool Update(double passed, double work, bool picture) {
+        time += passed;
+        busy += work;
+        pictures += picture ? 1 : 0;
+        if (time >= 1) {
+            const bool few = pictures < NormalRate * 1.5 * time;
+            bad_seconds = few && busy > 0.8 * time ? bad_seconds + 1 : 0;
+            time = busy = pictures = 0;
         }
         return bad_seconds < 3;
     }
 
 private:
-    u64 seen = 0;
-    u64 missed = 0;
-    u64 updates = 0;
+    double time = 0;
+    double busy = 0;
+    double pictures = 0;
     u32 bad_seconds = 0;
-};
-
-/// Which of the race's steps get a picture where there may be fewer pictures than steps. It goes by the
-/// steps, not by a clock of its own: each picture then shows the race as much further on as it comes later.
-class PictureLimit {
-public:
-    /// The race is `steps` on: is that far enough for the next picture?
-    bool Due(u64 steps, u32 pictures) const {
-        return steps * pictures >= next;
-    }
-    /// A picture begins there. The ones after a late one keep their distance, none is made up for.
-    void Began(u64 steps, u32 rate, u32 pictures) {
-        const u64 now = steps * pictures;
-        next = (now >= next && now - next < pictures ? next : now) + rate;
-    }
-
-private:
-    u64 next = 0; // in steps * pictures: a picture for every `rate` of them
 };
 
 /// Which updates the replay's recorder takes part in. It writes one frame each time, and a replay shows
@@ -207,18 +320,19 @@ private:
     u64 recorded = 0;
 };
 
-/// How much of the race each picture stands for. The renderer draws the newest packet the update made
-/// and leaves out those it had no time for, and it moves smoke, spray and sparks on by a fixed 1/60 s
-/// per picture.
-class PictureSteps {
+/// How much of the race each picture stands for. The renderer leaves out the packets it had no time for,
+/// and it moves smoke, spray and sparks on by a fixed 1/60 s per picture.
+class PictureShares {
 public:
     struct Share {
-        u32 steps;   ///< race steps since the picture before
-        u32 packets; ///< packets since then
+        double length; ///< of the race since the picture before; 0: it stood still
+        u32 packets;   ///< since then
     };
 
-    /// The update thread: packet number `packet` goes to the renderer, `taken` race steps in all so far.
-    void Packet(u64 packet, u64 taken) { log[packet % log.size()].store(taken, std::memory_order_release); }
+    /// The update thread: packet number `packet` goes to the renderer, `raced` is the race's time in all.
+    void Packet(u64 packet, double raced) {
+        log[packet % log.size()].store(raced, std::memory_order_release);
+    }
 
     /// The render thread has taken a packet. Nothing if it draws none for it: GT7 leaves a packet out
     /// that comes less than `divisor` after the last one drawn.
@@ -226,19 +340,19 @@ public:
         if (packet - last_packet < divisor) {
             return std::nullopt;
         }
-        const u64 taken = log[packet % log.size()].load(std::memory_order_acquire);
-        // More than a few steps are a stop, not a slow picture.
-        const Share share{static_cast<u32>(std::clamp<u64>(taken - last_taken, 1, 16)),
+        const double raced = log[packet % log.size()].load(std::memory_order_acquire);
+        // More than a few ticks are a stop, not a slow picture.
+        const Share share{std::clamp(raced - last_raced, 0.0, 8 * Tick),
                           static_cast<u32>(std::clamp<u64>(packet - last_packet, 1, 16))};
         last_packet = packet;
-        last_taken = taken;
+        last_raced = raced;
         return share;
     }
 
 private:
-    std::array<std::atomic<u64>, 64> log{};
+    std::array<std::atomic<double>, 64> log{};
     u64 last_packet = ~u64{0};
-    u64 last_taken = 0;
+    double last_raced = 0;
 };
 
 } // namespace Gt7RaceRate

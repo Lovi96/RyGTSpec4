@@ -401,7 +401,7 @@ namespace RyGT
             // Race frame rate (GPU.race_fps_lock, the game gets it as SHADGT_FPS_LOCK): an even 30
             // by default; 60 when the PC keeps up. Busy race sections can stay under 60, and frames of
             // 16.7, 33 and 50 ms mixed judder more than an even 30. FEAT-GT7-317: above 60 the race
-            // itself takes more steps a second (SHADGT_RACE_RATE), and an accent line says what that
+            // is worked out anew for every picture (SHADGT_RACE_RATE), and an accent line says what that
             // needs.
             var fpsRow = new FlowLayoutPanel { AutoSize = true, BackColor = Color.Transparent, Margin = new Padding(0, 4, 0, 2), WrapContents = false };
             var fpsLock = new DarkComboBox { Name = "RaceFrameRate", DropDownStyle = ComboBoxStyle.DropDownList, Width = 210, FlatStyle = FlatStyle.Flat };
@@ -411,10 +411,10 @@ namespace RyGT
             graphics.Controls.Add(fpsRow);
             var fpsNote = noteLabel();
             fpsNote.ForeColor = Dark.AccentText;
-            fpsNote.Text = "Above 60 fps is experimental and works in offline races in GT7 1.71. The race itself then takes " +
-                           "more steps a second, which needs a fast processor: a race that yours cannot keep up with goes " +
-                           "on with fewer, down to the usual 60. Menus, replays and online races stay at 60, and so does GT7 1.73 for now. " +
-                           "The headset has a race rate of its own.";
+            fpsNote.Text = "Above 60 fps is experimental and works in offline races in GT7 1.71. The race is then worked out " +
+                           "anew for every picture, which needs a fast processor; with one that is too slow it goes on at 60. " +
+                           "Menus, replays and online races stay at 60, and so does GT7 1.73 for now. The headset has a race " +
+                           "rate of its own.";
             graphics.Controls.Add(fpsNote);
             fpsLock.SelectedIndex = Array.IndexOf(RaceFrameRates, OfferedRaceFrameRate(ReadIntSetting("GPU", "race_fps_lock", 30)));
             fpsNote.Visible = RaceFrameRates[fpsLock.SelectedIndex] > 60;
