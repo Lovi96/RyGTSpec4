@@ -14,6 +14,7 @@
 #include "SDL.h"
 #include "SceTypes.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "PadSoundCard.hpp"
 
 static constexpr int PORT_TYPE_MAIN = 0;
 static constexpr int PORT_TYPE_BGM = 1;
@@ -30,6 +31,14 @@ static constexpr std::uint32_t FORMAT_MASK = 0xFFu;
 static constexpr std::uint64_t TARGET_LATENCY_US = 40000;
 static constexpr std::uint64_t DRAIN_TIMEOUT_US = 200000;
 static constexpr std::uint64_t DRAIN_SLEEP_US = 1000;
+
+// FEAT-RT-173: the controller speaker port.
+static constexpr std::uint64_t PAD_PROBE_INTERVAL_US = 2000000;
+static constexpr std::uint32_t PAD_CUSHION_MS = 40;
+static constexpr std::uint32_t PAD_MAX_QUEUED_MS = 80;
+static constexpr std::uint32_t PAD_SAMPLE_RATE = 48000;   // what OpenPadSoundCard opens
+static constexpr Uint16 PAD_DEVICE_SAMPLES = 512;
+static constexpr int PAD_VOLUME_MAX = 400;
 
 enum class Format {
     Unknown,
@@ -91,6 +100,9 @@ struct Port {
     SDL_AudioSpec spec = {};
     float tracePeak = 0.0f;   // APS5_TRACE_AUDIOOUT: loudest sample since the last report
     std::uint32_t traceBlocks = 0;
+    PadSoundCard pad;                       // PORT_TYPE_PADSPK: the controller's sound card, when there is one
+    std::uint64_t nextPadProbe = 0;
+    std::vector<float> padFrames;
 };
 
 static std::mutex g_mutex;
@@ -135,6 +147,79 @@ static void closeDevice(Port& port) {
     }
     port.device = 0;
     port.spec = {};
+}
+
+// RYGT_PAD_SPEAKER: 0 leaves the controller speaker's sounds in the main output, otherwise their
+// volume on the controller in percent (100 when unset).
+static int padSpeakerPercent() {
+    static const int percent = [] {
+        const char* value = std::getenv("RYGT_PAD_SPEAKER");
+        return value != nullptr && *value != '\0' ? std::clamp(std::atoi(value), 0, PAD_VOLUME_MAX) : 100;
+    }();
+    return percent;
+}
+
+static void closePadCard(Port& port) {
+    if (port.pad.device != 0 && SDL_WasInit(SDL_INIT_AUDIO) != 0) {
+        SDL_ClearQueuedAudio(port.pad.device);
+        SDL_CloseAudioDevice(port.pad.device);
+    }
+    port.pad = {};
+}
+
+// Follows the controller being plugged in and pulled out.
+static bool updatePadCard(Port& port) {
+    if (port.type != PORT_TYPE_PADSPK || port.channels > 2 || port.freq != PAD_SAMPLE_RATE || padSpeakerPercent() == 0) return false;
+    const std::uint64_t now = sceKernelGetProcessTime();
+    if (port.pad.device != 0 && SDL_GetAudioDeviceStatus(port.pad.device) == SDL_AUDIO_STOPPED) {
+        std::fprintf(stderr, "[audioout] the controller's sound card went away: its speaker's sounds play in the main output\n");
+        closePadCard(port);
+        port.nextPadProbe = now + PAD_PROBE_INTERVAL_US;
+    }
+    if (port.pad.device == 0 && now >= port.nextPadProbe && ensureSdlAudio()) {
+        port.nextPadProbe = now + PAD_PROBE_INTERVAL_US;
+        port.pad = OpenPadSoundCard(PAD_DEVICE_SAMPLES);
+        if (port.pad.device != 0) {
+            if (port.device != 0) SDL_ClearQueuedAudio(port.device);
+            std::fprintf(stderr, "[audioout] FEAT-RT-173 the controller speaker's sounds play on '%s'\n", port.pad.name.c_str());
+        }
+    }
+    return port.pad.device != 0;
+}
+
+// Whether queueAudio waits for this port's sound card, which is what paces the game.
+static bool pacedByDevice(const Port& port) {
+    return port.device != 0 && port.pad.device == 0;
+}
+
+// Never waits: the port plays beside the main output, whose device paces the game, and the two
+// sound cards' clocks drift apart.
+static void queuePadSpeaker(Port& port, const void* data) {
+    const std::uint32_t channels = static_cast<std::uint32_t>(port.channels);
+    const float gain = static_cast<float>(padSpeakerPercent()) / 100.0f;
+    const float volume[2] = {gain * port.volume[0] / DEFAULT_VOLUME, gain * port.volume[channels - 1] / DEFAULT_VOLUME};
+    std::vector<float> mix(static_cast<std::size_t>(port.samplesNum) * AUDIO_OUT2_PAD_CHANNELS, 0.0f);
+    for (std::uint32_t frame = 0; frame < port.samplesNum; frame++) {
+        float in[2] = {};
+        for (std::uint32_t c = 0; c < channels; c++) {
+            const std::size_t index = static_cast<std::size_t>(frame) * channels + c;
+            in[c] = formatIsFloat(port.format) ? static_cast<const float*>(data)[index]
+                                               : static_cast<float>(static_cast<const std::int16_t*>(data)[index]) / 32768.0f;
+        }
+        AudioOut2AccumulatePadFrame(AudioOut2Route::PadSpeaker, in, channels, volume, &mix[static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS]);
+    }
+    AudioOut2FinishPadMix(mix.data(), port.samplesNum);
+    port.padFrames.resize(static_cast<std::size_t>(port.samplesNum) * port.pad.layout.channels);
+    AudioOut2WritePadFrames(mix.data(), port.pad.layout, port.padFrames.data(), port.samplesNum);
+
+    const std::uint32_t bytesPerMs = PAD_SAMPLE_RATE / 1000 * port.pad.layout.channels * sizeof(float);
+    const std::uint32_t queued = SDL_GetQueuedAudioSize(port.pad.device);
+    if (queued > PAD_MAX_QUEUED_MS * bytesPerMs) return;
+    if (queued == 0) {
+        const std::vector<float> silence(PAD_CUSHION_MS * bytesPerMs / sizeof(float), 0.0f);
+        SDL_QueueAudio(port.pad.device, silence.data(), PAD_CUSHION_MS * bytesPerMs);
+    }
+    SDL_QueueAudio(port.pad.device, port.padFrames.data(), static_cast<Uint32>(port.padFrames.size() * sizeof(float)));
 }
 
 static constexpr std::uint32_t STD_8CH_MAP[8] = {0, 1, 2, 3, 6, 7, 4, 5};
@@ -210,6 +295,10 @@ static void traceLevel(Port& port, const void* data) {
 }
 
 static void queueAudio(Port& port, const void* data) {
+    if (data != nullptr && updatePadCard(port)) {
+        queuePadSpeaker(port, data);
+        return;
+    }
     // Without an SDL device there is nothing to queue: the callers already sleep for the block's
     // duration so the game's timing holds. A null pointer is the documented way to wait until the
     // port's queued audio has been output (sceAudioOutOutput(handle, NULL)); it queues nothing.
@@ -372,6 +461,7 @@ int APS5_VABI sceAudioOutClose(int handle) {
     if (port == nullptr) {
         return -2144993277;
     }
+    closePadCard(*port);
     closeDevice(*port);
     *port = Port{};
     return 0;
@@ -387,7 +477,7 @@ int APS5_VABI sceAudioOutOutput(int handle, const void* ptr) {
     const std::uint64_t blockUs = (1000000ULL * port->samplesNum) / port->freq;
     const std::uint64_t now = sceKernelGetProcessTime();
     const std::uint64_t next = port->lastOutputTime + blockUs;
-    if (next > now && port->device == 0) {
+    if (next > now && !pacedByDevice(*port)) {
         const std::uint64_t waitUs = next - now;
         struct timespec req{};
         req.tv_sec = static_cast<time_t>(waitUs / 1000000ULL);
@@ -430,7 +520,7 @@ int APS5_VABI sceAudioOutOutputs(AudioOutOutputParam* param, std::uint32_t num) 
 
     bool anyDevice = false;
     for (std::uint32_t i = 0; i < num; i++) {
-        if (getPort(param[i].handle)->device != 0) {
+        if (pacedByDevice(*getPort(param[i].handle))) {
             anyDevice = true;
             break;
         }
