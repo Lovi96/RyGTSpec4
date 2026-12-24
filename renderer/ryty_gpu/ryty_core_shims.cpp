@@ -959,6 +959,23 @@ bool GuardedEqual(const void* guest, const void* stable, size_t size, bool& equa
     return ok;
 }
 
+static bool GuardedCallRaw(void (*work)(void*), void* context) {
+    void (*volatile call)(void*) = work; // as above: a call the compiler cannot see through
+    __try {
+        call(context);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+bool GuardedCall(void (*work)(void* context), void* context) {
+    ++g_guarded_reads;
+    const bool ok = GuardedCallRaw(work, context);
+    --g_guarded_reads;
+    return ok;
+}
+
 #ifndef NDEBUG
 #include "ryty_gpu/tests/guarded_equal_selftest.h"
 #endif

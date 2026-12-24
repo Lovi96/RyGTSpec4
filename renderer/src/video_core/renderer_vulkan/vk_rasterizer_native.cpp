@@ -1,5 +1,6 @@
 #include "ryty_gpu/ryty_vr.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -186,6 +187,11 @@ void NativeRenderer::DrawBindings::Clear() {
     key_layout = nullptr;
     buffers.clear();
     images.clear();
+    bindless_rows.clear();
+    direct_tables = verify_tables = false; // FEAT-SGT-085 (a table is emptied as its bind begins)
+    table_sets = 0;
+    buffer_places.clear();
+    image_places.clear();
     push = {};
     sampled.clear();
     stored.clear();
@@ -201,6 +207,7 @@ void NativeRenderer::DrawBindings::Clear() {
     diag_records = 0;
     num_flats = 0;
     right_eye = {};
+    pixel = {}; // FEAT-SGT-094
 }
 
 GtsSceneImage NativeRenderer::TemporalImage(const Native::ImageEntry& entry) {
@@ -1075,6 +1082,7 @@ void SetDisplaySlot(std::size_t index, VAddr address, const Libraries::VideoOut:
     auto& slot = g_display_slots[index];
     slot.extent = vk::Extent2D{view.width, view.height};
     slot.pitch = view.pitch_in_pixel;
+    slot.pq = view.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Bt2020Pq;
     slot.address.store(address, std::memory_order_relaxed);
     auto count = std::max(index + 1, g_display_slot_count.load(std::memory_order_relaxed));
     while (count && !g_display_slots[count - 1].address.load(std::memory_order_relaxed)) {
@@ -1096,14 +1104,16 @@ static bool HybridFgHudSplitRequested() {
 
 bool NativeRenderer::HudSplitOn() {
     // FIX-SGT-472
-    static const bool allowed = [] {
+    static constinit Common::ReadOnce<bool> allowed_once;
+    const bool allowed = allowed_once([] {
         const char* env = std::getenv("SHADGT_HUD_SPLIT");
         // FEAT-GT7-300: not in VR. Records of the interface into the HUD's pictures lost the GPU device
         // where stereo goes on and off (Retry: within 6 tries with them, 16 of 16 fine without), and
         // the headset shows the display itself, without those pictures.
         return Common::IsGt7() && !(env && env[0] == '0') && !RytyVr::Requested();
-    }();
-    static const bool split = allowed && (RytyDisplayAspect() > 0.0f || Gt7TemporalRequested());
+    });
+    static constinit Common::ReadOnce<bool> split_once;
+    const bool split = split_once([&] { return allowed && (RytyDisplayAspect() > 0.0f || Gt7TemporalRequested()); });
     return split || (allowed && HybridFgHudSplitRequested());
 }
 

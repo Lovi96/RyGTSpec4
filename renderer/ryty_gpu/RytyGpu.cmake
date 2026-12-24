@@ -228,6 +228,9 @@ ryty_add_library(ryty_gpu libSceVideoOut
         src/video_core/renderer_vulkan/vk_rasterizer_native_probes.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_async.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_bindings.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_buffer_areas.cpp
+    src/video_core/renderer_vulkan/vk_rasterizer_native_keep.cpp
+        src/video_core/renderer_vulkan/vk_bindless_heap.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_vertices.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_sync.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_draw.cpp

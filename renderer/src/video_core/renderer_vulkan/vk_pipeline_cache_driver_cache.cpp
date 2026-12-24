@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: PipelineCache's construction, destruction and the driver cache, moved from vk_pipeline_cache.cpp.
+#include "common/bindless_switch.h"
 #include "video_core/shader_store_prune.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 
@@ -257,6 +258,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         !(instance.GetVendorID() == 0x10DE && ((instance.GetDriverVersion() >> 22) & 0x3ff) >= 600),
         std::memory_order_relaxed);
     LOG_INFO(Render_Vulkan, "FIX-SGT-289: relaxed float {}", Shader::RelaxedFloat() ? "on" : "off");
+    Shader::joined_mad_default.store(VideoCore::CurrentTitleDefaults().joined_mad &&
+                                         instance.GetVendorID() == 0x10DE && Common::BindlessOn(),
+                                     std::memory_order_relaxed);
+    LOG_INFO(Render_Vulkan, "PERF-GT7-318: bindless {}, joined multiply-adds {}", Common::BindlessOn() ? "on" : "off",
+             Shader::JoinedMad() ? "on" : "off");
     const auto& vk12_props = instance.GetVk12Properties();
     profile = Shader::Profile{
         .max_viewport_width = instance.GetMaxViewportWidth(),
@@ -389,6 +395,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     // D2: read-only guest buffers are read in place through the direct-memory page table.
     profile.direct_buffers =
         VideoCore::DirectMemory::Enabled() && instance.IsExternalMemoryHostSupported();
+    profile.bindless = Common::BindlessOn(); // FEAT-SGT-082
     // PERF-GTS-479: buffers earlier runs never read in place, read before any translation.
     // FIX-SGT-202: only with SHADGT_LEARNED_DIRECT=1.
     if (profile.direct_buffers && !Shader::DirectLearning::Enabled()) {

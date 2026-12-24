@@ -8,6 +8,7 @@
 #include <string>
 #include <system_error>
 #include <vector>
+#include "common/read_once.h"
 #include "common/elf_info.h"
 #include "common/game_title.h"
 #include "common/logging/log.h"
@@ -20,7 +21,8 @@
 namespace Common {
 
 GameTitle CurrentGameTitle() {
-    static const GameTitle title = [] {
+    static constinit Common::ReadOnce<GameTitle> title_once;
+    const GameTitle title = title_once([] {
         if (const auto launcher = LauncherGameTitle()) { // GAME-004: the launcher says
             return *launcher;
         }
@@ -40,7 +42,7 @@ GameTitle CurrentGameTitle() {
         const auto& elf = ElfInfo::Instance();
         return GameTitleOf(file, elf.GameSerial(), elf.Title());
 #endif
-    }();
+    });
     return title;
 }
 

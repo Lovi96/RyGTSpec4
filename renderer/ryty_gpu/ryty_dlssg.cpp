@@ -4,6 +4,7 @@
 #include "ryty_gpu/ryty_dlss_timing.h"
 #include <windows.h>
 #include <winternl.h>
+#include <bcrypt.h>
 #include <d3dkmthk.h>
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -688,7 +690,8 @@ bool LoadFeatureFunctions() {
     if (!g_sl.dlssg_set_options) {
         LOG_ERROR(Render_Vulkan, "ryGT DLSS-G: DLSS frame generation is not available here "
                                  "(see the Streamline lines above: it needs an RTX 40 or newer "
-                                 "GPU and Windows' hardware-accelerated GPU scheduling)");
+                                 "GPU, or dlss\\MFGUnlocker.dll on RTX 20/30, and Windows' "
+                                 "hardware-accelerated GPU scheduling)");
         return false;
     }
     if (g_sl.reflex_set_options) {
@@ -1022,6 +1025,60 @@ void SetFreshFrame(bool fresh) {
     g_sl.fresh_frame = fresh;
 }
 
+// FEAT-SGT-475: a player-placed dlss\MFGUnlocker.dll (github.com/dashdogy/MFG-Unlocker 1.7.3,
+// third-party) is loaded before Streamline so its hooks are in place; it lets DLSS-G run on
+// RTX 20/30. Only the pinned build (size and SHA-256) is loaded, and never under Wine.
+static void LoadUnlocker(const std::wstring& path) {
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    const auto kernel = GetModuleHandleW(L"kernel32.dll");
+    if (kernel && GetProcAddress(kernel, "wine_get_unix_file_name")) {
+        LOG_INFO(Render_Vulkan, "ryGT DLSS-G: dlss\\MFGUnlocker.dll is not loaded under Wine");
+        return;
+    }
+    constexpr size_t expected_size = 15880704;
+    constexpr std::array<u8, 32> expected_hash{
+        0xae,0x31,0xd1,0xd4,0x0a,0xd4,0x7c,0x01,0x7e,0x7a,0x61,0xc9,0x4b,0x40,0xee,0x82,
+        0x84,0x75,0xeb,0xc5,0x44,0xbf,0x4a,0x84,0x71,0x1c,0x70,0xb7,0xfa,0x46,0xdb,0x7c};
+    bool matches = false;
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (file && file.tellg() == static_cast<std::streamoff>(expected_size)) {
+        std::vector<u8> bytes(expected_size);
+        file.seekg(0);
+        const HMODULE crypto = file.read(reinterpret_cast<char*>(bytes.data()), bytes.size())
+                                   ? LoadLibraryExW(L"bcrypt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                                   : nullptr;
+        if (crypto) {
+            const auto open = reinterpret_cast<decltype(&BCryptOpenAlgorithmProvider)>(
+                GetProcAddress(crypto, "BCryptOpenAlgorithmProvider"));
+            const auto hash = reinterpret_cast<decltype(&BCryptHash)>(GetProcAddress(crypto, "BCryptHash"));
+            const auto close = reinterpret_cast<decltype(&BCryptCloseAlgorithmProvider)>(
+                GetProcAddress(crypto, "BCryptCloseAlgorithmProvider"));
+            BCRYPT_ALG_HANDLE algorithm{};
+            std::array<u8, 32> actual{};
+            if (open && hash && close && open(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0) {
+                matches = hash(algorithm, nullptr, 0, bytes.data(), static_cast<ULONG>(bytes.size()),
+                               actual.data(), static_cast<ULONG>(actual.size())) >= 0 &&
+                          actual == expected_hash;
+                close(algorithm, 0);
+            }
+            FreeLibrary(crypto);
+        }
+    }
+    if (!matches) {
+        LOG_WARNING(Render_Vulkan, "ryGT DLSS-G: dlss\\MFGUnlocker.dll is not MFG-Unlocker 1.7.3 "
+                                   "(size or SHA-256 differs); not loaded");
+        return;
+    }
+    if (LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) {
+        LOG_INFO(Render_Vulkan, "ryGT DLSS-G: loaded dlss\\MFGUnlocker.dll (MFG-Unlocker 1.7.3)");
+    } else {
+        LOG_ERROR(Render_Vulkan, "ryGT DLSS-G: dlss\\MFGUnlocker.dll could not be loaded (error {})",
+                  GetLastError());
+    }
+}
+
 PFN_vkGetInstanceProcAddr LoadInterposer() {
     if (g_sl.tried) {
         return g_sl.get_instance_proc_addr;
@@ -1035,6 +1092,7 @@ PFN_vkGetInstanceProcAddr LoadInterposer() {
         return nullptr;
     }
     const std::wstring dir = DlssDir();
+    LoadUnlocker(dir + L"\\MFGUnlocker.dll");
     const std::wstring path = dir + L"\\sl.interposer.dll";
     HMODULE module = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!module) {

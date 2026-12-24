@@ -18,6 +18,11 @@ bool FloatAtomicExact();
 /// Off by default (PERF-GTS-487); SHADGT_DIRECT_LOAD_GROUPS=1 turns it on, with a store of its own.
 bool DirectLoadGroupsEnabled();
 
+/// PERF-SGT-476: bindless reads walk the direct-memory page table behind a branch, only for a
+/// guest address. On by default; SHADGT_BINDLESS_WALK_BRANCH=0: on every read, as before (each
+/// has a store of its own).
+bool BindlessWalkBranchEnabled();
+
 [[nodiscard]] std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info,
                                          const IR::Program& program, Bindings& binding);
 

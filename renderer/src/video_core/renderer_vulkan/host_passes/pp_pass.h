@@ -61,6 +61,8 @@ public:
     /// The surface's 8-bit format cut the PQ picture to 256 levels a channel before the 10-bit
     /// swapchain (measured: 85 to 94% of the window's pixels on the 8-bit grid, 22 to 25% in
     /// the game's picture, which is chance).
+    bool HasGt7MapPipeline() const { return bool(map_pipeline); }
+
     static constexpr vk::Format HdrFrameFormat = vk::Format::eA2B10G10R10UnormPack32;
 
     void Create(vk::Device device, vk::PhysicalDevice physical_device);
@@ -72,7 +74,9 @@ public:
                 bool dlss_scaled = false, float side_x0 = 0.0f, float side_x1 = 1.0f,
                 vk::ImageView hud_black = {}, vk::ImageView hud_white = {},
                 std::span<const HudWidget> hud_widgets = {},
-                std::optional<vk::Rect2D> content_rect = {}, bool hud_overlay_probe = true);
+                std::optional<vk::Rect2D> content_rect = {}, bool hud_overlay_probe = true,
+                std::array<vk::ImageView, 4> hud_map_coefficients = {},
+                std::array<std::array<u32, 4>, 2> hud_map_rects = {}, bool paused_hud = false);
 
 private:
     struct OutputPipeline {
@@ -85,6 +89,9 @@ private:
         {HdrFrameFormat},
     }};
     vk::UniquePipelineLayout pipeline_layout{};
+    vk::UniqueDescriptorSetLayout map_set_layout{};
+    vk::UniquePipelineLayout map_pipeline_layout{};
+    vk::UniquePipeline map_pipeline{};
     vk::UniqueDescriptorSetLayout desc_set_layout{};
     vk::UniqueSampler sampler{};
     // GT7-UW: the HUD layout, one slot per recent frame.

@@ -6,6 +6,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
+#include "common/read_once.h"
 #include "common/types.h"
 #include "shader_recompiler/ir/type.h"
 #include "video_core/amdgpu/resource.h"
@@ -175,10 +177,11 @@ using BufferResourceList = boost::container::static_vector<BufferResource, NUM_B
 
 /// FIX-GT7-043: whether the key tells an FMask from anything else. SHADGT_FMASK_KEY=0: as before.
 inline bool FMaskKeyEnabled() {
-    static const bool enabled = [] {
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_FMASK_KEY");
         return !(env && env[0] == '0');
-    }();
+    });
     return enabled;
 }
 
@@ -188,10 +191,11 @@ inline bool FMaskKeyEnabled() {
 /// and GT7's draws with such a T# were queued again and again and never drawn (one failed
 /// translation every 2 s in quiet race stretches of 11-08). SHADGT_MSAA_ARRAY_SAMPLE=0: as before.
 inline bool MsaaArrayEnabled() {
-    static const bool enabled = [] {
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_MSAA_ARRAY_SAMPLE");
         return !(env && env[0] == '0');
-    }();
+    });
     return enabled;
 }
 
@@ -288,10 +292,11 @@ using ImageResourceList = boost::container::static_vector<ImageResource, NUM_IMA
 
 /// FIX-215: whether samplers of cube maps clamp at the faces' edges (SHADGT_CUBE_SAMPLER_CLAMP=0 off).
 inline bool CubeSamplerClampEnabled() {
-    static const bool enabled = [] {
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_CUBE_SAMPLER_CLAMP");
         return !(env && env[0] == '0');
-    }();
+    });
     return enabled;
 }
 
@@ -380,6 +385,20 @@ struct PushData {
     /// 96 offsets, each stage with its own range (Backend::StageBufferOffsetBase).
     std::array<u8, 96> buf_offsets;
     std::array<u32, 2> quad_sample_mask{~0u, ~0u};
+
+    /// FEAT-SGT-082 (bindless): where in buf_offsets a stage set's table address (u64) lies.
+    static constexpr u32 BindlessTableByte(u32 set) {
+        return 16 + set * 8;
+    }
+    void SetBindlessTable(u32 set, u64 address) {
+        std::memcpy(&buf_offsets[BindlessTableByte(set)], &address, sizeof(address));
+    }
+
+    u64 BindlessTable(u32 set) const { // FEAT-SGT-094
+        u64 address = 0;
+        std::memcpy(&address, &buf_offsets[BindlessTableByte(set)], sizeof(address));
+        return address;
+    }
 
     void AddOffset(u32 binding, u32 offset) {
         ASSERT(offset < 256 && binding < buf_offsets.size());

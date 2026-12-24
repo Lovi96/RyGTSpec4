@@ -511,6 +511,8 @@ namespace RyGT
         {
             string path = relative.Replace('/', '\\').TrimStart('\\');
             if (path.Contains("..") || Path.IsPathRooted(path)) return true;
+            if (IsVersionedGt7Xml(path)) return true;
+            if (path.Equals(@"patches\" + Gt7Update173.IndexName, StringComparison.OrdinalIgnoreCase)) return true;
             foreach (var folder in ProtectedFolders)
                 if (path.StartsWith(folder + "\\", StringComparison.OrdinalIgnoreCase)) return true;
             // GAME-005: the old save folders the runtime set aside (_sd.moved-<date>, download0.moved-<date>).
@@ -732,6 +734,14 @@ namespace RyGT
             File.WriteAllText(Path.Combine(backup, "rollback.json"), new JavaScriptSerializer().Serialize(record));
         }
 
+        // Leave obsolete, version-specific XML files untouched, including when
+        // an older package or rollback manifest still lists them.
+        static bool IsVersionedGt7Xml(string path)
+        {
+            return path.Replace('/', '\\').StartsWith(@"patches\CUSA24769-", StringComparison.OrdinalIgnoreCase) &&
+                   path.EndsWith(".xml", StringComparison.OrdinalIgnoreCase);
+        }
+
         static void Restore(string root, string backup, List<string> replaced, List<string> added)
         {
             string trash = Path.Combine(UpdateFolder(root), "trash");
@@ -775,6 +785,8 @@ namespace RyGT
             var record = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(File.ReadAllText(Path.Combine(last.Item1, "rollback.json")));
             var replaced = ((object[])record["replaced"]).Cast<string>().ToList();
             var added = ((object[])record["added"]).Cast<string>().ToList();
+            replaced.RemoveAll(IsVersionedGt7Xml);
+            added.RemoveAll(IsVersionedGt7Xml);
             Restore(root, last.Item1, replaced, added);
             Directory.Delete(last.Item1, true);
             RecordInstalled(root, last.Item2);

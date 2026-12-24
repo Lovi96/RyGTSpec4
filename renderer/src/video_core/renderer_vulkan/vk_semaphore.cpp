@@ -11,6 +11,8 @@
 namespace Vulkan {
 
 constexpr u64 WAIT_TIMEOUT = std::numeric_limits<u64>::max();
+// FIX-SGT-481: how often a wait for work not submitted yet looks whether it is now (ns).
+constexpr u64 NOT_SUBMITTED_TIMEOUT = 250'000'000;
 
 Semaphore::Semaphore(const Instance& instance_) : instance{instance_} {
     const vk::StructureChain semaphore_chain = {
@@ -66,8 +68,19 @@ void Semaphore::Wait(u64 tick) {
         .pValues = &tick,
     };
 
-    {
-        const DeviceWaitWatch watched{"wait for GPU work", true}; // FIX-SGT-292
+    // FIX-SGT-481: while no thread has submitted the work (the recorder builds or waits for
+    // pipelines), the wait says nothing about the GPU: the present watchdog must not take it for
+    // lost work. Its time limit starts with the second watch, once the work is submitted.
+    vk::Result result = vk::Result::eTimeout;
+    if (!IsSubmitted(tick)) {
+        const DeviceWaitWatch watched{"wait for GPU work not submitted yet",
+                                      WatchedWork::NotSubmitted};
+        do {
+            result = instance.GetDevice().waitSemaphores(&wait_info, NOT_SUBMITTED_TIMEOUT);
+        } while (result != vk::Result::eSuccess && !IsSubmitted(tick));
+    }
+    if (result != vk::Result::eSuccess) {
+        const DeviceWaitWatch watched{"wait for GPU work", WatchedWork::Submitted}; // FIX-SGT-292
         while (instance.GetDevice().waitSemaphores(&wait_info, WAIT_TIMEOUT) !=
                vk::Result::eSuccess) {
         }

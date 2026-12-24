@@ -2035,12 +2035,6 @@ TEST(HostOverride, InactivePreservesUnusualPort) {
     EXPECT_EQ(port, 5300);
 }
 
-// --- ApplyHostOverride: behavior WITH the test JSON file pre-staged ---
-static const char* kTestOverrideJson = R"({
-    "api.example.com": "localhost:8080",
-    "*": "mock.local:8443"
-})";
-
 TEST(HostOverride, ActiveExactHostMatchFromJsonFile) {
     if (!HostOverrideJsonConfigured()) {
         GTEST_SKIP() << "host overrides JSON not configured; on-path test inapplicable";
@@ -2051,8 +2045,8 @@ TEST(HostOverride, ActiveExactHostMatchFromJsonFile) {
     bool is_secure = true;
     const bool changed = ApplyHostOverride(scheme, host, port, is_secure);
     EXPECT_TRUE(changed);
-    const bool any_change = (host != "api.example.com") || (port != 443);
-    EXPECT_TRUE(any_change);
+    EXPECT_EQ(host, "localhost");
+    EXPECT_EQ(port, 8080);
 }
 
 } // namespace

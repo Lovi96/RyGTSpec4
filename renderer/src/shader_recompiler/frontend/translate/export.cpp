@@ -6,6 +6,8 @@
 #include "shader_recompiler/ir/position.h"
 #include "shader_recompiler/ir/reinterpret.h"
 #include "shader_recompiler/profile.h"
+#include "shader_recompiler/gt7_map.h"
+#include "shader_recompiler/info.h"
 #include "shader_recompiler/runtime_info.h"
 
 namespace Shader::Gcn {
@@ -220,6 +222,15 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
         if (needs_unorm_fixup) {
             // FIXME: Fix-up for GPUs where float-to-unorm rounding is off from expected.
             converted = ir.FPSub(converted, ir.Imm32(1.f / 127500.f));
+        }
+        // FIX-GT7-302: keep normal exports unchanged outside the two map passes.
+        if (info.pgm_hash == Gt7Map::Variant && mrt == IR::Attribute::RenderTarget0 && i < 3) {
+            const auto pass = ir.GetGt7MapPass();
+            const auto color = ir.GetVectorReg<IR::F32>(IR::VectorReg(252 + i));
+            const auto coverage = ir.GetVectorReg<IR::F32>(IR::VectorReg::V255);
+            converted = IR::F32{ir.Select(ir.IEqual(pass, ir.Imm32(Gt7Map::Foreground)), color,
+                                          ir.Select(ir.IEqual(pass, ir.Imm32(Gt7Map::Coverage)),
+                                                    coverage, converted))};
         }
         ir.SetAttribute(mrt, converted, i);
     }

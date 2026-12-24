@@ -9,11 +9,14 @@
 // frame's jobs; render targets start empty and are GPU-only.
 
 #pragma once
+#include "common/read_once.h"
 #include "ryty_gpu/native/layer_hash.h"
 #include "ryty_gpu/native/pending_image_work.h"
+#include "ryty_gpu/native/picture_ids.h"
 
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -95,10 +98,47 @@ struct SourceLink {
 
 class ImageEntry {
 public:
+    enum class Rewrite : u8 { None, Upload, Clear }; ///< see rewrite below
+
+    /// FEAT-SGT-087: what every bind of the picture reads or writes, in one cache line (a draw
+    /// binds a dozen pictures; these lay on five lines among the rest).
     // PERF-SGT-466
-    mutable std::array<u64, 3> stream_epochs{};
-    VideoCore::ImageInfo info;
+    alignas(64) mutable std::array<u64, 3> stream_epochs{};
+    std::atomic<u64> last_use{0};
+    /// FIX-202: the renderer's write clock when a storage buffer much larger than this small
+    /// texture last wrote over it, and the clock it was uploaded again for.
+    std::atomic<u64> gpu_rewritten{0};
+    u64 rewrite_seen = 0;
     std::unique_ptr<Rhi::Image> image;
+    bool from_cpu = false; ///< texture data the CPU wrote; render targets are GPU-only
+    std::atomic<bool> possible_depth_twin{true};
+    std::atomic<bool> needs_upload{false};
+    /// NAT-111: on a texture, a source was drawn since the renderer last copied them in.
+    std::atomic<bool> sources_dirty{false};
+    /// NAT-120: GPU work rewrote the guest memory of this render target from its first byte
+    /// (GT Sport clears depth buffers and pictures with a fill shader). Applied at the
+    /// target's next use: cleared with the fill pattern, or uploaded from memory. The stencil
+    /// plane (its own memory) only takes clears. Recorder thread only.
+    /// NAT-124: a fill of only the first bytes (a metadata clear in memory a picture shares)
+    /// clears only the rows they hold; other writes of part of a picture are left alone (its
+    /// picture is not in memory: uploading it wiped glows and the wet road's reflection).
+    Rewrite rewrite = Rewrite::None;
+    bool stencil_clear_pending = false;
+    /// Large enough and of enough layers for LayersRewritten to look at it (set as it is made).
+    bool large_layers = false;
+    // (end of that line)
+
+    /// FEAT-SGT-087: its number in PictureIds, given back as it is freed (0: none was left).
+    struct Id {
+        std::atomic<u16> value{0};
+        Id() = default;
+        Id(const Id&) = delete;
+        Id& operator=(const Id&) = delete;
+        ~Id() {
+            if (value) PictureIds::Return(value);
+        }
+    } id;
+    VideoCore::ImageInfo info;
     /// PERF-314: a write-back's re-tiling buffers (linear and tiled scratch, tiling parameters),
     /// kept for the next write-back of this picture instead of made each time (recorder only).
     std::unique_ptr<Rhi::Buffer> download_linear;
@@ -123,8 +163,6 @@ public:
     /// such a draw, and kept for pictures of up to 16 mips and 64 layers only. Other writes
     /// (storage, clears) count for every subresource. Guarded by sources_mutex.
     std::vector<u64> sub_versions;
-    /// NAT-111: on a texture, a source was drawn since the renderer last copied them in.
-    std::atomic<bool> sources_dirty{false};
     /// NAT-108: uploads since the renderer last looked (its report of busy textures).
     std::atomic<u32> upload_count{0};
     /// NAT-109: hash of the guest bytes last uploaded (small textures; 0: none), so a texture
@@ -144,16 +182,12 @@ public:
     std::atomic<bool> force_upload{false};
     // Sticky: a later CPU write does not replace untouched GPU-owned bytes.
     std::atomic<bool> gpu_backing_written{false};
-    bool from_cpu = false; ///< texture data the CPU wrote; render targets are GPU-only
-    std::atomic<bool> possible_depth_twin{true};
     /// PERF-GT7-765 (recorder only): what DepthTwinOf found, and the registry's generation before it looked
     /// (0: ask each time, as with several candidates, among which the last use decides).
     ImageEntry* twin_seen = nullptr;
     u64 twin_generation = 0;
-    std::atomic<bool> needs_upload{false};
     /// PERF-GTS-384: the frame of its last upload (see ImageRegistry::UploadDue).
     std::atomic<u64> upload_frame{UINT64_MAX};
-    std::atomic<u64> last_use{0};
     /// FIX-157: the frame it was made (how long a picture has been in use). A picture the GPU
     /// wrote is `kept` past its idle time while nothing else wrote its memory (its pages are
     /// watched from then on); `reused` once something does: nothing finds it any more and it
@@ -162,10 +196,6 @@ public:
     u64 made_frame = 0;
     /// DIAG-197 (diagnosis): why it was last marked stale (Stale, or 255: not yet).
     u8 last_stale = 255;
-    /// FIX-202: the renderer's write clock when a storage buffer much larger than this small
-    /// texture last wrote over it, and the clock it was uploaded again for.
-    std::atomic<u64> gpu_rewritten{0};
-    u64 rewrite_seen = 0;
     /// FIX-198: the native renderer's frame the picture was last written in, and the last frame
     /// before that one it was written in (0: none).
     std::atomic<u64> written_frame{0};
@@ -181,16 +211,7 @@ public:
     std::atomic<bool> reused{false};
     std::atomic<u64> foreign_clock{0};
 
-    /// NAT-120: GPU work rewrote the guest memory of this render target from its first byte
-    /// (GT Sport clears depth buffers and pictures with a fill shader). Applied at the
-    /// target's next use: cleared with the fill pattern, or uploaded from memory. The stencil
-    /// plane (its own memory) only takes clears. Recorder thread only.
-    /// NAT-124: a fill of only the first bytes (a metadata clear in memory a picture shares)
-    /// clears only the rows they hold; other writes of part of a picture are left alone (its
-    /// picture is not in memory: uploading it wiped glows and the wet road's reflection).
-    enum class Rewrite : u8 { None, Upload, Clear };
-    Rewrite rewrite = Rewrite::None;
-    std::array<u32, 2> rewrite_pattern{};
+    std::array<u32, 2> rewrite_pattern{}; ///< NAT-120: what `rewrite` clears it with
     u64 rewrite_bytes = 0; ///< how much of the picture's memory the fill wrote
     /// NAT-148: the renderer's write clock when the memory was rewritten: the picture's
     /// version once the rewrite is applied (later, at its next use), so targets drawn between
@@ -205,7 +226,6 @@ public:
     bool remembered_fill_pending = false;
     bool remembered_fill_invalid = false;
     std::shared_ptr<RememberedFillReceipt> remembered_fill_receipt;
-    bool stencil_clear_pending = false;
     u8 stencil_clear_value = 0;
     /// NEO-GTS-511: on a multi-sample depth image, the sample positions of the last draw that
     /// wrote it (samples 0: the standard ones), which its layout changes must carry. Recorder
@@ -342,6 +362,31 @@ public:
     /// OPT-002: changes whenever a picture is made or dropped (what Find returns may change).
     u64 Generation() const {
         return generation.load(std::memory_order_acquire);
+    }
+
+    /// FEAT-SGT-084: whether no picture over [begin, end) was made, dropped or reused after
+    /// generation since, from the last generation that touched each 1 MB of guest memory: no
+    /// lock, no history to run out of. The caller loads Generation() first: every change up
+    /// to it was stamped before it was published. Hashed stamps only ever say
+    /// "touched" too often. Unknown (-1) for ranges over 32 MB: ask Untouched.
+    int UntouchedRange(u64 since, VAddr begin, VAddr end) const {
+        const u64 first = begin >> StampShift, last = (std::max(end, begin + 1) - 1) >> StampShift;
+        if (last - first >= 32) return -1;
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        for (u64 g = first; g <= last; ++g) {
+            if (stamps[StampSlot(g)].load(std::memory_order_acquire) > since) return 0;
+        }
+        return 1;
+    }
+
+    /// FEAT-SGT-087: Generation(), once every change up to it is noted on the pictures it lies
+    /// over (PictureIds::touched). Where UntouchedRange's hashed stamps say "touched" about once in
+    /// 100 for one picture over a fifth of a frame, a record names a dozen and is asked frames
+    /// later. Not with a lock of the registry held.
+    u64 NotedGeneration() {
+        const u64 now = generation.load(std::memory_order_acquire);
+        const u64 noted = noted_generation.load(std::memory_order_acquire);
+        return noted >= now ? noted : NoteTouched();
     }
 
     /// NAT-100: whether uploads are queued (RecordUploads has work).
@@ -538,9 +583,17 @@ private:
     // NAT-109: images by the 64 KB granules of guest memory they cover (overlap queries look at
     // the granules of the range instead of every image).
     static constexpr u32 GranuleBits = 16;
+public:
     static constexpr u64 MaxIndexedSize = u64{1} << 30;
+
+private:
     std::shared_mutex granule_mutex;
     tsl::robin_map<u64, std::vector<ImageEntry*>, Common::AddressHash> granules; // PERF-GT7-721
+    /// PERF-SGT-475: a bit for each granule listed above, under the same mutex. Most ranges GPU work
+    /// writes hold no picture: that is seen here (a line covers 32 MB of guest memory) and not by a
+    /// failed look into the table for each granule.
+    static constexpr u64 MarkedGranules = u64{1} << (40 - GranuleBits);
+    std::vector<u64> granule_marks = std::vector<u64>(MarkedGranules / 64);
     void IndexEntry(ImageEntry& entry);
     u32 RetireTaken(std::vector<std::unique_ptr<ImageEntry>>& taken,
                     const std::function<void(ImageEntry&)>& on_evict);
@@ -601,6 +654,16 @@ private:
     Common::LeanMutex changes_mutex; // PERF-SGT-302: taken at every draw
     std::array<Change, 1024> changes{};
     u64 change_count = 0;
+    /// FEAT-SGT-084: by 1 MB of guest memory (hashed), the last generation that changed it.
+    static constexpr u32 StampShift = 20;
+    static constexpr u64 StampSlot(u64 granule) {
+        return (granule * 0x9E3779B97F4A7C15ull) >> 52; // 4096 slots, 32 KB
+    }
+    std::array<std::atomic<u64>, 4096> stamps{};
+    /// FEAT-SGT-087: every change up to this one is in PictureIds::touched.
+    std::atomic<u64> noted_generation{0};
+    std::mutex note_mutex;
+    u64 NoteTouched();
     /// Logs the ranges, then moves the generation on.
     void NoteChanges(std::span<const std::pair<VAddr, VAddr>> ranges, u8 kind = 0);
 
@@ -638,5 +701,299 @@ SourcePlace PartOf(const VideoCore::ImageInfo& part, const VideoCore::ImageInfo&
 
 /// FIX-197: SHADGT_NATIVE_TARGET_PARTS=0 turns target-of-targets links off (diagnosis).
 bool TargetPartsOn();
+
+/// FEAT-SGT-084: the bind memos' answers stay good while nothing over their own range changed,
+/// not while nothing anywhere did (SHADGT_RANGE_MEMOS=0: as before; SHADGT_RANGE_AB=1 with
+/// SHADGT_SEEN_AB: on and off by phase). Counts for the report (SHADGT_MEMO_COUNTS=1, or with
+/// SHADGT_SEEN_AB): what the memos answered and what moved their generations.
+enum MemoCounter : u32 {
+    MemoTexHit,        ///< a texture memo current as it was
+    MemoTexStampYes,   ///< checked again: the range stamps vouch for it
+    MemoTexStampNo,    ///< the range stamps say its range changed
+    MemoTexLogYes,     ///< checked again by the change log (range too wide, or stamps off)
+    MemoTexLogNo,      ///< the change log says changed, or too old to tell
+    MemoTexFull,       ///< looked up in full (and remembered)
+    MemoBufSame,       ///< a buffer memo at the same generation
+    MemoBufStampYes,   ///< an older one the range stamps vouch for
+    MemoBufNone,       ///< no memo for this buffer
+    MemoBufCut,        ///< unmap, view import, hard change or per-frame end moved
+    MemoBufTouched,    ///< the stamps say a region or mirror over it changed
+    MemoBufWide,       ///< over 16 granules: not checked by range
+    MemoBufListed,     ///< listed in place or per-frame memory: never by range (FIX-GTS-520)
+    MemoBufFrameTry,   ///< the mirror rule: tried only in the frame it was made
+    MemoBufSmall,      ///< a small buffer, copied at each bind (never remembered)
+    MemoBufNotMemo,    ///< written, no stage, or no size: never remembered
+    MemoMovePicMade, MemoMovePicEvicted, MemoMovePicReused,
+    MemoMoveRegion, MemoMovePromote, MemoMoveMirrorDrop, MemoMoveMirrorEvict, MemoMoveRegionDrop,
+    MemoMoveHard,
+    MemoMoveImport,    ///< a view imported (DirectMemory::ImportView)
+    MemoBufNoneInView, ///< no memo, and the full path ended in view (one could have served it)
+    MemoVerified,      ///< verify phase: vouched answers checked by the full path or the log
+    MemoVerifyDiffered,
+    MemoBindTicks,     ///< TSC ticks in the recorder's bind (BindStagesStable) and its draws
+    MemoBindDraws,
+    MemoPushTicks,     ///< FEAT-SGT-085: in PushBindings, of the same draws
+    MemoDrawTicks,     ///< in all of RecordDraw, and its calls
+    MemoDraws,
+    MemoSlotLookup,    ///< a heap slot the thread's cache did not hold
+    MemoSlotAgain,     ///< a texture memo's slots looked up: the memo is new
+    MemoSlotMoved,     ///< the same as a handle was dropped since
+    MemoSlotKept,      ///< FEAT-SGT-086: a handle was dropped since, but not one of the memo's
+    MemoSlotTicks,     ///< in the look-ups of MemoSlotLookup
+    MemoTablesAgain,   ///< tables whose slots were looked up again at the push: a handle was dropped
+    MemoTablesSwapped, ///< the same as a picture was swapped after the bind
+    MemoDrops, MemoDropHandles, MemoDropSlots, ///< times handles were dropped, how many, with a slot
+    /// DIAG-SGT-085 (the tables' verify phase): parts of draws seen in the last MemoChBack frames,
+    /// by how many frames back the same part was last the same (the last of each kind: in none).
+    MemoChDraws, MemoChNew,
+    MemoChFirst,
+    MemoChLast = MemoChFirst + 9 * 9 - 1, ///< MemoChKinds * (MemoChBack + 1)
+    /// FEAT-SGT-087: stages of draws with pictures or samplers, and TSC ticks in their binds.
+    MemoPicStages, MemoPicTicks,
+    MemoSetHit, MemoSetHitTicks, ///< those bound from a record
+    MemoSetNew,        ///< no record of these T#s and S#s
+    MemoSetTouched,    ///< a picture was made, dropped or reused over one of the record's
+    MemoSetSlots,      ///< one of its handles no longer has its slot
+    MemoSetSamplers,   ///< the samplers may differ (recycled, another bias or border table)
+    MemoSetNotPlain,   ///< a stage no record is kept for
+    /// Bound in full, but no record made: a picture that may appear by itself, one no memo was kept
+    /// of, one looked up by more than its own memory, a picture or sampler without a slot.
+    MemoSetUnfitNull, MemoSetUnfitNoMemo, MemoSetUnfitRange, MemoSetUnfitSlot,
+    MemoSetPlans,      ///< stages whose resource list was read again to plan them
+    MemoSetPlansMoved, ///< those with a plan of the same identity at another address
+    /// The verify phase, a few frames of 16: sets without a record, against the most alike set their
+    /// stage had in the three frames before.
+    MemoMissSets, MemoMissStage, ///< looked at; the stage had none then
+    MemoMissParts,     ///< T#s and S#s that differ
+    MemoMissAddress, MemoMissWord0, MemoMissWord1, MemoMissWord2, MemoMissWord3, ///< T#s, by word
+    MemoMissSampler,
+    MemoSetMade,
+    MemoSetAsked,      ///< pictures asked about one by one: the registry changed since
+    MemoSetSettled,    ///< pictures with something pending, brought up to date on a match
+    MemoSetUsed, MemoSetBytes, ///< records used, each once a frame, and their bytes
+    /// Pictures that move (PicturePlan::moving) looked up beside a record; those not found in their
+    /// memo, so that the stage was bound in full: it held another T#, a picture was made or dropped
+    /// there since, no slot; and places found to move, or to no longer.
+    MemoSetMoves, MemoSetMoveOther, MemoSetMoveChanged, MemoSetMoveSlot, MemoSetMoveTurned,
+    MemoSetVerified, MemoSetDiffered, MemoSetNotQuiet,
+    /// FEAT-SGT-088: draws whose set-up was timed (one in eight), and TSC ticks of its parts: the
+    /// dynamic state, the targets (resolved, synced, their writes noted), vertices and indices.
+    MemoSetupTimed, MemoSetupStateTicks, MemoSetupTargetTicks, MemoSetupVertexTicks,
+    MemoStateKept, MemoStateMade, ///< parts of the dynamic state (five a draw)
+    MemoStateVerified, MemoStateDiffered,
+    /// FEAT-SGT-089: draws that took the targets of the draw before as they were, and why others
+    /// did not: other registers or none known, another frame or list, a picture written or
+    /// refreshed since, other pictures (or another pipeline's outputs), a depth clear, work pending.
+    MemoPassKept, MemoPassRegs, MemoPassList, MemoPassWritten, MemoPassMemo, MemoPassClear,
+    MemoPassPending,
+    /// Draws whose writes were noted already, noted in full, and in full although the targets were
+    /// kept: the pass began again, a picture was written since, or the draw changed its targets.
+    MemoNoteKept, MemoNoteMade, MemoNotePass, MemoNoteWritten, MemoNoteOther,
+    MemoNoteWriteback, ///< passes not kept: a target goes back to guest memory
+    MemoPassVerified, MemoPassDiffered,
+    /// FEAT-SGT-090: draws whose vertex and index buffers came from a record (and those whose
+    /// record was the next of the last frame's order), had none, or had one that no longer held:
+    /// buffers cut, a region or mirror changed, one with pending work, a source read in place.
+    MemoVertexHit, MemoVertexNext, MemoVertexNone, MemoVertexCut, MemoVertexTouched,
+    MemoVertexPending, MemoVertexListed,
+    /// Draws no record is looked for, and full lookups no record is made of: a source read in
+    /// place, one without an owner found, more than two, room for none.
+    MemoVertexNotPlain, MemoVertexInPlace, MemoVertexNoOwner, MemoVertexWide, MemoVertexFull,
+    MemoVertexMade, MemoVertexAttributes, MemoVertexSources, ///< of the records made
+    MemoVertexVerified, MemoVertexDiffered,
+    /// FEAT-SGT-091: draws' stages with buffers, and TSC ticks in their binds.
+    MemoBufStages, MemoBufTicks,
+    /// PERF-SGT-472 to 475: dispatches; refreshes of regions and their pages; TSC ticks in them and in
+    /// the look for idle pictures; "written lately?" asked both ways, and with two answers.
+    MemoLeanDispatches, MemoLeanDispatchTicks, MemoLeanRefreshes, MemoLeanRefreshPages,
+    MemoLeanRefreshTicks, MemoLeanEvictTicks, MemoLeanAsked, MemoLeanDiffered,
+    /// FEAT-SGT-094: pixel stages with the last draw's input, those kept, and why the others were not;
+    /// kept ones bound in full and compared, and those that differed.
+    MemoKeepAsked, MemoKept, MemoKeepJob, MemoKeepList, MemoKeepStamp, MemoKeepPicture, MemoKeepOther,
+    MemoKeepChecked, MemoKeepDiffered,
+    /// FEAT-SGT-095: draws after a plain one, those repeated, and why the others were not (given up:
+    /// after they were bound); recorded in full and compared, and those that differed.
+    MemoRepeatAsked, MemoRepeated, MemoRepeatState, MemoRepeatPass, MemoRepeatGaveUp,
+    MemoRepeatChecked, MemoRepeatDiffered,
+    /// Counted by the recorder in one line of its own (BufferAreas::counts) and added once a frame:
+    /// stages bound from a plan, and with a plan that can't be used; buffers answered: none, user
+    /// data, copied, in a mirror, in a region, in a view, open-ended in a view or by the page table.
+    MemoAreaFirst,
+    MemoAreaStages = MemoAreaFirst, MemoAreaUnplanned,
+    MemoAreaNull, MemoAreaFlat, MemoAreaCopy, MemoAreaMirror, MemoAreaRegion, MemoAreaView,
+    MemoAreaOpenView, MemoAreaRow,
+    /// Buffers bound in full: written ones, special or large; small ones the GPU wrote lately or not
+    /// readable; the first of the frame, offered as a mirror; pages to copy in first; no area.
+    MemoAreaOldWritten, MemoAreaOldSpecial, MemoAreaOldLarge, MemoAreaOldWrote, MemoAreaOldOffer,
+    MemoAreaOldPending, MemoAreaOldNone, MemoAreaOldPart,
+    /// Areas made, found from another 64 KB of theirs, learnt from a full bind, not to be learnt;
+    /// stages planned.
+    MemoAreaMade, MemoAreaFound, MemoAreaLearnt, MemoAreaUnfit, MemoAreaPlans,
+    /// The verify phase: answers compared; other; other but a region, mirror or view changed
+    /// meanwhile; the same memory by another view; copies whose bytes were written in between.
+    MemoAreaVerified, MemoAreaDiffered, MemoAreaMoved, MemoAreaOtherView, MemoAreaBytes,
+    MemoAreaLast = MemoAreaBytes,
+    MemoCounters
+};
+inline constexpr u32 MemoChBack = 8;
+enum MemoChKind : u32 {
+    ChDraw,     ///< a draw: all of its parts but ChRow
+    ChDrawBound, ///< a draw: its pictures and samplers
+    ChSharp,    ///< a V# (address, size)
+    ChRow,      ///< where that buffer is bound (a copy's place is new every time)
+    ChFlat,     ///< a stage's flattened user data
+    ChFlatRest, ///< the same without its V#s
+    ChFlatRead, ///< and without the user registers (what was read from memory)
+    ChPicture, ChSampler,
+    MemoChKinds
+};
+static_assert(MemoChLast == MemoChFirst + MemoChKinds * (MemoChBack + 1) - 1);
+inline std::atomic<bool> g_range_memos{true};
+inline std::atomic<bool> g_range_verify{false}; ///< SHADGT_RANGE_AB's fifth phase
+inline std::array<std::atomic<u64>, MemoCounters> g_memo_counts{};
+
+inline bool MemoCountsOn() {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
+        const char* v = std::getenv("SHADGT_MEMO_COUNTS");
+        return (v && v[0] == '1') || std::getenv("SHADGT_SEEN_AB") != nullptr;
+    });
+    return on;
+}
+
+inline bool RangeMemosOn() {
+    static constinit Common::ReadOnce<bool> env_once;
+    const bool env = env_once([] {
+        const char* v = std::getenv("SHADGT_RANGE_MEMOS");
+        return !(v && v[0] == '0');
+    });
+    return env && g_range_memos.load(std::memory_order_relaxed);
+}
+
+/// FEAT-SGT-085 (bindless): the bind writes the stage tables itself (SHADGT_DIRECT_TABLES=0: by
+/// way of descriptor writes, as before; SHADGT_TABLES_AB=1 with SHADGT_SEEN_AB: by phase).
+inline std::atomic<bool> g_direct_tables{true};
+inline std::atomic<bool> g_direct_tables_verify{false}; ///< the fifth phase: both ways, compared
+inline bool DirectTablesOn() {
+    static constinit Common::ReadOnce<bool> env_once;
+    const bool env = env_once([] {
+        const char* v = std::getenv("SHADGT_DIRECT_TABLES");
+        return !(v && v[0] == '0');
+    });
+    return env && g_direct_tables.load(std::memory_order_relaxed);
+}
+
+/// FEAT-SGT-086 (bindless): a heap slot looked up before stays good until its own handle dies, not
+/// until any does (SHADGT_KEEP_SLOTS=0: as before; SHADGT_SLOTS_AB=1 with SHADGT_SEEN_AB: by phase).
+inline std::atomic<bool> g_keep_slots{true};
+inline bool KeepSlotsOn() {
+    static constinit Common::ReadOnce<bool> env_once;
+    const bool env = env_once([] {
+        const char* v = std::getenv("SHADGT_KEEP_SLOTS");
+        return !(v && v[0] == '0');
+    });
+    return env && g_keep_slots.load(std::memory_order_relaxed);
+}
+
+/// FEAT-SGT-087 (bindless): a stage's pictures and samplers are bound from the record of an earlier
+/// bind of the same T#s and S#s (SHADGT_PICTURE_SETS=0: one by one, as before; SHADGT_SETS_AB=1 with
+/// SHADGT_SEEN_AB: by phase).
+inline std::atomic<bool> g_picture_sets{true};
+inline std::atomic<bool> g_picture_sets_verify{false}; ///< the fifth phase: both ways, compared
+inline bool PictureSetsOn() {
+    static constinit Common::ReadOnce<bool> env_once;
+    const bool env = env_once([] {
+        const char* v = std::getenv("SHADGT_PICTURE_SETS");
+        return !(v && v[0] == '0');
+    });
+    return env && g_picture_sets.load(std::memory_order_relaxed);
+}
+
+/// FEAT-SGT-088 to 090: the fifth phase of SHADGT_SETUP_AB: a draw's set-up done both ways.
+inline std::atomic<bool> g_setup_verify{false};
+
+/// FEAT-SGT-094 (SHADGT_KEEP_PIXEL=1: on): a draw's pixel stage stays bound while the game leaves it
+/// as it was. FEAT-SGT-095 (SHADGT_REPEAT_DRAWS=1: on): a draw that changes neither state nor pipeline
+/// does only what is its own. Off by default: measured in GT7 on 2026-12-22 the two saved 0.46 ms of a
+/// 19.7 ms frame (paused), about 1% in the heavy parts of a moving replay.
+inline bool KeepPixelOn() {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
+        const char* v = std::getenv("SHADGT_KEEP_PIXEL");
+        return v && v[0] == '1';
+    });
+    return on;
+}
+inline bool RepeatDrawsOn() {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
+        const char* v = std::getenv("SHADGT_REPEAT_DRAWS");
+        return v && v[0] == '1';
+    });
+    return on;
+}
+/// SHADGT_KEEP_CHECK=<n>: every n-th of either is done in full instead and compared (0: none).
+inline u32 KeepCheckEvery() {
+    static const u32 every = [] {
+        const char* v = std::getenv("SHADGT_KEEP_CHECK");
+        return v ? u32(std::strtoul(v, nullptr, 10)) : 0u;
+    }();
+    return every;
+}
+/// SHADGT_KEEP_AB=1: both off and on in turns of 16 frames, compared (NativeRenderer::BufferAreasFrame);
+/// not with SHADGT_SEEN_AB, whose phases compare other things.
+inline bool KeepTurnsOn() {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
+        const char* v = std::getenv("SHADGT_KEEP_AB");
+        return v && v[0] == '1' && !std::getenv("SHADGT_SEEN_AB");
+    });
+    return on;
+}
+inline std::atomic<bool> g_keep_draws{true};
+/// FEAT-SGT-090: a draw's vertex and index buffers come from the record of an earlier draw with the
+/// same V#s and indices (SHADGT_VERTEX_RECORDS=0: looked up at every draw, as before;
+/// SHADGT_SETUP_AB: by phase).
+inline std::atomic<bool> g_vertex_records{true};
+inline bool VertexRecordsOn() {
+    static constinit Common::ReadOnce<bool> env_once;
+    const bool env = env_once([] {
+        const char* v = std::getenv("SHADGT_VERTEX_RECORDS");
+        return !(v && v[0] == '0');
+    });
+    return env && g_vertex_records.load(std::memory_order_relaxed);
+}
+
+/// For rare events (any thread): straight to the shared counts.
+inline void MemoCountNow(MemoCounter counter, u64 n = 1) {
+    if (MemoCountsOn()) g_memo_counts[counter].fetch_add(n, std::memory_order_relaxed);
+}
+
+/// FEAT-SGT-091 (the paired phase): TSC ticks in this thread's draws, and how many. PERF-SGT-472:
+/// in its dispatches, its refreshes of regions (some within those) and the look for idle pictures.
+struct DrawTicks {
+    u64 ticks = 0, draws = 0, dispatches = 0, refreshes = 0, evictions = 0;
+};
+inline thread_local DrawTicks t_draw_ticks;
+
+/// Counted on the thread, added to g_memo_counts every 4096 counts (no shared line a bind).
+inline void MemoCount(MemoCounter counter, u64 n = 1) {
+    if (!MemoCountsOn()) return;
+    struct Local {
+        std::array<u64, MemoCounters> counts{};
+        u32 since = 0;
+    };
+    static thread_local Local local;
+    local.counts[counter] += n;
+    if (++local.since >= 4096) {
+        local.since = 0;
+        for (u32 i = 0; i < MemoCounters; ++i) {
+            if (local.counts[i]) {
+                g_memo_counts[i].fetch_add(local.counts[i], std::memory_order_relaxed);
+                local.counts[i] = 0;
+            }
+        }
+    }
+}
 
 } // namespace Native

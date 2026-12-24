@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's barriers between runs, write versions and source refreshes, moved from vk_rasterizer_native.cpp.
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_ab.h"
@@ -220,10 +221,11 @@ void NativeRenderer::WrittenRange(const Native::ImageEntry* entry, const DrawnRa
 }
 
 bool NativeRenderer::SubVersionsOn() {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_SUB_VERSIONS"); // FIX-208 off: =0
         return !(env && env[0] == '0');
-    }();
+    });
     return on;
 }
 
@@ -246,6 +248,7 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
     if (!entry) {
         return;
     }
+    ++image_epoch; // FEAT-SGT-089
     auto* written = const_cast<Native::ImageEntry*>(entry);
 #if !defined(NDEBUG)
     const bool watched = Native::WatchedTexture(entry->info.guest_address,
@@ -355,10 +358,11 @@ bool NativeRenderer::WholeSourcesOn() {
     // Off unless SHADGT_NATIVE_WHOLE_SOURCES=1: it did not change the black-cockpit rate it was
     // written for (64% of frames with and without), and a whole's version counted as its parts'
     // could pick its older mip 0 over a fresher plain target of the same memory.
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_WHOLE_SOURCES");
         return env && env[0] == '1';
-    }();
+    });
     return on;
 }
 
@@ -399,6 +403,7 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
         }
         return;
     }
+    ++image_epoch; // FEAT-SGT-089: the next draw into one of its sources marks it again
     // FIX-207: textures made of a target that is itself made of targets. GT7 draws each
     // reflection probe into a 128x128 cube target and its mips 1-7 as targets of their own
     // (FIX-197 copies those into the cube target), and the lighting samples the probe through a
@@ -862,10 +867,11 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
     // from memory (which never holds what the GPU wrote), stayed zero, so one map in two put the
     // whole scene in shadow: the flickering dark band at Alsace. Vulkan copies no colour image
     // into a depth one, so the picture goes through a buffer.
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_DEPTH_TWINS");
         return !(env && env[0] == '0');
-    }();
+    });
     const auto& info = entry.info;
     if (!on || entry.from_cpu || !entry.image || info.num_samples != 1 ||
         info.props.has_stencil ||
@@ -986,10 +992,11 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
 }
 
 bool NativeRenderer::PartSyncOn() {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_PART_SYNC"); // FIX-210 off: =0
         return !(env && env[0] == '0');
-    }();
+    });
     return on;
 }
 
@@ -1237,6 +1244,37 @@ void NativeRenderer::DiagWrites(const Targets* targets, const DrawBindings& b) {
     }
 }
 
+void NativeRenderer::VerifyNotedWrites(const Targets& targets) {
+    // FEAT-SGT-089, the verify phase: noted again, these writes would change nothing but clocks.
+    const Stream& s = Ctx().stream;
+    bool noted = true;
+    const auto look = [&](const Native::ImageEntry* entry) {
+        if (!entry) return;
+        auto* target = const_cast<Native::ImageEntry*>(entry);
+        noted = noted && s.written.Contains(entry, s.hud) && s.attach_dirty.Contains(entry, s.hud) &&
+                target->write_version.load(std::memory_order_relaxed) != 0 &&
+                target->written_frame.load(std::memory_order_relaxed) == frame &&
+                target->rewrite == Native::ImageEntry::Rewrite::None;
+        std::scoped_lock lock{target->sources_mutex};
+        for (const auto* texture : target->dependents) {
+            noted = noted && texture->sources_dirty.load(std::memory_order_relaxed);
+        }
+    };
+    for (const auto* entry : targets.colors) look(entry);
+    look(targets.depth);
+    Native::MemoCount(Native::MemoPassVerified);
+    if (!noted) {
+        Native::MemoCount(Native::MemoPassDiffered);
+        static std::atomic<u32> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 20) {
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-089: a draw's writes into {:#x} were not all noted",
+                        targets.colors[0] ? targets.colors[0]->info.guest_address
+                        : targets.depth   ? targets.depth->info.guest_address
+                                          : 0);
+        }
+    }
+}
+
 void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, bool depth_only_read) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::NoteWrites}; // DIAG-SGT-023
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
@@ -1309,7 +1347,15 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, b
     for (const auto* entry : b.sampled) {
         s.read.Add(entry, s.hud); // NAT-140
     }
-    if (targets) {
+    if (targets && WritesAlreadyNoted(*targets)) { // FEAT-SGT-089
+        Native::MemoCount(Native::MemoNoteKept);
+        if (Native::g_setup_verify.load(std::memory_order_relaxed)) {
+            VerifyNotedWrites(*targets);
+        }
+    } else if (targets) {
+        SetupClock clock{Ctx().setup_timed, Native::MemoSetupTargetTicks};
+        Native::MemoCount(Native::MemoNoteMade);
+        bool each_draw = false; // a target goes back to guest memory: looked at at every draw
         const auto attached = [&](const Native::ImageEntry* entry) {
             s.attach_dirty.Add(entry, s.hud); // NAT-140
         };
@@ -1324,8 +1370,10 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, b
                 const u64 size = entry->info.guest_size;
                 const auto initial = Native::ClassifyHighCpuWriteback(entry->info.guest_address,
                     size, NativeInplaceFrom(), 0, 0, extra_cpu_writebacks, writeback_size(*entry));
+                each_draw |= initial == Native::HighCpuWriteback::Admit ||
+                             initial == Native::HighCpuWriteback::OverLimit;
                 if (initial == Native::HighCpuWriteback::Existing) {
-                    QueueWriteback(entry); // Preserve all pre-existing GTS cases.
+                    each_draw |= QueueWriteback(entry); // Preserve all pre-existing GTS cases.
                 } else if (initial == Native::HighCpuWriteback::Admit &&
                            std::ranges::find(writebacks, entry) == writebacks.end()) {
                     auto* direct = r.buffer_cache.GetDirectMemory();
@@ -1373,6 +1421,8 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, b
             }
         }
         if (!depth_only_read) note(targets->depth); // PERF-GT7-426: attached for reading, nothing stored
+        // (Not kept after a draw that only read its depth: the next one may write it.)
+        KeepPass(*targets, !each_draw && !depth_only_read); // FEAT-SGT-089
     }
     for (const auto* entry : b.stored) {
         note(entry);

@@ -138,12 +138,14 @@ const char* BoundName(u8 bound) {
     return names[std::min<u8>(bound, 5)];
 }
 
+#ifdef RYTY_GPU // FIX-SGT-478
 // Why a guarded read failed: page tracking (the renderer's own protection), or not the game's.
 const char* Unreadable(u64 base, u64 size) {
     if (Core::RytyMemory::TrackingMadeUnreadable(base)) return "protected by page tracking";
     if (!Core::RytyMemory::IsGuestReadable(base, size)) return "not mapped or not readable";
     return "the read faulted";
 }
+#endif
 
 // DIAG-SGT-474: the work's inputs as noted when it was recorded.
 void LogInputs(const DrawInputs& in) {
@@ -190,6 +192,7 @@ void LogInputs(const DrawInputs& in) {
 
 // DIAG-SGT-474: the inputs as memory holds them now (the game may have rewritten them since).
 void LogMemoryNow(const DrawInputs& in) {
+#ifdef RYTY_GPU
     u64 lowest = ~0ull, highest = 0, restarts = 0;
     bool have_indices = false;
     for (u32 i = 0; i < in.count; ++i) {
@@ -246,6 +249,7 @@ void LogMemoryNow(const DrawInputs& in) {
                      : length == 0 ? std::string{"empty (size 0)"}
                                    : std::string{Unreadable(r.base, length)});
     }
+#endif
 }
 
 } // namespace

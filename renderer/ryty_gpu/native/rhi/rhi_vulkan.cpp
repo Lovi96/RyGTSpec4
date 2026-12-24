@@ -25,6 +25,7 @@
 
 #include "common/allocation_pressure_retry.h"
 #include "common/assert.h"
+#include "common/bindless_switch.h"
 #include "common/thread.h"
 #include "common/logging/log.h"
 #include "ryty_gpu/native/rhi/rhi_vulkan.h"
@@ -1042,10 +1043,15 @@ static void LogHeapsOnFailure(VmaAllocator allocator, const char* what, u64 size
     LOG_WARNING(Render_Vulkan, "FIX-SGT-140: {} of {} {} failed; {}", what, size, unit, heaps);
 }
 
-std::unique_ptr<Buffer> VulkanDevice::CreateBuffer(const BufferDesc& desc) {
+std::unique_ptr<Buffer> VulkanDevice::CreateBuffer(const BufferDesc& asked) {
 #ifdef RYGT_VR_DEV
-    const BigMade big{desc.size, std::string(desc.name)}; // DIAG-GT7-805
+    const BigMade big{asked.size, std::string(asked.name)}; // DIAG-GT7-805
 #endif
+    // FEAT-SGT-082 (bindless): a shader reads any storage or uniform buffer by its address.
+    BufferDesc desc = asked;
+    if (Common::BindlessOn() && (desc.usage & (BufferUsageStorage | BufferUsageUniform))) {
+        desc.usage |= BufferUsageDeviceAddress;
+    }
 #ifndef NDEBUG
     const auto allocation_start = std::chrono::steady_clock::now();
 #endif

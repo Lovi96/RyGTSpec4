@@ -738,18 +738,43 @@ TEST_F(GcnTest, addk_i32_overflow_scc) {
     EXPECT_EQ(*no_overflow, 0U);
 }
 
-TEST_F(GcnTest, bitcmp1_b64_bit32) {
+TEST_F(GcnTest, bitcmp_b64_boundaries) {
     auto runner = gcn_test::Runner::instance().value();
-    const std::array<u64, 3> instructions{
-        SOPC(OpcodeSOPC::S_BITCMP1_B64, SOperand8::S0, SOperand8::S2).Get(),
-        SOP2(OpcodeSOP2::S_CSELECT_B32, SOperand7::S0, SOperand8::Const1, SOperand8::Const0).Get(),
-        VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0, SOperand9::S0).Get(),
-    };
-    const auto spirv = TranslateToSpirv(instructions);
 
-    auto result = runner->run<u32>(spirv, std::array{0U, 1U, 32U, 0U});
-    ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(*result, 1U);
+    // FIX-SGT-478
+    struct BitCase {
+        u32 low;
+        u32 high;
+        u32 index;
+        bool bit;
+    };
+    constexpr BitCase cases[]{
+        {0x80000000U, 0U, 31U, true},
+        {0U, 1U, 32U, true},
+        {1U, 0U, 32U, false},
+        {0U, 0x80000000U, 63U, true},
+        {1U, 0U, 64U, true},
+        {2U, 0U, 64U, false},
+    };
+
+    for (const auto opcode : {OpcodeSOPC::S_BITCMP0_B64, OpcodeSOPC::S_BITCMP1_B64}) {
+        const bool compare_to_one = opcode == OpcodeSOPC::S_BITCMP1_B64;
+        const std::array<u64, 3> instructions{
+            SOPC(opcode, SOperand8::S0, SOperand8::S2).Get(),
+            SOP2(OpcodeSOP2::S_CSELECT_B32, SOperand7::S0, SOperand8::Const1, SOperand8::Const0)
+                .Get(),
+            VOP1(OpcodeVOP1::V_MOV_B32, VOperand8::V0, SOperand9::S0).Get(),
+        };
+        const auto spirv = TranslateToSpirv(instructions);
+        for (const auto& [low, high, index, bit] : cases) {
+            SCOPED_TRACE(::testing::Message()
+                         << "compare_to_one=" << compare_to_one << ", index=" << index
+                         << ", bit=" << bit);
+            const auto result = runner->run<u32>(spirv, std::array<u32, 4>{low, high, index, 0});
+            ASSERT_TRUE(result.has_value());
+            EXPECT_EQ(*result, u32{bit == compare_to_one});
+        }
+    }
 }
 
 TEST_F(GcnTest, subb_u32_clears_vcc) {

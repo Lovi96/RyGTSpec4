@@ -9,6 +9,7 @@
 #include <span>
 #include <vector>
 #include "common/types.h"
+#include "video_core/renderer_vulkan/present_watchdog.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/ryty_dlssg.h"
@@ -30,12 +31,13 @@ bool IsHybridDlssGActive();
 #endif
 
 /// FIX-SGT-292: marks a driver call the present watchdog watches while it runs: one that does not
-/// return for 5 s makes the watchdog check the device, and a lost device ends the game. gpu_work:
-/// the call waits for submitted GPU work only (a fence or timeline), so past SHADGT_GPU_WAIT_LIMIT
-/// that work counts as lost too; acquire and present also wait for the window and are not.
+/// return for 5 s makes the watchdog check the device, and a lost device ends the game. A call
+/// that waits for submitted GPU work only (a fence or timeline) also ends it past
+/// SHADGT_GPU_WAIT_LIMIT: that work counts as lost. Acquire and present, which wait for the window
+/// too, and waits for work not submitted yet (FIX-SGT-481) have no such limit.
 class DeviceWaitWatch {
 public:
-    explicit DeviceWaitWatch(const char* name, bool gpu_work);
+    explicit DeviceWaitWatch(const char* name, WatchedWork work);
     ~DeviceWaitWatch();
     DeviceWaitWatch(const DeviceWaitWatch&) = delete;
     DeviceWaitWatch& operator=(const DeviceWaitWatch&) = delete;

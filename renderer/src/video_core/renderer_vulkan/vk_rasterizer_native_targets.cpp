@@ -1,10 +1,40 @@
 // REFACTOR-SGT-308: NativeRenderer's render targets, wide UI and stage binding, moved from vk_rasterizer_native.cpp.
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+
+#include "ryty_gpu/gt7_menu_layout.h"
 
 namespace Vulkan {
 
+u32 RytyGt7MenuHeight(u32 registered_width, u32 registered_height);
+
 namespace {
 
+
+// FIX-GT7-282: each native tall-menu flip uses the same VideoOut allocation height.
+// A slot can get its first draw after the menu resize and otherwise keep a short backing
+// while the other slots reuse full-height images. Keep the original draw extent in ResolveTargets.
+u32 Gt7TallFlipBackingHeight(const VideoCore::ImageInfo& info) {
+    static const bool tall_gt7 = Common::IsGt7() && Gt7MenuLayout::Is16By10(RytyDisplayAspect());
+    if (!tall_gt7 || info.pixel_format != vk::Format::eA2B10G10R10UnormPack32 ||
+        info.num_samples != 1 || info.resources.levels != 1 || info.resources.layers != 1 ||
+        info.array_mode == AmdGpu::ArrayMode::ArrayLinearGeneral ||
+        !IsDisplayAddress(info.guest_address) || RytyGt7NativeDlssMenu()) {
+        return info.size.height;
+    }
+    std::scoped_lock lock{g_display_slots_mutex};
+    const auto count = g_display_slot_count.load(std::memory_order_relaxed);
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto& slot = g_display_slots[index];
+        if (slot.address.load(std::memory_order_relaxed) == info.guest_address &&
+            slot.extent.width == info.size.width && slot.pitch == info.pitch &&
+            slot.extent.height > info.size.height &&
+            RytyGt7MenuHeight(slot.extent.width, slot.extent.height) == info.size.height) {
+            return slot.extent.height;
+        }
+    }
+    return info.size.height;
+}
 
 void LogWide(const char* what) {
     static std::atomic<u32> logged{};
@@ -377,14 +407,168 @@ bool NativeRenderer::TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPip
     return true;
 }
 
+bool NativeRenderer::PassIsKept(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline) {
+#if defined(NDEBUG)
+    static constinit Common::ReadOnce<bool> allowed_once;
+    const bool allowed = allowed_once([&] { return !Common::DiagnosticsBuilt && !ParallelRecordingRequested(); });
+#else
+    static constexpr bool allowed = false; // debug builds watch every target
+#endif
+    if (!allowed || !AmdGpu::KeepPassOn()) {
+        return false;
+    }
+    const auto no = [](Native::MemoCounter why) {
+        Native::MemoCount(why);
+        return false;
+    };
+    const Stream& s = Ctx().stream;
+    const auto& kept = s.kept_pass;
+    const auto* const versions = r.liverpool->DrawRegVersions();
+    if (!versions || kept.registers != versions->at[AmdGpu::RegVersions::Targets] ||
+        r.FrameDumpCollecting() || Native::OrderedTiming::Enabled()) {
+        return no(Native::MemoPassRegs);
+    }
+    if (kept.frame != frame || kept.list != s.serial) {
+        return no(Native::MemoPassList);
+    }
+    if (kept.written != image_epoch) {
+        return no(Native::MemoPassWritten);
+    }
+    const TargetsMemo& m = Ctx().targets_memo;
+    if (!m.valid || kept.memo != m.serial ||
+        m.generation != registry->Generation() + unmap_generation.load(std::memory_order_relaxed) ||
+        m.mrt_mask != pipeline.GetGraphicsKey().mrt_mask) {
+        return no(Native::MemoPassMemo);
+    }
+    const auto& control = regs.depth_control;
+    const bool depth_used = (control.depth_enable && regs.depth_buffer.DepthValid()) ||
+                            (control.stencil_enable && regs.depth_buffer.StencilValid());
+    if (depth_used != m.depth_used ||
+        (depth_used && m.depth_flags != (u32(control.depth_enable) |
+                                         (u32(control.stencil_enable) << 1) |
+                                         (u32(control.depth_write_enable) << 2)))) {
+        return no(Native::MemoPassMemo);
+    }
+    if (depth_used &&
+        DepthStencilClearAspects(regs.depth_buffer, control, regs.depth_render_control, false)) {
+        return no(Native::MemoPassClear);
+    }
+    // What other threads and the uploads ask of a picture without writing it (ApplyRewrite,
+    // RefreshSources).
+    const auto pending = [](const Native::ImageEntry* entry) {
+        return entry && (entry->rewrite != Native::ImageEntry::Rewrite::None ||
+                         entry->stencil_clear_pending ||
+                         entry->sources_dirty.load(std::memory_order_relaxed) ||
+                         (entry->from_cpu && entry->needs_upload.load(std::memory_order_acquire)));
+    };
+    for (u32 cb = 0; cb < m.num_colors; ++cb) {
+        if (pending(m.targets.colors[cb])) return no(Native::MemoPassPending);
+    }
+    if (pending(m.targets.depth)) return no(Native::MemoPassPending);
+    Native::MemoCount(Native::MemoPassKept);
+    return true;
+}
+
+bool NativeRenderer::PassStillKept(const Targets& targets) {
+    const auto& kept = Ctx().stream.kept_pass;
+    if (!Ctx().pass_kept || kept.written != image_epoch || kept.depth != targets.depth ||
+        kept.colors != targets.colors ||
+        std::memcmp(&kept.color_ranges, &targets.color_ranges, sizeof(kept.color_ranges)) != 0 ||
+        Ctx().targets_memo.generation !=
+            registry->Generation() + unmap_generation.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    // A picture made since may be a source of one of them.
+    return std::ranges::none_of(targets.colors, [](const Native::ImageEntry* entry) {
+        return entry && entry->sources_dirty.load(std::memory_order_relaxed);
+    });
+}
+
+bool NativeRenderer::WritesAlreadyNoted(const Targets& targets) {
+    if (!Ctx().pass_kept) {
+        return false;
+    }
+    const Stream& s = Ctx().stream;
+    const auto& kept = s.kept_pass;
+    const auto no = [](Native::MemoCounter why) {
+        Native::MemoCount(why);
+        return false;
+    };
+    if (kept.pass != s.pass_serial || kept.list != s.serial || !s.rendering) {
+        return no(Native::MemoNotePass);
+    }
+    if (kept.written != image_epoch) {
+        return no(Native::MemoNoteWritten);
+    }
+    if (kept.depth != targets.depth || kept.colors != targets.colors ||
+        std::memcmp(&kept.color_ranges, &targets.color_ranges, sizeof(kept.color_ranges)) != 0) {
+        return no(Native::MemoNoteOther);
+    }
+    return true;
+}
+
+void NativeRenderer::KeepPass(const Targets& targets, bool whole) {
+    Stream& s = Ctx().stream;
+    auto& kept = s.kept_pass;
+    const TargetsMemo& m = Ctx().targets_memo;
+    const auto* const versions = AmdGpu::KeepPassOn() ? r.liverpool->DrawRegVersions() : nullptr;
+    if (!versions || !m.valid || !whole || !s.rendering) {
+        kept.registers = 0;
+        if (versions && !whole) Native::MemoCount(Native::MemoNoteWriteback);
+        return;
+    }
+    kept.registers = versions->at[AmdGpu::RegVersions::Targets];
+    kept.frame = frame;
+    kept.list = s.serial;
+    kept.pass = s.pass_serial;
+    kept.written = image_epoch;
+    kept.memo = m.serial;
+    kept.depth = targets.depth;
+    kept.colors = targets.colors;
+    kept.color_ranges = targets.color_ranges;
+}
+
 bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline,
                                     Targets& out) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Targets}; // DIAG-SGT-023
-    static const bool reuse = [] {
+    static constinit Common::ReadOnce<bool> reuse_once;
+    const bool reuse = reuse_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_REUSE");
         return !(env && env[0] == '0');
-    }();
+    });
     const bool memo = reuse && Native::WatchedTextures().empty() && !r.FrameDumpActive();
+    Ctx().pass_kept = memo && PassIsKept(regs, pipeline); // FEAT-SGT-089
+    if (Ctx().pass_kept) {
+        if (!Native::g_setup_verify.load(std::memory_order_relaxed)) {
+            out = Ctx().targets_memo.targets; // (without clears, see where it is filled)
+            return true;
+        }
+        const Targets kept = Ctx().targets_memo.targets;
+        const u64 recorded = Ctx().stream.resource_recording_serial;
+        const u64 written = image_epoch;
+        const bool found = TargetsFromMemo(regs, pipeline, out);
+        const bool same = found && recorded == Ctx().stream.resource_recording_serial &&
+                          written == image_epoch && out.state == kept.state &&
+                          out.colors == kept.colors && out.depth == kept.depth &&
+                          out.color_formats == kept.color_formats &&
+                          std::memcmp(&out.color_ranges, &kept.color_ranges,
+                                      sizeof(kept.color_ranges)) == 0;
+        Native::MemoCount(Native::MemoPassVerified);
+        if (!same) {
+            Native::MemoCount(Native::MemoPassDiffered);
+            static std::atomic<u32> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 20) {
+                LOG_WARNING(Render_Vulkan,
+                            "FEAT-SGT-089: kept targets are not the draw's: found {}, recorded {}, "
+                            "written {}, state {}, pictures {}",
+                            found, recorded != Ctx().stream.resource_recording_serial,
+                            written != image_epoch, out.state == kept.state,
+                            out.colors == kept.colors && out.depth == kept.depth);
+            }
+        }
+        if (found) return true;
+        Ctx().pass_kept = false;
+    }
     if (memo && TargetsFromMemo(regs, pipeline, out)) return true;
     const u64 generation = registry->Generation() + unmap_generation.load(std::memory_order_relaxed);
     bool htile_meta = false;
@@ -408,7 +592,21 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
             continue;
         }
         const VideoCore::TextureCache::ImageDesc desc{col_buf, r.liverpool->DrawCbExtent(cb)};
-        Native::ImageEntry* entry = registry->Find(desc.info, true, frame);
+        const u32 backing_height = Gt7TallFlipBackingHeight(desc.info);
+        Native::ImageEntry* entry = nullptr;
+        if (backing_height != desc.info.size.height) {
+            auto backing = desc.info;
+            backing.size.height = backing_height;
+            backing.UpdateSize();
+            entry = registry->Find(backing, true, frame);
+            if (entry && entry->made_frame == frame) {
+                // Retire any shorter target created before the first full-height draw.
+                registry->Find(desc.info, true, frame, false);
+            }
+        }
+        if (!entry) {
+            entry = registry->Find(desc.info, true, frame);
+        }
         if (!entry) {
             NATIVE_DIAGNOSTIC(++stats.null_images);
             continue;
@@ -564,6 +762,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
     TargetsMemo& m = Ctx().targets_memo; // OPT-013
     m.valid = memo;
     if (memo) {
+        ++m.serial; // FEAT-SGT-089
         m.generation = generation;
         m.mrt_mask = key.mrt_mask;
         m.color_mode = u32(regs.color_control.mode);
@@ -585,6 +784,14 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
         m.db_extent = r.liverpool->DrawDbExtent();
         m.htile_meta = htile_meta;
         m.targets = out;
+        // FEAT-SGT-089: remembered without this draw's clears (each draw has its own).
+        for (auto& attachment : m.targets.state.color_attachments) {
+            attachment.is_clear = false;
+            attachment.clear_value = std::array<u32, 4>{};
+        }
+        auto& depth = m.targets.state.depth_stencil_attachment;
+        depth.depth_clear = depth.stencil_clear = false;
+        depth.clear_value = {};
     }
     return true;
 }
@@ -615,6 +822,20 @@ void NativeRenderer::BindStagesStable(std::span<const Shader::Info* const> stage
 
 void NativeRenderer::BindStages(std::span<const Shader::Info* const> stages,
                                 const AmdGpu::Regs& regs, bool compute, DrawBindings& b) {
+    // FEAT-SGT-083 (M3): a retained draw's slots from the first, sized for the whole draw now
+    // (a slot bound from must not move while the draw binds).
+    Ctx().texture_cursor = Ctx().buffer_cursor = 0;
+    if (RetainedSlots* const slots = Ctx().active_slots) {
+        size_t images = 0, buffers = 0;
+        for (const auto* stage : stages) {
+            if (stage) {
+                images += stage->images.size();
+                buffers += stage->buffers.size();
+            }
+        }
+        if (slots->textures.size() < images) slots->textures.resize(images);
+        if (slots->buffers.size() < buffers) slots->buffers.resize(buffers);
+    }
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     const u64 nulls_before = stats.null_images; // DIAG-170
     const auto reasons_before = stats.null_reasons;
@@ -625,11 +846,20 @@ void NativeRenderer::BindStages(std::span<const Shader::Info* const> stages,
             total += stage->buffers.size() + stage->images.size() + stage->samplers.size();
         }
     }
-    b.writes.reserve(total);
+    BeginTables(stages, b); // FEAT-SGT-085
+    if (!b.TablesOnly()) b.writes.reserve(total);
     std::array<StageResourceBindings, Shader::MaxStageTypes> plans{};
+    // FEAT-SGT-094: the pixel stage (the first) may be the last draw's already. Else it is noted for the
+    // next draw, when all of it was bound in the ways whose answers PixelStamps knows.
+    const bool pixel_kept = !compute && b.pixel.kept;
+    const auto* const pixel = compute || stages.empty() ? nullptr : stages[0];
+    bool note_pixel = !pixel_kept && pixel && r.Rec().pixel_run != 0 && KeepAllowed() && b.TablesOnly() &&
+                      !(pixel->buffers.empty() && pixel->images.empty() && pixel->samplers.empty());
+    DrawBindings::Pixel noted;
+    if (note_pixel) noted.stamps = PixelStampsNow(regs);
     for (u32 i = 0; i < stages.size(); ++i) {
         const auto* stage = stages[i];
-        if (!stage) {
+        if (!stage || (i == 0 && pixel_kept)) {
             continue;
         }
         // SHD-002: each stage binds in its own set, from its own start.
@@ -638,16 +868,49 @@ void NativeRenderer::BindStages(std::span<const Shader::Info* const> stages,
         auto buffer_binding = plans[i].buffers;
         PhaseClock clock{stats.phase_ns[2]};
         PartClock part{compute ? &stats.dispatch_bind_ns[1] : nullptr}; // DIAG-GT7-004
-        BindBuffers(*stage, regs, compute, buffer_binding, b);
+        // FEAT-SGT-091
+        const u64 from = Native::MemoCountsOn() && !compute ? __rdtsc() : 0;
+        if (compute || !BindPlannedBuffers(*stage, regs, buffer_binding, b)) {
+            BindBuffers(*stage, regs, compute, buffer_binding, b);
+            if (i == 0) note_pixel = false;
+        }
+        if (i == 0 && note_pixel) {
+            note_pixel = !b.failed && !b.writes_buffers && b.gpu_writes.empty() && !b.region_writeback &&
+                         b.diag_records == 0;
+            noted.buffers = u32(b.buffers.size());
+        }
+        if (from) {
+            Native::MemoCount(Native::MemoBufTicks, __rdtsc() - from);
+            Native::MemoCount(Native::MemoBufStages);
+        }
     }
     for (u32 i = 0; i < stages.size(); ++i) {
-        if (const auto* stage = stages[i]) {
+        if (const auto* stage = stages[i]; stage && !(i == 0 && pixel_kept)) {
             auto texture_binding = plans[i].textures;
             PhaseClock clock{stats.phase_ns[3]};
             PartClock part{compute ? &stats.dispatch_bind_ns[2] : nullptr}; // DIAG-GT7-004
-            BindTextures(*stage, regs, texture_binding, b);
+            if (compute) {
+                BindTextures(*stage, regs, texture_binding, b);
+            } else {
+                const bool plain = BindPictures(*stage, regs, texture_binding, b); // FEAT-SGT-087
+                if (i == 0 && note_pixel) {
+                    note_pixel = plain && b.stored.empty();
+                    noted.images = u32(b.images.size());
+                    noted.sampled = u32(b.sampled.size());
+                }
+            }
         }
     }
+    if (note_pixel && !b.failed) {
+        noted.run = r.Rec().pixel_run;
+        noted.stage = pixel;
+        noted.identity = pixel->identity;
+        noted.job = AmdGpu::t_recorder_jobs;
+        noted.frame = frame;
+        std::copy_n(b.push.buf_offsets.begin(), noted.offsets.size(), noted.offsets.begin());
+        b.pixel = noted;
+    }
+    if (!compute) CheckKeptPixel(b);
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     // DIAG-169 (diagnosis, SHADGT_WATCH_DRAW_TEXTURE=<w>x<h>[,<w>x<h>...]): for draws sampling a
     // picture of that size, what guest memory holds now under each buffer they read.

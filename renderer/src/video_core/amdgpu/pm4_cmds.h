@@ -240,6 +240,8 @@ struct PM4CmdNop {
         SetSsharpInUdata = 0x68750006u,     ///< Indicates that S# will be set in the next packet
         DebugColorMarkerPush = 0x6875000eu, ///< Begin of GPU event scope with color
         WorldSpaceHudDraw = 0x52594757u, ///< RyGT: the preceding draw belongs to a world-space label
+        DrawTagMagic = 0x52590000u,      ///< RyGT (free78; free80: its high half only): data_block[1] of a draw's
+                                         ///< trailing NOP is magic | tag bits 47..32, [2] tag bits 31..0
         PatchedFlip = 0x68750776u,          ///< Patched flip marker
         PrepareFlip = 0x68750777u,          ///< Flip marker
         PrepareFlipLabel = 0x68750778u,     ///< Flip marker with label address
@@ -250,6 +252,17 @@ struct PM4CmdNop {
     static bool FollowsWorldSpaceDraw(std::span<const u32> next) {
         return next.size() >= 4 && next[0] == PM4Type3Header{PM4ItOpcode::Nop, 2}.raw &&
                next[1] == WorldSpaceHudDraw;
+    }
+
+    /// FEAT-SGT-079 (free78): the identity tag a draw writer left in the draw's trailing NOP, or 0. free80: 48 bits,
+    /// data_block[1] = the magic's high half | tag bits 47..32, [2] = tag bits 31..0 ([0] stays CarSign's). The NOP the
+    /// game reserves has three data dwords, so 48 bits is what fits beside CarSign's word and a 16-bit magic.
+    static u64 DrawTagOf(std::span<const u32> next) {
+        if (next.size() < 4 || next[0] != PM4Type3Header{PM4ItOpcode::Nop, 2}.raw ||
+            (next[2] & 0xffff0000u) != DrawTagMagic) {
+            return 0;
+        }
+        return u64(next[2] & 0xffffu) << 32 | next[3];
     }
 };
 

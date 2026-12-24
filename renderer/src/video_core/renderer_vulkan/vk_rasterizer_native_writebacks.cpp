@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's image writebacks, upload chunks and descriptor pools, moved from vk_rasterizer_native.cpp.
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "video_core/renderer_vulkan/card_writes.h"
 #include "ryty_gpu/ryty_vr_in_place.h"
@@ -38,7 +39,7 @@ static bool GtsCpuWritebackNow(const Native::ImageEntry* entry) {
 // ~100 such pictures a frame: on its pre-race screens ~210 write-backs a frame, nearly all tiled (a
 // copy, a tiling dispatch and their barriers each) took 17% of the GPU's time in a GPU Trace.
 // SHADGT_NATIVE_WRITEBACK_EACH=1: after each draw, as before.
-void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
+bool NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
     static const bool each = [] {
         const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_EACH");
         return env && env[0] == '1';
@@ -65,13 +66,13 @@ void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
         entry->info.guest_address < 0xe000000000ULL &&
         entry->info.pixel_format != vk::Format::eR16G16B16A16Sfloat &&
         entry->info.pixel_format != vk::Format::eR32Sfloat) {
-        return;
+        return false;
     }
     if (each || entry->info.guest_size > 64_KB || GtsCpuWritebackNow(entry)) {
         if (std::ranges::find(writebacks, entry) == writebacks.end()) {
             writebacks.push_back(const_cast<Native::ImageEntry*>(entry));
         }
-        return;
+        return true;
     }
     // Pictures of the same size at the same memory each write all of it: only the last one drawn
     // counts, and goes last.
@@ -80,6 +81,7 @@ void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
                other->info.guest_size == entry->info.guest_size;
     });
     frame_writebacks.push_back(const_cast<Native::ImageEntry*>(entry));
+    return true;
 }
 
 // PERF-GT7-044: work that writes memory a waiting picture covers comes after that picture, as the
@@ -178,10 +180,11 @@ void NativeRenderer::WritebacksBefore(DrawBindings& b) {
 // them to PNG, so the saved thumbnail held what that memory held before: black. GT7 draws few such
 // pictures: ten in a session with one customization. SHADGT_NATIVE_WRITEBACK_CPU=0: as before.
 void NativeRenderer::WritebackForCpu(const Native::ImageEntry* entry) {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_CPU");
         return !(env && env[0] == '0');
-    }();
+    });
     if (!on || entry->info.guest_address < InplaceFrom() ||
         std::ranges::find(writebacks, entry) != writebacks.end()) {
         return;
@@ -886,10 +889,11 @@ void NativeRenderer::TrimIdleChunks() {
 // are never used again, 2 = upload chunks neither, 3 = chunks reused 16 GPU ticks later than
 // they could be. They pile up: to see whether reuse races the GPU. 0 or unset: off.
 static char NativeNoReuse() {
-    static const char mode = [] {
+    static constinit Common::ReadOnce<char> mode_once;
+    const char mode = mode_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_NO_REUSE");
         return env && env[0] >= '1' && env[0] <= '3' ? env[0] : '0';
-    }();
+    });
     return mode;
 }
 

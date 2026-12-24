@@ -1,9 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <atomic>
 #include <bit>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #ifndef _WIN32
 #include <unistd.h>
@@ -116,6 +120,10 @@ bool SrtWalkerMayFit(size_t bytes) {
 }
 bool SrtWalkerStorageAtWall() {
     return g_srt_storage->AtWall();
+}
+static std::atomic<u32> g_srt_patches{};
+u32 SrtWalkerPatches() {
+    return g_srt_patches.load(std::memory_order_relaxed);
 }
 } // namespace Shader
 #ifndef NDEBUG
@@ -243,6 +251,16 @@ static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
         return false; // Not in SRT code range
     }
 
+    // FEAT-SGT-096: several recorders run a walker at once. One patches at a time, and a thread that faulted
+    // on an instruction another has patched meanwhile runs it again as it is now.
+    static std::atomic_flag patching = ATOMIC_FLAG_INIT;
+    while (patching.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+    struct Done {
+        ~Done() {
+            patching.clear(std::memory_order_release);
+        }
+    } done;
+
     // Patch instruction to zero register
     ZydisDecodedInstruction instruction;
     ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
@@ -252,13 +270,17 @@ static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
     if (!ZYAN_SUCCESS(status) || instruction.length < 3 || instruction.length > available)
         return false;
 
+    if (instruction.mnemonic == ZYDIS_MNEMONIC_XOR) {
+        return true; // patched below by another thread
+    }
+
     ASSERT(ZYAN_SUCCESS(status) && instruction.mnemonic == ZYDIS_MNEMONIC_MOV &&
            operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
            operands[1].type == ZYDIS_OPERAND_TYPE_MEMORY);
 
-    size_t len = instruction.length;
+    const size_t len = instruction.length;
     const size_t patch_size = 3;
-    u8* code_patch = const_cast<u8*>(reinterpret_cast<const u8*>(code));
+    std::array<u8, 16> code_patch{};
 
     // We can only encounter rdi or r10d as the first operand in a
     // fault memory access for SRT walker.
@@ -281,7 +303,18 @@ static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
     }
 
     // Fill nops
-    memset(code_patch + patch_size, 0x90, len - patch_size);
+    std::memset(code_patch.data() + patch_size, 0x90, len - patch_size);
+    // In one store where it fits (these are 7 bytes long): another thread may be running it.
+    void* const at = const_cast<void*>(code);
+    if (len <= sizeof(u64) && available >= sizeof(u64)) {
+        u64 whole;
+        std::memcpy(&whole, at, sizeof(whole));
+        std::memcpy(&whole, code_patch.data(), len);
+        *static_cast<volatile u64*>(at) = whole;
+    } else {
+        std::memcpy(at, code_patch.data(), len);
+    }
+    Shader::g_srt_patches.fetch_add(1, std::memory_order_relaxed); // PERF-SGT-484
 
     LOG_WARNING(Render_Recompiler, "Patched SRT walker at {}, fault address {}", code,
                 fault_address);
@@ -1191,6 +1224,9 @@ bool SrtWalkerMayFit(size_t) {
 }
 bool SrtWalkerStorageAtWall() {
     return false;
+}
+u32 SrtWalkerPatches() {
+    return 0;
 }
 
 namespace Optimization {

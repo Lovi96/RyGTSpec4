@@ -470,5 +470,8 @@ OPCODE(DataAppend,                                          U32,            U32,
 OPCODE(DataConsume,                                         U32,            U32,            U1                                                              )
 OPCODE(GroupAny,                                            U1,             U1,                                                                             )
 
+// FIX-GT7-302: record selector for a map drawn over an HDR scene.
+OPCODE(GetGt7MapPass,                                       U32,                                                                                            )
+
 // Time operations
 OPCODE(Memtime,                                             U64,                                                                                            )

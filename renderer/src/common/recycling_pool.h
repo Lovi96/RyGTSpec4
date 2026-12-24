@@ -11,6 +11,8 @@
 
 #if defined(_MSC_VER) || defined(__x86_64__)
 #include <immintrin.h>
+
+#include "common/read_once.h"
 #endif
 
 namespace Common {
@@ -99,8 +101,11 @@ private:
 
     static RecyclingPool& Instance() {
         // Never destroyed: blocks may be freed during static destruction.
-        static RecyclingPool* pool = new RecyclingPool;
-        return *pool;
+        static constinit MadeOnce<RecyclingPool> pool_once; // PERF-SGT-482
+        return pool_once([]() -> RecyclingPool& {
+            static RecyclingPool* pool = new RecyclingPool;
+            return *pool;
+        });
     }
 
     std::array<List, ClassSizes.size()> lists;

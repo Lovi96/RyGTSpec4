@@ -168,6 +168,11 @@ InterfaceConstants FindInterfaceWhite(std::span<const u32> code) {
 }
 } // namespace
 
+float InterfaceWhiteNits() {
+    const u32 white = InterfaceWhiteWanted();
+    return white ? std::bit_cast<float>(white) * 10000.0f : 250.0f;
+}
+
 std::vector<u32> ModuleCode(vk::Device device, vk::ShaderModule module) {
     std::scoped_lock lock{code_mutex};
     const auto by_device = module_code.find(static_cast<VkDevice>(device));

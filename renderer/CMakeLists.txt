@@ -1113,6 +1113,8 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                       src/shader_recompiler/ir/passes/dead_code_elimination_pass.cpp
                       src/shader_recompiler/ir/passes/expression_elimination.h
                       src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp
+                      src/shader_recompiler/ir/passes/srt_walk.cpp
+                      src/shader_recompiler/ir/passes/srt_walk.h
                       src/shader_recompiler/ir/passes/hull_shader_transform.cpp
                       src/shader_recompiler/ir/passes/inject_clip_distance_attributes.cpp
                       src/shader_recompiler/ir/passes/inverse_ballot_elimination_pass.cpp
@@ -1187,6 +1189,9 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/amdgpu/regs_depth.h
                src/video_core/amdgpu/regs.cpp
                src/video_core/amdgpu/regs_delta.h
+               src/video_core/amdgpu/frame_turns.h
+               src/video_core/amdgpu/keep_close.h
+               src/video_core/amdgpu/state_blocks.h
                src/video_core/amdgpu/regs.h
                src/video_core/amdgpu/regs_primitive.h
                src/video_core/amdgpu/regs_shader.h
@@ -1255,6 +1260,9 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/vk_presenter.h
                src/video_core/renderer_vulkan/vk_rasterizer.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_ahead.cpp
+               src/video_core/renderer_vulkan/vk_rasterizer_seen.cpp
+               src/video_core/renderer_vulkan/seen_plan.h
+               src/video_core/renderer_vulkan/stage_contents.h
                src/video_core/renderer_vulkan/vk_rasterizer_pipelines.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_diagnostics.cpp
                src/video_core/renderer_vulkan/vk_rasterizer_draw.cpp

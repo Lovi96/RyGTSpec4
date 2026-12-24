@@ -13,6 +13,17 @@ struct Extent {
     std::uint32_t width = 0, height = 0;
 };
 
+// FIX-GT7-278: the requested aspect remains exact when the scene width is aligned.
+constexpr bool Is16By10(float aspect) {
+    return aspect > 1.5999f && aspect < 1.6001f;
+}
+
+// Keep one allocation size throughout the session on 16:10. An explicit setting
+// still selects the native menu panel on any taller display.
+constexpr bool NativeTallMenus(float aspect, const char* setting) {
+    return setting && *setting ? *setting != '0' : !Is16By10(aspect);
+}
+
 /// The largest 16:9 extent inside the display: the display's height on one wider than 16:9
 /// (2560x1440 in 3440x1440), its width on a taller one (1920x1080 in 1920x1200).
 constexpr Extent Panel(std::uint32_t display_width, std::uint32_t display_height) {

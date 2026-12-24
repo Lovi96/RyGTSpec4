@@ -35,6 +35,9 @@ WalkerCode RegisterWalkerCode(const u8* ptr, size_t size, u64 key = 0);
 bool SrtWalkerMayFit(size_t bytes);
 /// FIX-SGT-094: true from a walker the storage refused until its next release.
 bool SrtWalkerStorageAtWall();
+/// PERF-SGT-484: how many loads the fault handler has patched to read zero, in any walker. What was made from
+/// a walker's code before the last one may not do what the walker does now.
+u32 SrtWalkerPatches();
 
 struct PersistentSrtInfo {
     // Special case when fetch shader uses step rates.

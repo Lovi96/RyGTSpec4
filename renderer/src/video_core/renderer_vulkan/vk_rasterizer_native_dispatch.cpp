@@ -765,6 +765,7 @@ bool NativeRenderer::MetaClearDispatch(const Shader::Info& cs) {
         const VAddr address = desc.GetSharp(cs).base_address;
         if (!desc.IsSpecial() && desc.is_written && known_meta.contains(address)) {
             cleared_meta.insert(address);
+            ++image_epoch; // FEAT-SGT-089
             cleared = true;
             if (r.FrameDumpActive()) {
                 r.FrameDumpEvent(fmt::format("dispatch: metadata clear {:#x}", address));
@@ -850,6 +851,8 @@ void NativeRenderer::DispatchDirect() {
     GpuMarkers::ResetInputs(); // DIAG-SGT-474
     YieldToMappingChanges(); // PERF-GTS-368
     std::scoped_lock lock{mutex};
+    LeanTimer lean_timer{&Native::DrawTicks::dispatches, Native::MemoLeanDispatchTicks}; // PERF-SGT-472
+    Native::MemoCount(Native::MemoLeanDispatches);
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::Dispatches};
 #if !defined(NDEBUG)
     const auto start = std::chrono::steady_clock::now();
@@ -1433,7 +1436,8 @@ void NativeRenderer::DispatchDirect() {
                                         u64(cs_program.dim_y & 0x1fffff) << 21 |
                                         u64(cs_program.dim_z & 0x1fffff) << 42)
                 : 0;
-        cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+        // PERF-SGT-478: never with the tables of the dispatch before (PushBindings failed).
+        if (!b.failed) cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
         if (gpu_marker) GpuMarkers::End(s.cmd, gpu_marker);
         if (pipeline->GetStage(Shader::SwStage::Compute).pgm_hash == GridLastProgram) {
             GridScratch(nullptr, 0, 0); // PERF-SGT-284: the pass is done
@@ -1506,6 +1510,8 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     GpuMarkers::ResetInputs(); // DIAG-SGT-474
     YieldToMappingChanges(); // PERF-GTS-368
     std::scoped_lock lock{mutex};
+    LeanTimer lean_timer{&Native::DrawTicks::dispatches, Native::MemoLeanDispatchTicks}; // PERF-SGT-472
+    Native::MemoCount(Native::MemoLeanDispatches);
 #if !defined(NDEBUG)
     SceneTrace::CpuScope scene_trace{r.FrameDumpCollecting(),frame,"dispatch-indirect"};
 #endif
@@ -1612,7 +1618,7 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         GpuMarkers::On() ? GpuMarkers::Begin(s.cmd, GpuMarkers::Kind::DispatchIndirect, frame, 0,
                                              pipeline->GetStages(), 0)
                          : 0;
-    cmdbuf.dispatchIndirect(args->first, args->second);
+    if (!b.failed) cmdbuf.dispatchIndirect(args->first, args->second); // PERF-SGT-478
     if (gpu_marker) GpuMarkers::End(s.cmd, gpu_marker);
     if (GpuSegment* seg = GpuSeg()) { // DIAG-GT7-001 (groups unknown here)
         ++seg->dispatches;

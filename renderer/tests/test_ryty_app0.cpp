@@ -4,14 +4,30 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <string>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 #include <gtest/gtest.h>
 #include "ryty_gpu/ryty_app0.h"
 
 namespace {
 
 std::filesystem::path MakeRoot() {
-    const auto root = std::filesystem::temp_directory_path() / "ryty_app0_test";
-    std::filesystem::remove_all(root);
+    const auto base = std::filesystem::temp_directory_path() / "ryty_app0_test";
+    std::filesystem::create_directories(base);
+#ifdef _WIN32
+    const auto pid = _getpid();
+#else
+    const auto pid = getpid();
+#endif
+    std::filesystem::path root;
+    unsigned id = 0;
+    do {
+        root = base / (std::to_string(pid) + "-" + std::to_string(id++));
+    } while (!std::filesystem::create_directory(root)); // FIX-SGT-478
     std::filesystem::create_directories(root / "app0" / "sce_module");
     std::filesystem::create_directories(root / "update" / "sce_sys" / "trophy");
     std::filesystem::create_directories(root / "game" / "sce_sys" / "trophy");
@@ -45,46 +61,50 @@ std::string Read(const std::filesystem::path& path) {
     return text;
 }
 
+class RytyApp0 : public ::testing::Test {
+protected:
+    void SetUp() override { root = MakeRoot(); }
+    void TearDown() override {
+        if (!root.empty()) std::filesystem::remove_all(root);
+    }
+    std::filesystem::path root;
+};
+
 } // namespace
 
-TEST(RytyApp0, UpdateBeforeBaseGame) {
+TEST_F(RytyApp0, UpdateBeforeBaseGame) {
     SetEnv("RYGT_APP0_LAYERS", "");
     SetEnv("RYGT_SCE_SYS_LAYERS", "");
-    const auto root = MakeRoot();
     EXPECT_EQ(Read(Ryty::App0File(root, "sce_sys/param.sfo")), "update");
     EXPECT_EQ(Read(Ryty::App0File(root, "sce_sys/npbind.dat")), "game");
     EXPECT_EQ(Ryty::App0File(root, "sce_sys/icon0.png"), root / "app0" / "sce_sys/icon0.png");
 }
 
-TEST(RytyApp0, TopLayerWins) {
+TEST_F(RytyApp0, TopLayerWins) {
     SetEnv("RYGT_APP0_LAYERS", "");
     SetEnv("RYGT_SCE_SYS_LAYERS", "");
-    const auto root = MakeRoot();
     std::filesystem::create_directories(root / "app0" / "sce_sys");
     std::ofstream(root / "app0" / "sce_sys" / "param.sfo") << "app0";
     EXPECT_EQ(Read(Ryty::App0File(root, "sce_sys/param.sfo")), "app0");
 }
 
-TEST(RytyApp0, ListMergesCaseInsensitively) {
+TEST_F(RytyApp0, ListMergesCaseInsensitively) {
     SetEnv("RYGT_APP0_LAYERS", "");
     SetEnv("RYGT_SCE_SYS_LAYERS", "");
-    const auto root = MakeRoot();
     const auto files = Ryty::App0ListFiles(root, "sce_sys/trophy");
     ASSERT_EQ(files.size(), 2u);
     EXPECT_EQ(Read(files[0]), "update");
 }
 
-TEST(RytyApp0, SwitchRestoresApp0Only) {
+TEST_F(RytyApp0, SwitchRestoresApp0Only) {
     SetEnv("RYGT_APP0_LAYERS", "");
     SetEnv("RYGT_SCE_SYS_LAYERS", "0");
-    const auto root = MakeRoot();
     EXPECT_EQ(Ryty::App0Layers(root).size(), 1u);
     EXPECT_TRUE(Ryty::App0ListFiles(root, "sce_sys/trophy").empty());
     SetEnv("RYGT_SCE_SYS_LAYERS", "");
 }
 
-TEST(RytyApp0, EnvironmentOverridesIni) {
-    const auto root = MakeRoot();
+TEST_F(RytyApp0, EnvironmentOverridesIni) {
     SetEnv("RYGT_APP0_LAYERS", (root / "game").string().c_str());
     EXPECT_EQ(Read(Ryty::App0File(root, "sce_sys/param.sfo")), "game");
     SetEnv("RYGT_APP0_LAYERS", "");

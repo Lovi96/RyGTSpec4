@@ -46,6 +46,11 @@ public:
         return std::ranges::any_of(dirty, [](u64 word) { return word != 0; });
     }
 
+    /// PERF-SGT-485: the marks of blocks [word * 64, word * 64 + 64).
+    u64 Marks(size_t word) const {
+        return dirty[word];
+    }
+
     /// Appends runs of written blocks of `regs` to `out` and clears the marks.
     void Collect(std::span<const u32, NumDwords> regs, std::vector<u32>& out) {
         for (u32 word = 0; word < dirty.size(); ++word) {

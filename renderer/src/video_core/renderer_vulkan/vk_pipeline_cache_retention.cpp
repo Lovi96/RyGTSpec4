@@ -55,6 +55,25 @@ std::shared_ptr<const void> PipelineCache::KeepAlive(const ComputePipeline* pipe
     ASSERT(it != compute_pipelines.end() && it->second.get() == pipeline);
     return it->second;
 }
+void PipelineCache::SeenHousekeeping(u32 hits) {
+    std::unique_lock lock{lookup_mutex};
+    if (hits) NoteDrawsWithoutLookup(hits);
+    if (catch_up_poll.Due()) {
+        UpdateCatchUp(std::chrono::steady_clock::now());
+    }
+    BuildQueuedStates({}, false);
+    InstallPrewarmed();
+}
+
+void PipelineCache::SeenRepin(std::vector<const Shader::Info*> infos) {
+    // Made before the lock, and the old set freed after it: the recorder may want the lock for a lookup.
+    std::ranges::sort(infos);
+    infos.erase(std::unique(infos.begin(), infos.end()), infos.end());
+    std::unordered_set<const Shader::Info*> pins{infos.begin(), infos.end()};
+    std::unique_lock lock{lookup_mutex};
+    seen_pins.swap(pins);
+}
+
 void PipelineCache::TrimUnusedPipelines() {
     using namespace std::chrono;
     const auto now = steady_clock::now();
@@ -324,6 +343,7 @@ void PipelineCache::ReleasePrewarmModules() {
     for (const auto* stage : S().infos) {
         if (stage) in_use.insert(stage);
     }
+    in_use.insert(seen_pins.begin(), seen_pins.end()); // FEAT-SGT-080
     std::vector<vk::ShaderModule> doomed;
     for (const auto& [pgm_hash, perm_idx] : prewarm_loaded) {
         const auto it = program_cache.find(pgm_hash);
@@ -402,6 +422,7 @@ void PipelineCache::ReleaseIdleStoredModules() {
     for (const auto* stage : S().infos) {
         if (stage) in_use.insert(stage);
     }
+    in_use.insert(seen_pins.begin(), seen_pins.end()); // FEAT-SGT-080
     std::vector<vk::ShaderModule> doomed;
     for (auto& [pgm_hash, program] : program_cache) {
         if (!program) continue;

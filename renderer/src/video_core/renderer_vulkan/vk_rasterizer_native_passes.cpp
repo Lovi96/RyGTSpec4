@@ -4,6 +4,7 @@
 
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_ab.h"
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -405,10 +406,11 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shad
 }
 
 bool NativeRenderer::GpuTimeOn() {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = Common::DiagEnv("SHADGT_DIAG_GPU_TIME");
         return env && env[0] == '1';
-    }();
+    });
     return on;
 }
 
@@ -642,8 +644,9 @@ void NativeRenderer::GpuTimeCollect() {
 }
 
 bool NativeRenderer::LdsBatchOn() {
-    static const bool on = [] { const char* p = std::getenv("SHADGT_NATIVE_LDS_BATCH");
-                                return !(p && p[0] == '0'); }();
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] { const char* p = std::getenv("SHADGT_NATIVE_LDS_BATCH");
+                                return !(p && p[0] == '0'); });
     return on;
 }
 
@@ -654,6 +657,17 @@ bool NativeRenderer::CaptureLdsReader(LdsReader& reader, const DrawBindings& b) 
     out.writes = b.writes;
     out.write_sets = b.write_sets;
     out.push = b.push;
+    // FEAT-SGT-085: its tables, or (made from the writes) the rows they need: without them
+    // PushBindless turned such a reader down.
+    out.bindless_rows.assign(b.bindless_rows.begin(), b.bindless_rows.end());
+    out.direct_tables = b.direct_tables;
+    out.verify_tables = b.verify_tables;
+    out.table_sets = b.table_sets;
+    out.tables = b.tables;
+    out.buffer_places.assign(b.buffer_places.begin(), b.buffer_places.end());
+    out.image_places.assign(b.image_places.begin(), b.image_places.end());
+    out.heap = b.heap;
+    out.slot_sequence = b.slot_sequence;
     const auto index_of = [](const auto* info, u32 count, const auto& from) {
         if (!info) return u32{~0u};
         const auto at = reinterpret_cast<uintptr_t>(info);
@@ -816,7 +830,9 @@ void NativeRenderer::FlushLdsReaders(u32) {
         const std::array<u32, 2> words{u32(reader.address), u32(reader.address >> 32)};
         s.cmd.pushConstants(pipeline.GetLayout(), AllGraphicsStageBits,
                            u32(offsetof(Shader::PushData, quad_sample_mask)), 8u, words.data());
-        if (reader.indexed) {
+        if (bound.failed) {
+            // PERF-SGT-478: no tables, so no draw (it would read the last draw's).
+        } else if (reader.indexed) {
             if (reader.count) s.cmd.drawIndexed(reader.count, reader.instances, 0,
                                                 s32(reader.vertex_offset), reader.first_instance);
         } else s.cmd.draw(reader.count, reader.instances, reader.vertex_offset, reader.first_instance);
@@ -943,13 +959,14 @@ bool NativeRenderer::OcclusionPredicationOn() {
     // FIX-SGT-314: SHADGT_OCCLUSION_PREDICATION=0 draws every predicated draw, as before.
     // FIX-SGT-357: off by default on AMD GPUs, where it lost the GPU in GT7 races (RyGT #273,
     // RX 9060 XT); =1 turns it on there.
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_OCCLUSION_PREDICATION");
         if (env && *env) {
             return env[0] != '0';
         }
         return occlusion_predication_default.load(std::memory_order_relaxed);
-    }();
+    });
     return on;
 }
 
@@ -1202,6 +1219,7 @@ void NativeRenderer::BeginRendering(const RenderState& state) {
     });
     s.rendering = true;
     s.render = state;
+    ++s.pass_serial; // FEAT-SGT-089
     NATIVE_DIAGNOSTIC(++stats.passes);
 }
 #if !defined(NDEBUG)

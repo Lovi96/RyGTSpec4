@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: PipelineCache's warm compute, the shader manifest, pretranslation and compile packs, moved from vk_pipeline_cache.cpp.
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
+#include "common/bindless_switch.h"
 
 namespace Vulkan {
 
@@ -698,6 +699,9 @@ void PipelineCache::PretranslateManifest(std::stop_token stop) {
 // the driver refuses it.
 static bool BuildPackRecipe(const Instance& instance, const CompilePack::Recipe& recipe,
                             const std::filesystem::path& cache_file) {
+    if (Common::BindlessOn()) {
+        return false; // FEAT-SGT-082: recipes hold stage sets, not the heap
+    }
     const vk::Device device = instance.GetDevice();
     std::array<vk::DescriptorSetLayout, Shader::Backend::MaxDescriptorSets> layouts{};
     std::vector<vk::UniqueDescriptorSetLayout> owned;
@@ -800,6 +804,9 @@ static bool BuildPackRecipe(const Instance& instance, const CompilePack::Recipe&
 // decodable (an older format).
 static int BuildPackLibrary(const Instance& instance, vk::PipelineCache cache,
                             const std::vector<u8>& raw) {
+    if (Common::BindlessOn()) {
+        return -1; // FEAT-SGT-082
+    }
     CompilePack::LibraryReplay r;
     if (!CompilePack::DeserializeLibrary(raw, r)) {
         return -1;

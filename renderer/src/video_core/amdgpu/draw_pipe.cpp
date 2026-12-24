@@ -14,6 +14,7 @@
 #include <fmt/format.h>
 #include "common/light_wait.h"
 #include "common/slow_stage.h"
+#include "common/read_once.h"
 #include "common/logging/log.h"
 #include "common/nvtx.h"
 #include "common/perf_monitor.h"
@@ -770,10 +771,11 @@ void DrawPipe::Run(std::stop_token stop) {
             // pipeline with each stage's user data, about 1 KB. Asked for now, they arrive
             // while this job is recorded; their first reads were ~8% of the recorder's busy
             // time in a 20-car race (the job itself, InstallDrawStages and the selection's move).
-            static const bool prefetch_next = [] {
+            static constinit Common::ReadOnce<bool> prefetch_next_once;
+            const bool prefetch_next = prefetch_next_once([] {
                 const char* env = std::getenv("SHADGT_JOB_PREFETCH");
                 return !(env && env[0] == '0');
-            }();
+            });
             // PERF-GT7-126: the job after it gets its captures asked for too, so that by the
             // time it is next, its hints (the selection and the register delta, behind
             // pointers since PERF-GT7-125) can be read and asked for in turn.
@@ -795,6 +797,7 @@ void DrawPipe::Run(std::stop_token stop) {
             g_job_kind = 0;
             const u64 tsc = __rdtsc();
 #endif
+            ++t_recorder_jobs; // FEAT-SGT-094
             work();
 #ifdef RYGT_VR_DEV
             job_kinds[g_job_kind == 0 ? 0 : u64{g_job_kind} << 32 | g_job_width << 16 | g_job_height].Add(__rdtsc() - tsc);

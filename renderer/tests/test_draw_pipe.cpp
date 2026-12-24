@@ -287,6 +287,7 @@ void Common::Log::VLog(Class, Level, const char*, int, const char*, fmt::string_
 namespace Common {
 void SetCurrentThreadName(const char*) {}
 void PreferPerformanceCores() {}
+void ClaimRendererCore(RendererCore) {}
 void UpdateCoreOwner(u32, bool) {}
 int CurrentCoreIsFast() {
     return -1; // not known, as on a CPU without performance and efficiency cores

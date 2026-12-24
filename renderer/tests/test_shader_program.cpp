@@ -485,6 +485,11 @@ void unreachable_impl() {
     std::abort();
 }
 
+// FIX-SGT-478
+AmdGpu::Buffer Shader::Gcn::VertexAttribute::GetSharp(const Shader::Info& info) const noexcept {
+    return GetSharpFromMemory(info);
+}
+
 // StageSpecialization parses a fetch shader only for vertex stages, which these tests do not use.
 bool Shader::Gcn::ParseFetchShader(const Shader::Info&, Shader::Gcn::FetchShaderData&) {
     ADD_FAILURE() << "Unexpected fetch shader parse";

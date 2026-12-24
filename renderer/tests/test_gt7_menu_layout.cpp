@@ -15,6 +15,18 @@ void ExpectPanel(unsigned display_w, unsigned display_h, unsigned w, unsigned h)
 }
 } // namespace
 
+// FIX-GT7-278
+TEST(Gt7MenuLayout, NativeTallMenuDefaultAndOverrides) {
+    using Gt7MenuLayout::NativeTallMenus;
+    EXPECT_FALSE(NativeTallMenus(16.f / 10.f, nullptr));
+    EXPECT_FALSE(NativeTallMenus(2560.f / 1600.f, ""));
+    EXPECT_TRUE(NativeTallMenus(16.f / 10.f, "1"));
+    EXPECT_FALSE(NativeTallMenus(16.f / 10.f, "0"));
+    EXPECT_TRUE(NativeTallMenus(4.f / 3.f, nullptr));
+    EXPECT_TRUE(NativeTallMenus(3.f / 2.f, nullptr));
+    EXPECT_FALSE(NativeTallMenus(4.f / 3.f, "0"));
+}
+
 TEST(Gt7MenuLayout, WiderDisplaysKeepTheirHeight) {
     ExpectPanel(3440, 1440, 2560, 1440);
     ExpectPanel(2560, 1080, 1920, 1080);

@@ -46,6 +46,7 @@ public:
     void WorkgroupMemoryBarrier();
     void DeviceMemoryBarrier();
 
+    [[nodiscard]] U32 GetGt7MapPass() { return Inst<U32>(Opcode::GetGt7MapPass); } // FIX-GT7-302
     [[nodiscard]] U32 GetUserData(IR::ScalarReg reg);
 
     template <typename T = U32>

@@ -21,11 +21,14 @@ its files from them (nothing is copied or linked). Source game files are never p
 Setup rejects other title IDs, malformed metadata, incomplete folders, and updates older than
 the selected base/merged game. It converts into a staging folder first, preserving an existing
 executable if conversion fails. When replacing `app0`, the previous tree is retained as
-`app0.previous-<timestamp>`; source dumps and saves are left intact.
+`app0.previous-<timestamp>`. Source dumps stay intact. Save conversion and migration
+keep the original title folder in a verified backup.
 
-**Verified dump: the local CUSA24769 dump with `APP_VER` metadata `01.00`.** Separate-update selection and overlays are tested,
-but later game updates have not been verified for conversion or gameplay. The known 1.00 conversion
-fix is gated by the complete ELF's SHA-256 and cannot be applied accidentally to another executable.
+For experimental 1.73 setup, keep an independent copy of your 1.71 data.
+Both game versions use the same title ID and active save filenames. Setup checks the
+executable and offline profile. For compatible edits to an unrecognized 1.73 executable,
+first run **Set up** with the original 1.73 executable to create a local reference index.
+Use files you trust. A matching layout alone cannot establish who made a file.
 
 The release must include the open-source converter, GT7 runtime libraries, renderer, and their
 redistributable dependencies. Players provide all game files, firmware modules, and fonts.
@@ -33,7 +36,88 @@ No game, firmware, saves, GT Sport scripts, or game shader packs belong in a rel
 The generic project icon is original artwork; GT7's own window icon and background are read from
 the player's game files after setup.
 
-## Offline mode patch
+## Upgrading GT7 from the 5024430d prerelease
+
+- Keep a separate copy of `user/savedata/CUSA24769` before testing. Close GT7 before switching builds.
+- A standard 1.71 setup stays current when only the 1.73 XML group changes.
+- The first 1.73 Play refreshes the conversion made by #380. Keep your source folders available.
+  When both progress files exist, choose which one to use or cancel to keep both unchanged.
+  A rollback to a mixed #380 backup restores both original names and milestone files.
+- If setup reports a damaged reference index, select the original 1.73 executable and run
+  **Set up** again. Restore your edited executable only after the reference is rebuilt.
+- Before going back to an older launcher, restore the matching save with **GT7 saves**
+  and run **Set up** with the matching game. Rolling back the launcher alone does not restore saves.
+
+## GT7 1.73 and Nightly updates
+
+Set up and Play use only `patches/CUSA24769.xml` for GT7 offline profiles.
+The launcher selects `Offline mode` for 1.71 and `Offline mode (1.73)` for 1.73.
+Version-specific XML files are ignored. If the required 1.73 group is missing,
+restore the combined file and run **Set up** again. See the
+[1.73 profile notes](../patches/README.md#experimental-gt7-173-setup) for credits,
+the 1.71 comparison and known limits on attribution.
+
+On 1.71, Set up and Play ignore `gt7s173.bin` and check only `gt7save.bin` for 1.73 records.
+An unknown or unreadable save, a stale setup marker or a linked parent folder alone
+does not block 1.71. This check cannot repair a damaged save. Keep separate backups.
+
+On 1.73, Set up and Play can inspect saves through linked folders. An unknown
+`gt7save.bin` alone gives a warning. Back it up before letting the game write
+to it. Recognized 1.71 saves and older 1.73 filenames still require migration.
+A link above the title folder is fine for migration. The title folder itself,
+its contents and the backup tree must be free of links. External imports still
+require unlinked paths and a recognized layout.
+
+Play checks the source, the selected profile and the converted executable. A setup from an older
+build needs one refresh. Updates and rollback use the package's combined XML.
+Rolling back to a 1.71-only package also removes access to the 1.73 profile.
+A rebuilt MOZA Windows placeholder is staged again on Play. Unrecognized app0 files stop Play.
+
+### Import an offline save
+
+Close GT7. Open **Settings > Game > GT7 saves**. The runtime uses
+`user/savedata/CUSA24769`. Progress and milestones are under `_sd/gt7offline`.
+There is one active progress file, `gt7save.bin`, and one `milestones.bin`.
+
+- **Show details** shows the layout, active folder, archive location, names
+  suggesting liveries, photos or replays, and nonempty record headers. These counts
+  are hints. A record can exist with no saved items and opaque data can hold more.
+  The full title directory travels together, including unknown files and `download0`.
+  Exported images in `Photos` are reported separately and stay in place.
+- **Back up now** makes a verified snapshot under the active folder's parent in
+  `RyGT-Backups/CUSA24769/<UTC timestamp>-<layout>-<id>`. Keep the full dated
+  folder with its `snapshot.sha256`. Copy it to another drive for disk failure protection.
+- The launcher shows **Convert to 1.73**, **Migrate 1.73 save** or **Choose save**
+  according to the files it finds. Verified 1.73 setup and Play also handle older saves.
+  For a recognized 38-record 1.71 save, choose whether to convert. Declining stops
+  that operation. Supply your own fresh 42-record 1.73 save from a separate setup.
+  Conversion maps records by name, keeps the 38 existing payloads and takes the four
+  additions from the template. Internal payload versions can differ.
+- An older 1.73 `gt7s173.bin` is migrated after a notice, without a template.
+  Its `milest_173.bin` becomes `milestones.bin`. If both versions are present, choose
+  the active progress explicitly or cancel. Both originals stay in the backup.
+  Garages are never merged. Headless setup stops when a choice is needed.
+- **Import save** reads another installation into an empty,
+  configured 1.73 destination. The source stays unchanged.
+- **Roll back save** restores a verified dated snapshot and archives current data first.
+  Choose the matching game and run **Set up** before Play. Restoring 1.71 returns
+  to the saved point in time. Later progress stays in the return snapshot.
+  Unknown layouts can be archived but cannot be converted or activated automatically.
+- **Choose folder** creates a new `CUSA24769` under a folder outside RyGT
+  on a fixed local NTFS volume. RyGT verifies the copy and a Windows junction at the
+  normal location. **Use default folder** copies the live files back.
+  Earlier backups stay with their original storage. A linked current folder requires
+  the same drive and a matching location record. Avoid externally managed links.
+  Do not place saves in application, update, cache or temporary directories.
+
+A pending write, an unrecognized link, a failed integrity check or a running game
+stops migration. If interrupted during the directory switch, keep all copies and
+check the paths in `user/savedata/CUSA24769.switching` before recovery. Do not
+launch directly during a migration. After migration, check garage, progress, liveries,
+photos and replays offline, exit normally and reopen. Nickname and exported photos
+are separate. Verify new game versions independently before adding conversion support.
+
+## Offline mode patch for 1.71
 
 GT7's dealerships ("Failed to get sales list") work with the community **Offline mode** patch, the
 ps-patch-system XML of Proper Offline Patch v1.0 for CUSA24769. Releases include that file as

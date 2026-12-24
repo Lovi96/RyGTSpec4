@@ -3,6 +3,7 @@
 #include <map>
 #include <string>
 
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
 
 namespace Vulkan {
@@ -54,6 +55,13 @@ DrawFilter ClassifyDraw(const AmdGpu::Regs& regs, bool& depth_copy, bool& stenci
 } // namespace
 
 
+// FEAT-SGT-080: a draw FilterDraw would draw (no clear, decompress, resolve or copy).
+bool SeenPlainDraw(const AmdGpu::Regs& regs) {
+    bool depth_copy;
+    bool stencil_copy;
+    return ClassifyDraw(regs, depth_copy, stencil_copy) == DrawFilter::Draw;
+}
+
 bool Rasterizer::FilterDraw() {
     const auto& regs = liverpool->DrawRegs();
     bool depth_copy;
@@ -99,7 +107,8 @@ bool Rasterizer::SelectsPipelinesAhead() const {
     if (!RytyGtsInRace() && RytyGtsMenuCaptureAvailable()) return false;
 #endif
     // PERF-047: -DisablePerf 59 selects every pipeline on the recorder thread as before.
-    static const bool enabled = Common::PerfFeatureEnabled(59);
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([&] { return Common::PerfFeatureEnabled(59); });
     return enabled && liverpool->Pipelined();
 }
 
@@ -107,7 +116,8 @@ void Rasterizer::SeedStage(SelectedStage& selected, const Shader::Info* info) {
     // FIX-077: the recorder's ShadowOf copied a new info under the lookup lock, which the
     // command thread holds while it builds pipelines or waits for one; the recorder sat in the
     // lock (most of its time in GT Sport's hitches) with earlier draws still to record.
-    static const bool enabled = Common::PerfFeatureEnabled(101);
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([&] { return Common::PerfFeatureEnabled(101); });
     if (!enabled) {
         return;
     }
@@ -125,6 +135,9 @@ void Rasterizer::CopySelectedStages(std::array<SelectedStage, Shader::MaxStageTy
         const Shader::Info* info = stage < infos.size() ? infos[stage] : nullptr;
         selected.present = info != nullptr;
         selected.seed.reset();
+        selected.run = 0;
+        selected.same_run = false;
+        selected.contents = {}; // PERF-SGT-490
         if (!info) {
             continue;
         }
@@ -615,7 +628,7 @@ static void NoteLongWay(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeli
 #endif
 
 Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
-    const DrawIndirectParams* indirect, bool repeats, u64 state) {
+    const DrawIndirectParams* indirect, bool repeats, u64 state, SeenCapture* capture) {
     // The command thread's registers are those of the draw it is decoding.
     const auto& regs = liverpool->DrawRegs();
     bool depth_copy;
@@ -649,6 +662,9 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     const u64 key = indirect ? 1ull << 63 | u64{indirect->vertex_sgpr_offset} << 32 | indirect->instance_sgpr_offset : 0;
     const bool same_key = std::exchange(last_selection.key, key) == key;
     const GraphicsPipeline* const pipeline_before = same_key ? last_selection.pipeline : nullptr;
+    selected.seen_tag = 0; // FEAT-SGT-083
+    selected.retained_verify = false;
+    selected.vertices.number = 0; // PERF-SGT-491
     std::unique_lock lk{pipeline_cache.LookupMutex()};
     refreshed = {};
     if (repeats && same_key && last_selection.pipeline && RepeatSelection(selected, other_textures)) { // PERF-GT7-384
@@ -713,6 +729,13 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     selected.keepalive[0] = pipeline_cache.KeepAlive(selected.pipeline);
     if (selected.pipeline) {
         CopySelectedStages(selected.stages);
+        if (capture) {
+            TakeSeenCapture(*capture); // PERF-SGT-484
+            if (capture->compare && capture->compare != selected.pipeline) {
+                capture->also_fits = pipeline_cache.AlsoFits(selected.pipeline->GetGraphicsKey(),
+                                                             capture->compare->GetGraphicsKey());
+            }
+        }
     }
     selected.other_textures = other_textures && selected.pipeline && selected.pipeline == pipeline_before; // PERF-GT7-389
     selected.other_pictures = true; // PERF-GT7-768: the tables were read again since they were compared
@@ -770,11 +793,14 @@ void Rasterizer::CopyComputeStage(std::array<SelectedStage, Shader::MaxStageType
     const auto& infos = pipeline_cache.SelectedInfos();
     for (auto& stage : out) {
         stage.present = false;
+        stage.contents = {}; // PERF-SGT-490
     }
     const Shader::Info* info = infos[0];
     auto& selected = out[u32(Shader::SwStage::Compute)];
     selected.present = info != nullptr;
     selected.seed.reset();
+    selected.run = 0;
+    selected.same_run = false;
     if (!info) {
         return;
     }
@@ -851,7 +877,8 @@ u64 Rasterizer::JobSharpsHash() {
 Rasterizer::SelectedPipelinePtr Rasterizer::SelectComputePipelineAhead() {
     // PERF-055: as SelectPipelineAhead, for a direct dispatch. -DisablePerf 66 looks every
     // compute pipeline up on the recorder, under the lookup lock, as before.
-    static const bool enabled = Common::PerfFeatureEnabled(66);
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([&] { return Common::PerfFeatureEnabled(66); });
     if (!enabled) {
         return nullptr;
     }
@@ -865,6 +892,8 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectComputePipelineAhead() {
     selected.pipeline = nullptr;
     selected.indirect = false;
     selected.is_compute = true;
+    selected.seen_tag = 0; // FEAT-SGT-083
+    selected.retained_verify = false;
     std::scoped_lock lk{pipeline_cache.LookupMutex()};
     selected.compute = pipeline_cache.GetComputePipeline(true);
     if (pipeline_cache.TakeComputeDeferred()) {
@@ -892,7 +921,7 @@ const ComputePipeline* Rasterizer::AcquireComputePipeline() {
 #endif
             return nullptr;
         }
-        if (InstallDrawStages(pipeline, selected_pipeline->stages, true)) {
+        if (InstallDrawStages(pipeline, selected_pipeline->stages, true, selected_pipeline->present)) {
 #ifndef NDEBUG
             ++select_stats.compute_ahead;
 #endif
@@ -963,11 +992,14 @@ void Rasterizer::HashDrawPagesAhead(const SelectedPipeline& selected, u32 epoch)
     // Opt-in (SHADGT_HASH_AHEAD=1): in the October 10 Nurburgring benchmark it hashed about
     // 600,000 pages per 2 s ahead (a new upload epoch starts about 10 times a frame) of which a
     // quarter were used, and decoding a submission went from 5 to 14 ms (27 FPS against 35).
-    static const bool enabled = [] {
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([&] {
+        return [] {
         const char* env = std::getenv("SHADGT_HASH_AHEAD");
         return env && env[0] == '1';
     }() && Common::PerfFeatureEnabled(70) &&
                                 EmulatorSettings.GetReadbacksMode() != GpuReadbacksMode::Precise;
+    });
     if (!enabled) {
         return;
     }
@@ -1561,6 +1593,7 @@ Rasterizer::ShadowInfo& Rasterizer::ShadowOf(const Shader::Info* canonical,
             shadow.info = std::make_unique<Shader::Info>(*seed);
             shadow.identity = seed->identity;
             count_lists();
+            shadow.run = 0; // FEAT-SGT-094
             return shadow;
         }
         // The command thread rewrites the cached info's per-draw fields under the lock.
@@ -1568,33 +1601,46 @@ Rasterizer::ShadowInfo& Rasterizer::ShadowOf(const Shader::Info* canonical,
         shadow.info = std::make_unique<Shader::Info>(*canonical);
         shadow.identity = canonical->identity;
         count_lists();
+        shadow.run = 0; // FEAT-SGT-094
     }
     return shadow;
 }
 
 bool Rasterizer::InstallDrawStages(const Pipeline* pipeline,
                                    std::array<SelectedStage, Shader::MaxStageTypes>& stages,
-                                   bool validate, bool fetch_lists) {
+                                   bool validate, u32 present, bool fetch_lists) {
     const auto& canonical = pipeline->CanonicalStages();
     std::array<const Shader::Info*, Shader::MaxStageTypes> draw_stages{};
+    // PERF-061: the flattened user data the command thread read is used as is; the
+    // recorder no longer walks the shader resource tables again to check it (in millions of
+    // checks it never differed). -DisablePerf 69 reads them again and compares.
+    static constinit Common::ReadOnce<bool> trust_selection_once;
+    const bool trust_selection = trust_selection_once([&] { return Common::PerfFeatureEnabled(69); });
+    Rec().pixel_run = 0;
+    Rec().vertices = nullptr; // PERF-SGT-491: whoever installs a selection's own stages sets it
     for (u32 stage = 0; stage < Shader::MaxStageTypes; ++stage) {
         auto& selected = stages[stage];
-        if (!canonical[stage] || !selected.present) {
-            if (canonical[stage] || selected.present) {
+        const bool here =
+            present == SelectedPipeline::AllStages ? selected.present : ((present >> stage) & 1) != 0;
+        if (!canonical[stage] || !here) {
+            if (canonical[stage] || here) {
                 return false;
             }
             continue;
         }
+        // PERF-SGT-490: numbers of the very words installed below (not of ones read again here).
+        Rec().contents[stage] = validate && trust_selection ? selected.contents : StageContents{};
         // PERF-SGT-458 (SHADGT_STAGE_SHADOW_SLOT=0: off): the recorder's copy of the stage's
         // info is kept in the pipeline's own line beside the pointers installed below. ShadowOf
         // finds it through a 512-slot table by the canonical info's address and then reads the
         // canonical info's identity; skipping both was 2 to 6% of the recorder's time in GT7's
         // cockpit view, by launch (which of the two costs it was not told apart). See
         // Pipeline::StageShadow for why the copy found once stays the right one.
-        static const bool shadow_slot = [] {
+        static constinit Common::ReadOnce<bool> shadow_slot_once;
+        const bool shadow_slot = shadow_slot_once([] {
             const char* env = std::getenv("SHADGT_STAGE_SHADOW_SLOT");
             return !(env && env[0] == '0');
-        }();
+        });
         void*& slot = pipeline->StageShadow(stage);
         ShadowInfo* found = shadow_slot ? static_cast<ShadowInfo*>(slot) : nullptr;
         if (!found) {
@@ -1604,6 +1650,15 @@ bool Rasterizer::InstallDrawStages(const Pipeline* pipeline,
         DEBUG_ASSERT(found->info && found->identity == canonical[stage]->identity);
         auto& shadow = *found;
         auto& info = *shadow.info;
+        // FEAT-SGT-094: as the draw before put it in: its lines on the command thread's core are not
+        // read at all.
+        const u64 run = validate && trust_selection ? selected.run : 0;
+        if (stage == u32(Shader::SwStage::Fragment)) Rec().pixel_run = run;
+        if (run != 0 && shadow.run == run) {
+            draw_stages[stage] = &info;
+            continue;
+        }
+        shadow.run = run;
         // PERF-GT7-721 (SHADGT_LIST_PREFETCH=0: off): BindStages waited for these lists of a stage it had not
         // bound lately. Asked for now, they arrive while the targets are resolved. The counts, which lie behind
         // the lists, first. More than these would fill the processor's queue of open reads.
@@ -1638,10 +1693,6 @@ bool Rasterizer::InstallDrawStages(const Pipeline* pipeline,
         std::copy_n(selected.user_data.begin(), selected.num_user_data, shadow.user_data.begin());
         info.user_data = std::span<const u32>{shadow.user_data.data(), selected.num_user_data};
         info.pgm_base = selected.pgm_base;
-        // PERF-061: the flattened user data the command thread read is used as is; the
-        // recorder no longer walks the shader resource tables again to check it (in millions of
-        // checks it never differed). -DisablePerf 69 reads them again and compares.
-        static const bool trust_selection = Common::PerfFeatureEnabled(69);
         if (validate && trust_selection) {
             // PERF-065: moved, not copied; the selection is recycled after the draw and keeps
             // the shadow's old buffer (its capacity).
@@ -1650,10 +1701,11 @@ bool Rasterizer::InstallDrawStages(const Pipeline* pipeline,
             // another core a moment ago, and the first read of each stage's buffer descriptors
             // was 40% of BindBuffers' own time in a 20-car race (profile by line, 2026-11-10):
             // Asked for now, their cache lines arrive while the targets are resolved.
-            static const bool prefetch = [] {
+            static constinit Common::ReadOnce<bool> prefetch_once;
+            const bool prefetch = prefetch_once([] {
                 const char* env = std::getenv("SHADGT_FLAT_PREFETCH");
                 return !(env && env[0] == '0');
-            }();
+            });
 #if defined(_M_X64) || defined(__x86_64__)
             if (prefetch) {
                 const char* const data = reinterpret_cast<const char*>(info.flattened_ud_buf.data());
@@ -1677,10 +1729,11 @@ bool Rasterizer::InstallDrawStages(const Pipeline* pipeline,
             // Tokyo cockpit replay zeroed 11.4 MB a frame again (9,900 installs, 2.4% of the
             // recorder's time in the fill alone). Zeroed when RefreshFlatBuf ran on this shadow
             // since, or the size changed. SHADGT_FLAT_SOURCES_REFILL=1: at every draw, as before.
-            static const bool refill_always = [] {
+            static constinit Common::ReadOnce<bool> refill_always_once;
+            const bool refill_always = refill_always_once([] {
                 const char* env = std::getenv("SHADGT_FLAT_SOURCES_REFILL");
                 return env && env[0] == '1';
-            }();
+            });
             if (!keep_sources &&
                 (refill_always || info.flattened_ud_src_filled ||
                  info.flattened_ud_src.size() != info.flattened_ud_buf.size())) {

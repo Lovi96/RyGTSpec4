@@ -1,4 +1,5 @@
 #include "video_core/renderer_vulkan/per_frame_shadow.h"
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/page_coverage.h"
 #include "video_core/renderer_vulkan/page_watch_tracker.h"
 #include "video_core/renderer_vulkan/descriptor_set_reserve.h"
@@ -16,6 +17,7 @@
 #include "video_core/renderer_vulkan/native_mode.h"
 #include "video_core/renderer_vulkan/occlusion_predication.h"
 #include "video_core/renderer_vulkan/pipeline_owner.h"
+#include "video_core/renderer_vulkan/stage_contents.h"
 #include "common/fast_hash.h"
 #include "common/mapping_writeback_gate.h"
 #include <tsl/robin_map.h>
@@ -72,6 +74,10 @@
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h" // SO-010
+
+namespace Vulkan {
+class BindlessHeap; // FEAT-SGT-085
+}
 
 namespace AmdGpu {
 union Regs;
@@ -215,6 +221,8 @@ public:
         /// GT7-UW: the frame's HUD drawn over black and over white (both null without one).
         vk::ImageView hud_black{};
         vk::ImageView hud_white{};
+        std::array<vk::ImageView, 4> hud_map_coefficients{};
+        std::array<std::array<u32, 4>, 2> hud_map_rects{};
         /// GT7-UW: the frame's HUD is a race's (its moved pieces apply; not to menus).
         bool hud_race = false;
         bool center_menu = false;
@@ -222,7 +230,7 @@ public:
         /// anti-aliasing pass was seen in it (RYGT_DLSS_TEMPORAL=1).
         std::optional<RytyUpscale::TemporalInputs> temporal;
         // Keep the views alive between FindDisplay and submission of the presenter's reads.
-        std::array<std::shared_ptr<TemporalScratchImage>, 4> temporal_images{};
+        std::array<std::shared_ptr<TemporalScratchImage>, 8> temporal_images{};
     };
     void NoteTemporalRead(const Display& display, u64 tick);
     std::optional<Display> FindDisplay(const VideoCore::ImageInfo& info, vk::Format view_format,
@@ -296,6 +304,10 @@ private:
     struct Chunk {
         std::unique_ptr<Native::Rhi::Buffer> buffer;
         u64 retire_tick = 0;
+        /// FEAT-SGT-091: its device address (0: not asked yet) and its last known heap slot
+        /// (0: none; good while the heap says the buffer owns it).
+        u64 address = 0;
+        u32 slot = 0;
     };
 
     /// FIX-208: the mips and layers a draw renders into (mips == 0: all of the picture).
@@ -316,6 +328,10 @@ private:
     };
 
     struct WritebackPlan;
+    /// FEAT-SGT-094: what a pixel stage's bind took from besides its input: buffers, pictures made and
+    /// changed, samplers, the border colours' address, GPU writes, pictures to be written back, the CPU's
+    /// writes sorted into regions and mirrors.
+    using PixelStamps = std::array<u64, 8>;
     /// The bindings of one draw or dispatch.
     struct DrawBindings {
         Pipeline::DescriptorWrites writes;
@@ -330,6 +346,31 @@ private:
         void PrepareDescriptorKeys(const Pipeline& pipeline);
         boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffers;
         boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> images;
+        /// FEAT-SGT-082 (bindless): each buffer's table row source, by buffers index: {base lo,
+        /// base hi, size, 1} read in place through the page table, or {adjust, 0, 0, 2} bound.
+        boost::container::static_vector<std::array<u32, 4>, Shader::NUM_BUFFERS> bindless_rows;
+        /// FEAT-SGT-085 (bindless): the stage tables, their words written by the bind itself
+        /// (writes, write_sets and bindless_rows then stay empty, but in the verify phase). Which
+        /// way is chosen once, as the bind begins.
+        bool direct_tables = false;
+        bool verify_tables = false; ///< made both ways, compared at the push
+        bool TablesOnly() const {
+            return direct_tables && !verify_tables;
+        }
+        u32 table_sets = 0;                                             ///< the sets with a table
+        std::array<u32, Shader::Backend::MaxDescriptorSets> table_next{}; ///< the next buffer row
+        std::array<std::vector<u32>, Shader::Backend::MaxDescriptorSets> tables;
+        /// Where a heap slot was written: word | set << 16 | kind << 24. By `buffers` index (0: the
+        /// row has none) and by `images` index, there with the handle the slot is of: a picture
+        /// swapped after the bind gets its own slot at the push.
+        struct ImagePlace {
+            u64 handle; ///< (no value of their own: UsePictureSet makes room for a set's and then fills it)
+            u32 place;
+        };
+        boost::container::static_vector<u32, Shader::NUM_BUFFERS> buffer_places;
+        boost::container::static_vector<ImagePlace, Shader::NUM_IMAGES> image_places;
+        BindlessHeap* heap = nullptr;
+        u64 slot_sequence = 0; ///< the heap's drop sequence before the first look-up
         Shader::PushData push{};
         std::vector<const Native::ImageEntry*> sampled;
         std::vector<const Native::ImageEntry*> stored;
@@ -358,6 +399,22 @@ private:
         std::array<FlatCopy, Shader::MaxStageTypes> flats{};
         u32 num_flats = 0;
         std::array<u8*, Shader::MaxStageTypes> right_eye{}; ///< PERF-GT7-714: where the right eye's flat words go
+        /// FEAT-SGT-094: the pixel stage's part of all this, always the first of each list.
+        struct Pixel {
+            u64 run = 0; ///< SelectedStage::run (0: nothing to keep)
+            const Shader::Info* stage = nullptr;
+            u64 identity = 0;
+            u64 job = 0;
+            u64 frame = 0;
+            PixelStamps stamps{};
+            u32 buffers = 0, images = 0, sampled = 0;
+            std::array<u8, 16> offsets{}; ///< its part of push.buf_offsets
+            /// Where its table was uploaded: the list, and the push block's word.
+            u64 list = 0;
+            const Native::Rhi::CommandList* commands = nullptr;
+            u64 table = 0;
+            bool kept = false; ///< bound by the draw before
+        } pixel;
         void Clear();
     };
 
@@ -469,6 +526,7 @@ private:
         boost::container::static_vector<vk::DeviceSize, 32> vertex_offsets;
         boost::container::static_vector<vk::DeviceSize, 32> vertex_sizes;
         boost::container::static_vector<vk::DeviceSize, 32> vertex_strides;
+        u32 vertex_layout = 0; ///< FEAT-SGT-090: input_bindings and attributes are this one (0: ?)
         vk::Buffer index_buffer{};
         u64 index_offset = 0;
         vk::IndexType index_type = vk::IndexType::eUint32;
@@ -563,6 +621,22 @@ private:
         /// FIX-SGT-314: a HUD list (GT7-UW, DLSS-GT7-001): no occlusion query nor predication
         /// in it, as it runs apart from the scene's list. Set as it is swapped in.
         bool hud = false;
+        /// FEAT-SGT-089: passes begun in this stream. Every barrier ends the pass, so while this
+        /// stays the same, what the pass's draws noted (written, attach_dirty) is still noted.
+        u64 pass_serial = 0;
+        /// FEAT-SGT-089: the targets the last draw noted its writes of, and when: a draw with the
+        /// same ones, with nothing written since, has nothing to look up, bring up to date or note.
+        struct KeptPass {
+            u64 registers = 0; ///< RegVersions::Targets of that draw (0: nothing kept)
+            u64 frame = 0;
+            u64 list = 0;      ///< serial
+            u64 pass = 0;      ///< pass_serial
+            u64 written = 0;   ///< image_epoch
+            u64 memo = 0;      ///< TargetsMemo::serial
+            const Native::ImageEntry* depth = nullptr;
+            std::array<const Native::ImageEntry*, 8> colors{};
+            std::array<DrawnRange, 8> color_ranges{};
+        } kept_pass;
     };
 
     struct ViewRecord {
@@ -580,6 +654,11 @@ private:
     struct HudLayer {
         std::shared_ptr<TemporalScratchImage> black;
         std::shared_ptr<TemporalScratchImage> white;
+        std::array<std::shared_ptr<TemporalScratchImage>, 4> map_coefficients;
+        std::array<vk::Rect2D, 2> map_rects{};
+        u32 map_count{};
+        bool pq_display = false; // FIX-GT7-303: encoding of this HUD layer at record time.
+        u64 map_frame = ~u64{0};
         u64 composite_frame = ~u64{0}; ///< the frame the scene was drawn in
         u64 hud_frame = ~u64{0};       ///< the frame HUD draws went to the layer in
         bool clear_pending = false;    ///< the next HUD draw clears both pictures first
@@ -893,9 +972,11 @@ private:
     std::vector<std::pair<VAddr, VAddr>> pending_region_writes;
     std::vector<std::pair<VAddr, VAddr>> pending_stack_retirements;
     std::atomic<bool> has_pending_region_writes{false};
+    u64 region_writes_sorted = 0; ///< FEAT-SGT-094: times SortRegionWrites had any
     /// FIX-173: region pages as guest memory held them before the CPU's first write since they
     /// were last copied in (taken at the write fault; guarded by region_dirty_mutex).
     tsl::robin_map<VAddr, std::unique_ptr<std::array<u8, 4096>>, Common::AddressHash> page_snapshots; // PERF-GT7-721
+    std::atomic<u64> snapshots_taken{0}; ///< PERF-SGT-473: raised with each, before its page opens
     std::unordered_map<VAddr, u64> cpu_recent_pages; ///< under region_dirty_mutex
     std::unordered_set<VAddr> ahead_pages; ///< under region_dirty_mutex
     std::unordered_set<VAddr> remapped_pages; ///< complete newly mapped pages awaiting refresh
@@ -1336,6 +1417,39 @@ private:
     static_assert(sizeof(BufferMemo) == 64);
     u64 buffer_generation = 0;
     u64 buffer_hard_generation = 0; ///< PERF-GT7-047: what the change log doesn't tell
+    /// FEAT-SGT-084: by 64 KB of guest memory (hashed, 4096 slots, 32 KB), the buffer_generation
+    /// a region or mirror change over it made. Stamped before buffer_generation moves on, so a
+    /// bind that read the generation sees every stamp up to it; collisions only say "changed".
+    std::array<std::atomic<u64>, 4096> buffer_stamps{};
+    static constexpr u32 BufferStampShift = 16;
+    static constexpr u64 BufferStampSlot(u64 granule) {
+        return (granule * 0x9E3779B97F4A7C15ull) >> 52;
+    }
+    void StampBuffers(VAddr begin, VAddr end) {
+        const u64 next = buffer_generation + 1;
+        const u64 first = begin >> BufferStampShift;
+        const u64 last = (std::max(end, begin + 1) - 1) >> BufferStampShift;
+        if (last - first >= buffer_stamps.size()) {
+            for (auto& stamp : buffer_stamps) stamp.store(next, std::memory_order_release);
+        } else {
+            for (u64 g = first; g <= last; ++g) {
+                buffer_stamps[BufferStampSlot(g)].store(next, std::memory_order_release);
+            }
+        }
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+    }
+    /// 1: nothing over [begin, end) changed after since; 0: something may have; -1: over 16
+    /// granules (not checked).
+    int BuffersUntouched(u64 since, VAddr begin, VAddr end) const {
+        const u64 first = begin >> BufferStampShift;
+        const u64 last = (std::max(end, begin + 1) - 1) >> BufferStampShift;
+        if (last - first >= 16) return -1;
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        for (u64 g = first; g <= last; ++g) {
+            if (buffer_stamps[BufferStampSlot(g)].load(std::memory_order_acquire) > since) return 0;
+        }
+        return 1;
+    }
     /// OPT-003: what the last lookup can be remembered as (set by GuestBufferLookup).
     enum class MemoKind : u8 { None, Region, Mirror, InPlace };
     /// OPT-004: the mirror the last GuestBuffer bound from (none when it bound anything else).
@@ -1358,19 +1472,26 @@ private:
     /// found GT7's compute slots at 1.3 views and doubled the table (3 MB), whose first touch
     /// at each texture slot was then the recorder's costliest line of BindTextures.
     static constexpr u32 TextureMemoViews = 4;
+    /// FEAT-SGT-085: and the views' heap slots. Two cache lines, the first with all a hit checks
+    /// (it was 120 bytes, over two or three; their sum was kept beside the two generations).
     template <u32 Views>
-    struct TextureMemoOf {
+    struct alignas(64) TextureMemoOf {
         std::array<u64, 4> sharp{};
         u32 flags = 0;
-        u64 generation = ~u64{0};
+        u32 slot_sequence = ~0u; ///< the drop sequence `slots` is of (its low half; odd: none)
         Native::ImageEntry* entry = nullptr;
-        std::array<vk::ImageView, Views> views{};
         u64 registry_generation = 0; ///< PERF-GT7-047
         u64 unmap_generation = 0;
+        std::array<vk::ImageView, Views> views{};
+        std::array<u32, Views> slots{};
         VAddr range_begin = 0;
         VAddr range_end = 0;
+        u64 Generation() const {
+            return registry_generation + unmap_generation;
+        }
     };
     using TextureMemo = TextureMemoOf<TextureMemoViews>;
+    static_assert(sizeof(TextureMemo) == 128);
     using JobTextureMemo = TextureMemoOf<4>; ///< OPT-010's, per job thread (thread-local)
     size_t TextureMemoSlot(const std::array<u64, 4>& raw_sharp, u32 memo_flags) const;
     std::atomic<u64> unmap_generation{0}; ///< (OPT-010: read by job threads)
@@ -1391,6 +1512,7 @@ private:
     /// depth twins and last uses are still done at every draw.
     struct TargetsMemo {
         bool valid = false;
+        u64 serial = 0; ///< FEAT-SGT-089: moves on as other targets are remembered
         u64 generation = 0;
         u32 mrt_mask = 0;
         u32 color_mode = 0;
@@ -1409,6 +1531,30 @@ private:
         Targets targets{};
     };
     bool TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline, Targets& out);
+    /// FEAT-SGT-089: whether this draw's targets are the memo's as they are: the registers name the
+    /// ones the last draw noted, nothing was written since and nothing waits to be done to them.
+    bool PassIsKept(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline);
+    /// FEAT-SGT-094, 095 (vk_rasterizer_native_keep.cpp).
+    PixelStamps PixelStampsNow(const AmdGpu::Regs& regs) const;
+    bool KeepAllowed() const;
+    /// Leaves the last draw's pixel stage in `b`, all else emptied: false when it can't stay.
+    bool KeepPixel(const GraphicsPipeline& pipeline, const AmdGpu::Regs& regs, DrawBindings& b);
+    /// Bindings for a draw: emptied, or with the pixel stage kept.
+    void StartBindings(const GraphicsPipeline& pipeline, const AmdGpu::Regs& regs, DrawBindings& b,
+                       bool may_keep);
+    void CheckKeptPixel(const DrawBindings& b);
+    /// Whether a draw was recorded as a repeat of the last one; Check: it could have been, and is to
+    /// be recorded in full and compared.
+    enum class Repeat : u8 { No, Done, Check };
+    Repeat RepeatDraw(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline,
+                      const std::shared_ptr<const void>& owner, bool is_indexed, u32 index_offset);
+    /// The same later in the draw: `targets` are still the noted ones and nothing was written.
+    bool PassStillKept(const Targets& targets);
+    /// Whether the noted writes of them stand for this draw's too.
+    bool WritesAlreadyNoted(const Targets& targets);
+    /// This draw's targets are noted: keeps them for the next one (whole: and nothing about them
+    /// has to be done again at each draw).
+    void KeepPass(const Targets& targets, bool whole);
     bool ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline, Targets& out);
     bool PrepareUiTarget(Targets& targets, const GraphicsPipeline& pipeline);
     GtsSceneImage TemporalImage(const Native::ImageEntry& entry);
@@ -1535,12 +1681,140 @@ private:
     void BindStagesStable(std::span<const Shader::Info* const> stages, const AmdGpu::Regs& regs,
                           bool compute, DrawBindings& b);
     u64 stage_rebinds = 0;    ///< FIX-GT7-090: BindStages done again for that
+    /// (the stage's buffers from `first` on, up to `last`)
     void BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& regs, bool compute,
-                     Shader::Backend::Bindings& binding, DrawBindings& b);
+                     Shader::Backend::Bindings& binding, DrawBindings& b, u32 first = 0,
+                     u32 last = ~0u);
+    /// FEAT-SGT-091 to 093: a draw's stage's buffers from its plan and the areas they lie in, and
+    /// those that can't be, one by one, by BindBuffers. False: nothing bound (no plan).
+    bool BindPlannedBuffers(const Shader::Info& stage, const AmdGpu::Regs& regs,
+                            Shader::Backend::Bindings& binding, DrawBindings& b);
+    struct BufferPlan;
+    struct BufferArea;
+    struct BufferAreas;
+    /// How one buffer is bound, before it is written down.
+    struct PlannedBuffer {
+        u32 mode = 0; ///< its row's: 0 nothing, 1 page table (start: guest address), 2 address, 3 slot
+        u32 slot = 0;
+        u64 handle = 0, start = 0, size = 0;
+        u64 address = 0;          ///< (mode 2) the device address of `start`
+        const u8* copy = nullptr; ///< copied into the list's upload memory, here
+    };
+    static BufferPlan& BufferPlanOf(BufferAreas& areas, const Shader::Info& stage);
+    /// Moves on with everything an area is made of: regions, mirrors, mappings, imported views, the
+    /// end of the per-frame memory. For open-ended reads (`open`) also with the host's pages, which go
+    /// up to 30 ms after the game's unmap was told: that is where such a read ends.
+    u64 AreaStamp(bool open = false) const;
+    /// The area of a buffer whose size is known, made from the regions, mirrors and views as they are
+    /// (null: it lies across the edge of one, or in listed memory a region or mirror is over).
+    BufferArea* MakeArea(BufferAreas& areas, u32 kind, VAddr base, u64 size, u64 stamp, u16& index);
+    /// Which open-ended reads end where one from `base` does: [base, last], and where.
+    bool OpenEnd(VAddr base, VAddr& last, VAddr& end) const;
+    /// After a full bind of an open-ended buffer. `stamp`: from before that bind.
+    void LearnOpenArea(BufferAreas& areas, u32 kind, VAddr base, const PlannedBuffer& bound, u64 stamp);
+    /// What a buffer writes into its set's table (at `entry`), the push block and the draw's lists.
+    struct PlannedRow {
+        std::array<u32, 4> words{};
+        u32 place = 0, adjust = 0;
+        vk::DescriptorBufferInfo info{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
+    };
+    static PlannedRow RowOf(const PlannedBuffer& planned, u32 entry, u32 set, u64 alignment);
+    /// What the last buffer of `b` was bound as.
+    PlannedBuffer LastBuffer(const DrawBindings& b, u32 set, u32 adjust) const;
+    /// (`same_row`: the full bind wrote what RowOf the planned one gives)
+    void CheckPlannedBuffer(BufferAreas& areas, DrawBindings& b, const Shader::Info& stage, u32 at,
+                            const PlannedBuffer& planned, const PlannedBuffer& bound, VAddr base,
+                            bool same_row, bool moved);
+    /// Upload memory for `size` bytes, with its slot or address (null: it has no address).
+    u8* PlaceUpload(DrawBindings& b, u64 size, u64 alignment, PlannedBuffer& out);
+    u64 BufferAddress(DrawBindings& b, vk::Buffer buffer); ///< its device address (0: none)
+    void BufferAreasFrame();
+    void SetLean(bool on, bool check); ///< PERF-SGT-472: Common::g_lean, between two frames ///< at the frame's end: the counts, and the paired phase's turns
+    /// FEAT-SGT-087: what BindTextures says of a bind that a record may be made of.
+    struct PictureNote {
+        /// Why the result may change though no picture over the bound ones does (MemoCounters: it
+        /// may not).
+        Native::MemoCounter unfit = Native::MemoCounters;
+        bool quiet = true; ///< no picture found in its memo had anything pending
+        u64 bound = 0;     ///< the stage's pictures that are in b.sampled now, a bit each
+        u64 generation = 0, unmap_generation = 0, sampler_state = 0; ///< as the bind began
+    };
     void BindTextures(const Shader::Info& stage, const AmdGpu::Regs& regs,
-                      Shader::Backend::Bindings& binding, DrawBindings& b);
+                      Shader::Backend::Bindings& binding, DrawBindings& b,
+                      PictureNote* note = nullptr);
+    /// PERF-SGT-456: a sampled picture with nothing pending (ask_layers false: but for the change
+    /// check of a large layered texture, which marks what it finds).
+    bool QuietPicture(Native::ImageEntry& entry, bool ask_layers = true);
+    /// What a bind does for a sampled picture that is not quiet.
+    void SettlePicture(Native::ImageEntry& entry);
+    /// FEAT-SGT-087: a stage's pictures and samplers for a draw: from the record of an earlier bind
+    /// of the same T#s and S#s when it still holds, else by BindTextures (and recorded).
+    bool BindPictures(const Shader::Info& stage, const AmdGpu::Regs& regs,
+                      Shader::Backend::Bindings& binding, DrawBindings& b); ///< from a record, or none?
+    struct PicturePlan;
+    struct PictureSet;
+    struct PictureSets;
+    struct PictureKey {
+        u64 lo = 0, hi = 0;
+    };
+    bool BindPictureSet(const Shader::Info& stage, const AmdGpu::Regs& regs,
+                        Shader::Backend::Bindings& binding, DrawBindings& b); ///< from a record?
+    static PicturePlan& PicturePlanOf(PictureSets& sets, const Shader::Info& stage);
+    /// The words of a stage's T#s and S#s into sets.words, each brought to one form: 0 when it can't.
+    u32 PictureWords(PictureSets& sets, const PicturePlan& plan, const Shader::Info& stage) const;
+    void NoteMissedSet(const PictureSets& sets, const PicturePlan& plan, const Shader::Info& stage,
+                       u32 count, bool missed);
+    u64 SamplerState() const; ///< what SamplerFor's answers depend on besides the S#
+    bool PicturesHold(PictureSet& set);
+    bool PictureSetHolds(PictureSet& set, const AmdGpu::Regs& regs, const DrawBindings& b);
+    /// The stage's pictures that move (`moving`, a bit each), each from its memo, into sets.moves (keep: what was
+    /// found of a memo is noted in it): false when one can't be had so.
+    bool FindMoves(PictureSets& sets, u64 moving, const Shader::Info& stage, const DrawBindings& b, bool keep);
+    /// PERF-SGT-490: the same by the command thread's number of them, which most stages of a frame share.
+    bool KnownMoves(PictureSets& sets, const StageContents& contents, const Shader::Info& stage,
+                    const DrawBindings& b);
+    bool UsePictureSet(PictureSet& set, const PictureSets& sets, const Shader::Info& stage,
+                       const AmdGpu::Regs& regs, DrawBindings& b);
+    void NotePictureSetUse(PictureSet& set) const;
+    /// Where the bind being recorded began in b.images, b.sampled and its table.
+    struct PictureStart {
+        size_t image = 0, sampled = 0, word = 0;
+    };
+    /// After a full bind: which of the stage's pictures move, learnt over some frames (true: that
+    /// changed, and so did the keys of its records).
+    bool LearnMoves(PictureSets& sets, PicturePlan& plan, const PictureNote& note,
+                    const DrawBindings& b, const PictureStart& from);
+    void RecordPictureSet(PictureSets& sets, PictureSet* set, const PictureKey& key,
+                          const PicturePlan& plan, const PictureNote& note, const Shader::Info& stage,
+                          const AmdGpu::Regs& regs, const DrawBindings& b, const PictureStart& from);
+    void VerifyPictureSet(const PictureSet& set, const PictureSets& sets, bool quiet,
+                          const PictureNote& note, const Shader::Info& stage, const DrawBindings& b,
+                          const PictureStart& from);
     /// Records the draw's push constants and descriptor binds; with the binder on
     /// (FEAT-SGT-022), hands them to the binder thread and records a placeholder for them.
+    /// FEAT-SGT-082 (SHADGT_BINDLESS=1): a draw's stage tables and the heap, in place of sets.
+    void PushBindless(const Pipeline& pipeline, vk::PipelineBindPoint bind_point, DrawBindings& b);
+    /// FEAT-SGT-085: before the stages bind: whether they write the tables themselves, and the
+    /// tables' first words made ready.
+    void BeginTables(std::span<const Shader::Info* const> stages, DrawBindings& b);
+    /// The next buffer's row (`row` as bindless_rows holds it) in its set's table.
+    void TableBuffer(DrawBindings& b, u32 set, const std::array<u32, 4>& row,
+                     const vk::DescriptorBufferInfo& info);
+    /// The slot words of b.images from `first` on (`slots`: known already, else looked up).
+    void TablePictures(DrawBindings& b, u32 set, u32 kind, u32 first, const u32* slots);
+    /// A view's, sampler's or buffer's heap slot (0: none, or the heap is full).
+    u32 HeapSlot(BindlessHeap& heap, u64 handle, u32 kind);
+    u64 SettleHeap(BindlessHeap& heap);
+    /// At the push: the slots looked up again when a handle was dropped since the bind, or a
+    /// picture was swapped after it (true).
+    bool SettleTables(DrawBindings& b);
+    void VerifyTables(const DrawBindings& b, std::span<const std::vector<u32>> built, u32 used);
+    /// The tables into the list's upload memory, their places into the push block.
+    bool UploadTables(DrawBindings& b, std::span<const std::vector<u32>> tables, u32 used);
+    /// DIAG-SGT-085 (verify phase): which slots of the draw `key` moved since the frame before.
+    void NoteChangedSlots(const DrawBindings& b, std::span<const Shader::Info* const> stages, u64 key);
+    std::once_flag bindless_pages_once;
+    std::unique_ptr<Native::Rhi::Buffer> bindless_pages; ///< zero page, then the sink
     void PushBindings(const Pipeline& pipeline, vk::PipelineBindPoint bind_point,
                       DrawBindings& b);
     /// FEAT-SGT-022: what PushBindings reads of the recorder's state that later draws change,
@@ -1575,6 +1849,83 @@ private:
         vk::IndexType index_type = vk::IndexType::eUint32;
         u32 index_count = 0;
     };
+    /// FEAT-SGT-090: what a draw's vertex and index buffers are found by: its V#s as the game
+    /// stored them (their hash), the pipeline that reads them, and its indices.
+    struct VertexKey {
+        u64 lo = 0, hi = 0;
+        u64 index = 0; ///< the indices' address, and their kind << 56 (0 none, 1 16-bit, 2 32-bit)
+        u32 index_count = 0;
+        u32 pipeline = 0;
+        bool operator==(const VertexKey&) const = default;
+    };
+    /// A region or mirror a record binds from, and the part of it the draw's attributes (or
+    /// indices) lie in.
+    struct VertexSource {
+        vk::Buffer buffer{};
+        VAddr zero = 0;        ///< the guest address at the buffer's offset 0
+        void* owner = nullptr; ///< the Region, or the Mirror | 1
+        u32 hull = 0;          ///< from zero
+        u32 hull_size = 0;
+        VAddr Begin() const { return zero + hull; }
+        VAddr End() const { return zero + hull + hull_size; }
+        Region* RegionOf() const {
+            return (reinterpret_cast<uintptr_t>(owner) & 1) ? nullptr : static_cast<Region*>(owner);
+        }
+        Mirror* MirrorOf() const {
+            const auto bits = reinterpret_cast<uintptr_t>(owner);
+            return (bits & 1) ? reinterpret_cast<Mirror*>(bits & ~uintptr_t{1}) : nullptr;
+        }
+    };
+    /// FEAT-SGT-090: a draw's vertex and index buffers. Good for as long as a buffer memo is: no
+    /// region or mirror over them made or dropped, nothing unmapped, no page of theirs to copy in.
+    /// The first cache line is all a draw reads to find it, the second its first two sources.
+    struct alignas(64) VertexRecord {
+        static constexpr u32 MaxSources = 4;
+        static constexpr u32 NullSource = 7;
+        static constexpr u32 MaxAttributes = 21; ///< three bits each in source_map
+        VertexKey key{};
+        u64 epoch = 0; ///< the buffer_generation it was last known good at
+        u64 cut = 0;   ///< VertexCut
+        u64 source_map = 0;
+        u32 layout = 0; ///< number of its VertexLayout
+        u8 attributes = 0, sources = 0;
+        u8 index_source = NullSource;
+        bool fetch_offsets = false; ///< an attribute adds an offset to its V#'s address
+        std::array<VertexSource, MaxSources> source{};
+    };
+    static_assert(sizeof(VertexRecord) == 192);
+    struct VertexLayout {
+        std::vector<vk::VertexInputAttributeDescription2EXT> attributes;
+        std::vector<vk::VertexInputBindingDescription2EXT> bindings;
+    };
+    /// A recorder's records, read in the order of the last frame's draws.
+    struct VertexRecords {
+        static constexpr u32 Count = 8192;
+        static constexpr u32 IndexSlots = Count * 2;
+        static constexpr u32 None = ~0u;
+        static constexpr size_t MaxOrder = 32768; ///< draws of a frame whose order is kept
+        std::unique_ptr<VertexRecord[]> pool = std::make_unique<VertexRecord[]>(Count);
+        /// The records of the last frame's draws and of this one's so far: tag << 32 | number.
+        std::vector<u64> order_last, order_now;
+        size_t cursor = 0; ///< the next in order_last
+        std::vector<u32> index = std::vector<u32>(IndexSlots, None); ///< by VertexKey (hashed)
+        std::vector<u32> used = std::vector<u32>(Count, 0);          ///< frame of the last use
+        std::vector<u32> place = std::vector<u32>(Count, None);      ///< first one in order_last
+        u32 made = 0, hand = 0;
+        std::vector<std::unique_ptr<VertexLayout>> layouts; ///< number - 1
+        tsl::robin_map<u64, u32> layout_numbers;            ///< by hash
+        /// The draw being recorded: its V#s (read here into raw, or the command thread's), their addresses (on a match),
+        /// its key.
+        std::array<AmdGpu::Buffer, 32> raw{};
+        const AmdGpu::Buffer* sharps = raw.data(); ///< PERF-SGT-491
+        u32 given_turn = 0; ///< one draw of 256 has the given ones compared
+        std::array<VAddr, 32> bases{};
+        VertexKey key{};
+        u64 mixed = 0;        ///< the key's hash: tag << 32 | slot of index
+        u32 count = 0;        ///< V#s
+        u32 stale = None;     ///< its record, which no longer holds
+        bool key_known = false;
+    };
     /// PERF-GT7-060: a FIX-227 draw's reader pass, recorded after its run's barrier: what it
     /// binds and draws.
     struct LdsReader {
@@ -1600,7 +1951,23 @@ private:
     /// (reason: 0 another draw, 1 the pass ends, 2 the run's limit).
     void FlushLdsReaders(u32 reason);
     void ResolveVertexBuffers(const GraphicsPipeline& pipeline, const AmdGpu::Regs& regs,
-                              VertexIndexState& v);
+                              VertexIndexState& v, const AmdGpu::Buffer* raw = nullptr);
+    /// FEAT-SGT-090: the draw's record, if it has one that still holds; v then has the indices, and
+    /// its arrays are not filled (FillVertexState). Otherwise null, and MakeVertexRecord makes one
+    /// of what the full lookup found.
+    const VertexRecord* FindVertexRecord(const GraphicsPipeline& pipeline, const AmdGpu::Regs& regs,
+                                         bool is_indexed, u32 index_offset, VertexIndexState& v);
+    void MakeVertexRecord(const GraphicsPipeline& pipeline, const VertexIndexState& v);
+    void FillVertexState(const VertexRecord& record, VertexIndexState& v);
+    /// RecordVertexIndex from a record (the one FindVertexRecord gave this draw).
+    void BindVertexRecord(const VertexRecord& record, const VertexIndexState& indices);
+    void RecordIndexBuffer(const VertexIndexState& v, bool known);
+    /// The V#s FindVertexRecord read for this draw (null: none).
+    const AmdGpu::Buffer* RawVertexSharps();
+    bool OwnsSource(VertexSource& source); ///< finds a source's region or mirror
+    u64 VertexCut() const;
+    u32 VertexLayoutNumber(const VertexIndexState& v);
+    void VertexRecordsFrame(); ///< at the frame's end
     bool ResolveIndices(const AmdGpu::Regs& regs, bool is_indexed, u32 index_offset,
                         bool quad_triangles, VertexIndexState& v);
     void RecordVertexIndex(const VertexIndexState& v);
@@ -1625,6 +1992,7 @@ private:
                          bool recorded,
                          std::optional<u64> texel = std::nullopt) const; // PERF-GT7-057: texel
     void NoteWrites(const Targets* targets, const DrawBindings& b, bool depth_only_read = false);
+    void VerifyNotedWrites(const Targets& targets); ///< FEAT-SGT-089
     /// NAT-105: CPU writes to the pages of a range fault (once) from now on.
     void WatchPages(VAddr address, u64 size);
     /// NAT-105, FIX-153: the watched pages of [begin, end) (page aligned) are watched no more.
@@ -1864,7 +2232,8 @@ private:
     void CancelLinearDownloads(VAddr address, u64 size);
     /// PERF-GT7-044: the small pictures drawn this frame, written back when it ends.
     std::vector<Native::ImageEntry*> frame_writebacks;
-    void QueueWriteback(const Native::ImageEntry* entry);
+    /// Whether it is queued (not one the game's CPU never reads).
+    bool QueueWriteback(const Native::ImageEntry* entry);
     void WritebackForCpu(const Native::ImageEntry* entry); ///< FIX-GT7-041
     bool SendWritebacksDue(); ///< FIX-GT7-040
     /// PERF-GT7-044: pictures waiting for the frame's end go back before work over their memory.
@@ -2090,6 +2459,39 @@ private:
             VideoCore::ImageViewInfo view_info;
         };
         std::vector<MissingPicture> missing_pictures;
+        /// FEAT-SGT-083: a retained draw (kept by its identity tag across frames, never put in
+        /// the shards): the tag, the frame it last drew, the sampler border colour base it was
+        /// worked out with, and its images and push block as committed (RecordDraw changes both
+        /// in place: feedback layouts, depth snapshots, sample locations).
+        u64 retained_tag = 0;
+        u64 retained_frame = 0;
+        u64 retained_border = 0;
+        /// What its in-place buffer answers also stood on, as PERF-SGT-457's memo has it: the
+        /// imported views' epoch and the end of the game's per-frame memory (the cuts).
+        u64 retained_views = 0;
+        u64 retained_cut = 0;
+        boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> retained_images;
+        Shader::PushData retained_push{};
+        /// FEAT-SGT-083: its stage tables and flattened user data in kept memory (blocks of
+        /// the retained arena, ~0u: none), where the push block points (a stage set's window
+        /// slot and offset), the table words and flat bytes written there, and the heap's drop
+        /// sequence its slots were looked up at. A table a list read is never written again: a
+        /// change makes a new block, and the old one goes once the GPU ran that list.
+        u32 kept_tables = ~0u;
+        u32 kept_flats = ~0u;
+        u32 kept_sets = 0;
+        std::array<u64, Shader::Backend::MaxDescriptorSets> kept_places{};
+        std::vector<u32> kept_words;
+        std::vector<u8> kept_flat;
+        u64 kept_drop = ~u64{0};
+        std::array<u64, 3> kept_inputs{}; ///< what the tables were built from: buffers, rows, images
+        /// FEAT-SGT-083: where the buffer part of its bindings ends (writes, sets: PrepareBuffers
+        /// runs before PrepareTextures), its vertex ranges, and each stage's sharps without the
+        /// buffers' addresses: a draw whose buffers moved has only that part done again.
+        u32 buffer_writes_mark = 0, buffer_sets_mark = 0;
+        std::vector<std::pair<VAddr, VAddr>> retained_vertex_ranges;
+        std::array<u64, Shader::MaxStageTypes> retained_shapes{};
+        bool kept_flat_same = false; ///< this draw's flattened user data are kept_flat
         void Reset();
     };
     /// OPT-010: the guest ranges whose region or mirror was made or dropped, by sequence number
@@ -2180,6 +2582,98 @@ private:
     std::vector<PreparedDraw*> binder_held;
     PreparedDraw* binding_prepared = nullptr;
     void ReleaseBinderHeld();
+    /// FEAT-SGT-083 (M2, SHADGT_RETAINED_DRAWS=1): the recorder's retained draws, a native
+    /// game's draw list. A draw with an identity tag (FEAT-SGT-079/080) keeps its bindings as a
+    /// prepared draw the recorder made itself; the same tag's next draw commits it (the checks
+    /// and the ordered part of OPT-010) instead of binding again. Recorder only, under mutex.
+    struct RetainedDraws {
+        tsl::robin_map<u64, PreparedDraw*> by_tag;
+        u64 swept_frame = 0;
+        /// 0 hits, 1 made, 2 not made (the prepare refused), 3 refused to keep (writes,
+        /// uploads not from user data), 4 commit turned down, 5 vertices turned down, 6 other
+        /// pipeline, 7 border colour, 8 dropped unused, 9 no tag, 10..17 the commit's reasons;
+        /// SHADGT_RETAINED_VERIFY=1: 18 hits checked, 19 full bind failed, 20 buffers, 21
+        /// images, 22 table rows or push offsets, 23 pictures differed, 27 vertices differed;
+        /// 24 dropped for the imported views' epoch, 25 for the per-frame cut, 26 not made
+        /// (backing off after commits turned down in a row).
+        /// 28 kept tables bound as they were, 29 tables built and kept, 30 built for the list
+        /// only, 31 kept tables that differed from tables built again (verify), 32 buffers
+        /// moved and done again, 33 doing them again refused, 34 sharps other than buffer
+        /// addresses changed.
+        /// M3: 35 draws bound from a retained draw, 36 retained draws made, 37/38 texture
+        /// slots answered by the record as it was / checked again or taken from the shared
+        /// memo, 39/40 the same for buffer slots, 41 dropped unused, 42 verified, 43 verify
+        /// differed, 44 texture slots looked up in full, 45 buffer slots bound the full way,
+        /// 46 verify: a buffer bound elsewhere.
+        std::array<u64, 47> counts{};
+        /// Recorder time (ns) and draws: 0 retained hits, 1 draws binding in full; the commit
+        /// or bind, and PushBindless.
+        std::array<u64, 2> bind_ns{}, push_ns{}, timed{};
+        std::array<u64, 11> refused_why{}; ///< FillPrepared's no, by its reason
+        std::array<u64, 7> kept_miss{};    ///< kept tables not bound: why
+        std::chrono::steady_clock::time_point since{};
+        /// By key (tag and pipeline): commits turned down in a row, and the frame before
+        /// which no retained draw is made for it again.
+        tsl::robin_map<u64, std::pair<u32, u64>> backoff;
+    };
+    /// The lookups of PrepareJobDraw into p (false: some binding needs the recorder).
+    bool FillPrepared(PreparedDraw& p, const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline,
+                      std::span<const Shader::Info* const> stages, bool is_indexed,
+                      u32 index_offset);
+    /// SHADGT_RETAINED_VERIFY=1: the full bind beside a hit's committed bindings, compared.
+    void VerifyRetained(const PreparedDraw& kept, const AmdGpu::Regs& regs,
+                        const GraphicsPipeline& pipeline, bool is_indexed, u32 index_offset,
+                        bool vertices_committed);
+    RetainedDraws retained;
+    /// FEAT-SGT-083: kept memory for retained draws' tables and flattened user data: 1 MB
+    /// upload pages, each with a window slot every 32 KB for good, cut into blocks of 256 B to
+    /// 32 KB. A block given back is free once the GPU ran the list open then.
+    struct RetainedArena {
+        static constexpr u64 PageBytes = 1024 * 1024;
+        static constexpr u32 MaxPages = 64;
+        static constexpr u32 Classes = 8; ///< 256 << class bytes
+        struct Page {
+            std::unique_ptr<Native::Rhi::Buffer> buffer;
+            vk::Buffer handle{};
+            u8* mapped = nullptr;
+            std::array<u32, PageBytes / (32 * 1024)> windows{};
+        };
+        std::vector<Page> pages;
+        u64 bump = PageBytes; ///< in the last page
+        std::array<std::vector<u32>, Classes> free;
+        std::deque<std::pair<u64, u32>> retiring; ///< (tick, block)
+        u64 blocks = 0, refused = 0;              ///< in use; not given (full)
+    };
+    RetainedArena kept_arena;
+    /// A block (page << 16 | offset / 256 << 4 | class) of at least `bytes` (~0u: none).
+    u32 KeptAllocate(u32 bytes);
+    void KeptRetire(u32 block);
+    /// FEAT-SGT-083: the retained draw whose bindings the draw being recorded binds.
+    PreparedDraw* binding_retained = nullptr;
+    bool binding_retained_verify = false; ///< its kept tables are built again and compared
+    bool binding_retained_m3 = false;     ///< M3: the draw being bound has a retained draw
+    /// In PushBindless: the retained draw's kept tables put in the push block when they still
+    /// hold (false: built again, then StoreKeptTables).
+    bool PushKeptTables(PreparedDraw& kept, DrawBindings& b, const std::array<u64, 3>& inputs);
+    bool StoreKeptTables(PreparedDraw& kept, DrawBindings& b,
+                         std::span<const std::vector<u32>> tables, u32 used,
+                         const std::array<u64, 3>& inputs, bool check);
+    /// FEAT-SGT-083: the stage's sharps as StageHash has them, without the buffers' addresses.
+    static u64 StageShapeHash(const Shader::Info& info);
+    /// The retained draw's buffer part worked out again (its buffers moved; its pictures and
+    /// samplers stand). False: it can't be kept as it is now.
+    bool RebufferRetained(PreparedDraw& p, const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline);
+    /// Before the tables are built: the retained draw's flattened user data moved to kept
+    /// memory (false: left where the commit uploaded them).
+    bool KeepFlats(PreparedDraw& kept, const Pipeline& pipeline, DrawBindings& b);
+    static bool RetainedDrawsOn();
+    /// Makes a retained draw for the draw being recorded (nullptr when it can't be kept).
+    PreparedDraw* MakeRetained(u64 tag, const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline,
+                               std::shared_ptr<const void> keepalive, bool is_indexed,
+                               u32 index_offset);
+    void DropRetained(PreparedDraw* draw);
+    void SweepRetained();
+    u32 commit_rejected = 0; ///< FEAT-SGT-083: why CommitPrepared last said no
     /// FIX-GTS-393: the recorder, for parallel recording: whether `info` (buffer info
     /// `info_index` of the prepared draw) binds bytes of the arena that hold until the GPU ran
     /// the list being recorded (their segments are marked for it again).
@@ -2364,6 +2858,220 @@ private:
         u32 frame_try = 0; // frame's low 31 bits; top bit: the full path tried a mirror
     };
     static constexpr u32 BindMemoSets = 256; // two ways each, 32 KB
+    /// FEAT-SGT-083 (M3): a retained draw: its own copy of the buffer and texture memos its
+    /// binds used, in bind order, so a draw seen again reads one record instead of hashing each
+    /// slot into the shared tables (the texture table is 1.4 MB). Each slot keeps every check
+    /// the shared memo makes; a slot that doesn't match takes the shared memo's answer.
+    struct RetainedSlots {
+        std::vector<TextureMemo> textures;
+        std::vector<BufferBindMemo> buffers;
+        u64 frame = 0;
+    };
+
+    /// FEAT-SGT-087: where a stage's T#s and S#s lie in its flattened user data, so that they are
+    /// read without walking its resource lists (60 bytes a picture). Two cache lines a stage.
+    struct alignas(64) PicturePlan {
+        static constexpr u16 Place = 0x3fff;    ///< of `at`: the first dword, or
+        static constexpr u16 Literal = 0x3fff;  ///< reads nothing: its words are in `layout`
+        static constexpr u16 Computed = 0x3ffe; ///< not in one piece: read as the bind reads it
+        static constexpr u16 Depth = 0x8000;    ///< a T# read with a depth comparison
+        static constexpr u16 AnyType = 0x4000;  ///< a T# whose type is replaced once read
+        static constexpr u16 Unjudged = 0x8000; ///< an S# that may be made valid once read
+        static constexpr u32 MaxParts = 44;
+        const Shader::Info* stage = nullptr;
+        u64 identity = 0; ///< Shader::Info's
+        u64 layout = 0;   ///< hash of how each picture and sampler is read, in order
+        /// The pictures, a bit each, that the game puts at a new address every frame (PictureWatch):
+        /// not in the stage's records nor their keys, but looked up one by one.
+        u64 moving = 0;
+        u32 words = 0;    ///< flattened dwords it reads up to
+        u8 images = 0, samplers = 0;
+        bool usable = false;
+        std::array<u16, MaxParts> at{};
+    };
+    static_assert(sizeof(PicturePlan) == 128);
+    /// FEAT-SGT-087: which pictures of a stage move, by the stage's identity (plans make way for one
+    /// another), and what tells. Read and written only as a stage is bound in full or planned.
+    /// A place moves when the picture it had is out of use some frames later, twice in a row: a
+    /// texture that comes into view stays in use, one that is streamed in is replaced once.
+    struct PictureWatch {
+        static constexpr u32 Frames = 10; ///< between looks (three times that: begun again)
+        u64 moving = 0;
+        u64 doubted = 0; ///< places that did not do what their mark says at the last look
+        u64 bound = 0;   ///< the places that had a picture then, and those
+        u64 frame = 0;
+        u64 generation = 0; ///< the registry's then
+        std::array<const Native::ImageEntry*, PicturePlan::MaxParts> entries{};
+        std::array<u16, PicturePlan::MaxParts> ids{};
+    };
+    /// FEAT-SGT-087: a picture that moves, as found for the stage being bound.
+    struct PictureMove {
+        Native::ImageEntry* entry = nullptr; ///< (none: an empty T#)
+        u64 view = 0;
+        u32 slot = 0;
+        u32 at = 0; ///< which of the stage's pictures
+    };
+    /// FEAT-SGT-087: what a stage's T#s and S#s resolved to: 64 bytes, and about 340 more for 12
+    /// pictures and 6 samplers. Shared by all draws that read the same ones.
+    struct alignas(64) PictureSet {
+        PictureKey key{};
+        u64 generation = 0; ///< none of its pictures was touched up to this one
+        u64 unmap_generation = 0;
+        u64 sampler_state = 0;
+        std::byte* data = nullptr;
+        u32 slot_sequence = 0; ///< the drop sequence its slots were last seen to hold at (low half)
+        u32 frame = 0;         ///< last used (low half)
+        u32 capacity = 0;
+        u8 images = 0, samplers = 0, entries = 0;
+        // data: the border colour table's address (NoBorder: no sampler reads it), a view or
+        // sampler each, the pictures, a heap slot each, the pictures' numbers. One that moves has
+        // no view and is none of the pictures; its slot says how many of those come before it.
+        static constexpr u64 NoBorder = ~u64{0};
+        u32 Count() const {
+            return u32(images) + samplers;
+        }
+        static size_t Bytes(u32 count, u32 entries) {
+            return 8 + count * 12 + entries * 10;
+        }
+        u64& Border() const {
+            return *reinterpret_cast<u64*>(data);
+        }
+        u64* Handles() const {
+            return reinterpret_cast<u64*>(data) + 1;
+        }
+        Native::ImageEntry** Entries() const {
+            return reinterpret_cast<Native::ImageEntry**>(Handles() + Count());
+        }
+        u32* Slots() const {
+            return reinterpret_cast<u32*>(Entries() + entries);
+        }
+        u16* Ids() const {
+            return reinterpret_cast<u16*>(Slots() + Count());
+        }
+    };
+    static_assert(sizeof(PictureSet) == 64);
+    /// A recorder's records: 2.1 MB made once, of which draws touch the lines they use (one each for
+    /// the record's head and a stage's plan or two), and the records' data. The older of two at a
+    /// place makes way.
+    struct PictureSets {
+        static constexpr u32 PlanBits = 12, PlaceBits = 13, Ways = 2;
+        alignas(64) std::array<u64, PicturePlan::MaxParts * 4> words{}; ///< PictureWords' answer
+        std::array<PictureMove, PicturePlan::MaxParts> move_list{};     ///< FindMoves'
+        u32 move_count = 0;
+        u64 moves_generation = 0; ///< the registry's as they were found
+        std::span<const PictureMove> Moves() const {
+            return {move_list.data(), move_count};
+        }
+        /// PERF-SGT-490: the record a stage's pictures and samplers were bound from the last time they had this number
+        /// (StageContents::pictures): its key in one word, by which it is found in one line and known again.
+        struct Known {
+            u64 pictures = 0, key = 0;
+        };
+        static u64 Word(const PictureKey& key) {
+            return KeyInOneWord(key.lo, key.hi, PlaceBits);
+        }
+        static constexpr u32 KnownBits = 13;
+        std::array<Known, 1u << KnownBits> known{};
+        /// And the pictures that move, by theirs (StageContents::moves): as FindMoves found them, good while nothing it
+        /// asks has changed.
+        static constexpr u32 KnownMovesBits = 6, MaxKnownMoves = 4;
+        struct KnownMove {
+            u64 moves = 0, generation = 0, unmapped = 0;
+            u32 slot_sequence = 0, count = 0;
+            std::array<PictureMove, MaxKnownMoves> list{};
+        };
+        std::array<KnownMove, 1u << KnownMovesBits> known_moves{};
+        u32 known_turn = 0; ///< one answer of 256 is looked up the old way as well
+        tsl::robin_map<u64, std::unique_ptr<PictureWatch>> watches;
+        std::array<PicturePlan, (1u << PlanBits) * Ways> plans{};
+        std::array<PictureSet, (1u << PlaceBits) * Ways> sets{};
+        std::array<std::unique_ptr<std::byte[]>, (1u << PlaceBits) * Ways> data{};
+    };
+
+    /// FEAT-SGT-091: where a stage's V#s lie in its flattened user data and what its shader does with
+    /// each buffer, so that a bind reads neither its list of buffers (40 bytes each) nor decides again
+    /// what follows from it. One cache line up to 10 buffers.
+    struct alignas(64) BufferPlan {
+        enum How : u16 {
+            Nothing,    ///< binds nothing
+            Sharp,      ///< a V# in one piece
+            Pointer,    ///< an address, read open-ended
+            Computed,   ///< a V# put together: read as the full bind reads it
+            Flat,       ///< the flattened user data itself
+            ClipPlanes,
+            Written,    ///< bound in full, as is
+            Special,    ///< any other
+            KindMask = 7,
+            Candidate = 8, NoDirect = 16, Eligible = 32, ///< BufferResource's answers
+            Address = 64, ///< Shader::BindlessAddressRow's
+        };
+        static constexpr u32 MaxParts = 26;
+        struct Part {
+            u16 at = 0; ///< its first flattened dword
+            u16 how = 0;
+        };
+        const Shader::Info* stage = nullptr;
+        u64 identity = 0; ///< Shader::Info's
+        u16 words = 0;    ///< flattened dwords it reads up to
+        u8 count = 0;
+        bool usable = false;
+        bool direct = false; ///< Shader::Info's uses_direct
+        std::array<Part, MaxParts> parts{};
+    };
+    static_assert(sizeof(BufferPlan) == 128);
+    /// FEAT-SGT-092, 093: a piece of guest memory in which every buffer of one kind is bound the same
+    /// way: the same Vulkan buffer, its offset moving with the address. Good while its stamp is.
+    struct alignas(64) BufferArea {
+        enum Kind : u8 { Small, Sized, OpenView, OpenOther, OpenDirect, NoKind = 0xff };
+        enum Way : u8 { Copied, InMirror, InRegion, InView, PageTable };
+        VAddr begin = 0;
+        VAddr end = 0; ///< open-ended kinds: where the read ends, whatever its start
+        u64 stamp = 0;
+        u64 handle = 0;
+        u64 start = 0;   ///< of `begin` in it
+        u64 address = 0; ///< the device address of `begin`, 0: not asked yet
+        union {
+            VAddr last = 0; ///< open-ended kinds: the last start this holds for
+            Mirror* mirror;
+            Region* region;
+        };
+        u32 slot = 0;
+        u8 kind = NoKind;
+        u8 way = Copied;
+        bool Holds(u32 wanted, VAddr base, u64 size, u64 now) const {
+            return stamp == now && kind == wanted && base >= begin &&
+                   (wanted >= OpenView ? base <= last : base + size <= end);
+        }
+    };
+    static_assert(sizeof(BufferArea) == 64);
+    /// A recorder's plans and areas: 2.2 MB made once, of which draws touch the plans of the stages they
+    /// bind, the areas in use (a line each) and a line of the index for 2 MB of guest memory. (With 2048
+    /// places of two plans GT7's paused cockpit view planned 700 of its 9,700 stages again every frame:
+    /// more than two of its programs met in a place.)
+    struct BufferAreas {
+        static constexpr u32 PlanBits = 12, Ways = 4, Areas = 1024, Places = 4096, Offers = 1024;
+        std::array<BufferPlan, (1u << PlanBits) * Ways> plans{};
+        std::array<BufferArea, Areas> areas{}; ///< (the first stays empty)
+        std::array<u16, Places> index{};       ///< by kind and 64 KB of guest memory
+        std::array<u16, Areas> begins{};       ///< by kind and where the area begins
+        std::array<u32, Offers> offered{};     ///< ranges offered as mirrors, and the frame
+        std::array<u16, 32> open{};            ///< the open-ended areas
+        u32 next = 1, next_open = 0;
+        u32 next_way = 0;      ///< the plan to go where all of a place are taken
+        u32 copies_checked = 0; ///< in the verify phase
+        alignas(64) std::array<u32, Native::MemoAreaLast - Native::MemoAreaFirst + 1> counts{};
+        void Count(Native::MemoCounter counter) {
+            ++counts[counter - Native::MemoAreaFirst];
+        }
+        static u32 Place(u32 kind, VAddr base) {
+            const u64 granule = base >> 16;
+            return u32(granule ^ (granule >> 12) * 0x9E5 ^ kind * 0x2A5) & (Places - 1);
+        }
+        static u32 BeginPlace(u32 kind, u64 begin) {
+            return u32(((begin ^ kind) * 0x9E3779B97F4A7C15ull) >> 54);
+        }
+        BufferArea& Take(u32 place); ///< a new area, listed there
+    };
 
     /// FEAT-SGT-022 step 1: what a recorder thread keeps for itself. The two recorder threads of
     /// the dual recorder each get one; until then there is one, so Ctx() is a plain member read.
@@ -2392,6 +3100,12 @@ private:
         std::array<u64, BindingSlots> binding_jobs{}; ///< each slot's last binder job
         u32 binding_next = 0;
         std::unique_ptr<BufferBindMemo[]> bind_memos;
+        /// FEAT-SGT-083 (M3): this recorder's retained draws by tag and pipeline, the one the
+        /// draw being bound uses (null: none) and where its binds are in it.
+        tsl::robin_map<u64, std::unique_ptr<RetainedSlots>> retained_slots;
+        u64 retained_slots_swept = 0;
+        RetainedSlots* active_slots = nullptr;
+        u32 texture_cursor = 0, buffer_cursor = 0;
         std::array<BufferMemo, 16384> buffer_memos{}; ///< OPT-006: 2048 thrashed
         /// PERF-SGT-120: the frame before's GuestBuffer results in call order, this frame's so
         /// far, the next one expected, and a range's hash -> its place in order_last (~0u: none).
@@ -2401,7 +3115,23 @@ private:
         std::array<TextureMemo, 16384> texture_memos{}; ///< OPT-006
         Native::SlotHistory<16384> texture_order;       ///< PERF-GT7-421
         Native::SlotHistory<16384> buffer_memo_order;   ///< PERF-GT7-423: of those not in order_last
+        std::unique_ptr<PictureSets> picture_sets; ///< FEAT-SGT-087 (made at the first use)
+        std::unique_ptr<BufferAreas> buffer_areas; ///< FEAT-SGT-091 (made at the first use)
         TargetsMemo targets_memo;
+        /// FEAT-SGT-095: the last draw, if it needed nothing out of the ordinary (plain).
+        struct LastDraw {
+            bool plain = false;
+            bool is_indexed = false;
+            const GraphicsPipeline* pipeline = nullptr;
+            std::array<u64, 6> registers{}; ///< AmdGpu::RegVersions::at
+            const Native::Rhi::CommandList* commands = nullptr;
+            u64 list = 0, pass = 0;
+        } last_draw;
+        std::unique_ptr<VertexRecords> vertex_records; ///< FEAT-SGT-090 (made at the first use)
+        bool pass_kept = false;   ///< FEAT-SGT-089: PassIsKept, of the draw being recorded
+        u64 setup_frame = 0;      ///< FEAT-SGT-088
+        u32 setup_draws = 0;      ///< the frame's draws (from another number each), one in eight timed
+        bool setup_timed = false; ///< this one is
         Bound last_bound = Bound::InPlace;
         MemoKind memo_kind = MemoKind::None;
         Region* memo_region = nullptr;
@@ -2473,10 +3203,11 @@ private:
     bool InPlaceSampled() const {
 #if !defined(NDEBUG)
         // PERF-GT7-001: collecting per-binding page coverage is opt-in.
-        static const bool on = [] {
+        static constinit Common::ReadOnce<bool> on_once;
+        const bool on = on_once([] {
             const char* env = Common::DiagEnv("SHADGT_NATIVE_INPLACE_STATS");
             return env && env[0] == '1';
-        }();
+        });
         return on && (frame & 7) == 0;
 #else
         return false;
@@ -2588,6 +3319,9 @@ private:
     /// NAT-104: the write clock, and which version of its sources each subresource of a
     /// texture holds (by mip << 16 | layer).
     u64 write_clock = 0;
+    /// FEAT-SGT-089: moves whenever a picture is noted as written, a picture made of others is
+    /// brought up to date (it must be told of their next writes again), or metadata is cleared.
+    u64 image_epoch = 1;
     /// PERF-GT7-721: a std map still: a refresh keeps its texture's entry while others are added.
     std::unordered_map<const Native::ImageEntry*, std::unordered_map<u32, u64, Common::AddressHash>, Common::PointerHash>
         held_versions;

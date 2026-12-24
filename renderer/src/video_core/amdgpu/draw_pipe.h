@@ -21,6 +21,10 @@
 
 namespace AmdGpu {
 
+/// FEAT-SGT-094: the jobs this thread has taken up as a recorder (0: it is none). A draw knows by it
+/// that nothing ran between it and the draw before.
+inline thread_local u64 t_recorder_jobs = 0;
+
 /// DIAG-GT7-005 (SHADGT_NATIVE_AB=1 or SHADGT_DIAG_RECORDER_PARTS=1): the recorder thread's time
 /// while it runs jobs, by part. Each part counts its own time only (a draw inside a draw job is
 /// the draw's); the time waiting for jobs is not counted.
@@ -216,6 +220,12 @@ public:
     }
     u64 FinishedJobs() const noexcept {
         return finished_jobs.load(std::memory_order_acquire);
+    }
+
+    /// PERF-SGT-488: how many jobs the recorder still has to do (for the thread that queues them).
+    u64 JobsLeft() const noexcept {
+        const u64 queued = PushedJobs(), done = FinishedJobs();
+        return done < queued ? queued - done : 0;
     }
 
     bool OnRecorderThread() const {

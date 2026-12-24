@@ -80,6 +80,12 @@ target_compile_features(shadps4_recent_fills_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_recent_fills_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_recent_fills_test)
 
+add_executable(shadgt_picture_ids_test test_picture_ids.cpp)
+target_include_directories(shadgt_picture_ids_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_picture_ids_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_picture_ids_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_picture_ids_test)
+
 add_executable(shadps4_packed_float_test test_packed_float.cpp)
 target_include_directories(shadps4_packed_float_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(shadps4_packed_float_test PRIVATE cxx_std_23)
@@ -286,7 +292,8 @@ gtest_discover_tests(shadps4_image_resource_test)
 
 add_executable(shadps4_shader_program_test test_shader_program.cpp stubs/perf_monitor_stub.cpp
     ${CMAKE_SOURCE_DIR}/src/common/read_capture.cpp)
-target_include_directories(shadps4_shader_program_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+# FIX-SGT-478
+target_include_directories(shadps4_shader_program_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR})
 target_link_libraries(shadps4_shader_program_test PRIVATE
     GTest::gtest_main fmt::fmt Boost::headers Vulkan::Headers tsl::robin_map xxHash::xxhash
     magic_enum::magic_enum)
@@ -367,6 +374,8 @@ if(WIN32)
         test_compile_thread_stubs.cpp ${CMAKE_SOURCE_DIR}/src/common/thread.cpp)
     target_include_directories(shadps4_compile_thread_policy_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
     target_compile_features(shadps4_compile_thread_policy_test PRIVATE cxx_std_23)
+    target_compile_definitions(shadps4_compile_thread_policy_test PRIVATE
+        NTDDI_VERSION=0x0A000006 _WIN32_WINNT=0x0A00 WINVER=0x0A00)
     target_link_libraries(shadps4_compile_thread_policy_test PRIVATE fmt::fmt)
     add_test(NAME compile_thread_policy_existing COMMAND shadps4_compile_thread_policy_test)
     add_test(NAME compile_thread_policy_late COMMAND ${CMAKE_COMMAND} -E env SHADGT_POLICY_TEST_LATE=1
@@ -434,7 +443,7 @@ add_executable(shadps4_read_ahead_states_test test_read_ahead_states.cpp
     ${CMAKE_SOURCE_DIR}/src/video_core/amdgpu/read_ahead_states.cpp)
 target_include_directories(shadps4_read_ahead_states_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(shadps4_read_ahead_states_test PRIVATE cxx_std_23)
-target_link_libraries(shadps4_read_ahead_states_test PRIVATE GTest::gtest_main xxHash::xxhash)
+target_link_libraries(shadps4_read_ahead_states_test PRIVATE GTest::gtest_main xxHash::xxhash tsl::robin_map)
 gtest_discover_tests(shadps4_read_ahead_states_test)
 
 add_executable(shadps4_build_queue_test test_build_queue.cpp)
@@ -531,6 +540,13 @@ target_compile_features(shadps4_stale_pipeline_builds_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_stale_pipeline_builds_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_stale_pipeline_builds_test)
 
+# FIX-SGT-481: when a wait for GPU work counts as lost work.
+add_executable(shadgt_present_watchdog_test test_present_watchdog.cpp)
+target_include_directories(shadgt_present_watchdog_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_present_watchdog_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_present_watchdog_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_present_watchdog_test)
+
 add_executable(shadps4_skipped_picture_read_test test_skipped_picture_read.cpp)
 target_include_directories(shadps4_skipped_picture_read_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(shadps4_skipped_picture_read_test PRIVATE cxx_std_23)
@@ -612,7 +628,7 @@ add_executable(shadps4_guarded_shader_snapshot_test guarded_shader_snapshot_test
 target_include_directories(shadps4_guarded_shader_snapshot_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(shadps4_guarded_shader_snapshot_test PRIVATE cxx_std_23)
 target_compile_definitions(shadps4_guarded_shader_snapshot_test PRIVATE NOMINMAX)
-target_link_libraries(shadps4_guarded_shader_snapshot_test PRIVATE GTest::gtest fmt::fmt)
+target_link_libraries(shadps4_guarded_shader_snapshot_test PRIVATE GTest::gtest fmt::fmt tsl::robin_map)
 gtest_discover_tests(shadps4_guarded_shader_snapshot_test)
 
 add_executable(shadps4_native_fence_batch_test test_native_fence_batch.cpp)
@@ -842,6 +858,7 @@ set(GCN_TEST_SOURCES
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/shader_info_collection_pass.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/resource_discover_pass.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp
+    ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/srt_walk.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/lower_buffer_format_to_raw.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/ssa_rewrite_pass.cpp
@@ -891,7 +908,9 @@ set(GCN_TEST_SOURCES
     test_resource_patching.cpp
     test_color_export.cpp
     test_tess_lds_shader.cpp
+    test_bindless_reads.cpp
     test_srt_walker_registry.cpp
+    test_seen_plan.cpp
     test_descriptor_guards.cpp
     test_number_conversion.cpp
 )
@@ -899,6 +918,10 @@ set(GCN_TEST_SOURCES
 add_executable(shadps4_settings_test ${SETTINGS_TEST_SOURCES})
 add_executable(shadps4_ngs2_test ${NGS2_TEST_SOURCES})
 add_executable(shadps4_gcn_test ${GCN_TEST_SOURCES})
+# PERF-SGT-477, 479: the forms behind switches that are read once.
+add_test(NAME bindless_reads_switched COMMAND shadps4_gcn_test --gtest_filter=BindlessReads.*)
+set_tests_properties(bindless_reads_switched PROPERTIES ENVIRONMENT
+    "SHADGT_BINDLESS=1;SHADGT_JOINED_MAD=1")
 
 foreach(t ${TEST_TARGETS})
     target_include_directories(${t} PRIVATE
@@ -1065,7 +1088,13 @@ if (WIN32)
     endif()
 endif()
 
+# FIX-SGT-478
+set(active_override_test HostOverride.ActiveExactHostMatchFromJsonFile)
+add_test(NAME ${active_override_test} COMMAND shadps4_http_test --gtest_filter=${active_override_test})
+set_tests_properties(${active_override_test} PROPERTIES
+    ENVIRONMENT "SHADPS4_HTTP_HOST_OVERRIDES_JSON=${CMAKE_CURRENT_SOURCE_DIR}/network/host_overrides.json")
 gtest_discover_tests(shadps4_http_test
+    TEST_FILTER "-${active_override_test}"
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     DISCOVERY_TIMEOUT 60
 )
@@ -1075,7 +1104,7 @@ gtest_discover_tests(shadps4_http_test
 # ===========================================================================
 file(GLOB_RECURSE WAVE64_INSPECT_RECOMPILER ${CMAKE_SOURCE_DIR}/src/shader_recompiler/*.cpp)
 set(WAVE64_INSPECT_SOURCES ${GCN_TEST_SOURCES})
-list(FILTER WAVE64_INSPECT_SOURCES EXCLUDE REGEX "/shader_recompiler/|gcn/|test_|resource_tracking_pass_stub|perf_monitor_stub")
+list(FILTER WAVE64_INSPECT_SOURCES EXCLUDE REGEX "/shader_recompiler/|gcn/|test_|resource_tracking_pass_stub")
 add_executable(shadgt_wave64_inspect tools/wave64_inspect.cpp ${WAVE64_INSPECT_RECOMPILER}
                ${WAVE64_INSPECT_SOURCES})
 # The guard regression builds hand-written IR. It needs the real lowering pass and

@@ -138,6 +138,20 @@ struct DynamicState {
         bool sample_locations : 1; ///< NEO-GTS-508
     } dirty_state{};
 
+    /// FEAT-SGT-088: the register versions (AmdGpu::RegVersions) the values below were last made
+    /// from, 0 where they were made or changed in another way, and what else they depend on. Goes
+    /// with the values when the state is copied; Invalidate leaves it, as it leaves them.
+    struct MadeFrom {
+        u64 viewports = 0;
+        u64 depth_stencil = 0;
+        u64 primitive = 0;
+        u64 raster = 0;
+        u64 blend = 0;
+        u64 fragment_hash = 0;       ///< blend
+        u32 samples = 0;             ///< raster
+        bool quad_triangles = false; ///< primitive
+    } made_from{};
+
     Viewports viewports{};
     Scissors scissors{};
 
@@ -179,12 +193,30 @@ struct DynamicState {
     /// Commits the dynamic state to the provided command buffer.
     void Commit(const Instance& instance, const CmdBuf& cmdbuf);
 
+    /// FEAT-SGT-095: whether Commit would record anything. (Values of a test that is off stay dirty until
+    /// it is on: they don't count.)
+    bool Pending() const {
+        const auto& d = dirty_state;
+        return d.viewports || d.scissors || d.depth_test_enabled || d.depth_write_enabled ||
+               (depth_test_enabled && d.depth_compare_op) || d.depth_bounds_test_enabled ||
+               (depth_bounds_test_enabled && d.depth_bounds) || d.depth_bias_enabled ||
+               (depth_bias_enabled && d.depth_bias) || d.stencil_test_enabled ||
+               (stencil_test_enabled &&
+                (d.stencil_front_ops || d.stencil_front_reference || d.stencil_front_write_mask ||
+                 d.stencil_front_compare_mask || d.stencil_back_ops || d.stencil_back_reference ||
+                 d.stencil_back_write_mask || d.stencil_back_compare_mask)) ||
+               d.primitive_restart_enable || d.rasterizer_discard_enable || d.cull_mode || d.front_face ||
+               d.blend_constants || d.color_write_masks || d.line_width ||
+               (d.sample_locations && sample_locations.samples != 0);
+    }
+
     /// Invalidates all dynamic state to be flushed into the next command buffer.
     void Invalidate() {
         std::memset(&dirty_state, 0xFF, sizeof(dirty_state));
     }
 
     void SetViewports(const Viewports& viewports_) {
+        made_from.viewports = 0;
         if (!std::ranges::equal(viewports, viewports_)) {
             viewports = viewports_;
             dirty_state.viewports = true;
@@ -192,6 +224,7 @@ struct DynamicState {
     }
 
     void SetScissors(const Scissors& scissors_) {
+        made_from.viewports = 0;
         if (!std::ranges::equal(scissors, scissors_)) {
             scissors = scissors_;
             dirty_state.scissors = true;

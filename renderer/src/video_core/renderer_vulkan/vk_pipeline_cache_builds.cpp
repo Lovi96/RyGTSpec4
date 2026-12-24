@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: PipelineCache's pipeline builds, skipped builds and catch-up, moved from vk_pipeline_cache.cpp.
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 #include "video_core/renderer_vulkan/shader_work.h"
 
@@ -58,10 +59,11 @@ std::shared_ptr<PipelineCache::PipelineBuild> PipelineCache::MakePipelineBuild()
 // read-ahead builds only real draws ahead in the command stream, so they are kept too. Compute
 // pipelines still keep their key only when a dispatch installs them.
 static bool KeysAtBuildEnd() {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_KEYS_AT_BUILD_END");
         return !(env && env[0] == '0');
-    }();
+    });
     return on;
 }
 
@@ -160,10 +162,11 @@ void PipelineCache::NoteAsyncSkip(const std::shared_ptr<PipelineBuild>& build, b
 
 bool PipelineCache::SkippedReadFirst() {
     // FIX-SGT-048: see skipped_picture_read.h. SHADGT_SKIPPED_READ_FIRST=0: as before.
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_SKIPPED_READ_FIRST");
         return !(env && env[0] == '0');
-    }();
+    });
     return on;
 }
 
@@ -199,10 +202,11 @@ void PipelineCache::PromoteHudBuild(const std::shared_ptr<PipelineBuild>& build)
     // moved to the front of the queue, once. Not `urgent`: that would also compile it above normal
     // priority (FinishBuild), and in a race the compiles stay below the game's threads. The job
     // left in its old place finds it started and does nothing. SHADGT_HUD_BUILDS_FIRST=0: in order.
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_HUD_BUILDS_FIRST");
         return !(env && env[0] == '0');
-    }();
+    });
     if (!on || !build_workers || build->started.load(std::memory_order_acquire)) {
         return;
     }

@@ -1,4 +1,5 @@
 #include <map>
+#include "common/read_once.h"
 #include "common/debug_environment.h"
 #include "common/geometry_trace.h"
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
@@ -12,11 +13,13 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <filesystem>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <boost/preprocessor/stringize.hpp>
 #include <fmt/ranges.h>
@@ -25,7 +28,9 @@
 #include "common/diagnostics.h"
 #include "common/sampling_profiler.h"
 #include "common/scope_exit.h"
+#include "common/buffer_parts.h"
 #include "common/debug.h"
+#include "common/game_title.h"
 #include "common/guest_clock.h"
 #include "common/mapping_writeback_gate.h"
 #include "common/nvtx.h"
@@ -51,6 +56,7 @@
 #include "video_core/amdgpu/pm4_type0.h"
 #include "video_core/buffer_cache/region_definitions.h"
 #include "video_core/renderdoc.h"
+#include "video_core/renderer_vulkan/stage_contents.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "core/libraries/system/systemservice.h"
 #include "ryty_gpu/ryty_diag.h"
@@ -173,10 +179,11 @@ static void WriteDeferredFence(void* address, const void* data, u32 num_bytes) {
 // empty IB links. In the October 13 race A/B it halved the epochs (8 -> 4 per frame) without a
 // measurable gain (run-to-run noise ~10%), so it stays off.
 static bool LazyAscEpochEnabled() {
-    static const bool enabled = [] {
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_LAZY_ASC_EPOCH");
         return env != nullptr && env[0] == '1';
-    }();
+    });
     return enabled;
 }
 static std::atomic<bool> g_asc_epoch_pending{false};
@@ -294,7 +301,8 @@ static std::vector<u8> FenceValueBytes(DataSelect data_sel, u32 low, u64 qword) 
 // thread already processed will write once the GPU reaches it.
 static bool SatisfiedByPendingFence(Vulkan::Rasterizer* rasterizer,
                                     const PM4CmdWaitRegMem* wait_reg_mem) {
-    static const bool enabled = Common::PerfFeatureEnabled(14);
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([&] { return Common::PerfFeatureEnabled(14); });
     // PERF-014b (id 1402, off by default): also wait while a deferred fence still brings GPU
     // data back to guest memory. In GT Sport one always does, so it never went early. The
     // exploded vertices first blamed on PERF-014 came from PERF-015.
@@ -392,7 +400,8 @@ static const char* acb_task_name[] = NAME_ARRAY(ACB_TASK, MAX_NAMES);
 std::array<u8, 48_KB> Liverpool::ConstantEngine::constants_heap;
 
 bool Liverpool::DirectNestedResume() {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_DIRECT_NESTED_RESUME");
         if (env && *env) {
             return env[0] == '1';
@@ -402,7 +411,7 @@ bool Liverpool::DirectNestedResume() {
 #else
         return false; // FIX-SGT-070: the standalone target has no native renderer.
 #endif
-    }();
+    });
     return on;
 }
 
@@ -500,7 +509,27 @@ void Liverpool::StartDrawPipe() {
     // Dispatches carry their queue's compute registers; there is no current queue here.
     recorder->cb_extent = last_cb_extent;
     recorder->db_extent = last_db_extent;
+    recorder->versions.last = RegVersions::NewSpace(); // FEAT-SGT-088
     regs_dirty = {};
+    seen_select = Vulkan::Rasterizer::SeenSelectOn(); // FEAT-SGT-080
+    seen_regs = {};
+    plan_mode = seen_select ? Vulkan::Rasterizer::SeenPlanMode() : 0; // PERF-SGT-484
+    plan_parts = plan_mode != 0 ? Vulkan::Rasterizer::SeenPlanParts() : 0;
+    const auto asked = [](const char* name) {
+        const char* env = std::getenv(name);
+        return env && env[0] == '1';
+    };
+    Vulkan::g_check_lookups = plan_mode >= 2 || asked("SHADGT_SEEN_STATS") || asked("SHADGT_SEEN_PLAN_VERIFY");
+    if (plan_mode != 0) {
+        LOG_WARNING(Render, "PERF-SGT-484, 485 (SHADGT_SEEN_PLAN={}): a seen draw is checked by its stages' plans, its "
+                            "registers by the blocks written (parts {}){}",
+                    plan_mode, plan_parts,
+                    plan_mode == 2   ? ", on and off in turns of 16 frames"
+                    : plan_mode == 3 ? ", the numbers for the recorder (part 8) on and off in turns of 16 frames"
+                    : plan_mode == 4 ? "; recognising draws seen before on and off in turns of 16 frames"
+                                     : "");
+    }
+    InitLead(); // PERF-SGT-488
     // PERF-034: the pipeline read-ahead goes on with the draw pipe; -DisablePerf 49 (or 19)
     // turns it off.
     if (Common::PerfFeatureEnabled(49) && Common::PerfFeatureEnabled(19)) {
@@ -557,7 +586,8 @@ void Liverpool::StartDrawPipe() {
 
 bool Liverpool::WaitTurnsEnabled() {
     // PERF-048: -DisablePerf 60 drains at once as before.
-    static const bool enabled = Common::PerfFeatureEnabled(60);
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([&] { return Common::PerfFeatureEnabled(60); });
     return enabled;
 }
 
@@ -966,6 +996,118 @@ static u64 PipelineStateChange(std::span<const u32> delta, std::span<const u32, 
     return change;
 }
 
+// PERF-SGT-484, 485. Mode 2: a frame has the parts or not as a whole, by its number; the first three frames of a
+// turn are not counted (the recorders still finish the turn before, and their memory settles).
+void Liverpool::SeenPlanFrame() {
+    auto& turns = plan_turns;
+    constexpr u64 Turn = 16, Settle = 3;
+    const auto now = std::chrono::steady_clock::now();
+    if (turns.frame + 1 == frames_decoded && turns.frame % Turn >= Settle) {
+        turns.ms[turns.on] += std::chrono::duration<double, std::milli>(now - turns.at).count();
+        ++turns.frames[turns.on];
+    }
+    turns.at = now;
+    turns.frame = frames_decoded;
+    turns.on = plan_mode == 1 || (frames_decoded / Turn) % 2 != 0;
+    ++turns.arm_frames[turns.on];
+    seen_regs.off = plan_mode == 4 && !turns.on;
+    seen_regs.lean = turns.on || plan_mode == 4 ? plan_parts : plan_mode == 3 ? plan_parts & ~u32(LeanNumbers) : 0;
+    if (now - turns.since < std::chrono::seconds{10}) {
+        return;
+    }
+    if (Vulkan::g_check_lookups && turns.since != std::chrono::steady_clock::time_point{}) {
+        const auto s = rasterizer->TakeSeenPlanStats();
+        const auto us = [&](u32 arm) { return s.hits[arm] ? s.hit_ticks[arm] / s.ticks_per_us / s.hits[arm] : 0.0; };
+        const double on_frames = std::max<double>(1.0, double(turns.arm_frames[1]));
+        if (turns.frames[0] != 0 && turns.frames[1] != 0) {
+            const double off = turns.ms[0] / double(turns.frames[0]), on = turns.ms[1] / double(turns.frames[1]);
+            if (plan_mode == 3) {
+                LOG_WARNING(Render, "PERF-SGT-490 turns in 10 s: pictures and vertex V#s looked up from their words {:.3f} ms a "
+                                    "frame ({} frames), by the command thread's numbers {:.3f} ({}): {:+.3f} ms",
+                            off, turns.frames[0], on, turns.frames[1], on - off);
+            } else if (plan_mode == 4) {
+                LOG_WARNING(Render, "FEAT-SGT-080 turns in 10 s: every draw's pipeline selected in full {:.3f} ms a frame ({} "
+                                    "frames), draws seen before recognised {:.3f} ({}): {:+.3f} ms",
+                            off, turns.frames[0], on, turns.frames[1], on - off);
+            } else {
+                LOG_WARNING(Render, "PERF-SGT-484 turns in 10 s: seen draws checked in full {:.2f} ms a frame ({} frames), by "
+                                    "their stages' plans {:.2f} ({}): {:+.3f} ms; a hit {:.2f} us and {:.2f} us",
+                            off, turns.frames[0], on, turns.frames[1], on - off, us(0), us(1));
+            }
+        }
+        std::array<u64, size_t(Vulkan::StageCount::Counts)> n{}; // PERF-SGT-490, 491
+        for (size_t i = 0; i < n.size(); ++i) n[i] = Vulkan::g_stage_counts[i].exchange(0, std::memory_order_relaxed);
+        LOG_WARNING(Render, "PERF-SGT-490, 491 in 10 s: a frame {:.0f} stages with a number, {:.0f} bound by it; {:.0f} with "
+                            "pictures that move, {:.0f} of them known; {} looked up the old way too, {} differed (must be 0); "
+                            "{:.0f} draws' vertex V#s sent along; {} read here too, {} differed (must be 0)",
+                    n[0] / on_frames, n[1] / on_frames, n[2] / on_frames, n[3] / on_frames, n[4], n[5], n[6] / on_frames, n[7],
+                    n[8]);
+        LOG_WARNING(Render, "PERF-SGT-484 in 10 s: a frame {:.0f} hits by the plans of {:.0f} ({:.2f} us each), {:.1f} held in "
+                            "full with another key; in all {} records given up, {} reads faulted; {} hits checked in full, "
+                            "{} differed (must be 0), {} with another word copied; so far {} plans ({} KB) for {} stages, "
+                            "{} stages have none, {} have descriptors to be put together (V# in pieces {}, of the program "
+                            "{}, with bits added {}, pointer {}; T# in pieces {}, short {}; S# {}; FMask {}); register packets a "
+                            "frame {:.0f}, {:.0f} with nothing new",
+                    s.by_plans / on_frames, s.hits[1] / on_frames, us(1), s.unlike / on_frames, s.given_up, s.faults,
+                    s.checked, s.differed, s.words, s.plans, s.plan_bytes >> 10, s.stages, s.unplanned, s.odd,
+                    s.odd_kinds[0], s.odd_kinds[1], s.odd_kinds[2], s.odd_kinds[3], s.odd_kinds[4], s.odd_kinds[5],
+                    s.odd_kinds[6], s.odd_kinds[7], reg_packets / on_frames, reg_packets_same / on_frames);
+    }
+    reg_packets = reg_packets_same = 0;
+    turns.ms = {};
+    turns.frames = {};
+    turns.arm_frames = {};
+    turns.since = now;
+}
+
+// PERF-SGT-488 (SHADGT_DRAW_PIPE_LEAD): how many jobs the command thread may be ahead of the recorder. "a": so many (0: any);
+// "a,b,c": in turns of 16 frames, with a line comparing them every 10 s. Unset: 128, measured in GT7 (1.4 ms less at paused
+// 0:00) and, with the draws recognised, in GT Sport (0.25 ms paused, nothing in motion).
+void Liverpool::InitLead() {
+    lead = {};
+    lead.most[0] = 128;
+    if (const char* at = std::getenv("SHADGT_DRAW_PIPE_LEAD"); at && *at) {
+        u32 count = 0;
+        while (*at && count < lead.most.size()) {
+            char* end = nullptr;
+            const unsigned long value = std::strtoul(at, &end, 10);
+            if (end == at) break;
+            lead.most[count++] = u32(std::min<unsigned long>(value, 1u << 20));
+            at = *end == ',' ? end + 1 : "";
+        }
+        lead.count = std::max(count, 1u);
+        LOG_WARNING(Render, "PERF-SGT-488 (SHADGT_DRAW_PIPE_LEAD): jobs the command thread may be ahead of the recorder: {}{}",
+                    fmt::join(std::span{lead.most}.first(lead.count), ", "), lead.count > 1 ? ", in turns" : "");
+    }
+    // Twice as long beside the turns of the seen draws' check: then each has both of the other's alike.
+    lead.turns = FrameTurns{lead.count, plan_mode >= 2 ? 32u : 16u};
+    lead.now = lead.most[0];
+}
+
+// The first job of a frame: how far ahead it may be made.
+void Liverpool::LeadFrame() {
+    lead.frame = frames_decoded;
+    if (lead.count < 2) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    ++lead.frames;
+    lead.now = lead.most[lead.turns.Begin(frames_decoded, now)];
+    const auto arms = lead.turns.Take(now, std::chrono::seconds{10});
+    if (!arms) {
+        return;
+    }
+    const auto kept = lead.keep.Take();
+    const double frames = double(std::exchange(lead.frames, 0));
+    std::string line;
+    for (u32 i = 0; i < lead.count; ++i) {
+        line += fmt::format("{}{}: {:.3f} ({})", i ? ", " : "", lead.most[i], (*arms)[i].Mean(), (*arms)[i].frames);
+    }
+    LOG_WARNING(Render, "PERF-SGT-488 turns in 10 s: ms a frame (frames) by jobs ahead: {}; {:.1f} waits a frame, {:.2f} ms in "
+                        "all; given up {} times",
+                line, kept.waits / frames, kept.us / 1000.0 / frames, kept.gave_up);
+}
+
 void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bool direct_draw,
                            const IndirectSgprs* indirect) {
     if (!compute) { // FEAT-GT7-300
@@ -1051,10 +1193,18 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             fast_after);
         return;
     }
+    if (frames_decoded != lead.frame) LeadFrame(); // PERF-SGT-488: before this job takes its memory
+    if (lead.now != 0) {
+        lead.keep.Before(draw_pipe->PushedJobs(), lead.now, [this] { return draw_pipe->JobsLeft(); });
+    }
     const u64 ahead_sequence = read_ahead_states && !compute ? read_ahead_states->NextDrawSequence() : 0;
     // PERF-056: the delta vectors go back and forth between the threads with their capacity.
     std::vector<u32> delta = delta_recycler.Take();
     delta.clear();
+    if (plan_mode != 0) { // PERF-SGT-485: before Collect takes the marks
+        if (frames_decoded != plan_turns.frame) SeenPlanFrame();
+        seen_regs.blocks |= StateBlocks::Written([this](u32 word) { return regs_dirty.Marks(word); });
+    }
     regs_dirty.Collect(std::span<const u32, Regs::NumRegs>{regs.reg_array}, delta);
     // PERF-GT7-384: the draw before this one, with other user data only (a mesh's second eye)?
     bool repeats = false;
@@ -1179,19 +1329,23 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     }
     decode_draw_packet = nullptr;
 #endif
+    const u64 draw_tag = std::exchange(decode_draw_tag, 0); // FEAT-SGT-080
     if (direct_draw && rasterizer->SelectsPipelinesAhead() && !prepared_draw) {
-        selected = compute ? rasterizer->SelectComputePipelineAhead()
-                           : rasterizer->SelectPipelineAhead(nullptr, repeats, pipeline_state);
+        seen_regs.frame = u32(frames_decoded);
+        selected = compute       ? rasterizer->SelectComputePipelineAhead()
+                   : seen_select ? rasterizer->SelectSeenAhead(draw_tag, seen_regs)
+                                 : rasterizer->SelectPipelineAhead(nullptr, repeats, pipeline_state);
     }
     // PERF-GT7-031: an indirect draw's pipeline is selected now too, with its parameters (its
     // arguments, in GPU memory, don't change it). In GT7's pause menu a fifth of the draws are
     // indirect, and the recorder selected each one itself under the lookup lock. Only the
     // pipeline: the draw's reads are neither hashed, captured nor staged ahead, as before.
     // SHADGT_INDIRECT_AHEAD=0: as before.
-    static const bool indirect_ahead = [] {
+    static constinit Common::ReadOnce<bool> indirect_ahead_once;
+    const bool indirect_ahead = indirect_ahead_once([] {
         const char* env = std::getenv("SHADGT_INDIRECT_AHEAD");
         return !(env && env[0] == '0');
-    }();
+    });
     bool indirect_selected = false;
     if (indirect && !compute && indirect_ahead && !selected &&
         rasterizer->SelectsPipelinesAhead()) {
@@ -1307,8 +1461,22 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     }
     // PERF-GT7-126: what the job reads first through its pointers, for the recorder to ask for
     // one job ahead: the selection's stages and the register delta.
-    const void* const selection_hint = staged ? static_cast<const void*>(staged->selected.get())
-                                              : static_cast<const void*>(selected.get());
+    // PERF-SGT-491: of a selection its front, the stages the draw has (the first ones with the front, then the next
+    // that lie together: the vertex stage's, as a rule) and its vertex V#s.
+    std::pair<const void*, size_t> front_hint{}, stages_hint{}, vertices_hint{};
+    if (auto* const chosen = staged ? staged->selected.get() : selected.get()) {
+        using Selected = Vulkan::Rasterizer::SelectedPipeline;
+        chosen->NoteContents();
+        const auto spans = Vulkan::SpansOf(chosen->present);
+        front_hint = {chosen, offsetof(Selected, stages) + spans.front * sizeof(chosen->stages[0])};
+        if (spans.count != 0) {
+            stages_hint = {&chosen->stages[spans.from], spans.count * sizeof(chosen->stages[0])};
+        }
+        if (chosen->has_vertices) {
+            vertices_hint = {&chosen->vertices, offsetof(Vulkan::Rasterizer::SelectedVertices, sharps) +
+                                                    chosen->vertices.count * sizeof(AmdGpu::Buffer)};
+        }
+    }
     const void* const delta_hint = delta.data();
     const size_t delta_hint_bytes = std::min<size_t>(delta.size() * sizeof(u32), 512);
     // PERF-GT7-722 (SHADGT_RETURN_JOBS=0: off): the recorder doesn't free the job; it comes back here and runs again.
@@ -1317,6 +1485,20 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         return !(env && env[0] == '0');
     }();
     const bool comes_back = return_jobs && !staged && !expected && !capture;
+    // FEAT-SGT-091: and the first two stages' user data. The job itself asks for it as it installs the
+    // stages (PERF-GT7-122), which was too late: its first V# still took 0.35 ms a frame to arrive.
+    std::array<std::pair<const void*, size_t>, 2> data_hints{};
+    if (const auto* const chosen = staged ? staged->selected.get() : selected.get();
+        chosen && !compute && (Common::BufferParts() & Common::BufferPlans)) {
+        u32 hints = 0;
+        for (const auto& stage : chosen->stages) {
+            if (!stage.present || stage.flattened.empty()) continue;
+            if (stage.same_run) continue; // FEAT-SGT-094: not read
+            data_hints[hints] = {stage.flattened.data(),
+                                 std::min<size_t>(stage.flattened.size() * sizeof(u32), 1024)};
+            if (++hints == data_hints.size()) break;
+        }
+    }
     DrawPipe::Work job{[this, delta = std::move(delta), repeats, cs, cb_extent = last_cb_extent,
                      db_extent = last_db_extent, expected = std::move(expected),
                      selected = std::move(selected), draw = std::move(draw),
@@ -1349,13 +1531,24 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
 #endif
         auto& state = *recorder;
         rasterizer->SetDrawRepeats(repeats, draw_pipe->FinishedJobs() + draw_pipe->FastRan()); // PERF-GT7-384
-        using Delta = RegsDelta<Regs::NumRegs>;
-        Delta::Apply(delta, std::span<u32, Regs::NumRegs>{state.regs.reg_array});
+        if (StateVersionsOn() || KeepPassOn()) { // FEAT-SGT-088
+            ApplyVersioned(delta, state.regs, state.versions);
+            if (std::memcmp(&state.cb_extent, &cb_extent, sizeof(cb_extent)) != 0 ||
+                state.db_extent.raw != db_extent.raw) {
+                state.cb_extent = cb_extent;
+                state.db_extent = db_extent;
+                state.versions.Touch(1u << RegVersions::Targets);
+            }
+        } else {
+            RegsDelta<Regs::NumRegs>::Apply(delta,
+                                            std::span<u32, Regs::NumRegs>{state.regs.reg_array});
+            state.cb_extent = cb_extent;
+            state.db_extent = db_extent;
+            state.versions.Forget();
+        }
         if (cs) {
             state.cs = *cs;
         }
-        state.cb_extent = cb_extent;
-        state.db_extent = db_extent;
         if (expected) {
             VerifyRecorderRegs(*expected);
         }
@@ -1384,17 +1577,12 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     if (comes_back) {
         job.SetRunsAgain();
     }
-    job.SetPrefetchHint(0, selection_hint, selection_hint ? 960 : 0);
+    job.SetPrefetchHint(0, front_hint.first, front_hint.second);
+    job.SetPrefetchHint(5, stages_hint.first, stages_hint.second);
+    job.SetPrefetchHint(4, vertices_hint.first, vertices_hint.second);
     job.SetPrefetchHint(1, delta_hint, delta_hint_bytes);
-    if (selection_hint) {
-        // PERF-GT7-424: and each stage's flattened user data, the first thing its buffers are bound from.
-        size_t slot = 2;
-        for (const auto& stage : static_cast<const Vulkan::Rasterizer::SelectedPipeline*>(selection_hint)->stages) {
-            if (stage.present && !stage.flattened.empty() && slot < 6) {
-                job.SetPrefetchHint(slot++, stage.flattened.data(),
-                                    std::min<size_t>(stage.flattened.size() * sizeof(u32), 1024));
-            }
-        }
+    for (u32 i = 0; i < data_hints.size(); ++i) {
+        job.SetPrefetchHint(2 + i, data_hints[i].first, data_hints[i].second);
     }
     draw_pipe->Push(std::move(job), kind, std::move(prepare), std::move(order));
     if (read_ahead_states && !compute) {
@@ -1444,10 +1632,11 @@ static std::chrono::milliseconds ReadAheadWindow() {
 }
 
 static bool ReadAheadSkipBuilt() {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_READ_AHEAD_SKIP_BUILT");
         return !(env && env[0] == '0');
-    }();
+    });
     return on;
 }
 
@@ -1527,14 +1716,16 @@ void Liverpool::PipeReadAhead() {
 // else decoded meanwhile. The queue now yields until the recorder has run dry, and only then asks
 // for it. SHADGT_NATIVE_WAIT_NO_DRAIN=0: the wait drains the recorder at once.
 bool Liverpool::WaitsYieldToRecorder() const {
-    static const bool enabled = [] {
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_WAIT_NO_DRAIN");
         return !(env && env[0] == '0');
-    }();
+    });
     return enabled && draw_pipe;
 }
 
 void Liverpool::SyncRecorder(std::string_view reason) {
+    if (rasterizer) rasterizer->ForgetPixelRun(); // FEAT-SGT-094: memory may be written after it
     if (!draw_pipe) {
         return;
     }
@@ -1730,6 +1921,7 @@ void Liverpool::VerifyRecorderRegs(const Regs& expected) {
                           actual[i], expected.reg_array[i]);
             }
             recorder->regs = expected;
+            recorder->versions.Touch(RegVersions::All); // FEAT-SGT-088
             return;
         }
     }
@@ -1931,10 +2123,13 @@ void Liverpool::ProcessCommands() {
     // Process incoming commands with high priority
     while (num_commands) {
         Common::UniqueFunction<void> callback{};
+        bool frame_end = false;
         {
             std::scoped_lock lk{submit_mutex};
             callback = std::move(command_queue.front());
             command_queue.pop();
+            frame_end = command_frame_end.front();
+            command_frame_end.pop();
             --num_commands;
         }
         if (record) {
@@ -1942,6 +2137,7 @@ void Liverpool::ProcessCommands() {
             // PERF-063: flips and fault flushes read no guest memory for the window's work (a
             // barrier for the buffer stage all the same).
             if (draw_pipe) {
+                frames_decoded += frame_end; // PERF-SGT-484: a flip
                 draw_pipe->Push(std::move(callback));
             } else {
                 callback();
@@ -2491,10 +2687,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         ProcessCommands();
 
         // PERF-GT7-052: let runnable compute submissions decode between graphics packets.
-        static const u32 yield_packets = [] {
+        static constinit Common::ReadOnce<u32> yield_packets_once;
+        const u32 yield_packets = yield_packets_once([] {
             const char* env = std::getenv("SHADGT_GFX_YIELD_PACKETS");
             return env && *env ? u32(std::strtoul(env, nullptr, 10)) : 32u;
-        }();
+        });
         if (yield_packets && ++gfx_packets_since_yield >= yield_packets) {
             gfx_packets_since_yield = 0;
             if (ComputeQueueRunnable()) YIELD_GFX();
@@ -2546,9 +2743,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             ASSERT_MSG(write.has_value(),
                        "Invalid PM4 type 0 at {:#x}: header={:#x}, remaining dwords={}",
                        reinterpret_cast<uintptr_t>(dcb.data()), header->raw, dcb.size());
-            std::memcpy(&regs.reg_array[write->first_register], write->values.data(),
-                        write->values.size_bytes());
-            MarkRegs(write->first_register, static_cast<u32>(write->values.size()));
+            WriteRegs(write->first_register, write->values.data(), static_cast<u32>(write->values.size()));
 
             // The graphics queue keeps compute shader state separately from the graphics regs.
             constexpr u32 cs_first = Regs::ShRegWordOffset + 0x200;
@@ -2585,6 +2780,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 case PM4CmdNop::PayloadType::PatchedFlip: {
                     // There is no evidence that GPU CP drives flip events by parsing
                     // special NOP packets. For convenience lets assume that it does.
+                    ++frames_decoded; // PERF-SGT-484: an EOP flip ends the frame
                     RecordSafe(
                         [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip); });
                     break;
@@ -2637,14 +2833,14 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 regs.SetDefaults();
                 regs_dirty.MarkAll();
                 pipeline_regs_written = true;
+                seen_regs.written = true; // FEAT-SGT-080
                 break;
             }
             case PM4ItOpcode::SetConfigReg: {
                 const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
                 const auto reg_addr = Regs::ConfigRegWordOffset + set_data->reg_offset;
                 const auto* payload = reinterpret_cast<const u32*>(header + 2);
-                std::memcpy(&regs.reg_array[reg_addr], payload, (count - 1) * sizeof(u32));
-                MarkRegs(reg_addr, count - 1);
+                WriteRegs(reg_addr, payload, count - 1);
                 break;
             }
             case PM4ItOpcode::SetContextReg: {
@@ -2652,8 +2848,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const auto reg_addr = Regs::ContextRegWordOffset + set_data->reg_offset;
                 const auto* payload = reinterpret_cast<const u32*>(header + 2);
 
-                std::memcpy(&regs.reg_array[reg_addr], payload, (count - 1) * sizeof(u32));
-                MarkRegs(reg_addr, count - 1);
+                WriteRegs(reg_addr, payload, count - 1);
 
                 // In the case of HW, render target memory has alignment as color block operates on
                 // tiles. There is no information of actual resource extents stored in CB context
@@ -2732,9 +2927,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                  (set_data->reg_offset - 0x200);
                     std::memcpy(addr, header + 2, set_size);
                 } else {
-                    std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
-                                header + 2, set_size);
-                    MarkRegs(Regs::ShRegWordOffset + set_data->reg_offset, count - 1);
+                    WriteRegs(Regs::ShRegWordOffset + set_data->reg_offset,
+                              reinterpret_cast<const u32*>(header + 2), count - 1);
                     PrefetchUserData(Regs::ShRegWordOffset + set_data->reg_offset,
                                      reinterpret_cast<const u32*>(header + 2), count - 1);
                 }
@@ -2742,9 +2936,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::SetUconfigReg: {
                 const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
-                std::memcpy(&regs.reg_array[Regs::UconfigRegWordOffset + set_data->reg_offset],
-                            header + 2, (count - 1) * sizeof(u32));
-                MarkRegs(Regs::UconfigRegWordOffset + set_data->reg_offset, count - 1);
+                WriteRegs(Regs::UconfigRegWordOffset + set_data->reg_offset,
+                          reinterpret_cast<const u32*>(header + 2), count - 1);
                 break;
             }
             case PM4ItOpcode::SetPredication: {
@@ -2819,6 +3012,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 staged_index_offset = 0; // MT-005
                 decode_draw_packet = cmd_address; // OPT-012
+                decode_draw_tag = seen_select ? PM4CmdNop::DrawTagOf(lookahead_dcb) : 0; // FEAT-SGT-080
                 const bool world_hud = PM4CmdNop::FollowsWorldSpaceDraw(lookahead_dcb);
                 RecordDraw(
                     [this, cmd_address, world_hud] {
@@ -2858,6 +3052,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const u32 index_offset = draw_index_off->index_offset;
                 staged_index_offset = index_offset; // MT-005
                 decode_draw_packet = cmd_address; // OPT-012
+                decode_draw_tag = seen_select ? PM4CmdNop::DrawTagOf(lookahead_dcb) : 0; // FEAT-SGT-080
                 const bool world_hud = PM4CmdNop::FollowsWorldSpaceDraw(lookahead_dcb);
                 RecordDraw(
                     [this, cmd_address, index_offset, world_hud] {
@@ -2892,6 +3087,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 decode_draw_packet = cmd_address; // OPT-012
+                decode_draw_tag = seen_select ? PM4CmdNop::DrawTagOf(lookahead_dcb) : 0; // FEAT-SGT-080
                 const bool world_hud = PM4CmdNop::FollowsWorldSpaceDraw(lookahead_dcb);
                 RecordDraw(
                     [this, cmd_address, world_hud] {
@@ -3604,6 +3800,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::WaitRegMem: {
+                if (rasterizer) rasterizer->ForgetPixelRun(); // FEAT-SGT-094: the CPU wrote before it
                 const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
                 // ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
                 // Optimization: VO label waits are special because the emulator
@@ -4355,10 +4552,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                              (set_data->reg_offset - 0x200);
                 std::memcpy(addr, header + 2, set_size);
             } else {
-                std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
-                            header + 2, set_size);
-                MarkRegs(Regs::ShRegWordOffset + set_data->reg_offset,
-                         static_cast<u32>(set_size / sizeof(u32)));
+                WriteRegs(Regs::ShRegWordOffset + set_data->reg_offset,
+                          reinterpret_cast<const u32*>(header + 2), static_cast<u32>(set_size / sizeof(u32)));
             }
             break;
         }
@@ -4517,6 +4712,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::WaitRegMem: {
+                if (rasterizer) rasterizer->ForgetPixelRun(); // FEAT-SGT-094: the CPU wrote before it
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
             const auto wait_start = FrontendWaitNow();
@@ -4865,10 +5061,11 @@ u64 ibs_changed{};
 u64 ibs_unseen{};
 
 bool TessSubmitCheckEnabled() {
-    static const bool enabled = [] {
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_TESS_SUBMIT_CHECK");
         return env && *env && *env != '0';
-    }();
+    });
     return enabled;
 }
 

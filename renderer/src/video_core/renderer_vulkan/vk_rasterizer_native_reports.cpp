@@ -101,6 +101,7 @@ void NativeRenderer::VerifyMirrors() {
     }
     if (changed != 0) {
         ++buffer_generation; // OPT-003: memos see the dirty pages
+        Native::MemoCountNow(Native::MemoMoveHard); // FEAT-SGT-084
         ++buffer_hard_generation; // PERF-GT7-047
     }
 #endif

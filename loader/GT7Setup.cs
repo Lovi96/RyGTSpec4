@@ -98,18 +98,21 @@ namespace RyGT
             var bytes = File.ReadAllBytes(source);
             if (Count(bytes)!=Required.Length) throw new InvalidDataException("The Windows MOZA library changed during setup.");
             string hash = GameLayout.Sha256(bytes);
-            if (File.Exists(dest))
+            // FEAT-GT7-312: replace only a previously staged Windows placeholder.
+            bool refresh = File.Exists(dest);
+            if (refresh)
             {
-                if ((File.GetAttributes(dest) & FileAttributes.ReparsePoint) == 0 &&
-                    new FileInfo(dest).Length == bytes.Length && GameLayout.Sha256(File.ReadAllBytes(dest)) == hash) return;
-                throw new InvalidDataException("The MOZA library in RyGT app0 differs. Run Set up GT7 to rebuild the game layer. Keep the PS4 folder unchanged.");
+                if ((File.GetAttributes(dest) & FileAttributes.ReparsePoint) != 0 || !Complete(dest))
+                    throw new InvalidDataException("Unexpected MOZA file in app0. Run Set up GT7 again.");
+                if (GameLayout.Sha256(File.ReadAllBytes(dest)) == hash) return;
             }
             string temp = dest + ".new-" + Guid.NewGuid().ToString("N");
             try
             {
                 using (var s = new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)) s.Write(bytes,0,bytes.Length);
                 if (GameLayout.Sha256(File.ReadAllBytes(temp))!=hash) throw new IOException("MOZA layer copy failed.");
-                File.Move(temp,dest);
+                if (refresh) File.Replace(temp, dest, null);
+                else File.Move(temp, dest);
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }
         }
@@ -272,12 +275,14 @@ namespace RyGT
     }
 
     // FEAT-GT7-275: 1.73 has a different segment layout and different guest addresses.
-    internal static class Gt7Update173
+    internal static partial class Gt7Update173
     {
-        internal const string PatchName = "CUSA24769-01.73.xml";
         const string Original = "C9A594AEA8799E6925100B2C60DC6B33886A8C622F2FF594E73B1426E973AA20";
         const string Extended = "F72A350FBF5BEB1E4682440271AA13A9ABC541C23312021B2F6FE9C95B833AD0";
         const string Prepared = "50D1F9446FF9CC68E68B87073E835424F1049370B88DEEDC94349DB59AAF6883";
+        // FEAT-GT7-312: verify the local image before choosing the standard save names.
+        const string Prepatched = "AF63AE3BD85ED204EA7BDBBFF541551883EB85C0720719C830648B6E13F47973";
+        const string Profile = "81BBC63E0BB4C30759127D7017C5FD6EFF8FEB52B18414938E5867B8E49D3B25";
         internal const string Stamp = "GT7-01.73-" + Prepared;
         const int Code = 0x4000, Split = 0x5238000, Page = 0x4000, CodeSize = 0x5237540;
 
@@ -309,18 +314,42 @@ namespace RyGT
                 elf[62] = elf[63] = 0;
         }
 
-        internal static byte[] Load(string source, OfflinePatch patch)
+        internal static string FileHash(string path)
         {
-            long size = new FileInfo(source).Length;
-            if (size != 109123973 && size != 109146949 && size != 108949893 && size != 108966277)
-                throw new InvalidDataException("Unrecognized GT7 1.73 executable size.");
-            byte[] bytes = File.ReadAllBytes(source);
-            string hash = GameLayout.Sha256(bytes);
-            if (hash != Original && hash != Extended &&
-                hash != "6AB7F168969C8696B70F6CCE34D467E94F3930F40B0754B84705FF6C51E9149E" &&
-                hash != "CB8CEDA6BF6D1C061EC374B37B73778AE7E57EAE8BF73170B7627BB23B077157")
-                throw new InvalidDataException("Unknown GT7 1.73 input. Check the CUSA24769 dump.");
-            return Prepare(Self.RelroToLoad(Self.ToElf(bytes, "eboot.bin")), patch);
+            using (var stream = File.OpenRead(path))
+            using (var sha = SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
+        }
+
+        internal static bool UsesStandardNames(string path)
+        {
+            return File.Exists(path) && File.ReadAllText(path).StartsWith(Stamp + "-names171|", StringComparison.Ordinal);
+        }
+
+        internal static string State(string sourceHash, OfflinePatch profile, string exe)
+        {
+            return Stamp + "-names171|" + sourceHash + "|" + profile.Identity() + "|" + FileHash(exe);
+        }
+
+        internal static bool Current(string stamp, string game, string update, string folder, string exe)
+        {
+            if (!stamp.StartsWith(Stamp + "-names171|", StringComparison.Ordinal) || !File.Exists(exe)) return false;
+            string source = Path.Combine(String.IsNullOrWhiteSpace(update) ? game : update, "eboot.bin");
+            return File.Exists(source) && stamp == State(FileHash(source), OfflinePatch.Load173(folder), exe);
+        }
+
+        internal static byte[] Load(string source, OfflinePatch patch, out string hash, Action<string> log, string folder)
+        {
+            var bytes = Read173(source);
+            hash = GameLayout.Sha256(bytes);
+            CheckProfile(patch);
+            string indexPath = Path.Combine(folder, IndexName);
+            var image = Compatible173(bytes, patch, log, indexPath);
+            if (Self.HeaderProblem(image) != null || !Embedded(image, patch))
+                throw new InvalidDataException("The prepared GT7 1.73 image does not match the selected profile.");
+            if (GameLayout.Sha256(image) == Prepared && NeedsReference(indexPath, log))
+                SaveReference(image, indexPath, log);
+            return WithStandardNames(image);
         }
 
         internal static byte[] Prepare(byte[] elf, OfflinePatch patch)
@@ -329,25 +358,8 @@ namespace RyGT
             if (hash != Original && hash != Extended)
                 throw new InvalidDataException("The executable is not a verified GT7 1.73 image.");
             if (patch == null || patch.Version != "1.73")
-                throw new InvalidDataException("GT7 1.73 needs a separate " + PatchName + " offline profile.");
-            if (hash == Original)
-            {
-                // Grow the first PT_LOAD by one aligned page. Move all later file offsets,
-                // including those for non-loadable headers. Guest addresses stay put.
-                var grown = new byte[elf.Length + Page];
-                Buffer.BlockCopy(elf, 0, grown, 0, Split);
-                Buffer.BlockCopy(elf, Split, grown, Split + Page, elf.Length - Split);
-                elf = grown;
-                int ph = (int)BitConverter.ToUInt64(elf, 32);
-                for (int i = 0; i < BitConverter.ToUInt16(elf, 56); i++)
-                {
-                    int at = ph + 56 * i + 8;
-                    long offset = BitConverter.ToInt64(elf, at);
-                    if (offset >= Split) BitConverter.GetBytes(offset + Page).CopyTo(elf, at);
-                }
-                int bss = ph + 2 * 56 + 40;
-                BitConverter.GetBytes(BitConverter.ToInt64(elf, bss) + 16).CopyTo(elf, bss);
-            }
+                throw new InvalidDataException("GT7 1.73 needs its matching group in CUSA24769.xml.");
+            if (hash == Original) elf = Grow173(elf);
             else elf = (byte[])elf.Clone();
             NormalizeModule(elf);
             BitConverter.GetBytes((long)CodeSize).CopyTo(elf, 96);
@@ -358,19 +370,40 @@ namespace RyGT
                     throw new InvalidDataException("A GT7 1.73 patch line is outside the code segment.");
                 write.Value.CopyTo(elf, Code + (int)write.Key);
             }
-            Verify(elf);
+            Verify(elf, patch);
             return elf;
         }
 
-        static void Verify(byte[] elf)
+        static void Verify(byte[] elf, OfflinePatch patch)
         {
-            if (GameLayout.Sha256(elf) != Prepared || Self.HeaderProblem(elf) != null)
-                throw new InvalidDataException("Mismatched GT7 1.73 offline profile. Check " + PatchName + ".");
+            string hash = GameLayout.Sha256(elf);
+            if (!ReadyImage(hash) || Self.HeaderProblem(elf) != null)
+                throw new InvalidDataException("Mismatched GT7 1.73 executable or offline profile.");
+            CheckProfile(patch);
+            if (!Embedded(elf, patch))
+                throw new InvalidDataException("The embedded GT7 1.73 profile differs from the selected one.");
         }
 
-        internal static void VerifyOutput(byte[] image, byte[] elf, OfflinePatch patch)
+        static byte[] WithStandardNames(byte[] elf)
         {
-            Verify(elf);
+            Action<int, string, string> rename = (address, before, after) =>
+            {
+                int offset = Code + address - 0x400000;
+                if (before.Length != after.Length || Encoding.ASCII.GetString(elf, offset, before.Length) != before)
+                    throw new InvalidDataException("Unexpected GT7 1.73 save layout.");
+                Encoding.ASCII.GetBytes(after).CopyTo(elf, offset);
+            };
+            rename(0x56312c0, "/gt7s173", "/gt7save");
+            rename(0x56310d0, "ilest_17", "ilestone");
+            rename(0x56310de, "3.bin", "s.bin");
+            rename(0x56310fa, "3.tmp", "s.tmp");
+            return elf;
+        }
+
+        internal static void VerifyOutput(byte[] image, byte[] elf, OfflinePatch patch, string expected)
+        {
+            if (GameLayout.Sha256(elf) != expected)
+                throw new InvalidDataException("GT7 1.73 conversion input changed during Set up.");
             // Verify in memory. A converter relocation must never change these bytes at load time.
             var ranges = new List<KeyValuePair<long, byte[]>>();
             foreach (var edit in patch.Writes)
@@ -390,8 +423,203 @@ namespace RyGT
         }
     }
 
+    // FEAT-GT7-312: match offline records by their names, never by their position.
+    internal static class Gt7SaveLayout
+    {
+        const int Header = 56;
+        const int MaxBytes = 128 * 1024 * 1024;
+        // The IDs are sparse. A negative ID denotes a record absent from 1.71.
+        sealed class Slot
+        {
+            internal readonly string Name;
+            internal readonly int Id171, Id173;
+
+            internal Slot(string name, int id171, int id173)
+            {
+                Name = name;
+                Id171 = id171;
+                Id173 = id173;
+            }
+        }
+
+        static readonly Slot[] Layout = {
+            new Slot("BRCRPLY", 0, 0), new Slot("CARCOLIV", 1, 1),
+            new Slot("CCNCIV", -1, 3), new Slot("CARDICIV", 4, 6),
+            new Slot("CUSSTSIV", 5, 7), new Slot("DATALOGGER", 7, 9),
+            new Slot("ETMTIV", 8, 10), new Slot("EVTRECIV", 10, 12),
+            new Slot("FMEVTREC", -1, 14), new Slot("FVTDCAL", 12, 15),
+            new Slot("GAMECTX", 13, 16), new Slot("GMSTATS", 14, 17),
+            new Slot("GARAGE", 16, 19), new Slot("INVITEIV", 17, 20),
+            new Slot("GIFTIV", 19, 22), new Slot("LRDTINV", 21, 24),
+            new Slot("LRFMINV", -1, 26), new Slot("LRFMEL", -1, 28),
+            new Slot("LCLRKG", 23, 29), new Slot("LRTTINV", 24, 30),
+            new Slot("MLSTNACV", 26, 32), new Slot("MISC", 27, 33),
+            new Slot("OPTION", 28, 34), new Slot("PAINTIV", 29, 35),
+            new Slot("PPRECIV", 31, 37), new Slot("PROGRESS", 33, 39),
+            new Slot("QSTARCIV", 34, 40), new Slot("QUEST", 37, 43),
+            new Slot("RACEASST", 38, 44), new Slot("RESID", 39, 45),
+            new Slot("SCAPES", 40, 46), new Slot("STGDBK", 41, 47),
+            new Slot("STOCKPIV", 44, 50), new Slot("DRIVERIV", 45, 51),
+            new Slot("DRFILEIV", 46, 52), new Slot("LIVERYIV", 48, 54),
+            new Slot("STYLEIV", 51, 57), new Slot("VCIV", 53, 59),
+            new Slot("WHEELIV", 55, 61), new Slot("BCWLIV", 57, 63),
+            new Slot("LCWLIV", 58, 64), new Slot("UCWLIV", 59, 65)
+        };
+
+        sealed class Record
+        {
+            public string Name;
+            public int Id, Offset, Size;
+        }
+
+        internal static byte[] Read(string path)
+        {
+            using (var stream = File.OpenRead(path))
+            using (var reader = new BinaryReader(stream))
+            {
+                if (stream.Length < Header || stream.Length > MaxBytes)
+                    throw new InvalidDataException("Unexpected GT7 save size.");
+                var data = reader.ReadBytes((int)stream.Length);
+                if (data.Length != stream.Length) throw new EndOfStreamException();
+                return data;
+            }
+        }
+
+        static List<Record> Records(byte[] data)
+        {
+            using (var stream = new MemoryStream(data, false)) return Records(stream);
+        }
+
+        // On Play, read only the headers. Setup, import and conversion use the same parser.
+        static List<Record> Records(Stream stream)
+        {
+            if (stream.Length < Header || stream.Length > MaxBytes)
+                throw new InvalidDataException("Unexpected GT7 save size.");
+            var entries = new List<Record>();
+            using (var reader = new BinaryReader(stream, Encoding.ASCII, true))
+            {
+                while (stream.Position < stream.Length)
+                {
+                    int at = (int)stream.Position;
+                    if (stream.Length - at < Header || entries.Count >= Layout.Length)
+                        throw new InvalidDataException("Truncated or unknown GT7 save layout.");
+                    var header = reader.ReadBytes(Header);
+                    if (header.Length != Header) throw new EndOfStreamException();
+                    int id = BitConverter.ToInt32(header, 0), length = BitConverter.ToInt32(header, 12);
+                    int end = Array.IndexOf(header, (byte)0, 24, 32);
+                    if (end <= 24 || length < 0 || length > stream.Length - at - Header)
+                        throw new InvalidDataException("Invalid GT7 save record.");
+                    string name = Encoding.ASCII.GetString(header, 24, end - 24);
+                    entries.Add(new Record { Name = name, Id = id, Offset = at, Size = length + Header });
+                    stream.Position += length;
+                }
+            }
+            return entries;
+        }
+
+        internal static string[] MediaHeaders(string path)
+        {
+            using (var stream = File.OpenRead(path))
+            {
+                var records = Records(stream);
+                Is173(records);
+                return records.Where(r => r.Size > Header && (r.Name == "LIVERYIV" || r.Name == "STYLEIV" ||
+                    r.Name == "SCAPES" || r.Name == "BRCRPLY")).Select(r => r.Name).ToArray();
+            }
+        }
+
+        static bool Matches(List<Record> rows, bool newer)
+        {
+            int index = 0;
+            foreach (var slot in Layout)
+            {
+                int id = newer ? slot.Id173 : slot.Id171;
+                if (id < 0) continue;
+                if (index == rows.Count || rows[index].Id != id || rows[index].Name != slot.Name)
+                    return false;
+                index++;
+            }
+            return index == rows.Count;
+        }
+
+        static bool Is173(List<Record> rows)
+        {
+            if (Matches(rows, true)) return true;
+            if (Matches(rows, false)) return false;
+            throw new InvalidDataException("Unknown GT7 record names or IDs. Keep a backup and check the save version.");
+        }
+
+        // A 1.71 launch only needs positive evidence of a 1.73 save. The strict
+        // reader below remains mandatory for conversion and import.
+        internal static bool Confirmed173(string path)
+        {
+            if (!File.Exists(path)) return false;
+            try
+            {
+                using (var stream = File.OpenRead(path)) return Matches(Records(stream), true);
+            }
+            catch (InvalidDataException) { return false; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+            catch (System.Security.SecurityException) { return false; }
+        }
+
+        // FEAT-GT7-312: Set up and Play follow links without modifying progress. An unfamiliar
+        // layout is inconclusive. Actual I/O and access errors still propagate.
+        internal static bool? ProbeForPlay(string path)
+        {
+            try
+            {
+                using (var stream = File.OpenRead(path)) return Is173(Records(stream));
+            }
+            catch (InvalidDataException) { return null; }
+        }
+
+        internal static bool Is173(string path)
+        {
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException("Select a local save without links.");
+            using (var stream = File.OpenRead(path)) return Is173(Records(stream));
+        }
+
+        internal static bool NeedsTemplate(byte[] data)
+        {
+            return !Is173(Records(data));
+        }
+
+        internal static byte[] Upgrade(byte[] original, byte[] template)
+        {
+            var source = Records(original);
+            var target = Records(template);
+            if (!Matches(source, false) || !Matches(target, true))
+                throw new InvalidDataException("Select a 1.71 save and a separate fresh 1.73 gt7save.bin.");
+            var byName = source.ToDictionary(x => x.Name);
+            using (var output = new MemoryStream())
+            {
+                foreach (var row in target)
+                {
+                    Record old;
+                    if (byName.TryGetValue(row.Name, out old))
+                    {
+                        for (int i = 4; i < Header; ++i)
+                            if ((i < 12 || i >= 16) && original[old.Offset + i] != template[row.Offset + i])
+                                throw new InvalidDataException("Incompatible save metadata for " + row.Name + ".");
+                        output.Write(template, row.Offset, 4);
+                        output.Write(original, old.Offset + 4, old.Size - 4);
+                    }
+                    else // Validated layouts guarantee this is a 1.73-only record.
+                        output.Write(template, row.Offset, row.Size);
+                    if (output.Length > MaxBytes) throw new InvalidDataException("Converted GT7 save is too large.");
+                }
+                var result = output.ToArray();
+                if (!Matches(Records(result), true)) throw new InvalidDataException("Invalid converted GT7 save.");
+                return result;
+            }
+        }
+    }
+
     // The community "Offline mode" patch (ps-patch-system XML, Proper Offline Patch v1.0), which gives
-    // the dealerships a local catalog. Releases bundle patches\CUSA24769.xml; only its
+    // the dealerships a local catalog. Releases bundle patches\CUSA24769.xml; only the matching
     // Offline mode group is read, never the file's other groups (DLC unlocks, debug settings). Its
     // addresses are the console's, with the executable at 0x400000, and it is only applied to the
     // verified executable. Its injected code lies past the end of the first and last loadable segments,
@@ -411,17 +639,82 @@ namespace RyGT
 
         OfflinePatch(string version) { Version = version; }
 
+        const string Group173 = "Offline mode (1.73)";
+
+        static XmlDocument ReadXml(string path)
+        {
+            var doc = new XmlDocument { XmlResolver = null };
+            var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null, MaxCharactersInDocument = 1024 * 1024 };
+            try { using (var reader = XmlReader.Create(path, settings)) doc.Load(reader); }
+            catch (XmlException e)
+            {
+                throw new InvalidDataException("Invalid GT7 XML in " + path + " at line " + e.LineNumber +
+                    ". Restore the combined CUSA24769.xml from this launcher package.", e);
+            }
+            var ids = doc.SelectNodes("/Patch/TitleID/ID");
+            if (ids.Count != 1 || ids[0].InnerText.Trim() != GameLayout.TitleId)
+                throw new InvalidDataException(path + " must target " + GameLayout.TitleId + " only.");
+            return doc;
+        }
+
+        internal static OfflinePatch Load173(string folder)
+        {
+            string path = Path.Combine(folder, GameLayout.TitleId + ".xml");
+            if (!File.Exists(path) || new FileInfo(path).Length > 1024 * 1024)
+                throw new InvalidDataException("Restore the bundled GT7 patch file " + path + ".");
+            var document = ReadXml(path);
+            if (document.SelectSingleNode("/Patch/Metadata[@Name='" + Group173 + "']") == null)
+                throw new InvalidDataException("This CUSA24769.xml lacks the 1.73 group. Restore the combined " +
+                    "patches/CUSA24769.xml from the same package as this launcher and run Set up again.");
+            return Parse(document, Group173, true);
+        }
+
+        // FEAT-GT7-312: #380 recorded the hash of its entire 1.71-only file.
+        // A new group for another version must not invalidate a working 1.71 setup.
+        internal const string Stock171 = "56DCC53005DB8B9ED7C389251FAB95E13E1C771E3E9A0573E7A5218A85BDD836";
+        internal static bool Current171(string stamp, string path)
+        {
+            if (!File.Exists(path)) return stamp == "none";
+            if (stamp == Gt7Update173.FileHash(path)) return true;
+            bool stock = stamp == "35D20E521BC5447298ED12D073AA2BFD8E7E30F8DCBD9D838D2AF62BECFE0C92";
+            if (!stock && !stamp.StartsWith("GT7-01.71|", StringComparison.Ordinal)) return false;
+            string identity = Load(path).Identity();
+            return stock ? identity == Stock171 : stamp == "GT7-01.71|" + identity;
+        }
+
+        internal string Identity()
+        {
+            using (var bytes = new MemoryStream())
+            using (var writer = new BinaryWriter(bytes))
+            {
+                foreach (var edit in Writes.OrderBy(pair => pair.Key))
+                {
+                    writer.Write(edit.Key);
+                    writer.Write(edit.Value.Length);
+                    writer.Write(edit.Value);
+                }
+                writer.Flush();
+                return GameLayout.Sha256(bytes.ToArray());
+            }
+        }
+
         public static OfflinePatch Load(string path)
         {
-            var document = new XmlDocument { XmlResolver = null };
-            using (var reader = XmlReader.Create(path, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit }))
-                document.Load(reader);
-            var id = document.SelectSingleNode("/Patch/TitleID/ID");
-            if (id == null || id.InnerText.Trim() != GameLayout.TitleId)
-                throw new InvalidDataException(path + " is not a patch for " + GameLayout.TitleId + ".");
-            var groups = document.SelectNodes("/Patch/Metadata[@Name='" + GroupName + "']");
-            if (groups.Count != 1) throw new InvalidDataException(path + " needs exactly one \"" + GroupName + "\" patch group.");
+            return Parse(ReadXml(path), GroupName, false);
+        }
+
+        static OfflinePatch Parse(XmlDocument document, string name, bool newer)
+        {
+            var groups = document.SelectNodes("/Patch/Metadata[@Name='" + name + "']");
+            if (groups.Count != 1)
+                throw new InvalidDataException("Expected one " + name + " group in " + GameLayout.TitleId + ".xml.");
             var group = (XmlElement)groups[0];
+            string app = group.GetAttribute("AppVer");
+            string expected = newer ? "1.73" : "1.71";
+            if ((app != "" && app != expected && app != "0" + expected) ||
+                (newer != (group.GetAttribute("PatchVer") == "1.73")))
+                throw new InvalidDataException("Wrong profile version for GT7 " + expected + ".");
             if (!group.GetAttribute("AppElf").Equals("eboot.bin", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("The " + GroupName + " patch does not target eboot.bin.");
             var patch = new OfflinePatch(group.GetAttribute("PatchVer"));

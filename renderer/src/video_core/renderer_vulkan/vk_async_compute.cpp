@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <immintrin.h>
+#include <optional>
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -81,7 +82,8 @@ u64 AsyncCompute::Submit(CommandRing& ring, const vk::CommandBuffer* slot,
         ASSERT_MSG(result == vk::Result::eSuccess, "async compute submit failed: {}",
                    vk::to_string(result));
         if (wait != 0) list_waits.store(wait, std::memory_order_relaxed);
-        submitted.store(value, std::memory_order_relaxed);
+        submitted.store(value, std::memory_order_release);
+        timeline.NoteSubmitted(value); // FIX-SGT-481
         RYVR_TIME('Y', value);
     });
     return value;
@@ -160,9 +162,19 @@ void AsyncCompute::WaitFor(u64 value) {
         .pSemaphores = &handle,
         .pValues = &value,
     };
-    const DeviceWaitWatch watched{"wait for the card's compute queue", true}; // FIX-SGT-292
+    // FIX-SGT-292; FIX-SGT-481: a list the card was not given yet has no time limit.
+    bool given = submitted.load(std::memory_order_acquire) >= value;
+    std::optional<DeviceWaitWatch> watched;
+    const auto watch = [&] {
+        watched.emplace("wait for the card's compute queue", given ? WatchedWork::Submitted : WatchedWork::NotSubmitted);
+    };
+    watch();
     for (u64 waits = 1; instance.GetDevice().waitSemaphores(&wait_info, 2'000'000'000) !=
                         vk::Result::eSuccess; ++waits) {
+        if (!given && submitted.load(std::memory_order_acquire) >= value) {
+            given = true;
+            watch();
+        }
         if (waits <= 5 || waits % 5 == 0) {
             TellStuck("a label waits for compute value", value, waits * 2); // asserts if the device is lost
         }

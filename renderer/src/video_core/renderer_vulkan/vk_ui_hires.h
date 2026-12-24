@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/read_once.h"
 #include "common/logging/log.h"
 #include "ryty_gpu/ryty_dlss.h"
 #include "ryty_gpu/ryty_dlss_layout.h"
@@ -150,12 +151,13 @@ inline bool KnownAddress(VAddr address) {
 }
 
 inline bool Enabled() {
-    static const bool enabled = [] {
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([] {
         if (const char* env = std::getenv("SHADGT_UI_HIRES")) {
             return env[0] == '1';
         }
         return Ryty::ConfigTrue("ui_hires");
-    }();
+    });
     return enabled;
 }
 

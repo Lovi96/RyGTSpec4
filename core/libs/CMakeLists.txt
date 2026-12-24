@@ -185,6 +185,11 @@ if(BUILD_TESTING)
     add_test_executable(guest_read_completion_tests tests/GuestReadCompletion.cpp)
     target_include_directories(guest_read_completion_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME guest_read_completion COMMAND guest_read_completion_tests)
+    # FIX-RT-171: the web browser and message dialogs answer every call order with a code, never an exception.
+    add_test_executable(common_dialog_states_tests tests/CommonDialogStates.cpp
+                        prx/libSceWebBrowserDialog/Export.cpp prx/libSceMsgDialog.native/Export.cpp)
+    target_include_directories(common_dialog_states_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME common_dialog_states COMMAND common_dialog_states_tests)
     if(WIN32)
         # FIX-RT-081: handle-free mutexes (exclusion, recursion, timeouts, no handles left behind).
         add_test_executable(address_mutex_tests tests/AddressMutex.cpp

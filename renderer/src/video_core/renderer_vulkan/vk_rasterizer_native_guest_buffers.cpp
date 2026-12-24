@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: NativeRenderer's guest buffers, snapshots and per-frame ranges, moved from vk_rasterizer_native.cpp.
 #include "ryty_gpu/ryty_vr_in_place.h"
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -145,7 +146,8 @@ void NativeRenderer::DropDuePerFrameRegions() {
         dropped += DropRegionsOver(from, to - from); // the region and the mirrors over it
     }
     ++buffer_generation;      // OPT-003
-    ++buffer_hard_generation; // PERF-GT7-047
+    Native::MemoCountNow(Native::MemoMoveHard); // FEAT-SGT-084
+        ++buffer_hard_generation; // PERF-GT7-047
     LOG_WARNING(Render_Vulkan,
                 "FIX-GT7-122: {} regions in GT7's per-frame memory {:#x}-{:#x} dropped ({} with "
                 "the mirrors over them; one at {:#x}-{:#x}); {} times so far",
@@ -619,10 +621,11 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
     // longer updated. Scenery, the ground or the shadows went missing for single frames, every few
     // frames, until a restart (DIAG-SGT-003). GT7's moving per-frame memory keeps FIX-GT7-122's
     // handling; GT Sport lists no ranges.
-    static const bool listed_only = [] {
+    static constinit Common::ReadOnce<bool> listed_only_once;
+    const bool listed_only = listed_only_once([] {
         const char* env = std::getenv("SHADGT_LISTED_IN_PLACE");
         return !(env && env[0] == '0');
-    }();
+    });
     if (listed_only && std::ranges::any_of(InplaceRanges(), [&](const auto& range) {
             return address < range.second && address + size > range.first;
         })) {

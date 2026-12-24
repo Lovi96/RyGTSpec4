@@ -346,6 +346,9 @@ void NativeRenderer::ClearTemporalPictures() {
     for (auto& [address, layer] : hud_layers) {
         ReleaseTemporalPicture(layer.black);
         ReleaseTemporalPicture(layer.white);
+        for (auto& coefficients : layer.map_coefficients) {
+            ReleaseTemporalPicture(coefficients);
+        }
     }
     for (auto& slot : temporal.ui_scene) ReleaseTemporalPicture(slot);
     ReleaseTemporalPicture(temporal.kept);

@@ -2532,12 +2532,22 @@ namespace RyGT
             Shown += delegate
             {
                 ActiveControl = play.Enabled ? (Control)play : gear;
+                if (target == GameKind.GT7 && onlineState != null) RefreshOnline();
                 if (target == GameKind.GTSport) BeginInvoke((MethodInvoker)PromptObsoleteSettings); // once the window is up
                 if (RootReady(target) && ReadSetting("Launcher", "check_updates", true)) CheckForUpdate(false); // FEAT-GTS-272
                 // FEAT-RT-078: --play presses Play once the window is up (Shift held: the window as usual).
                 if (autoPlay && (ModifierKeys & Keys.Shift) == 0) BeginInvoke((MethodInvoker)AutoPlay);
             };
-            FormClosing += delegate { CommitPaths(); };
+            FormClosing += delegate (object sender, FormClosingEventArgs e)
+            {
+                if (busy && target == GameKind.GT7 && e.CloseReason == CloseReason.UserClosing && !IsGameRunning())
+                {
+                    e.Cancel = true;
+                    status.Text = "Please wait until the current GT7 operation finishes.";
+                    return;
+                }
+                CommitPaths();
+            };
             // FIX-RT-075: under RecompLauncher the launcher only hides while the game runs, and ends with it.
             FormClosing += delegate (object sender, FormClosingEventArgs e)
             {
@@ -2736,6 +2746,8 @@ namespace RyGT
         void BuildPages()
         {
             refreshSceneChoice = null;
+            refreshSaves = null;
+            importGt7Save = null;
             pagesStale = false;
             if (log != null) logCarry = log.Text;
             pagesHost.SuspendLayout();
@@ -2791,6 +2803,7 @@ namespace RyGT
             PlaceSidebarItems();
 
             BuildGamePage();
+            if (ready && target == GameKind.GT7) BuildSavePage();
             Action afterRowify = null;
             if (ready)
             {
@@ -2846,6 +2859,13 @@ namespace RyGT
             open.Click += delegate { OpenFolder(); };
             actions.Controls.Add(setup);
             actions.Controls.Add(open);
+            if (target == GameKind.GT7)
+            {
+                // Allow rollback even before setup or after switching versions.
+                importGt7Save = new Button { Name = "Gt7Saves", Text = "GT7 saves", AutoSize = true, Visible = false, Margin = new Padding(10, 0, 0, 0) };
+                importGt7Save.Click += delegate { ShowSettings(SavePage); };
+                actions.Controls.Add(importGt7Save);
+            }
             gamePage.Controls.Add(actions);
             var gameStatus = new Label { AutoSize = true, MaximumSize = new Size(860, 0), ForeColor = Dark.DimText, Tag = "heading", Margin = new Padding(1, 12, 0, 0), Text = status.Text };
             gamePage.Controls.Add(gameStatus);
@@ -3176,7 +3196,8 @@ namespace RyGT
             if (!pages.ContainsKey(page) || hiddenPages.Contains(page)) page = "Game";
             lastPage = page;
             foreach (var pair in pages) pair.Value.Visible = pair.Key == page;
-            foreach (var pair in pageItems) pair.Value.Active = pair.Key == page;
+            foreach (var pair in pageItems) pair.Value.Active = pair.Key == (page == SavePage ? "Game" : page);
+            if (page == SavePage && refreshSaves != null) refreshSaves();
             // FIX-RT-048: upscaling and the renderer are chosen on the Graphics page; the Display
             // page's preview says what Play accepts with them as they are now.
             if (page == "Display" && refreshSceneChoice != null) refreshSceneChoice();
@@ -3448,15 +3469,20 @@ namespace RyGT
                 Exception failure = null;
                 try { RunSetup(); ok = true; }
                 catch (Exception e) { failure = e; Log("ERROR: " + e.Message); }
-                BeginInvoke(new Action(delegate
+                PostIfAlive(this, new Action(delegate
                 {
                     busy = false;
                     RefreshState();
+                    if (failure is OperationCanceledException) { status.Text = "Cancelled. Save unchanged."; return; }
                     if (ok) status.Text = "Set up finished. Press Play.";
                     else
                     {
                         status.Text = "Set up failed; see the log.";
-                        if (game == GameKind.GT7) { if (failure is DumpFileException) ShowRedumpHint((DumpFileException)failure); }
+                        if (game == GameKind.GT7)
+                        {
+                            if (failure is DumpFileException) ShowRedumpHint((DumpFileException)failure);
+                            else if (failure is InvalidDataException) MessageBox.Show(this, failure.Message, "GT7 setup stopped");
+                        }
                         else ShowSetupDumpHelp(failure);
                     }
                 }));
@@ -5337,10 +5363,25 @@ namespace RyGT
             var echo = logEcho; // FEAT-RT-079: --recomp-setup prints what Set up does
             if (echo != null) echo(line);
             if (!IsHandleCreated || IsDisposed) return;
-            if (InvokeRequired) { BeginInvoke(new Action<string>(AppendLogText), line); return; }
+            if (InvokeRequired) { PostIfAlive(this, () => AppendLogText(line)); return; }
             AppendLogText(line);
         }
 
+
+        // #357: a worker can complete before Show or while the user closes the window.
+        internal static bool PostIfAlive(Control owner, Action update)
+        {
+            if (!owner.IsHandleCreated || owner.IsDisposed || owner.Disposing) return false;
+            try
+            {
+                owner.BeginInvoke(new Action(delegate
+                {
+                    if (!owner.IsDisposed && !owner.Disposing && owner.IsHandleCreated) update();
+                }));
+                return true;
+            }
+            catch (InvalidOperationException) { return false; } // Handle disappeared during dispatch.
+        }
 
         void AppendLogText(string line)
         {
@@ -5351,7 +5392,7 @@ namespace RyGT
         {
             Log("== " + text);
             if (!IsHandleCreated) return;
-            if (InvokeRequired) { BeginInvoke(new Action<string>(SetStatusText), text); return; }
+            if (InvokeRequired) { PostIfAlive(this, () => SetStatusText(text)); return; }
             SetStatusText(text);
         }
 
@@ -5669,6 +5710,38 @@ namespace RyGT
         [STAThread]
         static int Main(string[] args)
         {
+            try { return LaunchWithLock(args); }
+            catch (Exception e)
+            {
+                string report = LauncherVersion.Banner + "  " + DateTime.UtcNow.ToString("u") +
+                    Environment.NewLine + e.GetType().FullName + Environment.NewLine + e.StackTrace;
+                string log = null;
+                foreach (string parent in new[] { AppDomain.CurrentDomain.BaseDirectory,
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) })
+                {
+                    try
+                    {
+                        string folder = Path.Combine(parent, "RyGT-logs");
+                        Directory.CreateDirectory(folder);
+                        string path = Path.Combine(folder, "launcher-error-" + Guid.NewGuid().ToString("N") + ".txt");
+                        File.WriteAllText(path, report);
+                        log = path;
+                        break;
+                    }
+                    catch (Exception) { }
+                }
+                string message = "Launcher error (" + e.GetType().Name + "). " +
+                    "Check the build output and folder permissions." + (log == null ? "" : "\n\nDetails in " + log);
+                if (args.Any(a => a == "--setup" || a == "--recomp-setup" || a == "--allow-firewall" ||
+                    a == "--prepare" || a.StartsWith("--snapshot", StringComparison.Ordinal)))
+                    Console.Error.WriteLine(message);
+                else MessageBox.Show(message, "RyGT Launcher", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 1;
+            }
+        }
+
+        static int LaunchWithLock(string[] args)
+        {
             // Read-only snapshots and the executable preparation helper do not open the launcher.
             bool helper = args.Length > 0 &&
                 (args[0].StartsWith("--snapshot", StringComparison.Ordinal) || args[0] == "--prepare" ||
@@ -5695,7 +5768,7 @@ namespace RyGT
                         "RyGT Launcher", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return 2;
                 }
-                // FEAT-GTS-291: an older launcher (RyGTS.exe, RyGT7.exe) beside this one goes to <name>.old.
+                // FEAT-GTS-291: an older launcher beside this one goes to <name>.old.
                 try { startupNotes.AddRange(OldLaunchers.Retire(AppDomain.CurrentDomain.BaseDirectory, Application.ExecutablePath)); }
                 catch { }
                 // FIX-RT-072: the settings files a package ships as defaults, where the player has none yet.

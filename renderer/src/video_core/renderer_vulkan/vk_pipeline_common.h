@@ -81,7 +81,8 @@ public:
     }
 
     vk::PipelineLayout GetLayout() const noexcept {
-        return *pipeline_layout;
+        // FEAT-SGT-082: bindless pipelines are used with the heap's one compatible layout.
+        return shared_layout ? shared_layout : *pipeline_layout;
     }
 
     auto GetStages() const {
@@ -145,6 +146,7 @@ protected:
     vk::UniquePipeline pipeline;
     std::atomic<VkPipeline> optimized_pipeline{};
     vk::UniquePipelineLayout pipeline_layout;
+    vk::PipelineLayout shared_layout{}; ///< FEAT-SGT-082 (the heap's; not owned)
     /// SHD-002: the layouts of the stage sets (set_layouts also holds the empty layout of sets
     /// between them).
     std::array<vk::UniqueDescriptorSetLayout, Shader::Backend::MaxDescriptorSets> desc_layouts;

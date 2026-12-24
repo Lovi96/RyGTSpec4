@@ -9,6 +9,7 @@
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/info.h"
+#include "shader_recompiler/gt7_map.h"
 #include "shader_recompiler/ir/attribute.h"
 #include "shader_recompiler/ir/condition.h"
 #include "shader_recompiler/ir/reg.h"
@@ -89,6 +90,13 @@ void Translator::EmitPrologue(IR::Block* first_block) {
     ir = IR::IREmitter(*first_block, first_block->begin());
 
     ir.Prologue();
+    // FIX-GT7-302: the verified program uses v0..v15. Keep the coefficients
+    // in unused virtual registers so SSA merges the mode branches normally.
+    if (info.pgm_hash == Gt7Map::Variant) {
+        for (u32 i = 252; i < 256; ++i) {
+            ir.SetVectorReg(IR::VectorReg(i), ir.Imm32(0.0f));
+        }
+    }
     ir.SetExec(ir.Imm1(true));
 
     // Initialize user data.
@@ -1329,6 +1337,15 @@ void Translator::Translate(IR::Block* block, u32 start_pc, IR::Condition cond,
         }
 
         TranslateInstruction(inst);
+        // FIX-GT7-302: in mode 12 the next three MACs add the sampled scene.
+        // Preserve the foreground before those MACs and the fraction it covers.
+        if (pc == 0x6e4 && info.pgm_hash == Gt7Map::Variant) {
+            ir.SetVectorReg(IR::VectorReg::V252, ir.GetVectorReg(IR::VectorReg::V12));
+            ir.SetVectorReg(IR::VectorReg::V253, ir.GetVectorReg(IR::VectorReg::V5));
+            ir.SetVectorReg(IR::VectorReg::V254, ir.GetVectorReg(IR::VectorReg::V14));
+            ir.SetVectorReg(IR::VectorReg::V255,
+                            ir.FPSub(ir.Imm32(1.0f), ir.GetVectorReg<IR::F32>(IR::VectorReg::V11)));
+        }
     }
     if (cond != IR::Condition::True && cond != IR::Condition::False) {
         block->branch_cond = ir.ConditionRef(ir.Condition(cond));

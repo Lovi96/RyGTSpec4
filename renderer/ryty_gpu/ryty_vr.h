@@ -26,17 +26,6 @@ class Scheduler;
 
 namespace Vulkan::RytyVr {
 
-/// GFX-GT7-366: the sub-pixel jitter of the frame now recorded (of the eye picture's width and height),
-/// by which the scene's draws into the eyes are moved and the game's TAA un-jitters; false when off.
-bool FrameJitter(float& x, float& y);
-
-/// GFX-GT7-430: how the TAA in the headset blends (vr_taa.frag); false: as the game does.
-bool TaaShare(float& share, float& falloff, bool wide = false);
-float TaaShareWanted(); ///< SHADGT_VR_TAA_SHARE; 0: the game's TAA stays as it is
-float TaaMark();   ///< GFX-GT7-711: over 1: vr_taa.frag is ours; 3: without the count of pictures held
-float GlintKnee(); ///< GFX-GT7-798
-float SunAsGame(); ///< GFX-GT7-445: 1: vr_taa.frag blends as the game does beside the sun
-
 /// Around a draw's stars in the picture's units, -1 to 1 (PERF-GT7-336).
 struct StarBox {
     float left = 0.0f, right = 0.0f, low = 0.0f, high = 0.0f;
@@ -52,6 +41,17 @@ struct StarBoxScope {
 };
 
 #ifdef RYGT_OPENXR
+
+/// GFX-GT7-366: the sub-pixel jitter of the frame now recorded (of the eye picture's width and height),
+/// by which the scene's draws into the eyes are moved and the game's TAA un-jitters; false when off.
+bool FrameJitter(float& x, float& y);
+
+/// GFX-GT7-430: how the TAA in the headset blends (vr_taa.frag); false: as the game does.
+bool TaaShare(float& share, float& falloff, bool wide = false);
+float TaaShareWanted(); ///< SHADGT_VR_TAA_SHARE; 0: the game's TAA stays as it is
+float TaaMark();   ///< GFX-GT7-711: over 1: vr_taa.frag is ours; 3: without the count of pictures held
+float GlintKnee(); ///< GFX-GT7-798
+float SunAsGame(); ///< GFX-GT7-445: 1: vr_taa.frag blends as the game does beside the sun
 
 /// SHADGT_VR=1.
 bool Requested();
@@ -145,6 +145,21 @@ std::optional<vk::RenderingFragmentShadingRateAttachmentInfoKHR> PassRates(u32 w
 
 inline bool Requested() {
     return false;
+}
+inline bool FrameJitter(float&, float&) {
+    return false;
+}
+inline bool TaaShare(float&, float&, bool = false) {
+    return false;
+}
+inline float TaaMark() {
+    return 0.0f;
+}
+inline float SunAsGame() {
+    return 0.0f;
+}
+inline float GlintKnee() {
+    return 0.0f;
 }
 inline bool HeadsetRuns() {
     return false;

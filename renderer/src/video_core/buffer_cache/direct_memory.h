@@ -87,6 +87,8 @@ public:
     /// (span view) is made and kept until an unmap meets it; it has no page-table entries. Up
     /// to 1 GiB each (FIX-SGT-041; 256 MiB before), 32 in all.
     std::optional<std::pair<const Buffer*, u64>> FindOrImportSpan(VAddr address, u64 size);
+    /// FEAT-SGT-092: the span view FindOrImportSpan would give, if there is one already.
+    std::optional<std::pair<const Buffer*, u64>> FindSpan(VAddr address, u64 size) const;
 
     /// NAT-107: the imported views holding [address, address + size) in order:
     /// fn(view buffer, offset in it, offset in the range, bytes). False (after calling fn for

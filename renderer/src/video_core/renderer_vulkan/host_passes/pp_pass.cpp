@@ -10,16 +10,19 @@
 #include "video_core/host_shaders/hud_bar_comp.h"
 #include "video_core/host_shaders/menu_edges_comp.h"
 #include "video_core/host_shaders/post_process_frag.h"
+#include "video_core/host_shaders/post_process_map_frag.h"
 #include "video_core/renderer_vulkan/hdr_rolloff_policy.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #ifdef RYTY_GPU
+#include "ryty_gpu/gt7_menu_layout.h"
 #include "ryty_gpu/ryty_pro_mode.h"
 #include "video_core/renderer_vulkan/vk_ui_hires.h"
 
 namespace Vulkan {
 float RytyDisplayAspect();
+bool RytyGt7ReplayReady();
 }
 #endif
 
@@ -47,15 +50,16 @@ struct PostProcessingConstants {
     // content_y1 of the height; the shader places the picture and its top bar in the window.
     float content_y0 = 0.0f;
     float content_y1 = 1.0f;
+    float map_white_nits = 250.0f; // FIX-GT7-302
 };
 // Must match the push-constant block in post_process.frag.
 static_assert(sizeof(PostProcessingPass::Settings) == 64);
 static_assert(offsetof(PostProcessingConstants, dlss_sharpening) == 64);
-static_assert(sizeof(PostProcessingConstants) == 88);
+static_assert(sizeof(PostProcessingConstants) == 92);
 } // namespace
 
 void PostProcessingPass::Create(vk::Device device, vk::PhysicalDevice physical_device) {
-    boost::container::static_vector<vk::DescriptorSetLayoutBinding, 7> bindings{
+    boost::container::static_vector<vk::DescriptorSetLayoutBinding, 11> bindings{
         {
             .binding = 0,
             .descriptorType = vk::DescriptorType::eCombinedImageSampler,
@@ -98,11 +102,20 @@ void PostProcessingPass::Create(vk::Device device, vk::PhysicalDevice physical_d
             .descriptorCount = 1,
             .stageFlags = vk::ShaderStageFlagBits::eFragment,
         },
+        {.binding = 7, .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+         .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eFragment},
+        {.binding = 8, .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+         .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eFragment},
     };
+
+    for (u32 i : {9u, 10u}) {
+        bindings.push_back({.binding = i, .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                            .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eFragment});
+    }
 
     const vk::DescriptorSetLayoutCreateInfo desc_layout_ci{
         .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-        .bindingCount = static_cast<u32>(bindings.size()),
+        .bindingCount = 7,
         .pBindings = bindings.data(),
     };
 
@@ -123,7 +136,7 @@ void PostProcessingPass::Create(vk::Device device, vk::PhysicalDevice physical_d
     ASSERT(fs_module);
     SetObjectName(device, fs_module, "post_process.frag");
 
-    const std::array shaders_ci{
+    std::array shaders_ci{
         vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eVertex,
             .module = vs_module,
@@ -241,6 +254,34 @@ void PostProcessingPass::Create(vk::Device device, vk::PhysicalDevice physical_d
         output.pipeline = Check<"create post process pipeline">(
             device.createGraphicsPipelineUnique(/*pipeline_cache*/ {}, pipeline_info));
     }
+
+#ifdef RYTY_GPU
+    // FIX-GT7-302: construct the extra pipeline only for GT7's 16:10 HDR path.
+    if (Common::IsGt7() && EmulatorSettings.IsHdrAllowed() &&
+        !EmulatorSettings.IsPatchShaders() && Gt7MenuLayout::Is16By10(RytyDisplayAspect()) &&
+        std::ranges::any_of(output_pipelines, [](const OutputPipeline& output) {
+            return output.format == HdrFrameFormat && bool(output.pipeline);
+        })) {
+        auto map_desc_layout_ci = desc_layout_ci;
+        map_desc_layout_ci.bindingCount = static_cast<u32>(bindings.size());
+        map_set_layout = Check<"create HDR map descriptor set layout">(
+            device.createDescriptorSetLayoutUnique(map_desc_layout_ci));
+        auto map_layout_info = layout_info;
+        map_layout_info.pSetLayouts = &*map_set_layout;
+        map_pipeline_layout = Check<"create HDR map pipeline layout">(
+            device.createPipelineLayoutUnique(map_layout_info));
+
+        const auto map_module = CompileSPV(POST_PROCESS_MAP_FRAG, device);
+        shaders_ci[1].module = map_module;
+        auto map_pipeline_info = pipeline_info;
+        map_pipeline_info.layout = *map_pipeline_layout;
+        const auto map_format = HdrFrameFormat;
+        rendering_info.pColorAttachmentFormats = &map_format;
+        map_pipeline = Check<"create HDR map post process pipeline">(
+            device.createGraphicsPipelineUnique({}, map_pipeline_info));
+        device.destroyShaderModule(map_module);
+    }
+#endif
 
     // Once pipeline is compiled, we don't need the shader module anymore
     device.destroyShaderModule(vs_module);
@@ -401,7 +442,9 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
                                 vk::ImageView ui_layer, bool dlss_scaled, float side_x0,
                                 float side_x1, vk::ImageView hud_black, vk::ImageView hud_white,
                                 std::span<const HudWidget> hud_widgets,
-                                std::optional<vk::Rect2D> content_rect, bool hud_overlay_probe) {
+                                std::optional<vk::Rect2D> content_rect, bool hud_overlay_probe,
+                                std::array<vk::ImageView, 4> hud_map_coefficients,
+                                std::array<std::array<u32, 4>, 2> hud_map_rects, bool paused_hud) {
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
             .pLabelName = "Host/Post processing",
@@ -442,6 +485,20 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
     // without a HUD the input stands in (the shader does not read it then).
     const bool hud = hud_black && hud_white;
     settings.hud = hud ? 1u : 0u;
+#ifdef RYTY_GPU
+    // FIX-GT7-277: preserve the letterboxed pit HUD on the tall GT7 race path.
+    if (hud && settings.hud_y0 > 0.0f && hud_bar_buffer &&
+        Common::IsGt7() && Gt7MenuLayout::Is16By10(RytyDisplayAspect())) {
+        // FIX-GT7-291: distinguish the pre-race menu and demo from the race layout.
+        settings.hud |= hud_widgets.empty() ? 8u : 2u;
+        if (hud_widgets.empty() && RytyGt7ReplayReady()) {
+            settings.hud |= 16u; // FIX-GT7-292: replay and post-finish controls.
+        }
+        if (paused_hud && !hud_widgets.empty()) {
+            settings.hud |= 4u; // FIX-GT7-281: fill vacated HUD regions with the pause dimmer.
+        }
+    }
+#endif
     const vk::DescriptorImageInfo hud_black_info{
         .sampler = *sampler,
         .imageView = hud ? hud_black : input,
@@ -453,6 +510,21 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         .imageLayout = hud ? vk::ImageLayout::eGeneral : vk::ImageLayout::eShaderReadOnlyOptimal,
     };
 
+    const bool first_map = hud && hud_map_coefficients[0] && hud_map_coefficients[1];
+    const bool second_map = hud && hud_map_coefficients[2] && hud_map_coefficients[3];
+    const bool with_maps = frame.image_view_format == HdrFrameFormat && map_pipeline &&
+                           (first_map || second_map);
+    std::array<vk::DescriptorImageInfo, 4> map_info;
+    if (with_maps) {
+        for (size_t i = 0; i < map_info.size(); ++i) {
+            const bool have_map = i < 2 ? first_map : second_map;
+            map_info[i] = {.sampler = *sampler,
+                           .imageView = have_map ? hud_map_coefficients[i] : input,
+                           .imageLayout = have_map ? vk::ImageLayout::eGeneral :
+                                                    vk::ImageLayout::eShaderReadOnlyOptimal};
+        }
+    }
+
     // GT7-UW: the layout in this frame's slot of the buffer (a count, then the pieces).
     const u32 slot = hud_slot++ % HudSlots;
     if (hud_mapped) {
@@ -460,17 +532,21 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         const u32 count = static_cast<u32>(std::min<size_t>(hud_widgets.size(), MaxHudWidgets));
         // FIX-SGT-236: the second word tells the shader that the caller already knows whether a
         // whole-screen interface is up, so its two probe points are not read.
-        const std::array<u32, 4> header{hud ? count : 0u, hud_overlay_probe ? 0u : 1u, 0, 0};
+        const std::array<u32, 4> header{hud ? count : 0u, hud_overlay_probe ? 0u : 1u, first_map ? 1u : 0u, second_map ? 1u : 0u};
         std::memcpy(data, header.data(), sizeof(header));
         if (count != 0) {
             std::memcpy(data + sizeof(header), hud_widgets.data(), count * sizeof(HudWidget));
+        }
+        if (with_maps) {
+            std::memcpy(data + sizeof(header) + MaxHudWidgets * sizeof(HudWidget),
+                        hud_map_rects.data(), sizeof(hud_map_rects));
         }
         vmaFlushAllocation(hud_allocator, hud_allocation, slot * HudSlotSize, HudSlotSize);
     }
     const vk::DescriptorBufferInfo hud_layout_info{
         .buffer = hud_buffer,
         .offset = slot * HudSlotSize,
-        .range = 16 + MaxHudWidgets * sizeof(HudWidget),
+        .range = 16 + MaxHudWidgets * sizeof(HudWidget) + sizeof(hud_map_rects),
     };
 
     const vk::DescriptorBufferInfo edges_info{
@@ -546,10 +622,33 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
             .descriptorType = vk::DescriptorType::eStorageBuffer,
             .pBufferInfo = &hud_bar_info,
         },
+        vk::WriteDescriptorSet{
+            .dstSet = VK_NULL_HANDLE, .dstBinding = 7, .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &map_info[0],
+        },
+        vk::WriteDescriptorSet{
+            .dstSet = VK_NULL_HANDLE, .dstBinding = 8, .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &map_info[1],
+        },
+        vk::WriteDescriptorSet{
+            .dstSet = VK_NULL_HANDLE, .dstBinding = 9, .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &map_info[2],
+        },
+        vk::WriteDescriptorSet{
+            .dstSet = VK_NULL_HANDLE, .dstBinding = 10, .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &map_info[3],
+        },
     };
 
-    // FEAT-SGT-235: a menu fitted at 16:9 on a taller screen: look for its top bar first.
-    const bool fitted_tall = content_rect && frame.height &&
+#ifdef RYTY_GPU
+    // FIX-GT7-278: FitImage already centers the 16:9 picture. Moving only the
+    // top bar would insert a solid strip between it and the rest of the menu.
+    const bool center_gt7_menu = content_rect && Common::IsGt7() &&
+                                 Gt7MenuLayout::Is16By10(RytyDisplayAspect());
+#else
+    constexpr bool center_gt7_menu = false;
+#endif
+    const bool fitted_tall = !center_gt7_menu && content_rect && frame.height &&
                              content_rect->extent.width == frame.width &&
                              content_rect->extent.height < frame.height && edges_buffer;
     // FEAT-SGT-235: the race HUD on a taller screen: look for its menu bar first.
@@ -651,7 +750,9 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         UNREACHABLE_MSG("Unsupported post-processing attachment format: {}",
                         vk::to_string(frame.image_view_format));
     }
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, *output->pipeline);
+    const auto active_layout = with_maps ? *map_pipeline_layout : *pipeline_layout;
+    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics,
+                        with_maps ? *map_pipeline : *output->pipeline);
 
     // With a widened camera the guest can still submit a 16:9 buffer. Its projection
     // expects the full window. GT Sport's True wide compositor fits its boot screens.
@@ -714,7 +815,9 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
     cmdbuf.setViewport(0, viewports);
     cmdbuf.setScissor(0, area);
 
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0, set_writes);
+    const std::span<const vk::WriteDescriptorSet> writes{set_writes};
+    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, active_layout, 0,
+                                with_maps ? writes : writes.first(7));
     float dlss_sharpening = 0.0f;
 #ifdef RYTY_GPU
     {
@@ -771,8 +874,8 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
 #endif
     const PostProcessingConstants constants{settings,   dlss_sharpening, side_x0,
                                             side_x1,    side_dim,        content_y0,
-                                            content_y1};
-    cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0,
+                                            content_y1, with_maps ? InterfaceWhiteNits() : 250.0f};
+    cmdbuf.pushConstants(active_layout, vk::ShaderStageFlagBits::eFragment, 0,
                          sizeof(constants), &constants);
 
     cmdbuf.beginRendering(rendering_info);

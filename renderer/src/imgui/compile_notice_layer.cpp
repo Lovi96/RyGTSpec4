@@ -26,7 +26,8 @@ using Clock = std::chrono::steady_clock;
 // FIX-GT7-100: a first GT7 race load (every shader new) showed one frame for 185 s while the
 // draws into one-off targets waited for their pipelines: players took it for a crash. The present
 // thread shows the last frame again while a layer asks for it (ShouldKeepDrawing), so the notice
-// moves even when the game's own loading screen can't.
+// moves even when the game's own loading screen can't. FIX-SGT-480: this gates only showing the
+// last frame again; the notice itself no longer waits for a stall.
 constexpr auto ShowAfter = std::chrono::milliseconds{500};
 
 bool Enabled() {
@@ -41,16 +42,25 @@ class CompileNoticeUI final : public ImGui::Layer {
 public:
     void Draw() override;
     bool ShouldKeepDrawing() override {
-        return Showing(Clock::now());
+        // FIX-SGT-480: only in a stall. While the game shows frames of its own, the notice is
+        // drawn over those, and the last frame must not be shown again between them.
+        const auto now = Clock::now();
+        const bool stalled = Stalled(now); // always: it keeps the frame count current
+        // One redraw more once the work is over, or the last frame would keep the notice, frozen,
+        // for as long as the game shows no new one (a load right after a compile).
+        return stalled && (Showing(now) || on_last_frame.load(std::memory_order_relaxed));
     }
 
 private:
-    /// FIX-SGT-411: stalled while shaders new to this session are translated or their pipelines
-    /// built. A stall with only cache hits behind it (shader store, pipeline or driver cache,
-    /// stored and precompiled pipelines) or with no build at all shows nothing.
-    bool Showing(Clock::time_point now) {
-        const bool stalled = Stalled(now); // always: it keeps the frame count current
-        return stalled && Vulkan::NewShaderWorkRecent(now);
+    /// FIX-SGT-411: shaders new to this session are translated or their pipelines built, or were
+    /// within the last second (so short jobs in a row don't make the notice flicker). Cache hits
+    /// (shader store, pipeline or driver cache, stored and precompiled pipelines) show nothing.
+    /// FIX-SGT-480: whether or not the game is stalled; it had to be before, so the builds made
+    /// in the background while the game ran on were never told. Not before the game's first
+    /// frame: the splash screen and its progress bar show then.
+    static bool Showing(Clock::time_point now) {
+        return Enabled() && Common::GetGameFrameTotals().frames != 0 &&
+               Vulkan::NewShaderWorkRecent(now);
     }
 
     /// True while the game has shown no new frame for ShowAfter (after its first one).
@@ -73,6 +83,7 @@ private:
 
     std::atomic<u64> last_frames{~u64{0}};
     std::atomic<s64> changed_ns{0};
+    std::atomic<bool> on_last_frame{false}; ///< FIX-SGT-480: the frame drawn last has the notice
 };
 
 CompileNoticeUI g_layer;
@@ -81,7 +92,9 @@ void CompileNoticeUI::Draw() {
     const auto now = Clock::now();
     // PERF-GT7-108: the compile pack's start-up compile shows its progress while it runs.
     const bool pack = Enabled() && Vulkan::CompilePack::g_running.load(std::memory_order_acquire);
+    const bool stalled = Stalled(now); // always: it keeps the frame count current
     const bool compiling = Showing(now); // FIX-SGT-411
+    on_last_frame.store(compiling, std::memory_order_relaxed);
     if (!compiling && !pack) {
         return;
     }
@@ -91,16 +104,21 @@ void CompileNoticeUI::Draw() {
             .count();
     // FIX-SGT-411: the new-shader work, not every pipeline build (Vulkan::g_build_jobs).
     const u32 jobs = Vulkan::g_new_shader_work.load(std::memory_order_relaxed);
+    // FIX-SGT-480: the seconds count how long the game has stood still, so only in a stall.
+    char seconds[24]{};
+    if (stalled) {
+        std::snprintf(seconds, sizeof(seconds), "  %.0f s", stalled_s);
+    }
     char text[96];
     if (!compiling) {
         std::snprintf(text, sizeof(text), "Compiling shader pack  %u / %u",
                       Vulkan::CompilePack::g_done.load(std::memory_order_relaxed),
                       Vulkan::CompilePack::g_total.load(std::memory_order_relaxed));
     } else if (jobs != 0) {
-        std::snprintf(text, sizeof(text), "Compiling shaders (%u)  %.0f s", jobs, stalled_s);
+        std::snprintf(text, sizeof(text), "Compiling shaders (%u)%s", jobs, seconds);
     } else {
         // Between a translation and its pipeline build (NewShaderWorkRecent's last second).
-        std::snprintf(text, sizeof(text), "Compiling shaders  %.0f s", stalled_s);
+        std::snprintf(text, sizeof(text), "Compiling shaders%s", seconds);
     }
 
     const auto& io = ImGui::GetIO();

@@ -34,10 +34,14 @@
 #include "common/recycling_pool.h"
 #include "common/unique_function.h"
 #include "video_core/amdgpu/cb_db_extent.h"
+#include "video_core/amdgpu/frame_turns.h"
+#include "video_core/amdgpu/keep_close.h"
 #include "video_core/amdgpu/read_ahead_states.h"
+#include "video_core/amdgpu/state_blocks.h"
 #include "common/read_capture.h"
 #include "video_core/amdgpu/regs.h"
 #include "video_core/amdgpu/regs_delta.h"
+#include "video_core/amdgpu/regs_versions.h"
 
 namespace Vulkan {
 class Rasterizer;
@@ -111,6 +115,7 @@ public:
         ComputeProgram cs{};
         std::array<CbDbExtent, NUM_COLOR_BUFFERS> cb_extent{};
         CbDbExtent db_extent{};
+        RegVersions versions{}; ///< FEAT-SGT-088: of regs and the extents (a pipe's recorder only)
     };
     /// NAT-030: the calling thread's own draw registers (a native render job's, read from the
     /// job's commands), or nullptr for the live ones. DrawRegs() and the extents follow it.
@@ -131,6 +136,11 @@ public:
     }
     const CbDbExtent& DrawDbExtent() const {
         return recorder_state ? recorder_state->db_extent : last_db_extent;
+    }
+    /// FEAT-SGT-088: the versions of DrawRegs() and the extents, or null where none are kept.
+    const RegVersions* DrawRegVersions() const {
+        return recorder_state && recorder_state->versions.Known() ? &recorder_state->versions
+                                                                  : nullptr;
     }
 
     /// PERF-031: whether draws are recorded on a second thread (SHADGT_DRAW_PIPE=1).
@@ -183,7 +193,8 @@ public:
     /// the caches already. -DisablePerf 65 drains.
     bool CommandThreadFaultIsUrgent();
 
-    template <bool wait_done = false>
+    /// frame_end: the command is a flip (PERF-SGT-484: the frames the command thread counts).
+    template <bool wait_done = false, bool frame_end = false>
     void SendCommand(auto&& func) {
         if constexpr (wait_done) {
             std::binary_semaphore sem{0};
@@ -193,6 +204,7 @@ public:
                     func();
                     sem.release();
                 });
+                command_frame_end.push(frame_end);
                 ++num_commands;
                 submit_cv.notify_one();
             }
@@ -200,6 +212,7 @@ public:
         } else {
             std::scoped_lock lk{submit_mutex};
             command_queue.emplace(std::move(func));
+            command_frame_end.push(frame_end);
             ++num_commands;
             submit_cv.notify_one();
         }
@@ -558,6 +571,39 @@ private:
     // PERF-034: the pipeline read-ahead with the draw pipe, on the command thread.
     std::unique_ptr<ReadAheadStates> read_ahead_states;
     bool pipeline_regs_written{};
+    // FEAT-SGT-080 (SHADGT_SEEN_SELECT=1): the seen-draw selection is on; what of the registers it
+    // reads was written since the last draw; the decoded draw's identity tag.
+    bool seen_select{};
+    SeenRegs seen_regs;
+    u64 decode_draw_tag{};
+    u64 frames_decoded{}; ///< flips queued by the command thread
+    // PERF-SGT-484, 485 (SHADGT_SEEN_PLAN): the mode and the parts it turns on; with 2 the arm of the frame being
+    // decoded, and the frames' times by arm (off, on) since the last line.
+    u32 plan_mode{};
+    u32 plan_parts{};
+    struct PlanTurns {
+        bool on{};
+        u64 frame{~u64{0}};
+        std::chrono::steady_clock::time_point at{}, since{};
+        std::array<double, 2> ms{};
+        std::array<u64, 2> frames{};
+        std::array<u64, 2> arm_frames{}; ///< all of an arm's, the first ones of a turn too
+    } plan_turns;
+    u64 reg_packets{}, reg_packets_same{}; ///< with LeanMarks: all, and those that brought nothing new
+    /// The first draw of a frame: which parts it has.
+    void SeenPlanFrame();
+    // PERF-SGT-488 (SHADGT_DRAW_PIPE_LEAD): how many jobs the command thread may be ahead of the recorder (0: any).
+    struct Lead {
+        std::array<u32, FrameTurns::MaxArms> most{};
+        u32 count{1};
+        FrameTurns turns;
+        KeepClose keep;
+        u32 now{}; ///< of the frame being decoded
+        u64 frame{~u64{0}};
+        u64 frames{}; ///< since the last line
+    } lead;
+    void InitLead();
+    void LeadFrame();
     bool read_ahead_stopped_early{};
     struct {
         u64 scans;
@@ -639,9 +685,27 @@ private:
     bool WritesLiveCommands(VAddr address, u64 size) const;
     void MarkRegs(u32 first, u32 count) {
         regs_dirty.Mark(first, count);
-        if (read_ahead_states && ReadAheadStates::AffectsPipeline(first, count)) {
+        if ((read_ahead_states || seen_select) && ReadAheadStates::AffectsPipeline(first, count)) {
             pipeline_regs_written = true; // PERF-034
+            seen_regs.written = true;     // FEAT-SGT-080
         }
+    }
+    /// A register packet's values. PERF-SGT-485: GT7 writes most of its state again before nearly every draw, with
+    /// the values it has. Such a packet marks nothing: no block for the recorder's copy (it has the values,
+    /// or a mark from when they came), no new number for the pipeline registers.
+    void WriteRegs(u32 first, const u32* values, u32 count) {
+        u32* const to = &regs.reg_array[first];
+        if ((seen_regs.lean & LeanMarks) != 0) {
+            u32 other = 0;
+            for (u32 i = 0; i < count; ++i) other |= to[i] ^ values[i];
+            ++reg_packets;
+            if (other == 0) {
+                ++reg_packets_same;
+                return;
+            }
+        }
+        std::memcpy(to, values, count * sizeof(u32));
+        MarkRegs(first, count);
     }
     template <typename T>
     void MarkReg(const T& field) {
@@ -747,6 +811,7 @@ private:
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;
     std::queue<Common::UniqueFunction<void>> command_queue{};
+    std::queue<bool> command_frame_end{}; ///< one per command, under submit_mutex
     std::thread::id gpu_id;
 #ifdef __linux__
     u32 gpu_tid;

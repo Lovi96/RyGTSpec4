@@ -752,18 +752,27 @@ void Translator::V_BFM_B32(const GcnInst& inst) {
     SetDst(inst.dst[0], ir.ShiftLeftLogical(ones, src1));
 }
 
+// a * b + c as V_MAC_F32 and its kin give it.
+static IR::F32 MulAdd(IR::IREmitter& ir, const Info& info, const IR::F32& a, const IR::F32& b,
+                      const IR::F32& c) {
+    if (JoinedMad() && info.sw_stage != SwStage::Compute) { // PERF-SGT-479
+        return IR::F32{ir.FPFma(a, b, c)};
+    }
+    return IR::F32{ir.FPAdd(ir.FPMul(a, b), c)};
+}
+
 void Translator::V_MAC_F32(const GcnInst& inst) {
     const auto src0 = GetSrc<IR::F32>(inst.src[0]);
     const auto src1 = GetSrc<IR::F32>(inst.src[1]);
     const auto dst0 = GetSrc<IR::F32>(inst.dst[0]);
-    SetDst(inst.dst[0], ir.FPAdd(ir.FPMul(src0, src1), dst0));
+    SetDst(inst.dst[0], MulAdd(ir, info, src0, src1, dst0));
 }
 
 void Translator::V_MADMK_F32(const GcnInst& inst) {
     const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
     const IR::F32 src1{GetSrc<IR::F32>(inst.src[1])};
     const IR::F32 k{GetSrc<IR::F32>(inst.src[2])};
-    SetDst(inst.dst[0], ir.FPAdd(ir.FPMul(src0, k), src1));
+    SetDst(inst.dst[0], MulAdd(ir, info, src0, k, src1));
 }
 
 void Translator::V_BCNT_U32_B32(const GcnInst& inst) {
@@ -1398,7 +1407,7 @@ void Translator::V_MAD_F32(const GcnInst& inst) {
     const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
     const IR::F32 src1{GetSrc<IR::F32>(inst.src[1])};
     const IR::F32 src2{GetSrc<IR::F32>(inst.src[2])};
-    SetDst(inst.dst[0], ir.FPAdd(ir.FPMul(src0, src1), src2));
+    SetDst(inst.dst[0], MulAdd(ir, info, src0, src1, src2));
 }
 
 void Translator::V_MAD_I32_I24(const GcnInst& inst, bool is_signed) {

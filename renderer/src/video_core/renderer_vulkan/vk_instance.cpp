@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/bindless_switch.h"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -30,6 +31,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/native_mode.h"
 #include "video_core/renderer_vulkan/sample_locations.h"
+#include "video_core/renderer_vulkan/vk_bindless_heap.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/image_allocation.h"
@@ -1324,6 +1326,20 @@ bool Instance::CreateDevice() {
     const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
     vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
     vk13_features = feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
+    if (const char* const asked = std::getenv("SHADGT_BINDLESS"); RytyVr::Requested() && !(asked && asked[0] == '1')) {
+        // FEAT-GT7-300: in a headset the second eye's draws are recorded from the first one's descriptor writes
+        // (PERF-GT7-384, 714), and bindless makes none.
+        Common::RefuseBindless();
+    }
+    if (Common::BindlessOn()) { // PERF-GTS-533: a game's default now, so any GPU may get here
+        if (const char* const lacks =
+                BindlessHeap::Lacks(features, vk12_features, properties.limits, vk12_props)) {
+            LOG_WARNING(Render_Vulkan,
+                        "FEAT-SGT-082: bindless is off, this GPU lacks {}: descriptor sets are used",
+                        lacks);
+            Common::RefuseBindless();
+        }
+    }
     vk::StructureChain device_chain = {
         vk::DeviceCreateInfo{
             .queueCreateInfoCount =
@@ -1363,6 +1379,15 @@ bool Instance::CreateDevice() {
                 .shaderStorageImageMultisample = features.shaderStorageImageMultisample,
                 .shaderStorageImageWriteWithoutFormat =
                     xess && features.shaderStorageImageWriteWithoutFormat,
+                // FEAT-SGT-082: the bindless heap's arrays are indexed by a value read from memory.
+                .shaderUniformBufferArrayDynamicIndexing =
+                    Common::BindlessOn() && features.shaderUniformBufferArrayDynamicIndexing,
+                .shaderSampledImageArrayDynamicIndexing =
+                    Common::BindlessOn() && features.shaderSampledImageArrayDynamicIndexing,
+                .shaderStorageBufferArrayDynamicIndexing =
+                    Common::BindlessOn() && features.shaderStorageBufferArrayDynamicIndexing,
+                .shaderStorageImageArrayDynamicIndexing =
+                    Common::BindlessOn() && features.shaderStorageImageArrayDynamicIndexing,
                 .shaderClipDistance = features.shaderClipDistance,
                 .shaderFloat64 = features.shaderFloat64,
                 .shaderInt64 = features.shaderInt64,
@@ -1385,6 +1410,21 @@ bool Instance::CreateDevice() {
             .shaderSharedInt64Atomics = vk12_features.shaderSharedInt64Atomics,
             .shaderFloat16 = vk12_features.shaderFloat16,
             .shaderInt8 = vk12_features.shaderInt8,
+            // FEAT-SGT-082: the bindless heap (descriptors written while lists that bind the heap run).
+            .descriptorIndexing = Common::BindlessOn() && vk12_features.descriptorIndexing,
+            .descriptorBindingUniformBufferUpdateAfterBind =
+                Common::BindlessOn() && vk12_features.descriptorBindingUniformBufferUpdateAfterBind,
+            .descriptorBindingSampledImageUpdateAfterBind =
+                Common::BindlessOn() && vk12_features.descriptorBindingSampledImageUpdateAfterBind,
+            .descriptorBindingStorageImageUpdateAfterBind =
+                Common::BindlessOn() && vk12_features.descriptorBindingStorageImageUpdateAfterBind,
+            .descriptorBindingStorageBufferUpdateAfterBind =
+                Common::BindlessOn() && vk12_features.descriptorBindingStorageBufferUpdateAfterBind,
+            .descriptorBindingUpdateUnusedWhilePending =
+                Common::BindlessOn() && vk12_features.descriptorBindingUpdateUnusedWhilePending,
+            .descriptorBindingPartiallyBound =
+                Common::BindlessOn() && vk12_features.descriptorBindingPartiallyBound,
+            .runtimeDescriptorArray = Common::BindlessOn() && vk12_features.runtimeDescriptorArray,
             .scalarBlockLayout = vk12_features.scalarBlockLayout,
             .uniformBufferStandardLayout = vk12_features.uniformBufferStandardLayout,
             .separateDepthStencilLayouts = vk12_features.separateDepthStencilLayouts,

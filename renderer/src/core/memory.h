@@ -38,6 +38,9 @@ bool GuardedCopy(void* dest, const void* source, size_t size);
 /// False means a read fault; on success `equal` reports full-byte equality.
 bool GuardedEqual(const void* guest, const void* stable, size_t size, bool& equal);
 bool GuardedMatchWords(const u32* guest, const u32* expected, size_t count);
+/// PERF-SGT-484: runs `work(context)`, which reads guest memory itself; false when a read faulted (what it
+/// had done until then stays). `work` holds no object with a destructor, takes no lock and is not inlined.
+bool GuardedCall(void (*work)(void* context), void* context);
 bool IsValidMapping(VAddr virtual_addr, u64 size);
 /// PERF-GTS-359: maps the alias view a later TryWriteBacking of a small range writes through, so
 /// the caller can do Ryty's map call before taking a lock others wait for. Optional.

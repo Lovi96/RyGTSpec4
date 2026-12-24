@@ -103,13 +103,16 @@ static bool RecoverSwapchainTimeout(vk::Result result, const char* operation) {
 //   (SHADGT_GPU_WAIT_LIMIT): Windows stops any GPU job after about 2 s (TDR), so such a fence never
 //   signals. Acquire and present wait for the window as well (minimized, Alt+Tab, a locked
 //   screen), so a time alone never ends them; a debugger pause counts as one tick.
+// FIX-SGT-481: the 10 s count from the submission. A thread may wait for work the recorder has yet
+// to record and submit; when the recorder stood still for 12 s (GT7, building pipelines), that
+// closed the game as a lost GPU. Such a wait still has the device checked after 5 s.
 namespace {
 // The watched calls in progress, one slot each: when it began (steady-clock ns; 0: free), what,
-// and whether it waits for GPU work only.
+// and what it waits for.
 struct WatchSlot {
     std::atomic<s64> since{0};
     std::atomic<const char*> name{""};
-    std::atomic<bool> gpu_work{false};
+    std::atomic<WatchedWork> work{WatchedWork::Window};
 };
 std::array<WatchSlot, 8> g_watch_slots;
 std::mutex g_probe_mutex;
@@ -174,25 +177,22 @@ s64 SteadyNanoseconds() {
         .count();
 }
 
-struct WatchedCall {
-    s64 since = 0; // 0: none
-    const char* name = "";
-};
-
-/// The oldest watched call in progress, of any kind or only waits for GPU work.
-WatchedCall OldestWatchedCall(bool gpu_work_only) {
-    WatchedCall oldest;
-    for (const WatchSlot& slot : g_watch_slots) {
-        const s64 since = slot.since.load(std::memory_order_acquire);
-        if (since != 0 && (oldest.since == 0 || since < oldest.since) &&
-            (!gpu_work_only || slot.gpu_work.load(std::memory_order_relaxed))) {
-            oldest = {since, slot.name.load(std::memory_order_relaxed)};
+/// The watched calls as they are now (since 0: a free slot).
+std::array<WatchedCall, std::tuple_size_v<decltype(g_watch_slots)>> WatchedCalls() {
+    std::array<WatchedCall, std::tuple_size_v<decltype(g_watch_slots)>> calls;
+    for (std::size_t i = 0; i < calls.size(); ++i) {
+        const WatchSlot& slot = g_watch_slots[i];
+        calls[i].since = slot.since.load(std::memory_order_acquire);
+        calls[i].name = slot.name.load(std::memory_order_acquire);
+        calls[i].work = slot.work.load(std::memory_order_acquire);
+        if (slot.since.load(std::memory_order_relaxed) != calls[i].since) {
+            calls[i] = {}; // another call took the slot meanwhile: the next tick sees it
         }
     }
-    return oldest;
+    return calls;
 }
 
-/// Seconds a wait for GPU work may take before its work counts as lost (0: never).
+/// Seconds a wait for submitted GPU work may take before that work counts as lost (0: never).
 s64 GpuWaitLimit() {
     const char* env = std::getenv("SHADGT_GPU_WAIT_LIMIT");
     if (!env || !*env) {
@@ -219,21 +219,16 @@ bool os_check = false;
                      "the game after {})",
                      os_check ? "on" : "off",
                      limit > 0 ? fmt::format("{} s", limit) : std::string{"never"});
-            s64 stalled = 0;     // the stalled call's start time, while one is stalled
-            u32 ticks = 0;       // the watchdog's own ticks during this stall (a debugger pause is one)
-            s64 gpu_stalled = 0; // the same for the oldest wait for GPU work
-            u32 gpu_ticks = 0;
+            s64 stalled = 0; // the stalled call's start time, while one is stalled
+            u32 ticks = 0;   // the watchdog's own ticks during this stall (a debugger pause is one)
+            LostWorkCheck lost_work{limit};
             while (true) {
                 std::this_thread::sleep_for(std::chrono::seconds{1});
                 const s64 now = SteadyNanoseconds();
-                const WatchedCall gpu_wait = OldestWatchedCall(true);
-                if (gpu_wait.since != gpu_stalled) {
-                    gpu_stalled = gpu_wait.since;
-                    gpu_ticks = 0;
-                }
-                ++gpu_ticks;
+                const auto calls = WatchedCalls();
+                const bool work_lost = lost_work.Tick(calls, now);
                 GpuMarkers::Tick(); // DIAG-SGT-473
-                const auto [since, call] = OldestWatchedCall(false);
+                const auto [since, call, work] = OldestCall(calls, false);
                 if (since == 0 || (now - since) < 5'000'000'000) {
                     continue;
                 }
@@ -263,20 +258,16 @@ bool os_check = false;
                         vulkan += fmt::format(" fence {}", vk::to_string(result));
                     }
                 }
-                // The GPU wait's own time, counted in ticks so a debugger pause is not 10 s.
-                const s64 gpu_seconds =
-                    gpu_wait.since != 0 ? (now - gpu_wait.since) / 1'000'000'000 : 0;
-                // FIX-GT7-786: a reset takes Windows' own device with it. While that one answers, the wait is more likely
-                // for work this process was too slow to hand over: with the drive kept busy by a download a race start
-                // stood still for more than 10 s, and the game was closed just before it went on.
-                const s64 patience = os_check && os_reason == 0 && !lost ? limit * 6 : limit;
-                const bool work_lost = limit > 0 && gpu_wait.since != 0 && gpu_seconds >= patience &&
-                                       gpu_ticks >= static_cast<u32>(patience) - 1;
                 if (ticks <= 3 || ticks % 30 == 0 || lost || work_lost) {
                     LOG_WARNING(Render_Vulkan,
-                                "FIX-SGT-292: the {} has not returned for {} s; Windows "
+                                "FIX-SGT-292: the {} has not returned for {} s{}; Windows "
                                 "reports 0x{:08x};{}",
-                                call, seconds, static_cast<u32>(os_reason), vulkan);
+                                call, seconds,
+                                work == WatchedWork::NotSubmitted
+                                    ? " (FIX-SGT-481: it waits for a renderer thread to submit "
+                                      "that work, not for the GPU; no time limit)"
+                                    : "",
+                                static_cast<u32>(os_reason), vulkan);
                 }
                 if (ticks == 1) {
                     // DIAG-SGT-473: what the GPU is running at the first warning, while the stall
@@ -284,7 +275,7 @@ bool os_check = false;
                     GpuMarkers::Report(false);
                 }
                 if (lost || work_lost) {
-                    const char* what = lost ? call : gpu_wait.name;
+                    const char* what = lost ? call : lost_work.Wait().name;
                     if (lost) {
                         LOG_CRITICAL(Render_Vulkan,
                                      "FIX-SGT-292: the GPU device was lost and the {} has not "
@@ -295,7 +286,7 @@ bool os_check = false;
                                      "FIX-SGT-292: the {} has not returned for {} s: the GPU "
                                      "work it waits for was lost (a GPU reset drops it); closing "
                                      "the game",
-                                     what, gpu_seconds);
+                                     what, lost_work.Seconds());
                     }
                     Common::Log::Flush();
                     // The fault report asks the driver too, which may not answer either.
@@ -310,13 +301,13 @@ bool os_check = false;
 }
 } // namespace
 
-DeviceWaitWatch::DeviceWaitWatch(const char* name, bool gpu_work) {
+DeviceWaitWatch::DeviceWaitWatch(const char* name, WatchedWork work) {
     const s64 now = SteadyNanoseconds();
     for (std::size_t i = 0; i < g_watch_slots.size(); ++i) {
         s64 free = 0;
         if (g_watch_slots[i].since.compare_exchange_strong(free, now, std::memory_order_acq_rel)) {
             g_watch_slots[i].name.store(name, std::memory_order_relaxed);
-            g_watch_slots[i].gpu_work.store(gpu_work, std::memory_order_relaxed);
+            g_watch_slots[i].work.store(work, std::memory_order_relaxed);
             slot = static_cast<int>(i);
             return;
         }
@@ -651,7 +642,7 @@ bool Swapchain::AcquireNextImage() {
         return false;
     }
     vk::Device device = instance.GetDevice();
-    const DeviceWaitWatch watched{"swapchain acquire", false}; // FIX-SGT-292
+    const DeviceWaitWatch watched{"swapchain acquire", WatchedWork::Window}; // FIX-SGT-292
 #ifdef RYTY_GPU
     vk::Result result =
         framegen.Active()
@@ -740,7 +731,7 @@ bool Swapchain::WaitForHybridPresent() {
 bool Swapchain::Present(u64 anti_lag_frame) {
 #ifdef _WIN32
     if (hybrid_hdr) {
-        const DeviceWaitWatch watched{"hybrid HDR present", false};
+        const DeviceWaitWatch watched{"hybrid HDR present", WatchedWork::Window};
 
         instance.AntiLagPresent(anti_lag_frame);
 
@@ -801,7 +792,7 @@ bool Swapchain::Present(u64 anti_lag_frame) {
     // The raw-result overload also returns provider-specific statuses in debug builds.
     vk::Result result;
     {
-        const DeviceWaitWatch watched{"swapchain present", false}; // FIX-SGT-292
+        const DeviceWaitWatch watched{"swapchain present", WatchedWork::Window}; // FIX-SGT-292
 #ifdef RYTY_GPU
         RytyDlssG::PresentStart();
         result = framegen.Active() ? framegen.Present(instance.GetPresentQueue(), present_info)

@@ -103,6 +103,7 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
     }
     if (meta) {
         cleared_meta.insert(address); // a CMASK/HTILE cleared by the CP
+        ++image_epoch;                // FEAT-SGT-089
         NATIVE_DIAGNOSTIC(++stats.meta_clears);
     }
     RecordRegionWriteback(writeback);
@@ -344,6 +345,7 @@ void NativeRenderer::OnUnmap(VAddr address, u64 size) {
     DropRegionsOver(address, size, MirrorUnmapDrop);
     Common::ForgetInplace(address, address + size); // FIX-SGT-329: learned there again if needed
     ++buffer_generation;        // OPT-003
+    Native::MemoCountNow(Native::MemoMoveHard); // FEAT-SGT-084
     ++buffer_hard_generation;   // PERF-GT7-047: invalidates even disjoint memos
     ++unmap_generation;         // OPT-002
 }
@@ -356,6 +358,8 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
         std::unique_lock map_lock{buffer_map_mutex}; // OPT-010
         for (auto it = regions.begin(); it != regions.end();) {
             if (it->second.begin < address + size && it->second.end > address) {
+                StampBuffers(it->second.begin, it->second.end); // FEAT-SGT-084
+                Native::MemoCountNow(Native::MemoMoveRegionDrop);
                 buffer_log.Note(it->second.begin, it->second.end);
                 retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
                 NoteHistory(it->second.begin, it->second.end - it->second.begin, 11,
@@ -448,6 +452,7 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
     NoteHeldWrite(address, address + size); // PERF-GT7-720
     DropMirrors(address, size, MirrorUnmapDrop);
     ++buffer_generation;
+    Native::MemoCountNow(Native::MemoMoveHard); // FEAT-SGT-084
     ++buffer_hard_generation;
     ++unmap_generation;
     registry->InvalidateNewMapping(address, size);
@@ -655,6 +660,7 @@ void NativeRenderer::FaultAhead(VAddr begin, VAddr end) {
                     if (!Native::CopyPageWithoutFault(copy->data(), reinterpret_cast<void*>(page), 4096))
                         return false;
                     page_snapshots.emplace(page, std::move(copy));
+                    ++snapshots_taken; // PERF-SGT-473
                 }
                 ahead_pages.insert(page);
                 return true;
@@ -747,6 +753,7 @@ void NativeRenderer::OnCpuWrite(VAddr address, u64 size, u64 exact) {
                 auto& slot = page_snapshots[page];
                 if (!slot) {
                     slot = std::move(copy); // the first write since the page was copied in counts
+                    ++snapshots_taken; // PERF-SGT-473
                 }
             }
         }

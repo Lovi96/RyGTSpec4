@@ -572,6 +572,20 @@ namespace RyGT
 
         static void FormChecks(string root)
         {
+            var callback = new System.Windows.Forms.Control();
+            bool posted = false;
+            Action mark = delegate { posted = true; };
+            Check(!LoaderForm.PostIfAlive(callback, mark), "Callback queued before a handle existed");
+            callback.CreateControl();
+            Check(LoaderForm.PostIfAlive(callback, mark), "Callback missed a live control");
+            System.Windows.Forms.Application.DoEvents();
+            Check(posted, "Posted update never reached the UI");
+            posted = false;
+            Check(LoaderForm.PostIfAlive(callback, mark), "Could not queue a final callback");
+            callback.Dispose();
+            System.Windows.Forms.Application.DoEvents();
+            Check(!posted, "Callback ran after the control was disposed");
+            Check(!LoaderForm.PostIfAlive(callback, mark), "Callback queued after disposal");
             string gts = Folder(root, "form-gts"), gt7 = Folder(root, "form-gt7");
             foreach (var install in new[] { gts, gt7 }) {
                 string dlss = Folder(install, "dlss");

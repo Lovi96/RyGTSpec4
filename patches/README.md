@@ -1,45 +1,70 @@
 # Bundled GT7 Offline mode patch
 
-`CUSA24769.xml` is the `Offline mode` group of Proper Offline Patch v1.0's
-ps-patch-system patch definitions, unmodified, provided with releases so **Set up** can
-apply the dealership fix without a separate download or manual copy. The upstream
-file's other groups (DLC unlocks, store rotation, debug settings) are not included.
-The existing executable compatibility check still applies.
+## GT7 1.71
 
-Source: https://github.com/jimnastic89/gt7patcher/blob/e49e2db1fed54fb7b46a666a1c889d821c5903af/xmlpatches/CUSA24769.xml
+The 589 entries in the `Offline mode` group of `CUSA24769.xml` match the corresponding
+group in Proper Offline Patch v1.0. **Set up** applies the dealership fix automatically.
+The original optional DLC, store rotation and debug groups are absent.
+
+[Original 1.71 definitions](https://github.com/jimnastic89/gt7patcher/blob/e49e2db1fed54fb7b46a666a1c889d821c5903af/xmlpatches/CUSA24769.xml)
 
 The accompanying `Proper-Offline-Patch-README.txt` retains the upstream
 documentation and credits. Its console installation instructions do not
 apply to RyGT7: use the launcher's **Set up**, then **Play**.
 
-The upstream patch definitions were AI-generated and released without author
-attribution. They build on the offline-patch work of High-Speed007 and
-PSVIETHOA, with testing credited to Dr.Yenyen. The upstream third-party
-notices state that no explicit software license or redistribution terms
-accompanied the patch XML; RyGT7 does not assign its own license to this file.
+Original work by High-Speed007 and PSVIETHOA,
+with testing by Dr.Yenyen.
 
-Upstream notice: https://github.com/jimnastic89/gt7patcher/blob/e49e2db1fed54fb7b46a666a1c889d821c5903af/THIRD_PARTY_NOTICES.md
+The [upstream notices](https://github.com/jimnastic89/gt7patcher/blob/e49e2db1fed54fb7b46a666a1c889d821c5903af/THIRD_PARTY_NOTICES.md)
+describe the patch definitions as AI-generated and released without author
+attribution. They state that the patch XML came without explicit software
+license or redistribution terms. RyGT does not assign a license to that XML.
 
 ## Experimental GT7 1.73 setup
 
-FEAT-GT7-275 requires a matching local `patches/CUSA24769-01.73.xml` and the Windows
-MOZA placeholder built from this revision. Leave the bundled `CUSA24769.xml` in place
-for 1.71. Renaming that file cannot produce the 1.73 profile. The 1.73 profile is
-not distributed in this change.
+The launcher uses only `patches/CUSA24769.xml` for GT7 1.71 and 1.73.
+It ignores version-specific XML files. Updates and rollback do not create them.
 
-The local profile uses the existing byte-write XML format, title CUSA24769, one
-`Offline mode` group for `eboot.bin`, `PatchVer="1.73"` and console addresses based at
-`0x400000`. The launcher only accepts verified input and prepared ELF fingerprints.
-It reserves one extra page for the first segment and applies the profile before
-conversion. Set up rejects changes to the resulting guest code or overlapping PE
-relocations. A version field of 13.37 only selects these checks.
+**KingStrikerz** adapted the 1.71 Offline mode work for GT7 1.73 with AI assistance.
+
+Original work by High-Speed007 and PSVIETHOA,
+with testing by Dr.Yenyen.
+
+The earlier conversion tools used the RyGT 1.71 Offline mode XML as input and
+mapped corresponding game functions, calls and data references in 1.73.
+The later 1.73 implementation in `loader/GT7Setup.cs` of the local test build
+also handled save names, local player profiles and liveries. Replaying the
+writes in source order reproduces all 27,445 final bytes in the 70 XML entries.
+Of those bytes, 23,120 come from the original port data, 26 from name changes,
+1,943 from the profile routine and 2,356 from the livery routine. This establishes
+which source reproduces the group. It does not establish who authored every byte
+of the earlier port or whether an intermediate executable was used to derive it.
+
+| XML field | GT7 1.71 | GT7 1.73 |
+| --- | --- | --- |
+| Group | `Offline mode` | `Offline mode (1.73)` |
+| AppVer | `01.71` | `01.73` |
+| PatchVer | `1.0` | `1.73` |
+| Byte writes | 589 | 70 |
+
+For a reproducible comparison, number the `Line` elements in each group from 1.
+Decode each `Value` from hex and concatenate in document order. Entries 405–589
+in 1.71 and 65–68 in 1.73 contain the same 11,813 bytes. Both sequences have
+SHA-256 `c18f1cebe978a749b0f2ad5b211a48c0e2788abfcaac447447d31381f1e87e3d`.
+This compares the data only. Each version has its own destination addresses.
+
+All 70 entries match the final bytes of the earlier local implementation.
+None matches both the address and the value of an optional 1.71 DLC, store
+rotation or debug entry. Equivalent effects on 1.73 remain unverified.
+No separate public source or explicit redistribution terms for the 1.73
+adaptation have been verified.
 
 Run **Set up** when switching game versions. The `Offline mode` patch applies to
 the working copy of `eboot.bin`. It leaves RyGT's [Online play](../loader/GT7-LAUNCHER.md#online)
 setting alone. Switch Online play on or off before **Play** without running setup
 again. Hosting and joining on 1.73 still need live testing.
 
-The offline profile uses separate progress and nickname files. Other data under
-the same title ID can still be shared. Back up the title's data and saves before
-testing. The MOZA placeholder permits startup without a wheel and does not drive
-hardware.
+Both versions use the same active save filenames. Use the
+[GT7 save manager](../loader/GT7-LAUNCHER.md#import-an-offline-save) to back up,
+convert or restore a complete snapshot before switching versions.
+The Windows MOZA placeholder permits startup without a wheel and does not drive hardware.

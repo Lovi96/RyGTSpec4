@@ -631,7 +631,8 @@ void NativeRenderer::EvictImages() {
     // that goes idle in between is kept when eviction meets it, while the budget allows.
     // Entries are keys only, never read through: one may be gone by the end of a walk.
     auto& kept_textures = kept_texture_cache;
-    constexpr u32 KeptShardsPerFrame = 1; // PERF-GT7-767: of 64; 3 was 0.4 % of the recorder
+    // PERF-SGT-474: one a frame (a full walk: 64 frames); 3 before (SHADGT_LEAN=0).
+    const u32 kept_shards = Common::LeanOn() ? 1 : 3;
     // VRAM-PRESSURE-001: a device allocation failed (a heavy track's 257 MB buffer on an 8 GB
     // card, 17 failures and then an abort, while up to 805 MB of idle textures were kept).
     // This pass keeps none of them, so the next attempt finds the room.
@@ -676,7 +677,7 @@ void NativeRenderer::EvictImages() {
         kept_texture_bytes = 0;
     } else {
         const u32 shards = Native::ImageRegistry::ShardCount();
-        for (u32 i = 0; i < KeptShardsPerFrame && kept_texture_shard < shards; ++i) {
+        for (u32 i = 0; i < kept_shards && kept_texture_shard < shards; ++i) {
             registry->ForEachImageInShard(kept_texture_shard++, [&](Native::ImageEntry& entry) {
                 const u64 last_use = entry.last_use.load(std::memory_order_relaxed);
                 if (entry.from_cpu && entry.image && last_use < frame - KeepFrames &&
@@ -810,6 +811,9 @@ void NativeRenderer::EvictImages() {
             }
         }
         held_versions.erase(&entry);
+        // PERF-SGT-474: the walk takes longer now: another picture made in this one's place meanwhile
+        // would count as kept.
+        std::erase_if(kept_texture_scan, [&](const auto& kept) { return kept.entry == &entry; });
         // PERF-SGT-466
         auto& ctx = Ctx();
         for (Stream* list : {&ctx.stream, &ctx.hud_stream, &ctx.hud_black_stream, &ctx.async_stream}) {

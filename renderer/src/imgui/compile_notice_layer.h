@@ -5,11 +5,12 @@
 
 namespace ImGui::CompileNotice {
 
-/// FIX-GT7-100: while the game shows no new frame for half a second (a load, a draw waiting for
-/// its pipeline), the last frame is shown again with a small "Compiling shaders" notice and a
-/// spinner, so a long first load doesn't look like a crash. SHADGT_COMPILE_NOTICE=0 turns it off.
-/// FIX-SGT-411: only while shaders new to this session are translated or their pipelines built
-/// (Vulkan::g_new_shader_work); a stall served from the caches, or with no build, shows nothing.
+/// A small "Compiling shaders" notice with a spinner while shaders new to this session are
+/// translated or their pipelines built (FIX-SGT-411, Vulkan::g_new_shader_work), whether the game
+/// waits for them or runs on (FIX-SGT-480). Work served from the caches shows nothing.
+/// FIX-GT7-100: when the game shows no new frame for half a second meanwhile (a load, a draw
+/// waiting for its pipeline), the last frame is shown again under the notice, so a long first load
+/// doesn't look like a crash. SHADGT_COMPILE_NOTICE=0 turns the notice off.
 void Register();
 void Unregister();
 

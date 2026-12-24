@@ -16,9 +16,26 @@ release here and `Version.cs` disagree.
   anything by hand.
 * GFX-GT7-452 to 456: GT7 in VR: signs seen through other cars' windows no longer smear while the cars turn, clear lamp covers show the lamp behind them in the sharp view (the Prius's rear lights were scrambled), opponents' turning rims blur instead of flickering, what a quick glance uncovers no longer starts as streaks, and trees on distant hills throw shadows in their own shape instead of squares (`SHADGT_GT7_FAR_SHADOW`, about 128 MB of video memory a map).
 * FEAT-GT7-450: GT7's wheel page has Smoothing, for the force the renderer now plays without steps.
+* FEAT-GT7-312: GT7 1.73 Set up and Play work through linked folders. An
+  unrecognized gt7save.bin on its own triggers a warning. Migrations still
+  reject links inside the save tree or the backup destination.
+* FEAT-GT7-312: Settings > Game > GT7 saves shows the detected save and its folder.
+  When both versions are present, choose which garage to use or cancel. Show details
+  lists file dates, sizes and media indicators. The conversion dialog explains how to
+  create a fresh 1.73 save.
+* FEAT-GT7-312: GT7 1.73 checks the selected executable, offline profile and converted game on Play.
+  Both versions use only patches/CUSA24769.xml. Play refreshes a changed MOZA placeholder.
+  Updating from 5024430d preserves an unchanged stock 1.71 setup. Save conversion,
+  restore and relocation stop if the selected storage changes during confirmation.
+* FEAT-GT7-313: Set up can rebuild a damaged local 1.73 reference index from the verified
+  original. Compatible edited executables still require the same profile and input checks.
+* FEAT-GT7-312: GT7 saves can archive progress, migrate older 1.73 names, convert 1.71 with a fresh
+  1.73 reference, inspect media indicators, select local storage and restore verified backups.
+* Defer online ping until the GT7 window is ready and ignore late callbacks on shutdown.
+  A launcher startup failure now reports the diagnostic file location.
 * FEAT-GT7-275, FIX-GT7-276: experimental setup for verified GT7 CUSA24769 1.73 dumps. Set up
-  applies a local Offline mode profile to the converted executable and requires the MOZA placeholder.
-  The Online play switch still controls how RyGT launches the game. The bundled profile remains for 1.71.
+  applies the matching Offline mode group to the converted executable and requires the MOZA placeholder.
+  The Online play switch still controls how RyGT launches the game.
 * FEAT-SGT-476: GT7's Graphics page has a Shadow distance option (Game default, Longer 2x, Longest 4x). It makes
   the first, sharpest real-time shadow cascade reach further from the car before the softer ones take over; the
   game gets it as SHADGT_GT7_SHADOW_RANGE.
