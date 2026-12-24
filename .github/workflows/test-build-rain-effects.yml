@@ -31,7 +31,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           . ./ci/setup-hosted-windows.ps1
-          & ./ci/build-windows.ps1 -Target ${{ matrix.target }}
+          & ./ci/build-windows.ps1 -Target ${{ matrix.target }} -Flavor Diagnostics
       - name: Launcher checks
         if: matrix.target == 'Launcher'
         shell: cmd
@@ -39,7 +39,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
-          name: rygt-rain-effects-${{ matrix.target }}
+          name: rygt-rain-effects-diagnostics-${{ matrix.target }}
           path: artifacts/**
           if-no-files-found: error
           retention-days: 30
