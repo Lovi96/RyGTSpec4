@@ -481,11 +481,15 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
     const bool hud = hud_black && hud_white;
     settings.hud = hud ? 1u : 0u;
 #ifdef RYTY_GPU
+    // FIX-GT7-861: a separate dialog still needs compositing when the HUD fills the window.
+    if (hud && pause_overlay) {
+        settings.hud |= 64u;
+    }
     // FIX-GT7-277: preserve the letterboxed pit HUD on the tall GT7 race path.
     if (hud && settings.hud_y0 > 0.0f && hud_bar_buffer &&
         Common::IsGt7() && Gt7MenuLayout::Is16By10(RytyDisplayAspect())) {
         // FIX-GT7-291: distinguish the pre-race menu and demo from the race layout.
-        settings.hud |= pause_overlay ? (64u | 4u | 2u) :
+        settings.hud |= pause_overlay ? (4u | 2u) :
                         pause_backdrop ? 32u : (hud_widgets.empty() ? 8u : 2u);
         if (!pause_overlay && !pause_backdrop && hud_widgets.empty() && RytyGt7ReplayReady()) {
             settings.hud |= 16u; // FIX-GT7-292: replay and post-finish controls.

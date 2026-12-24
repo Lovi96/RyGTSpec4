@@ -2471,10 +2471,13 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 const vk::Extent2D extent{size.width, size.height};
                 const VideoCore::TextureCache::ImageDesc desc{regs.color_buffers[0],
                                                               r.liverpool->DrawCbExtent(0)};
+                // FIX-GT7-861: preflight the identity view FindDisplay samples for GT7 VideoOut.
+                VideoCore::ImageViewInfo sampled{};
+                sampled.format = vk::Format::eA2R10G10B10UnormPack32;
                 const auto ready = [&](auto& slot) {
                     return TemporalPicture(slot, *targets.colors[0], extent) &&
                            View(*slot, desc.view_info, ViewUse::Attachment) &&
-                           View(*slot, desc.view_info, ViewUse::Sampled);
+                           View(*slot, sampled, ViewUse::Sampled);
                 };
                 if (ready(layer.dialog[0]) && ready(layer.dialog[1])) {
                     layer.dialog_frame = frame;
