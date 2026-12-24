@@ -32,7 +32,7 @@ static constexpr std::uint64_t TARGET_LATENCY_US = 40000;
 static constexpr std::uint64_t DRAIN_TIMEOUT_US = 200000;
 static constexpr std::uint64_t DRAIN_SLEEP_US = 1000;
 
-// FEAT-RT-173: the controller speaker port.
+// FEAT-RT-174: the controller speaker port.
 static constexpr std::uint64_t PAD_PROBE_INTERVAL_US = 2000000;
 static constexpr std::uint32_t PAD_CUSHION_MS = 40;
 static constexpr std::uint32_t PAD_MAX_QUEUED_MS = 80;
@@ -181,7 +181,7 @@ static bool updatePadCard(Port& port) {
         port.pad = OpenPadSoundCard(PAD_DEVICE_SAMPLES);
         if (port.pad.device != 0) {
             if (port.device != 0) SDL_ClearQueuedAudio(port.device);
-            std::fprintf(stderr, "[audioout] FEAT-RT-173 the controller speaker's sounds play on '%s'\n", port.pad.name.c_str());
+            std::fprintf(stderr, "[audioout] FEAT-RT-174 the controller speaker's sounds play on '%s'\n", port.pad.name.c_str());
         }
     }
     return port.pad.device != 0;
