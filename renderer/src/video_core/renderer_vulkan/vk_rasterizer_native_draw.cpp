@@ -2653,8 +2653,6 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         NATIVE_DIAGNOSTIC(++stats.skipped);
         return;
     }
-    const bool display_depth_used = !native_fsr_composition && !indirect && !hud_black_state &&
-        !hud_batched && UseDisplayDepth(targets); // FIX-GT7-321
     // The race HUD uses scene coordinates. A native menu sub-viewport already
     // addresses its rectangle inside the UHD display.
     const auto& guest_vp = regs.viewports[0];
@@ -2669,6 +2667,18 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         std::abs(guest_vp.xscale) <= hud_scene.width * .5f &&
         std::abs(guest_vp.yscale) <= hud_scene.height * .5f &&
         IsDisplayAddress(targets.colors[0]->info.guest_address) && !RytyGt7NativeDlssMenu();
+    // FIX-GT7-321
+    std::vector<SwappedPicture> swapped_depth;
+    const bool display_depth_used =
+        scale_guest_display && !b.region_writeback && ReadDisplayDepth(b, swapped_depth);
+    SCOPE_EXIT {
+        if (swapped_depth.empty()) return;
+        DrainBinder(); // A queued descriptor bind may still refer to these slots.
+        for (const auto& [index, view] : swapped_depth) {
+            if (index < b.images.size()) b.images[index].imageView = view;
+        }
+        b.key_layout = nullptr;
+    };
     if (scale_guest_display) {
         auto& ui = UiHires::Get();
         ui.scale = float(hud_output.width) / hud_scene.width;
