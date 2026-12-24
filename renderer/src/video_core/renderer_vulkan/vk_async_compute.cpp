@@ -12,6 +12,7 @@
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "ryty_gpu/ryty_vr_times.h"
+#include "video_core/renderer_vulkan/second_queue.h"
 #include "video_core/renderer_vulkan/gpu_markers.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
@@ -25,8 +26,9 @@ static AsyncCompute* g_lists = nullptr;
 
 char AsyncCompute::Asked() {
     static const char asked = [] {
-        const char* const env = std::getenv("SHADGT_VR_PARTICLE_QUEUE");
-        return env && (env[0] == '1' || env[0] == '2' || env[0] == '4') && Common::IsGt7() ? env[0] : '0';
+        return Common::IsGt7()
+                   ? QueueSwitch(std::getenv("SHADGT_VR_PARTICLE_QUEUE"), "124", g_compute_queues_by_default.load())
+                   : '0';
     }();
     return asked;
 }

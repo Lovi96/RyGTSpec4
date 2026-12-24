@@ -31,6 +31,10 @@ struct TitleDefaults {
     // (FEAT-SGT-079). GT7: on where its draw calls are the known ones (PERF-GT7-318). GT Sport has no such place, and a
     // draw is known by what it draws (PERF-GTS-534).
     bool draw_markers;
+    // SHADGT_ASYNC_COMPUTE, SHADGT_VR_PARTICLE_QUEUE: work of the game's compute queues runs on the card's compute queues,
+    // beside the drawing (PERF-SGT-496, PERF-GT7-321). GT7: on, on NVIDIA with bindless (PERF-GT7-329). GT Sport: off, they
+    // know GT7's programs only.
+    bool compute_queues;
     // SHADGT_NATIVE_PREPARE: game job threads prepare the draws for the recorder. GT Sport:
     // on with the native renderer (PERF-316) where bindless is off. GT7: off (FIX-229).
     bool prepared_draws;
@@ -69,6 +73,7 @@ constexpr TitleDefaults TitleDefaultsOf(Common::GameTitle title) {
             .recognise_draws = true,
             .joined_mad = true,
             .draw_markers = true,
+            .compute_queues = true,
             .prepared_draws = false,
             .prepared_draws_refused_with_lds = true,
             .native_chunk_mb = 1,
@@ -85,6 +90,7 @@ constexpr TitleDefaults TitleDefaultsOf(Common::GameTitle title) {
             .recognise_draws = true,
             .joined_mad = false,
             .draw_markers = false,
+            .compute_queues = false,
             .prepared_draws = true,
             .prepared_draws_refused_with_lds = false,
             .native_chunk_mb = 64,
@@ -101,7 +107,7 @@ inline const TitleDefaults& CurrentTitleDefaults() {
     static const TitleDefaults defaults = [] {
         TitleDefaults now = TitleDefaultsOf(Common::CurrentGameTitle());
         if (Common::VrAsked()) { // FEAT-GT7-300: a race in a headset has its own ways (vr_switch.h)
-            now.bindless = now.recognise_draws = now.joined_mad = now.draw_markers = false;
+            now.bindless = now.recognise_draws = now.joined_mad = now.draw_markers = now.compute_queues = false;
         }
         return now;
     }();

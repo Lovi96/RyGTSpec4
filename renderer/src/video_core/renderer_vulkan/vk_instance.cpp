@@ -1294,6 +1294,9 @@ bool Instance::CreateDevice() {
 #ifdef RYTY_GPU
     // Of that family one queue for the lanes (PERF-GT7-318, 321) and one for PERF-SGT-496. Where it has only one they share it:
     // the command thread submits for both.
+    // PERF-GT7-329: both are used by default where they were tried: GT7 on a monitor, bindless, NVIDIA (1.71 and 1.73).
+    g_compute_queues_by_default = VideoCore::CurrentTitleDefaults().compute_queues && Common::BindlessOn() &&
+                                  driver_id == vk::DriverId::eNvidiaProprietary && beside != ~0u;
     const char lanes = AsyncCompute::Asked();
     second = SecondQueueMode() != 0 && lanes != '4';
     if (lanes == '4') {

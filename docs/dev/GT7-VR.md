@@ -437,7 +437,7 @@ Tried and dropped: a thread that looks buffers and textures up ahead of the reco
 
 ## The particles on the card's compute queue, meshes in video memory (PERF-GT7-318, 2026-12-20)
 
-`SHADGT_VR_PARTICLE_QUEUE=1` (off when unset) sends the dispatches of the particles' ring to the card's compute queue. The game
+`SHADGT_VR_PARTICLE_QUEUE=1` (off when unset; on a monitor with an NVIDIA card on, PERF-GT7-329) sends the dispatches of the particles' ring to the card's compute queue. The game
 waits for four of its answers a frame, one after the other; on the graphics queue each waits behind the eye pictures. Only in a race
 in the headset. The ring is found by its first program (e91f7a6f), because its queue number changes between starts. Graphics work
 waits for the compute lists before it. A dispatch stays with the graphics when it reads a picture filled in this frame, writes memory
@@ -1255,7 +1255,7 @@ and the second at 0; every other count runs as before. `SHADGT_LOOP_LIMITS=0`: a
 What serves a monitor as well asks `RytyVr::SceneRuns()` instead of `InStereo()`: without a headset that is GT7 in a race or a replay. It is in builds without OpenXR too (`gt7_scene.cpp`, `gt7_stars.h`).
 
 - On as in the headset, with the same switches: 401, 408, 411 (waits), 734 (`SHADGT_TARGET_ORDER`), 332 (`SHADGT_VR_STAR_SKIP`), 388 (only without DLSS, FSR 3 and frame generation in the presenter).
-- With `SHADGT_VR_PARTICLE_QUEUE=1`, off when unset: 318, 398, 399, 723, 756, and occlusion counts without a wait (351). `2`: the frames take turns of 16 with and without the compute queue, the times of both are logged every 10 s.
+- With `SHADGT_VR_PARTICLE_QUEUE=1`, the default on NVIDIA (PERF-GT7-329): 318, 398, 399, 723, 756, and occlusion counts without a wait (351). `2`: the frames take turns of 16 with and without the compute queue, the times of both are logged every 10 s.
 - Left to the headset: a frame's end told early (395, 397, 769: tried on a monitor, flickers and gains nothing), the copy of the per-frame memory (303: bindless draws have one of their own, `frame_copy.h`; off, `SHADGT_GT7_FRAME_COPY=1` turns it on and `3` takes turns of 16 frames and logs both times), draws repeated from the one before and remembered choices (384, 396, 404, 714: they need descriptor sets, a monitor runs bindless), larger far shadows (454: `SHADGT_GT7_FAR_SHADOW` works there), and what is about two eyes.
 
 ### Switches to try, all off (GFX-GT7-731 to 735, PERF-GT7-734)

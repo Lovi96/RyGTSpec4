@@ -40,7 +40,8 @@ public:
     static inline std::array<std::atomic<u64>, 4> rain_programs{}; ///< where they lie in guest memory
 
     /// SHADGT_VR_PARTICLE_QUEUE in GT7, in the headset or on a monitor (PERF-GT7-321): '1' the card's compute queue; '2' that by
-    /// turns of 16 frames, to measure it; '4' lists of their own on the graphics queue (PERF-GT7-342); '0' neither.
+    /// turns of 16 frames, to measure it; '4' lists of their own on the graphics queue (PERF-GT7-342); '0' neither. Not set:
+    /// '1' where PERF-GT7-329 turns both compute queues on, else '0'.
     static char Asked();
 
     AsyncCompute(const Instance& instance, Semaphore& graphics);

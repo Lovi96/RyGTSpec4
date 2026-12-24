@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <deque>
 #include <mutex>
+#include <string_view>
 #include <vector>
 
 #include "common/types.h"
@@ -14,18 +15,27 @@
 
 namespace Vulkan {
 
+/// PERF-GT7-329: whether the switches of both compute queues (SHADGT_ASYNC_COMPUTE, SHADGT_VR_PARTICLE_QUEUE) count as 1 where
+/// they are not set. Vulkan::Instance says so as it picks the card's queues, before either is asked for.
+inline std::atomic<bool> g_compute_queues_by_default{false};
+
+/// A switch of one character: '1' or '0' by default where it has no value, '0' where its value is none of `known`.
+constexpr char QueueSwitch(const char* value, std::string_view known, bool by_default) {
+    if (!value || !*value) return by_default ? '1' : '0';
+    return value[1] == '\0' && known.find(*value) != known.npos ? *value : '0';
+}
+
 /// PERF-SGT-496 (SHADGT_ASYNC_COMPUTE): jobs of the game's compute queues on the card's compute-only queue, beside the
-/// draws instead of between them. 0 (or unset): off; 1: on; 2: in turns of 16 frames, with a line comparing them every 10 s.
+/// draws instead of between them. 0: off; 1: on; 2: in turns of 16 frames, with a line comparing them every 10 s.
 /// It needs bindless, which is off in a headset unless asked for (vr_switch.h): off there too then, with all that goes by it
 /// (the card's queues, the buffers' sharing, OcclusionMode).
 inline int SecondQueueMode() {
     static const int mode = [] {
-        const char* env = std::getenv("SHADGT_ASYNC_COMPUTE");
         if (Common::VrAsked()) {
             const char* const bindless = std::getenv("SHADGT_BINDLESS");
             if (!(bindless && bindless[0] == '1')) return 0;
         }
-        return env && env[0] >= '0' && env[0] <= '2' && env[1] == '\0' ? env[0] - '0' : 0;
+        return QueueSwitch(std::getenv("SHADGT_ASYNC_COMPUTE"), "012", g_compute_queues_by_default.load()) - '0';
     }();
     return mode;
 }

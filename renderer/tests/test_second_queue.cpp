@@ -4,8 +4,25 @@
 
 #include "video_core/renderer_vulkan/second_queue.h"
 
+using Vulkan::QueueSwitch;
 using Vulkan::SideWork;
 using Vulkan::SideWrites;
+
+// PERF-GT7-329: a switch that is not set follows the default, and 0 turns its queue off whatever that is.
+TEST(QueueSwitch, NotSetIsTheDefaultAndZeroIsOff) {
+    for (const bool by_default : {false, true}) {
+        const char unset = by_default ? '1' : '0';
+        EXPECT_EQ(QueueSwitch(nullptr, "012", by_default), unset);
+        EXPECT_EQ(QueueSwitch("", "012", by_default), unset);
+        EXPECT_EQ(QueueSwitch("0", "012", by_default), '0');
+        EXPECT_EQ(QueueSwitch("0", "124", by_default), '0');
+        EXPECT_EQ(QueueSwitch("1", "012", by_default), '1');
+        EXPECT_EQ(QueueSwitch("2", "012", by_default), '2');
+        EXPECT_EQ(QueueSwitch("4", "124", by_default), '4');
+        EXPECT_EQ(QueueSwitch("4", "012", by_default), '0'); // the other queue's
+        EXPECT_EQ(QueueSwitch("10", "012", by_default), '0');
+    }
+}
 
 TEST(SideWork, ATickCountsOnlyOnceItsListIsDoneToo) {
     SideWork work;
