@@ -585,6 +585,9 @@ TEST(SeenPlan, MovesNumberIsTheSameInEveryStageThatReadsThemSo) {
     given.Make();
     ASSERT_TRUE(given.plan->HasPictures());
     EXPECT_NE(given.Of(1, 7).moves, given.Of(1, 9).moves);
+    Descriptors::Given(given.images[1].sharp_fetch); // And which of them: the recorder would put one in the other's place.
+    given.Make();
+    EXPECT_NE(given.Of(1 << 0).moves, given.Of(1 << 1).moves);
 }
 
 // PERF-GTS-534: a draw without a marker keeps its identity while the draws of the same thing keep their order.
@@ -668,6 +671,24 @@ TEST(SeenPlan, RecordsThatLeaveOutOtherPicturesHaveOtherKeys) {
     EXPECT_NE(Vulkan::KeyInOneWord(5, 0, Place), Vulkan::KeyInOneWord(6, 0, Place));
 }
 
+// FIX-SGT-495: a stage's identity is a counter and `moving` has a bit a picture. One stage leaves out a picture that
+// moves; another, whose identity differs from its in that very bit, reads only the others. Taken for one another, the
+// first was bound from the second's record, where a heap slot stands for how many pictures come before the one that
+// moves: the crash of 2026-12-23.
+TEST(SeenPlan, PicturesNumberTellsStagesApartWhoseIdentityMakesUpForAPictureThatMoves) {
+    PictureStage all;
+    ASSERT_TRUE(all.plan && all.plan->HasPictures());
+    for (u32 left_out = 0; left_out < 4; ++left_out) {
+        PictureStage others;
+        others.images.erase(others.images.begin() + left_out);
+        others.Make();
+        ASSERT_TRUE(others.plan && others.plan->HasPictures());
+        const u64 moving = u64{1} << left_out;
+        for (const u64 identity : {u64{7}, u64{1000}, u64{9713}}) {
+            EXPECT_NE(all.Of(moving, identity).pictures, others.Of(0, identity ^ moving).pictures) << left_out;
+        }
+    }
+}
 TEST(SeenPlan, PicturesNeedEveryDescriptorInTheBlock) {
     PictureStage stage;
     stage.images[1].is_r128 = true; // four words of T#: kept beside the block

@@ -315,7 +315,9 @@ public:
         const u16* at = Words() + size_t(counts[Tables]) * 2 +
                         (size_t(counts[Eights]) + counts[Fours] + counts[Twos] + counts[Ones]) * 3 + counts[Buffers] +
                         size_t(counts[Pointers]) * 2 + size_t(counts[Pieces]) * 12;
-        u64 all = FoldWords(identity, moving, 11), moves = 12;
+        // FIX-SGT-495: the identity, a counter, and `moving` as the two factors. Xored into one another they made two
+        // stages begin alike, and one was bound from the other's record.
+        u64 all = FoldWords(11, identity, moving), moves = 12;
         u32 moved = 0;
         for (u32 i = u32(counts[Images]) + counts[PlainImages]; i != 0; --i, at += 3) {
             const u32* const words = flat + at[0];
@@ -335,7 +337,7 @@ public:
         }
         for (u32 i = counts[Levels]; i != 0; --i, ++at) all = FoldWords(all, ((flat[*at] >> 12) & 0xFF) == 0, 4);
         if (moved != static_cast<u32>(std::popcount(moving))) { // one of them is the program's own: known for this stage
-            moves = FoldWords(moves, identity, 14);
+            moves = FoldWords(moves, identity, moving);
         }
         return {.pictures = all != 0 ? all : 1, .moves = moving == 0 ? 0 : moves != 0 ? moves : 1, .moving = moving};
     }
