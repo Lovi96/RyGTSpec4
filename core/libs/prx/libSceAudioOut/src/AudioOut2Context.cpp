@@ -12,6 +12,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "AudioOut2Internal.hpp"
+#include "PadSoundCard.hpp"
 
 // An AudioOut2 context is the hardware output queue: every push mixes the ports' current grain
 // (num_grains samples) and appends it to a queue of queue_depth grains that plays in real time. The
@@ -125,33 +126,13 @@ static void CloseDevice(AudioOut2Context& context) {
 
 static void OpenPadDevice(AudioOut2Context& context) {
     if (SDL_WasInit(SDL_INIT_AUDIO) == 0 && SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) return;
-    const int count = SDL_GetNumAudioDevices(0);
-    for (int index = 0; index < count; index++) {
-        const char* listed = SDL_GetAudioDeviceName(index, 0);
-        if (!AudioOut2IsPadAudioDevice(listed)) continue;
-        const std::string name(listed);
-        SDL_AudioSpec native{};
-        if (SDL_GetAudioDeviceSpec(index, 0, &native) == 0 && native.channels != 0 && native.channels != AUDIO_OUT2_PAD_CHANNELS) continue;
-        const auto layout = AudioOut2PadLayoutForDriver(SDL_GetCurrentAudioDriver());
-        SDL_AudioSpec desired{};
-        desired.freq = static_cast<int>(AUDIO_OUT2_SAMPLE_RATE);
-        desired.format = AUDIO_F32SYS;
-        desired.channels = static_cast<Uint8>(layout.channels);
-        desired.samples = DEVICE_SAMPLES;
-        desired.callback = nullptr;
-        SDL_AudioSpec obtained{};
-        context.padDevice = SDL_OpenAudioDevice(name.c_str(), 0, &desired, &obtained, 0);
-        if (context.padDevice == 0) {
-            APS5_LOG_ERR("AudioOut2: could not open the controller sound card '%s': %s", name.c_str(), SDL_GetError());
-            return;
-        }
-        context.padLayout = layout;
-        context.padMix.assign(static_cast<std::size_t>(context.grain) * AUDIO_OUT2_PAD_CHANNELS, 0.0f);
-        context.padFrames.assign(static_cast<std::size_t>(context.grain) * layout.channels, 0.0f);
-        SDL_PauseAudioDevice(context.padDevice, 0);
-        APS5_LOG_OUT("AudioOut2: controller speaker and vibration ports play on '%s'", name.c_str());
-        return;
-    }
+    const auto card = OpenPadSoundCard(DEVICE_SAMPLES);
+    if (card.device == 0) return;
+    context.padDevice = card.device;
+    context.padLayout = card.layout;
+    context.padMix.assign(static_cast<std::size_t>(context.grain) * AUDIO_OUT2_PAD_CHANNELS, 0.0f);
+    context.padFrames.assign(static_cast<std::size_t>(context.grain) * card.layout.channels, 0.0f);
+    APS5_LOG_OUT("AudioOut2: controller speaker and vibration ports play on '%s'", card.name.c_str());
 }
 
 static void ClosePadDevice(AudioOut2Context& context) {
