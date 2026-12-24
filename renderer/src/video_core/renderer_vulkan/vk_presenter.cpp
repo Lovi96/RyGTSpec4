@@ -176,19 +176,25 @@ std::vector<HudPiece> DefaultHudPieces() {
     const auto piece = [](const char* name, float x, float y, float w, float h) {
         return HudPiece{name, {x / 1920.0f, y / 1080.0f, w / 1920.0f, h / 1080.0f}};
     };
+    auto lap = piece("Lap", 10, 20, 410, 115);
     auto lap_time = piece("Lap time", 600, 170, 720, 135);
+    auto course_map = piece("Course map", 1560, 790, 360, 290);
 #ifdef RYTY_GPU
     // FIX-GT7-281: A-9 keeps the trophies and best time visible after its title fades.
     // Keep the complete row and title together, ending before the track map and countdown.
     const bool gt7_tall = Common::IsGt7() && Gt7MenuLayout::Is16By10(RytyDisplayAspect());
     if (gt7_tall) {
-        lap_time = piece("Lap time", 440, 160, 980, 210);
+        // FIX-GT7-866: Drift Points grows down to row 408. Keep it above the
+        // countdown at 420 and move SCORE with the course map below it.
+        lap = piece("Lap", 10, 0, 410, 150);
+        lap_time = piece("Lap time", 370, 150, 1050, 264);
+        course_map = piece("Course map", 1560, 730, 360, 350);
     }
 #endif
     std::vector<HudPiece> pieces{
         // FEAT-SGT-201: Lap takes in the whole POSITION / LAP block and Track map the whole map
         // (1440..1880 wide), so a piece moved on a taller screen isn't split.
-        piece("Lap", 10, 20, 410, 115),
+        lap,
         // FIX-SGT-236: with the row above the lap time (the trophies of the event's targets and
         // BEST RECORD, 610..1300 at 180..212) and the BEST and gap flags on both sides of it. Moved
         // to the top edge without that row, the lap time landed on it at 16:10 (the band's 60
@@ -200,7 +206,7 @@ std::vector<HudPiece> DefaultHudPieces() {
         // FEAT-SGT-201: "AUTO DRIVE" above it too. FIX-SGT-236: and the large gauges of the
         // bumper view, which start at 710 and reach 1395; a piece from 880 cut them in two.
         piece("Dashboard", 235, 700, 1185, 380),
-        piece("Course map", 1560, 790, 360, 290),
+        course_map,
     };
 #ifdef RYTY_GPU
     // FIX-GT7-288: the challenge title lifts the player row with the upper strip.
@@ -209,6 +215,9 @@ std::vector<HudPiece> DefaultHudPieces() {
     if (gt7_tall) {
         // FIX-GT7-308: the separator below third place reaches the left screen edge.
         pieces.push_back(piece("Standings", 0, 150, 370, 540));
+        // FIX-GT7-866: the flags slide above the timer and across the lap
+        // counter. Join the three areas without overlapping their F7 handles.
+        pieces.push_back(piece("Drift flags", 420, 0, 1000, 150));
     }
 #endif
     return pieces;
@@ -244,12 +253,27 @@ void LoadHudLayout(HudLayoutState& state) {
             float s[4];
             int placed = 0;
             float d[4];
-            if (src >> s[0] >> s[1] >> s[2] >> s[3]) {
-                std::copy(std::begin(s), std::end(s), piece.src);
-            }
             if (dst >> placed >> d[0] >> d[1] >> d[2] >> d[3]) {
                 piece.placed = placed != 0;
                 std::copy(std::begin(d), std::end(d), piece.dst);
+            }
+            if (src >> s[0] >> s[1] >> s[2] >> s[3]) {
+#ifdef RYTY_GPU
+                // FIX-GT7-866: F7 also saves untouched areas. Keep the new bounds
+                // for old defaults, preserving placed widgets and edited areas.
+                const auto matches = [&](float x, float y, float w, float h) {
+                    return std::abs(s[0] * 1920 - x) < 0.01f && std::abs(s[1] * 1080 - y) < 0.01f &&
+                           std::abs(s[2] * 1920 - w) < 0.01f && std::abs(s[3] * 1080 - h) < 0.01f;
+                };
+                if (!piece.placed && Common::IsGt7() && Gt7MenuLayout::Is16By10(RytyDisplayAspect()) &&
+                    ((name == "Lap" && matches(10, 20, 410, 115)) ||
+                     (name == "Lap time" &&
+                      (matches(440, 160, 980, 210) || matches(600, 170, 720, 135))) ||
+                     (name == "Course map" && matches(1560, 790, 360, 290)))) {
+                    continue;
+                }
+#endif
+                std::copy(std::begin(s), std::end(s), piece.src);
             }
         }
     }
@@ -1884,6 +1908,8 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
         if (!layout.loaded) {
             LoadHudLayout(layout);
         }
+        // FIX-GT7-866: reserve the full layout, including the drift flags.
+        hud_widgets.reserve(layout.pieces.size());
         for (const auto& piece : layout.pieces) {
             const auto rect = HudPieceRect(piece, {hud_settings.hud_x0, hud_settings.hud_x1,
                                                    hud_settings.hud_y0, hud_settings.hud_y1});
