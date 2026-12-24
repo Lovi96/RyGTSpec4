@@ -1338,6 +1338,10 @@ void NativeRenderer::CheckRepeat(const DrawBindings& b, const IndirectBuffers* a
 
 void NativeRenderer::Draw(bool is_indexed, u32 index_offset, const IndirectDraw* indirect,
                           bool world_hud) {
+    if (Ctx().side.open) [[unlikely]] {
+        std::scoped_lock lock{mutex};
+        MainJob(0); // PERF-SGT-496: the open list goes out before the first draw after its jobs
+    }
     bool use_game_taa = false;
     RecordDraw(is_indexed, index_offset, indirect, world_hud, use_game_taa);
     if (use_game_taa) {
@@ -3013,7 +3017,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                                           .count());
         ++retained.timed[slot];
     }
-    WritebacksBefore(b); // includes worker-prepared bindings
+    WritebacksAfterSide(b); // includes worker-prepared bindings
     if (b.failed) {
         NATIVE_DIAGNOSTIC(++stats.skipped);
         return;
@@ -3248,7 +3252,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         ResolveVertexBuffers(*pipeline, regs, vertex_index);
         if (!ResolveIndices(regs, is_indexed, index_offset, quad_triangles, vertex_index)) return;
         vi = &vertex_index;
-        WritebacksBefore(b);
+        WritebacksAfterSide(b);
         if (b.failed) return;
         PrepareImages();
     }

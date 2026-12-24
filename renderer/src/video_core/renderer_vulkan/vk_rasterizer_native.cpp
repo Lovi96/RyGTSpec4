@@ -517,6 +517,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     timeline = device->ImportFence(reinterpret_cast<u64>(semaphore));
     device->UseExternalTimeline(timeline.get(), [this] { return r.scheduler.CurrentTick(); });
     StartAsync(); // FEAT-GT7-300
+    InitSecondQueue(); // PERF-SGT-496
     LOG_INFO(Render_Vulkan, "DRAW-PREP: mask {} (1 range union, 2 region dedup, 4 thread-local stats, 8 batched diagnostic polling)", DrawPreparationMask());
     registry = std::make_unique<Native::ImageRegistry>(*device);
     {
@@ -615,6 +616,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
         if (!direct || size == 0) {
             return source;
         }
+        AfterSide(address, address + size, SecondQueue::Picture); // PERF-SGT-496
         // PERF-SGT-284: GT7's occlusion grid from its video-memory copy.
         if (const auto* grid = GridUploadSource(address, size, frame)) {
             list.Barrier(Native::Rhi::ScopeAll,
@@ -634,7 +636,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
             region && address >= region->begin && address + size <= region->end &&
             (address - region->begin) % r.instance.StorageMinAlignment() == 0) {
             trace.Next(1);
-            RefreshRegion(*region, address, size);
+            RefreshRegionAfterSide(*region, address, size);
             // RefreshRegion may record transfer writes after FlushUploads' initial barrier.
             // The upload or untiling dispatch must read those refreshed bytes (FIX-196).
             // SHADGT_NATIVE_UPLOAD_BARRIER=0: no barrier, as before FIX-196 (diagnosis only:
@@ -799,7 +801,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
                     const VAddr begin = std::max(address, region.begin);
                     const VAddr end = std::min(address + size, region.end);
                     if (begin < end) {
-                        RefreshRegion(region, begin, end - begin);
+                        RefreshRegionAfterSide(region, begin, end - begin);
                     }
                 }
                 list.Barrier(Native::Rhi::ScopeDraw | Native::Rhi::ScopeCompute |
@@ -1032,6 +1034,7 @@ NativeRenderer::~NativeRenderer() {
         ApplyRingPriority(false);
         r.scheduler.SyncCommandThread();
     }
+    r.scheduler.SetSubmittedCallback({}); // PERF-SGT-496: (the last list went out with what was finished above)
     ClearTemporalPictures();
     retired_pipeline_owners.ClearAfterGpuIdle();
     Ctx().stream.writeback_plan_leases.clear();

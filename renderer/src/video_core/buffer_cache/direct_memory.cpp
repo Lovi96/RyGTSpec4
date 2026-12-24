@@ -41,6 +41,7 @@
 #include "video_core/buffer_cache/import_cleanup_worker.h"
 #include "video_core/buffer_cache/imported_view_lease.h"
 #include "video_core/buffer_cache/imported_part_plan.h"
+#include "video_core/renderer_vulkan/buffer_families.h"
 #include "ryty_gpu/native/slow_call_trace.h"
 #include "ryty_gpu/native/direct_coherence_registry.h"
 #include "ryty_gpu/native/parallel_direct_capability.h"
@@ -271,6 +272,7 @@ std::optional<DmabufImport> ImportDmabuf(const Vulkan::Instance& instance, VAddr
                                    VK_BUFFER_CREATE_SPARSE_BINDING_BIT};
     buffer_info.size = size;
     buffer_info.usage = DmabufBufferUsage;
+    Vulkan::ShareBuffer(buffer_info); // PERF-SGT-496
     VkBuffer buffer{};
     if (const VkResult r = d.vkCreateBuffer(device, &buffer_info, nullptr, &buffer);
         r != VK_SUCCESS) {
@@ -844,6 +846,7 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                         VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    Vulkan::ShareBuffer(buffer_info); // PERF-SGT-496
     VkBuffer buffer{};
     if (premade) {
         buffer = premade;
@@ -1157,6 +1160,7 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT; // NAT-100: dispatch arguments
+    Vulkan::ShareBuffer(buffer_info); // PERF-SGT-496
     VkBuffer buffer{};
     trace.Next(4);
     if (premade) {

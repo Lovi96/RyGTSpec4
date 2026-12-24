@@ -566,7 +566,7 @@ private:
     void FastAfterLabel(const PM4CmdWaitRegMem& wait); ///< PERF-GT7-411
     bool PendingLabelSatisfies(const PM4CmdWaitRegMem& wait, u64* after = nullptr);
     /// Runs on the recorder, in order: waits as the command thread would have.
-    void RecorderWaitRegMem(const PM4CmdWaitRegMem& wait);
+    void RecorderWaitRegMem(const PM4CmdWaitRegMem& wait, u32 guest_queue); ///< PERF-SGT-496: whose wait (GuestDispatch)
 
     // PERF-034: the pipeline read-ahead with the draw pipe, on the command thread.
     std::unique_ptr<ReadAheadStates> read_ahead_states;

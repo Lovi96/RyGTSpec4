@@ -8,6 +8,7 @@
 #include <thread>
 #include <queue>
 #include "common/types.h"
+#include "video_core/renderer_vulkan/second_queue.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 
 namespace Vulkan {
@@ -57,6 +58,30 @@ public:
     /// Waits for a tick to be hit on the GPU
     void Wait(u64 tick);
 
+    /// PERF-SGT-496: from now on lists that signal `side` may hang on this timeline's ticks. A tick counts as reached
+    /// (KnownGpuTick, IsFree, Wait) once its list is done too: what is freed by tick is what the lists use as well.
+    void SetSide(Semaphore* side_) noexcept {
+        side = side_;
+    }
+
+    /// PERF-SGT-496: a list that signals `value` hangs on `tick`. Before that tick's work is submitted.
+    void AttachSide(u64 tick, u64 value) {
+        side_work.Attach(tick, value);
+    }
+
+    /// PERF-SGT-496: what the second queue has to signal before `tick` counts as reached (0: nothing).
+    [[nodiscard]] u64 SideNeeded(u64 tick) {
+        return side_work.Any() ? side_work.Needs(tick) : 0;
+    }
+
+    /// PERF-SGT-496: whether this queue alone has done the tick's work, as last asked.
+    [[nodiscard]] bool IsOwnDone(u64 tick) const noexcept {
+        return own_tick.load(std::memory_order_acquire) >= tick;
+    }
+
+    /// PERF-SGT-496: waits for this queue's own part of the tick only.
+    void WaitOwn(u64 tick);
+
 protected:
     const Instance& instance;
     vk::UniqueSemaphore semaphore;    ///< Timeline semaphore.
@@ -64,6 +89,10 @@ protected:
     alignas(64) std::atomic<u64> gpu_tick{0}; ///< Current known GPU tick.
     /// FIX-SGT-481: last tick whose work the driver was given.
     std::atomic<u64> submitted_tick{0};
+    // PERF-SGT-496
+    Semaphore* side{};            ///< the second queue's timeline
+    std::atomic<u64> own_tick{0}; ///< how far this queue is by itself
+    SideWork side_work;
     alignas(64) std::atomic<u64> current_tick{1}; ///< Current logical tick.
 };
 

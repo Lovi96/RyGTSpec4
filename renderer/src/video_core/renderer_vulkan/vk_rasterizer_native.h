@@ -49,6 +49,7 @@
 
 #include <boost/container/static_vector.hpp>
 
+#include "common/alignment.h"
 #include "common/diagnostics.h"
 #include "common/recorder_mutex.h"
 #include "common/types.h"
@@ -65,10 +66,12 @@
 #include "shader_recompiler/resource.h"
 #include "video_core/amdgpu/cb_db_extent.h"
 #include "video_core/amdgpu/frame_turns.h"
+#include "video_core/amdgpu/guest_dispatch.h"
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_depth.h"
 #include "video_core/amdgpu/regs_texture.h"
 #include "video_core/amdgpu/resource.h"
+#include "video_core/renderer_vulkan/second_queue.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -186,6 +189,8 @@ public:
     void WaitForAsync(SubmitInfo& info);
     /// The guest queue whose job runs waits for graphics value `tick`.
     void AsyncWaitsFor(u64 tick);
+    /// PERF-SGT-496: and behind this value of the second queue, whose list has gone out.
+    void AsyncAfterSide(u64 value);
     /// The guest queue whose job runs, if its work may go to the compute queue, else 0.
     u32 AsyncQueueNow() const;
     /// The compute value a fence of that queue waits for; 0: it waits for the graphics work.
@@ -196,6 +201,17 @@ public:
 
     /// FIX-SGT-266: queues the CPU write-backs recorded so far to run once `tick` is done.
     void QueueCpuWritebacks(u64 tick);
+
+    /// PERF-SGT-496: what the card's second queue has to signal before a signal of this one of the game's queues may go out
+    /// (GuestDispatch::queue; 0: nothing).
+    u64 SideOf(u32 guest_queue);
+    /// PERF-SGT-496: whether a list for the second queue is being recorded.
+    bool SideOpen() const {
+        return Ctx().side.open;
+    }
+    /// PERF-SGT-496: another of the game's queues waited for a signal behind the second queue's `value`, which has not gone out
+    /// yet: what the main queue gets from now on waits for it on the card. Between two jobs.
+    void MainAfterSide(u64 value);
 
     // FIX-SGT-063: owned scratch images can outlive the slot that was resized.
     struct TemporalScratchImage : Native::ImageEntry {
@@ -3076,6 +3092,51 @@ private:
         BufferArea& Take(u32 place); ///< a new area, listed there
     };
 
+    /// PERF-SGT-496 (SHADGT_ASYNC_COMPUTE): a recorder's list for the card's second queue. A job that SideTakes gets its stop,
+    /// its copies before and after and itself recorded there. What it needs beforehand (refreshed pages, uploads) goes to the
+    /// main list, which is submitted first. All that either list uses is kept by the main stream and freed by its tick, which
+    /// counts as reached only when both are done.
+    struct SideList {
+        bool open = false;      ///< (asked at every draw)
+        bool inside = false;    ///< Ctx().stream records into it now
+        bool preparing = false; ///< a job for it is being bound
+        u64 value = 0;          ///< what the list signals
+        /// The pictures to be written back, while it is recorded: they go back in the main list.
+        std::vector<Native::ImageEntry*> held_writebacks;
+        Stream state; ///< a list's own part of a stream (SwapList); the rest of it is not used
+    };
+
+    /// PERF-SGT-496: what all recorders know about the second queue (with the renderer's mutex held).
+    struct SecondQueue {
+        int mode = 0;     ///< SecondQueueMode; 0 where the card or a setting rules it out
+        bool on = false;  ///< this frame's jobs go there
+        SideWrites writes;
+        std::array<u64, 64> last_of{}; ///< by the game's queue: the last list with a job of it
+        u64 last = 0;                  ///< the last list
+        std::vector<u64> programs;     ///< the jobs it takes (empty: any that uses no picture)
+        bool grid_only = true;         ///< they are the depth grid's (no SHADGT_ASYNC_PROGRAMS)
+        std::unique_ptr<Native::Rhi::Fence> timeline;
+        static constexpr u64 TurnFrames = 16;
+        AmdGpu::FrameTurns turns{2, TurnFrames};
+        u32 arm = 0;        ///< this frame's: 0 all on the main queue, else with the second one
+        u64 turn_frame = 0; ///< this frame's place in its turn
+        /// By arm: how long its lists kept the game's signals waiting.
+        struct Waited {
+            double ms = 0.0;
+            u64 lists = 0;
+        };
+        std::array<Waited, 2> waited{};
+        u64 frame_lists = 0; ///< made in this frame
+        /// Why the main queue waits for a list: a signal another queue waits for, a job of the same one of the game's queues
+        /// in the main list, pages to refresh, a region to replace, bytes to gather, a picture to upload, a write into a page
+        /// that the list compares after its job (it would take the write for the job's and send it back, over newer bytes).
+        enum Why : u32 { Signal, SameQueue, Refresh, Replace, Gather, Picture, Write, WhyCount };
+        struct Counts {
+            u64 lists = 0, jobs = 0, sent = 0, done = 0, late = 0;
+            std::array<u64, WhyCount> waits{};
+        } counts;
+    };
+
     /// FEAT-SGT-022 step 1: what a recorder thread keeps for itself. The two recorder threads of
     /// the dual recorder each get one; until then there is one, so Ctx() is a plain member read.
     /// Lists and their memos (the streams), the snapshot upload memo, the per-draw bindings
@@ -3140,6 +3201,7 @@ private:
         Region* memo_region = nullptr;
         Mirror* memo_mirror = nullptr;
         Mirror* last_mirror = nullptr;
+        SideList side; ///< PERF-SGT-496
     };
     /// A plain member, not behind a pointer: Ctx() then compiles to what the members did (a
     /// unique_ptr adds a load on every access and keeps the members out of registers).
@@ -3183,6 +3245,99 @@ private:
     const RecordContext& Ctx() const {
         return main_record_context;
     }
+    SecondQueue second; ///< PERF-SGT-496
+    /// What the lanes wait for there: a signal of the game's that hangs on it (by queue), and where a lane overwrites what a list
+    /// may still read. For the job asked about, and for the open list. Never a list that is open (see its source's head).
+    std::array<u64, 32> async_side_after{};
+    u64 async_job_side = 0, async_side_wait = 0;
+    void InitSecondQueue();
+    void SecondQueueFrame();
+    static void SwapList(Stream& a, Stream& b);
+    /// Whether the job (the game's, about to be bound) goes to the second queue.
+    bool SideTakes(const ComputePipeline& pipeline) const;
+    void SideEnter();
+    void SideLeave();
+    /// The job recorded in the open list: what it writes, and for which of the game's queues.
+    void SideNote(const DrawBindings& b);
+    /// One of the game's jobs, from before it is bound: on the second queue (`taken`), where its own commands go into that
+    /// queue's list between Enter and Leave; else a job for the main queue, unless a lane took it (AsyncScope, made first). Left
+    /// on every way out.
+    struct SideJob {
+        SideJob(NativeRenderer& renderer_, const ComputePipeline& pipeline)
+            : renderer{renderer_}, taken{renderer_.SideTakes(pipeline)} {
+            if (taken) {
+                renderer.Ctx().side.preparing = true;
+            } else if (!renderer.in_async) {
+                renderer.MainJob(AmdGpu::t_guest_dispatch.queue);
+            }
+        }
+        ~SideJob() {
+            End();
+        }
+        SideJob(const SideJob&) = delete;
+        SideJob& operator=(const SideJob&) = delete;
+
+        void Enter() {
+            if (taken) {
+                renderer.SideEnter();
+            }
+        }
+        void Leave(const DrawBindings& b) {
+            if (taken) {
+                renderer.SideNote(b);
+                End();
+            }
+        }
+
+        NativeRenderer& renderer;
+        const bool taken;
+
+    private:
+        void End() {
+            if (taken) {
+                if (renderer.Ctx().side.inside) {
+                    renderer.SideLeave();
+                }
+                renderer.Ctx().side.preparing = false;
+            }
+        }
+    };
+    /// The submission that the open list hangs on was recorded: the list goes out behind it.
+    void SideSubmitted(u64 tick);
+    /// A job for the main queue comes next, from this one of the game's queues (0: draws; ~0: not known). An open list goes
+    /// out first, so that the card starts on it, and the job comes after the same queue's jobs there.
+    void MainJob(u32 guest_queue) {
+        if (Ctx().side.open || (guest_queue - 1 < second.last_of.size() - 1 && second.last_of[guest_queue] != 0)) {
+            MainJobAfterSide(guest_queue);
+        }
+    }
+    void MainJobAfterSide(u32 guest_queue);
+    /// The list being recorded reads or replaces [begin, end): lists of the second queue that write there come first.
+    void AfterSide(VAddr begin, VAddr end, SecondQueue::Why why) {
+        if (!second.writes.Empty()) {
+            AfterSideWrites(begin, end, why);
+        }
+    }
+    void AfterSideWrites(VAddr begin, VAddr end, SecondQueue::Why why);
+    /// The submission being recorded waits for the list, unless that is done.
+    void MainWaits(u64 value, SecondQueue::Why why);
+    /// These pages (sorted) are about to be refreshed in the main list.
+    void RefreshAfterSide(std::span<const VAddr> pages);
+    /// RefreshRegion and WritebacksBefore, after the lists that write the same pages. (Of their own: both are hot, and a
+    /// function keeps its PGO profile only as long as its code stays the same.)
+    void RefreshRegionAfterSide(Region& region, VAddr address, u64 size);
+    void WritebacksAfterSide(DrawBindings& b);
+    /// The main list writes [address, address + size).
+    void WriteAfterSide(VAddr address, u64 size) {
+        if (!second.writes.Empty() && !Ctx().side.preparing && size != 0) {
+            AfterSideWrites(Common::AlignDown(address, 4096), Common::AlignUp(address + size, 4096), SecondQueue::Write);
+        }
+    }
+    /// Whether a list not known to be done writes there.
+    bool SideStillWrites(VAddr begin, VAddr end);
+    /// Whether the second queue is through with the list, asked anew.
+    bool SideDone(u64 value);
+    void SendSide();
     bool center_wide_menu = false;
     u64 frame = 0;
     u64 timing_tick = 0; ///< OPT-001

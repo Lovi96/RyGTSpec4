@@ -25,6 +25,7 @@
 #include "core/libraries/kernel/process.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/buffer_families.h"
 #include "video_core/renderer_vulkan/card_writes.h"
 #include "video_core/renderer_vulkan/gpu_markers.h"
 #include "video_core/renderer_vulkan/gpu_memory_placement.h"
@@ -1276,7 +1277,9 @@ bool Instance::CreateDevice() {
                                    family_properties[queue_family_index].queueCount >= 4
                                ? 4u
                                : 1u;
-    // The family that computes but does not draw: the card runs its queues beside the draws.
+    // The family that computes but does not draw: the card runs its queues beside the draws. Tested for PERF-SGT-496 on an RTX
+    // 4070 laptop beside GT7-like draws: small and medium jobs there cost the frame 4 to 36% of what they cost between the draws,
+    // but on a second queue of the graphics family 34 to 59% more than between them.
     u32 beside = ~0u;
     for (u32 i = 0; i < u32(family_properties.size()); ++i) {
         const auto flags = family_properties[i].queueFlags;
@@ -1286,15 +1289,21 @@ bool Instance::CreateDevice() {
             break;
         }
     }
-    u32 vr_queues = 0;
+    u32 vr_queues = 0, beside_queues = 0;
+    bool second = false;
 #ifdef RYTY_GPU
-    if (const char lanes = AsyncCompute::Asked(); lanes == '1' || lanes == '2') { // PERF-GT7-318, 321
-        async_compute_family = beside;
-        if (beside == ~0u) {
-            LOG_WARNING(Render_Vulkan, "PERF-GT7-318: SHADGT_VR_PARTICLE_QUEUE is set, but this GPU has no compute-only queue");
-        }
-    } else if (lanes == '4') {
+    // Of that family one queue for the lanes (PERF-GT7-318, 321) and one for PERF-SGT-496. Where it has only one they share it:
+    // the command thread submits for both.
+    const char lanes = AsyncCompute::Asked();
+    second = SecondQueueMode() != 0 && lanes != '4';
+    if (lanes == '4') {
         async_compute_family = queue_family_index; // PERF-GT7-342: the graphics queue itself
+    } else if ((lanes != '0' || second) && beside != ~0u) {
+        async_compute_family = beside;
+        beside_queues = std::min(u32(lanes != '0') + u32(second), family_properties[beside].queueCount);
+    } else if (lanes != '0' || second) {
+        LOG_WARNING(Render_Vulkan, "SHADGT_VR_PARTICLE_QUEUE (PERF-GT7-318) or SHADGT_ASYNC_COMPUTE (PERF-SGT-496) is set, but this GPU "
+                                   "has no compute-only queue");
     }
     // FEAT-GT7-300: one more for the headset's thread.
     if (RytyVr::WantsQueue() && family_properties[queue_family_index].queueCount > num_queues) {
@@ -1304,15 +1313,18 @@ bool Instance::CreateDevice() {
         // beside it. Only there: these pictures change queue families without a transfer of ownership.
         const char* const copies = std::getenv("SHADGT_VR_COPY_QUEUE");
         if (driver_id == vk::DriverId::eNvidiaProprietary && !(copies && copies[0] == '0') && beside != ~0u) {
-            const u32 at = async_compute_family == beside ? 1 : 0;
-            if (family_properties[beside].queueCount > at) {
+            if (family_properties[beside].queueCount > beside_queues) { // (of its own: another thread submits there)
                 vr_copy_family = beside;
-                vr_copy_index = at;
+                vr_copy_index = beside_queues;
             }
         }
     }
 #endif
-    const bool own_compute = async_compute_family != ~0u && async_compute_family != queue_family_index;
+    const u32 beside_count = beside_queues + (vr_copy_family != ~0u ? 1u : 0u);
+    g_buffer_families = {};
+    if (beside_queues != 0) { // the draws' queue and these use any buffer
+        g_buffer_families = {.index = {queue_family_index, beside}, .count = 2};
+    }
     std::array queue_infos = {
         vk::DeviceQueueCreateInfo{
             .queueFamilyIndex = queue_family_index,
@@ -1320,8 +1332,8 @@ bool Instance::CreateDevice() {
             .pQueuePriorities = queue_priorities.data(),
         },
         vk::DeviceQueueCreateInfo{
-            .queueFamilyIndex = own_compute ? async_compute_family : vr_copy_family,
-            .queueCount = own_compute && vr_copy_family != ~0u ? 2u : 1u,
+            .queueFamilyIndex = beside,
+            .queueCount = beside_count,
             .pQueuePriorities = queue_priorities.data(),
         },
     };
@@ -1345,8 +1357,7 @@ bool Instance::CreateDevice() {
     }
     vk::StructureChain device_chain = {
         vk::DeviceCreateInfo{
-            .queueCreateInfoCount =
-                own_compute || vr_copy_family != ~0u ? 2u : 1u,
+            .queueCreateInfoCount = beside_count != 0 ? 2u : 1u,
             .pQueueCreateInfos = queue_infos.data(),
             .enabledExtensionCount = static_cast<u32>(enabled_extensions.size()),
             .ppEnabledExtensionNames = enabled_extensions.data(),
@@ -1768,6 +1779,7 @@ bool Instance::CreateDevice() {
     graphics_queue = device->getQueue(queue_family_index, 0);
     present_queue = device->getQueue(queue_family_index, 0);
     async_compute_queue = async_compute_family != ~0u ? device->getQueue(async_compute_family, 0) : vk::Queue{};
+    second_queue = second && beside_queues != 0 ? device->getQueue(beside, beside_queues - 1) : vk::Queue{};
     framegen_queues.clear();
     for (u32 i = 1; i < num_queues; ++i) {
         framegen_queues.push_back(device->getQueue(queue_family_index, i));

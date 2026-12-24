@@ -2,6 +2,7 @@
 #include "ryty_gpu/ryty_vr_ab.h"
 #include "ryty_gpu/ryty_vr_times.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
+#include "video_core/amdgpu/guest_dispatch.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
 
 namespace Vulkan {
@@ -139,6 +140,9 @@ void Rasterizer::NoteAsyncWait(VAddr address) {
     for (const VAddr start : {address, address - sizeof(u32)}) {
         if (const auto it = graphics_fence_ticks.find(start); it != graphics_fence_ticks.end()) {
             native->AsyncWaitsFor(it->second.second);
+        }
+        if (const auto it = pending_fence_side.find(start); it != pending_fence_side.end()) { // PERF-SGT-496
+            native->AsyncAfterSide(it->second.value);
         }
     }
 #endif
@@ -343,8 +347,11 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
     if (brings_data) {
         ++readback_fences;
     }
+    // PERF-SGT-496: a compute queue's signal waits for that queue's jobs on the card's second queue, too.
+    u64 side = 0;
 #ifdef RYTY_GPU
     u64 async_before = 0; // FEAT-GT7-300: the compute queue's fence of the same label comes first
+    side = native && compute_queue ? native->SideOf(AmdGpu::t_guest_dispatch.queue) : 0;
 #endif
     {
         std::scoped_lock lk{deferred_fences_mutex};
@@ -378,6 +385,11 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
             last_label_fence[address] = graphics_fences_made;
         }
 #endif
+        if (side != 0) {
+            pending_fence_side[address] = {side, AmdGpu::t_guest_dispatch.queue};
+        } else if (!pending_fence_side.empty()) {
+            pending_fence_side.erase(address);
+        }
     }
     ++deferred_fences;
 #ifndef NDEBUG
@@ -390,7 +402,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
     // FIX-SGT-266: the work's results reach guest memory before the game sees this fence.
     if (native) native->QueueCpuWritebacks(scheduler.CurrentTick());
 #endif
-    scheduler.DeferPriorityOperation(
+    scheduler.DeferSignal(
         [this, address,
 #ifdef RYTY_GPU
          mapping_token = std::move(mapping_token), async_before, async_queue, counted = native && native->Async(),
@@ -422,6 +434,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
                 if (--deferred_fence_addresses[address] == 0) {
                     deferred_fence_addresses.erase(address);
                     pending_fence_bytes.erase(address);
+                    pending_fence_side.erase(address); // PERF-SGT-496
                 }
 #ifdef RYTY_GPU
                 if (const auto it = graphics_fence_ticks.find(address);
@@ -437,7 +450,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
             if (brings_data) {
                 --readback_fences;
             }
-        });
+        }, side);
     // Submit so the deferred tick can complete; the GPU thread does not wait.
     // D5: in direct mode most fences are held only to keep order (labels written by WRITE_DATA
     // between draws). Those ride the next submit, the next EOP's or the one the recorder makes
@@ -462,6 +475,9 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
         submit_now = SubmitNativeFence(liverpool && liverpool->Pipelined(), flush, hold_flush || held_flush, readbacks_pending, address_pending,
             direct_hold, now, last_native_fence_submit_ns.load(std::memory_order_relaxed), NativeFenceBatchInterval()) ||
             (flush && Gt7SpunLabel(address)); // FIX-419-GTS: shadgt7's SpunLabel exemption
+        // PERF-SGT-496: not in the middle of a row of jobs for the second queue, whose signals only that queue itself waits
+        // for: the list goes out whole before the next main job, or once the recorder runs out of work.
+        if (side != 0 && !readbacks_pending && native->SideOpen()) submit_now = false;
         if (submit_now) last_native_fence_submit_ns.store(now, std::memory_order_relaxed);
         // This is submission batching only: callbacks remain deferred to GPU completion.
         // Recorder idle and WaitRegMem still force submission. The source's two GT7-only

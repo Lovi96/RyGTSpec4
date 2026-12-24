@@ -34,11 +34,13 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
             registry->ForEachOverlapping(address, address + num_bytes,
                                          [&](Native::ImageEntry&) { picture = true; });
         }
-        if (picture) {
-            AsyncWaitsFor(r.scheduler.CurrentTick());
-        } else {
+        if (!picture) {
             async_scope.emplace(*this, nullptr, address, num_bytes);
         }
+    }
+    if (!in_async) {
+        MainJob(AmdGpu::t_guest_dispatch.queue); // PERF-SGT-496; it may end a submission, so the note comes after it
+        AsyncWaitsFor(r.scheduler.CurrentTick());
     }
     Stream& s = Begin();
     if (is_gds) {
@@ -55,6 +57,7 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
                                      meta ? " (metadata clear)" : "")); // NAT-117
     }
     NATIVE_DIAGNOSTIC(++stats.fills);
+    WriteAfterSide(address, num_bytes); // PERF-SGT-496
     WritebacksBefore(address, num_bytes);
     SendWritebacksDue();                  // FIX-GT7-040
     const auto found = GuestBuffer(address, num_bytes, true);
@@ -127,6 +130,7 @@ void NativeRenderer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gd
     }
     YieldToMappingChanges(); // PERF-GTS-368
     std::scoped_lock lock{mutex};
+    MainJob(AmdGpu::t_guest_dispatch.queue); // PERF-SGT-496
     if (!src_gds) {
         SyncUiRange(src, num_bytes, true);
     }
@@ -146,6 +150,7 @@ void NativeRenderer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gd
         WritebacksBefore(src, num_bytes);
     }
     if (!dst_gds) {
+        WriteAfterSide(dst, num_bytes); // PERF-SGT-496
         WritebacksBefore(dst, num_bytes);
     }
     SendWritebacksDue(); // FIX-GT7-040
@@ -234,6 +239,7 @@ bool NativeRenderer::InlineWrite(VAddr address, std::span<const u8> data) {
     NoteHistory(address, data.size(), 6, 0); // DIAG-187 (diagnosis)
     YieldToMappingChanges(); // PERF-GTS-368
     std::scoped_lock lock{mutex};
+    MainJob(AmdGpu::t_guest_dispatch.queue); // PERF-SGT-496
     SnapshotLease::MarkUnsafe(address, data.size(), 16);
     auto* direct = r.buffer_cache.GetDirectMemory();
     if (!direct || !direct->EnsureImported(address, data.size())) {
@@ -244,6 +250,7 @@ bool NativeRenderer::InlineWrite(VAddr address, std::span<const u8> data) {
         return false;
     }
     Stream& s = Begin();
+    WriteAfterSide(address, data.size()); // PERF-SGT-496
     WritebacksBefore(address, data.size()); // PERF-GT7-044
     GlobalBarrier();
     CmdBuf{s.cmd}.updateBuffer(found->first->Handle(), found->second, data.size(), data.data());

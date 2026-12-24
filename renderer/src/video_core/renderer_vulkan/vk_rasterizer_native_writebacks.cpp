@@ -169,7 +169,7 @@ void NativeRenderer::WritebacksBefore(DrawBindings& b) {
     }
     for (const auto& [address, size] : b.gpu_writes) {
         if (Region* region = RegionOver(address, size)) {
-            RefreshRegion(*region, address, size);
+            RefreshRegionAfterSide(*region, address, size);
         }
     }
 }
@@ -864,7 +864,7 @@ void NativeRenderer::ChunkFlushCheck() {
         const char* env = std::getenv("SHADGT_FEED_GPU_AHEAD");
         return env && env[0] == '1' ? u64{2} : u64{1};
     }();
-    if (tick > ahead && r.scheduler.IsFree(tick - ahead)) {
+    if (tick > ahead && r.scheduler.IsOwnDone(tick - ahead)) { // (PERF-SGT-496: whatever the second queue does)
         Splice();
         r.scheduler.Flush();
     }

@@ -650,6 +650,13 @@ target_compile_features(shadps4_native_fence_batch_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_native_fence_batch_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_native_fence_batch_test)
 
+add_executable(shadgt_second_queue_test test_second_queue.cpp)
+target_include_directories(shadgt_second_queue_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_second_queue_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_second_queue_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_second_queue_test)
+
+
 if(WIN32)
     # FIX-GT7-184: whether a guest range holds any committed page (VirtualQuery).
     add_executable(shadgt_committed_pages_test test_committed_pages.cpp)

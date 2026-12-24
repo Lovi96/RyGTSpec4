@@ -632,15 +632,24 @@ u64 Scheduler::SubmitExecution(SubmitInfo& info) {
 #ifndef NDEBUG
     const auto session_end = std::chrono::steady_clock::now();
 #endif
+    // PERF-SGT-496 (never for the list that waits for this submission itself: the next one waits then)
+    if (side_wait != 0 && !(side_tick == signal_value && side_wait >= side_value)) {
+        info.AddWait(side_semaphore->Handle(), std::exchange(side_wait, 0));
+    }
     info.AddSignal(work_semaphore.Handle(), signal_value);
     if (ring) {
-        ring->RecordControl([info, signal_value](Scheduler& scheduler) mutable {
-            scheduler.SubmitSessions(info, signal_value);
+        // PERF-SGT-496: the card's time for it, where that is measured
+        const u64 mark = card_mark.load(std::memory_order_relaxed);
+        ring->RecordControl([info, signal_value, timer = card_time.get(), mark](Scheduler& scheduler) mutable {
+            scheduler.SubmitSessions(info, signal_value, timer, {.frame = mark >> 8, .arm = u32(mark & 0xFF)});
         });
     } else {
         SubmitSessions(info, signal_value);
     }
 
+    if (on_submitted) {
+        on_submitted(u64{signal_value}); // PERF-SGT-496
+    }
 #ifndef NDEBUG
     const auto queue_end = std::chrono::steady_clock::now();
 #endif
@@ -666,7 +675,7 @@ u64 Scheduler::SubmitExecution(SubmitInfo& info) {
     return signal_value;
 }
 
-void Scheduler::SubmitSessions(SubmitInfo& info, u64 signal_value) {
+void Scheduler::SubmitSessions(SubmitInfo& info, u64 signal_value, CardTime* timer, CardTime::Mark mark) {
     Held list{.info = info, .value = signal_value};
     auto& cmd_buffers = list.buffers;
     for (const auto& session : sessions) {
@@ -676,6 +685,9 @@ void Scheduler::SubmitSessions(SubmitInfo& info, u64 signal_value) {
         cmd_buffers.push_back(session.primary);
     }
     sessions.clear();
+    if (timer) {
+        timer->Wrap(cmd_buffers, signal_value, mark, [this](u64 tick) { return work_semaphore.IsOwnDone(tick); });
+    }
 
     if (hold_depth.load(std::memory_order_acquire) == 0) {
         HandOver(list);
@@ -804,6 +816,70 @@ void Scheduler::HandOver(Held& list) {
     }
 }
 
+// PERF-SGT-496: the lists of the second queue. The recorder ends one right after the submission it hangs on and hands it over
+// here; the command thread submits it behind that submission, on a queue of its own.
+void Scheduler::UseSecondQueue(vk::Queue queue) {
+    ASSERT_MSG(ring && !side_semaphore, "PERF-SGT-496: a second queue needs the command thread, and comes once");
+    side_queue = queue;
+    side_semaphore = std::make_unique<Semaphore>(instance);
+    work_semaphore.SetSide(side_semaphore.get());
+}
+
+void Scheduler::MeasureCard() {
+    card_time = std::make_unique<CardTime>(instance.GetDevice(), instance.GetGraphicsQueueFamilyIndex(),
+                                           double(instance.GetPhysicalDevice().getProperties().limits.timestampPeriod));
+}
+
+u64 Scheduler::BeginSide() {
+    side_value = side_semaphore->NextTick();
+    side_tick = CurrentTick();
+    work_semaphore.AttachSide(side_tick, side_value);
+    return side_value;
+}
+
+void Scheduler::SubmitSide(const vk::CommandBuffer* slot, u64 tick, u64 value) {
+    ASSERT_MSG(tick == side_tick && value == side_value,
+               "PERF-SGT-496: list {} hangs on submission {}, not on {}", value, side_tick, tick);
+    ring->RecordControl([slot, tick, value](Scheduler& scheduler) { scheduler.SubmitSideNow(*slot, tick, value); });
+}
+
+bool Scheduler::WaitForSide(u64 value) {
+    if (value == side_value && side_tick == CurrentTick()) {
+        return false; // that list waits for this submission: each would wait for the other for good
+    }
+    side_wait = std::max(side_wait, value);
+    return true;
+}
+
+void Scheduler::SubmitSideNow(vk::CommandBuffer cmdbuf, u64 tick, u64 value) {
+    const vk::Semaphore wait = work_semaphore.Handle();
+    const vk::Semaphore signal = side_semaphore->Handle();
+    constexpr vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands;
+    const vk::TimelineSemaphoreSubmitInfo timeline{
+        .waitSemaphoreValueCount = 1,
+        .pWaitSemaphoreValues = &tick,
+        .signalSemaphoreValueCount = 1,
+        .pSignalSemaphoreValues = &value,
+    };
+    const vk::SubmitInfo info{
+        .pNext = &timeline,
+        .waitSemaphoreCount = 1,
+        .pWaitSemaphores = &wait,
+        .pWaitDstStageMask = &stage,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cmdbuf,
+        .signalSemaphoreCount = 1,
+        .pSignalSemaphores = &signal,
+    };
+    side_semaphore->NoteSubmitted(value);
+    const auto result = side_queue.submit(info, vk::Fence{}); // (this thread alone uses the queue)
+    if (result == vk::Result::eErrorDeviceLost) {
+        instance.LogDeviceFault(); // DIAG-206
+    }
+    ASSERT_MSG(result == vk::Result::eSuccess, "PERF-SGT-496: submit to the second queue failed: {}",
+               vk::to_string(result));
+}
+
 #ifndef NDEBUG
 void Scheduler::PerfMonitorThread(std::stop_token stoken) {
     // PERF-DIAG-007: every 2 s, how busy the GPU was (sampled: submitted work not yet complete)
@@ -902,7 +978,21 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
             } while (!work_semaphore.IsFree(op.gpu_tick) && !stoken.stop_requested() &&
                      std::chrono::steady_clock::now() < until);
         }
-        work_semaphore.Wait(op.gpu_tick);
+        // PERF-SGT-496: the main queue's part first, then the second queue's, whose share is counted: these go out in order,
+        // so every signal behind one that waits for the second queue waits as well.
+        work_semaphore.WaitOwn(op.gpu_tick);
+        const bool with_side = op.side == TickWithSide;
+        if (with_side ? !work_semaphore.IsFree(op.gpu_tick) : op.side != 0 && !side_semaphore->IsFree(op.side)) {
+            const auto from = std::chrono::steady_clock::now();
+            if (with_side) {
+                work_semaphore.Wait(op.gpu_tick);
+            } else {
+                side_semaphore->Wait(op.side);
+            }
+            side_signal_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                             std::chrono::steady_clock::now() - from).count()),
+                                     std::memory_order_relaxed);
+        }
         if (stoken.stop_requested()) {
             break;
         }

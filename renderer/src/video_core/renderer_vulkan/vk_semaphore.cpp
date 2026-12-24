@@ -43,6 +43,16 @@ void Semaphore::Refresh() {
         ASSERT_MSG(counter_result == vk::Result::eSuccess,
                    "Failed to get master semaphore value: {}", vk::to_string(counter_result));
         counter = cntr;
+        // PERF-SGT-496: this queue's own part, then what counts with the lists of the second queue that hang on it (asked
+        // after this queue's counter: a list is attached before its tick is submitted).
+        u64 own = own_tick.load(std::memory_order_relaxed);
+        while (own < counter && !own_tick.compare_exchange_weak(own, counter, std::memory_order_release,
+                                                                std::memory_order_relaxed)) {
+        }
+        if (side_work.Any()) {
+            side->Refresh();
+            counter = side_work.Reached(counter, side->KnownGpuTick());
+        }
         if (counter <= this_tick) { // PERF-GT7-715: known already; writing it again took the line from all readers
             return;
         }
@@ -55,9 +65,22 @@ void Semaphore::Wait(u64 tick) {
     if (IsFree(tick)) {
         return;
     }
+    WaitOwn(tick);
+    if (side && !IsFree(tick)) { // PERF-SGT-496: the second queue's part of it
+        if (const u64 value = side_work.Needs(tick); value != 0) {
+            side->Wait(value);
+        }
+        Refresh();
+    }
+}
+
+void Semaphore::WaitOwn(u64 tick) {
+    if (IsOwnDone(tick)) {
+        return;
+    }
     // Update the GPU tick and try again
     Refresh();
-    if (IsFree(tick)) {
+    if (IsOwnDone(tick)) {
         return;
     }
 

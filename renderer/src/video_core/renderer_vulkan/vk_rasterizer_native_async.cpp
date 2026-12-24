@@ -134,6 +134,11 @@ bool NativeRenderer::AsyncRangeOk(VAddr address, u64 size, u64& wait) {
         return true;
     }
     if (const Region* region = RegionOver(address, size)) {
+        if (SideStillWrites(address, address + size)) { // PERF-SGT-496: the CPU's pages could not be copied in behind that list
+            async_why = "the second queue writes there";
+            ++async_stats.region;
+            return false;
+        }
         if (address < region->begin || address + size > region->end) {
 #ifdef RYGT_VR_DEV
             if (static u32 shown = 0; shown++ % 500 < 6) {
@@ -146,7 +151,7 @@ bool NativeRenderer::AsyncRangeOk(VAddr address, u64 size, u64& wait) {
         }
         for (const auto& copy : async_region_copies) {
             if (address < copy.end && copy.begin < address + size &&
-                !r.scheduler.IsFree(copy.tick)) {
+                !r.scheduler.IsOwnDone(copy.tick)) {
                 if (copy.tick >= r.scheduler.CurrentTick()) {
                     async_why = "a copy being recorded";
                     ++async_stats.copies;
@@ -191,6 +196,11 @@ bool NativeRenderer::AsyncWriteOk(VAddr address, u64 size, u64& wait) {
     if (InPerFrameMemory(address, size)) {
         return true;
     }
+    if (Ctx().side.open && !RegionOver(address, size) && !ListedInPlace(address, size)) {
+        async_why = "a region would be made while a list for the second queue is open"; // PERF-SGT-496: it may take one in
+        ++async_stats.region;
+        return false;
+    }
     // PERF-GT7-399: by whole blocks. The particles' lists alternate between two fixed places but start a little
     // further along each frame: every one of them was new here.
     constexpr u64 Block = 256ull << 10;
@@ -217,6 +227,7 @@ bool NativeRenderer::AsyncWriteOk(VAddr address, u64 size, u64& wait) {
         }
 #endif
         wait = std::max(wait, range.used);
+        async_job_side = std::max(async_job_side, r.scheduler.GetWorkSemaphore()->SideNeeded(range.used)); // PERF-SGT-496
     }
     if (known) {
         return true;
@@ -455,7 +466,8 @@ NativeRenderer::AsyncScope::AsyncScope(NativeRenderer& native_, const Shader::In
         }
     };
     const u64 after = native.async_after[queue];
-    const bool pending = after != 0 && !scheduler.IsFree(after);
+    const bool pending = after != 0 && !scheduler.IsOwnDone(after); // (this queue has no work on the second one, PERF-SGT-496)
+    native.async_job_side = native.async_side_after[queue];
     if (pending && after >= scheduler.CurrentTick()) {
         ++native.async_stats.after;
         told("with the graphics: after its own work there");
@@ -467,8 +479,9 @@ NativeRenderer::AsyncScope::AsyncScope(NativeRenderer& native_, const Shader::In
         told(native.async_why);
         return;
     }
-    told(scheduler.IsFree(wait) ? "compute queue" : "compute queue, behind graphics work");
+    told(scheduler.IsOwnDone(wait) ? "compute queue" : "compute queue, behind graphics work");
     native.async_wait = std::max(native.async_wait, wait);
+    native.async_side_wait = std::max(native.async_side_wait, native.async_job_side);
     ++native.async_stats.taken;
     native.SwapAsync(true);
     entered = true;
@@ -577,10 +590,13 @@ void NativeRenderer::SubmitAsync() {
     s.list->End();
     // The graphics submission that is next (or being made) waits for this one.
     const u64 tick = ActiveSubmitSignal() ? ActiveSubmitSignal() : r.scheduler.CurrentTick();
+    Semaphore* const second_queue = r.scheduler.SideSemaphore(); // PERF-SGT-496
     const u64 value =
         async->Submit(*r.scheduler.CommandThreadRing(),
                       reinterpret_cast<const vk::CommandBuffer*>(s.list->NativeHandleSlot()),
-                      r.scheduler.GetWorkSemaphore()->Handle(), async_wait);
+                      r.scheduler.GetWorkSemaphore()->Handle(), async_wait, second_queue ? second_queue->Handle() : vk::Semaphore{},
+                      async_side_wait);
+    async_side_wait = 0;
     async_waited = std::max(async_waited, async_wait);
     async_wait = 0;
     ++async_stats.submits;
@@ -638,6 +654,12 @@ void NativeRenderer::AsyncWaitsFor(u64 tick) {
     }
 }
 
+void NativeRenderer::AsyncAfterSide(u64 value) {
+    if (const u32 queue = AsyncQueueNow(); queue != 0) {
+        async_side_after[queue] = std::max(async_side_after[queue], value);
+    }
+}
+
 u32 NativeRenderer::AsyncQueueNow() const {
     return async ? CurrentAsyncQueue() : 0;
 }
@@ -649,7 +671,7 @@ u64 NativeRenderer::AsyncFenceValue() {
     }
     u64 after = async_after[queue];
     if (queue == AsyncCompute::cull_queue.load(std::memory_order_relaxed)) after = std::max(after, async_after[AsyncCompute::RainLane]);
-    if (after > async_waited && after > async_wait && !r.scheduler.IsFree(after)) {
+    if (after > async_waited && after > async_wait && !r.scheduler.IsOwnDone(after)) {
         ++async_stats.graphics_fences;
         return 0;
     }

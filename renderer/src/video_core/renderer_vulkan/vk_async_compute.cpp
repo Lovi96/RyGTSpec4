@@ -50,7 +50,7 @@ bool AsyncCompute::SameQueue() const {
 }
 
 u64 AsyncCompute::Submit(CommandRing& ring, const vk::CommandBuffer* slot,
-                         vk::Semaphore graphics_handle, u64 wait) {
+                         vk::Semaphore graphics_handle, u64 wait, vk::Semaphore side, u64 side_wait) {
     const u64 value = timeline.NextTick();
     RYVR_TIME('b', value);
     if (GpuMarkers::On()) {
@@ -58,13 +58,15 @@ u64 AsyncCompute::Submit(CommandRing& ring, const vk::CommandBuffer* slot,
         told[at % told.size()] = {value, wait, graphics.CurrentTick(), GpuMarkers::Newest(), GpuMarkers::NowMs()};
         told_count.store(at + 1, std::memory_order_release);
     }
-    ring.RecordControl([this, slot, graphics_handle, wait, value](Scheduler& scheduler) {
+    ring.RecordControl([this, slot, graphics_handle, wait, side, side_wait, value](Scheduler& scheduler) {
         RYVR_TIME('y', value);
-        const vk::SemaphoreSubmitInfo before{
-            .semaphore = graphics_handle,
-            .value = wait,
-            .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        };
+        std::array<vk::SemaphoreSubmitInfo, 2> before{};
+        u32 waits = 0;
+        for (const auto& [semaphore, until] : {std::pair{graphics_handle, wait}, std::pair{side, side_wait}}) {
+            if (until != 0) {
+                before[waits++] = {.semaphore = semaphore, .value = until, .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
+            }
+        }
         const vk::SemaphoreSubmitInfo after{
             .semaphore = timeline.Handle(),
             .value = value,
@@ -76,8 +78,8 @@ u64 AsyncCompute::Submit(CommandRing& ring, const vk::CommandBuffer* slot,
         };
         const vk::CommandBufferSubmitInfo commands{.commandBuffer = *slot};
         const vk::SubmitInfo2 submit{
-            .waitSemaphoreInfoCount = wait != 0 ? 1u : 0u,
-            .pWaitSemaphoreInfos = &before,
+            .waitSemaphoreInfoCount = waits,
+            .pWaitSemaphoreInfos = before.data(),
             .commandBufferInfoCount = 1,
             .pCommandBufferInfos = &commands,
             .signalSemaphoreInfoCount = 1,

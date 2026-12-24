@@ -905,6 +905,7 @@ void NativeRenderer::DispatchDirect() {
 #endif
     MetaClearDispatch(pipeline->GetStage(Shader::SwStage::Compute));
     const AsyncScope async_scope{*this, &pipeline->GetStage(Shader::SwStage::Compute)}; // FEAT-GT7-300
+    SideJob side{*this, *pipeline}; // PERF-SGT-496
     if (r.FrameDumpActive()) {
         r.FrameDumpDispatch(pipeline->GetStage(Shader::SwStage::Compute), cs_program,
                             false); // NAT-118
@@ -932,7 +933,7 @@ void NativeRenderer::DispatchDirect() {
                     cs_program.num_thread_y.full == 8 && cs_program.num_thread_z.full == 1;
     std::optional<vk::Rect2D> shadow_tile;
     BindStagesStable(pipeline->GetStages(), regs, true, b);
-    WritebacksBefore(b);
+    WritebacksAfterSide(b);
     if (in_async && std::ranges::any_of(b.sampled, [](const Native::ImageEntry* e) {
             const bool four_maps = e && e->info.size.width == ::Native::cascade_side && e->info.size.height == ::Native::cascade_side &&
                                    e->info.resources.layers == 4 && e->info.resources.levels == 1; // PERF-GT7-399
@@ -1004,20 +1005,22 @@ void NativeRenderer::DispatchDirect() {
         ++g_dispatch_work[3];
     }
 #endif
-    PrepareImages();
+    if (!side.taken) PrepareImages(); // (PERF-SGT-496: no pictures in a job of the second queue)
     for (unsigned attempt = 0; b.region_writeback && !RegionPlanValid(*b.region_writeback) && attempt < 4; ++attempt) {
         b.Clear();
         b.push = UserData(regs);
         BindStagesStable(pipeline->GetStages(), regs, true, b);
         if (b.failed) return;
-        WritebacksBefore(b);
+        WritebacksAfterSide(b);
         if (b.failed) return;
         ReadFillShader(pipeline->GetStage(Shader::SwStage::Compute), b);
-        PrepareImages();
+        if (!side.taken) PrepareImages();
     }
     if (b.region_writeback) ValidateRegionPlan(*b.region_writeback);
     const u64 program = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
-    const bool recorded = image_work || s.resource_recording_serial != work_before;
+    // PERF-SGT-496: on the second queue what was recorded for this job ran before the whole list.
+    const bool recorded = !side.taken && (image_work || s.resource_recording_serial != work_before);
+    side.Enter();
     bind_phase.reset();
     Native::OrderedTiming::NoteResolve(recorded); // DIAG-SGT-023
     Native::OrderedTiming::Scope encode_phase{Native::OrderedTiming::EncodePhase};
@@ -1194,7 +1197,7 @@ void NativeRenderer::DispatchDirect() {
             b.push=UserData(regs);
             BindStagesStable(pipeline->GetStages(),regs,true,b);
             if (b.failed) { NATIVE_DIAGNOSTIC(++stats.skipped); return; }
-            WritebacksBefore(b);
+            WritebacksAfterSide(b);
             if (b.failed) { NATIVE_DIAGNOSTIC(++stats.skipped); return; }
             PrepareImages();
             GlobalBarrier();
@@ -1500,6 +1503,7 @@ void NativeRenderer::DispatchDirect() {
     s.run_commands = s.commands;
     s.run_queue = AmdGpu::t_guest_dispatch.queue; // PERF-SGT-245
     s.run_serial = s.resource_recording_serial;
+    side.Leave(b);
     ChunkFlushCheck();
     Report();
 }
@@ -1540,6 +1544,7 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
 #endif
     const AsyncScope async_scope{*this, &pipeline->GetStage(Shader::SwStage::Compute),
                                  address + offset, std::max<u32>(size, 12)}; // FEAT-GT7-300
+    SideJob side{*this, *pipeline}; // PERF-SGT-496
     if (r.FrameDumpActive()) {
         r.FrameDumpDispatch(pipeline->GetStage(Shader::SwStage::Compute),
                             r.liverpool->DrawCsRegs(), true); // NAT-118
@@ -1569,19 +1574,20 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
             return;
         }
     }
-    WritebacksBefore(b);
+    WritebacksAfterSide(b);
     if (b.failed) return;
-    PrepareImages();
+    if (!side.taken) PrepareImages();
     for (unsigned attempt = 0; b.region_writeback && !RegionPlanValid(*b.region_writeback) && attempt < 4; ++attempt) {
         b.Clear();
         b.push = UserData(regs);
         BindStagesStable(pipeline->GetStages(), regs, true, b);
         if (b.failed) return;
-        WritebacksBefore(b);
+        WritebacksAfterSide(b);
         if (b.failed) return;
-        PrepareImages();
+        if (!side.taken) PrepareImages();
     }
     if (b.region_writeback) ValidateRegionPlan(*b.region_writeback);
+    side.Enter();
     GlobalBarrier();
     if (b.region_writeback) {
         ApplyRegionWritebackFallback(*b.region_writeback);
@@ -1632,6 +1638,7 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     s.buffers_written = true;
     NATIVE_DIAGNOSTIC(++stats.dispatches);
     ++s.commands;
+    side.Leave(b);
     ChunkFlushCheck();
 }
 

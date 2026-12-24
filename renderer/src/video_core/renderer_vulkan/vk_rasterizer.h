@@ -482,6 +482,10 @@ public:
     std::atomic<bool> deferred_unflushed{false}; // D5
     /// PERF-014: the dword at address once all deferred fence writes that cover it land.
     std::optional<u32> PendingFenceDword(VAddr address);
+    /// PERF-SGT-496: a wait of this one of the game's queues (0: the draws', else vqid + 1) was ended by a fence that has not
+    /// gone out yet. The one Vulkan queue ran what follows after the fenced work; with jobs on the card's second queue the
+    /// main queue has to wait for them.
+    void TookPendingFence(VAddr address, u32 guest_queue);
     [[nodiscard]] bool HasReadbackFences() const {
         return readback_fences.load() != 0;
     }
@@ -923,6 +927,12 @@ private:
     std::atomic<u64> graphics_fences_ran{};
     std::array<u64, 32> last_graphics_fence{};
     tsl::robin_map<VAddr, u64, Common::AddressHash> last_label_fence;
+    /// PERF-SGT-496: what a pending fence waits for on the second queue, and whose fence it is.
+    struct FenceSide {
+        u64 value;
+        u32 guest_queue;
+    };
+    std::unordered_map<VAddr, FenceSide> pending_fence_side;
     Shader::FlatSourcesProbe flat_sources_probe{&FlatSourcesMayChange, this}; // FIX-SGT-115
     u64 gpu_constant_refresh_count{};
     u64 next_gpu_constant_refresh_report{1000};

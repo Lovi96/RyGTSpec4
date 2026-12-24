@@ -2420,13 +2420,13 @@ inline std::atomic<u64> g_fault_count{};
 /// PERF-GT7-351: copying a query's count with a wait on the card (VK_QUERY_RESULT_WAIT_BIT) hung the
 /// card in every dark race (headlight glares are counted there) while the particles' ring had a queue of its
 /// own (SHADGT_VR_PARTICLE_QUEUE). SHADGT_OCCLUSION_MODE: 0 with the wait (the default without the ring);
-/// 1 without it, behind a full barrier, and a count that is not there draws (the default with the ring);
+/// 1 without it, behind a full barrier, and a count that is not there draws (the default with the ring or PERF-SGT-496);
 /// for tests 2 counts only, no conditional rendering, and 3 conditional rendering only, no queries.
 inline int OcclusionMode() {
     static const int mode = [] {
         const char* env = std::getenv("SHADGT_OCCLUSION_MODE");
         if (env && *env) return std::atoi(env);
-        return AsyncCompute::Asked() != '0' ? 1 : 0;
+        return AsyncCompute::Asked() != '0' || SecondQueueMode() != 0 ? 1 : 0;
     }();
     return mode;
 }

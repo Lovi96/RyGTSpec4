@@ -575,7 +575,9 @@ public:
     /// For lists another renderer submits (secondary lists run in its command buffers): GPU
     /// progress is read from `fence`, and `current` gives the value the work recorded now will
     /// signal. Deferred destruction then follows that timeline instead of Queue::Submit's.
-    virtual void UseExternalTimeline(Fence* fence, std::function<u64()> current) = 0;
+    /// PERF-SGT-496: `completed`, when given, says how far it counts as reached (work on a second queue may hang on it).
+    virtual void UseExternalTimeline(Fence* fence, std::function<u64()> current,
+                                     std::function<u64()> completed = {}) = 0;
     /// Records the first layout change of the images created since the last call (Queue::Submit
     /// does it on its own); for lists another renderer runs, before any list using the images.
     virtual void RecordPendingImageInit(CommandList& list) = 0;

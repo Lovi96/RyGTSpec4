@@ -61,8 +61,9 @@ public:
         return timeline.CurrentTick();
     }
     /// Submits the command buffer at `slot` on the thread that replays `ring`, behind graphics
-    /// value `wait` (0: nothing). Returns the value it signals.
-    u64 Submit(CommandRing& ring, const vk::CommandBuffer* slot, vk::Semaphore graphics, u64 wait);
+    /// value `wait` (0: nothing) and the second queue's `side_wait` (0: nothing; PERF-SGT-496). Returns the value it signals.
+    u64 Submit(CommandRing& ring, const vk::CommandBuffer* slot, vk::Semaphore graphics, u64 wait, vk::Semaphore side = {},
+               u64 side_wait = 0);
     /// Runs `fn` once `value` is reached, in order. Returns its number, for WaitRan.
     u64 Defer(u64 value, Common::UniqueFunction<void>&& fn);
     void WaitRan(u64 number);

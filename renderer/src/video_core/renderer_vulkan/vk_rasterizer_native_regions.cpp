@@ -208,6 +208,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
             return nullptr;
         }
     }
+    AfterSide(begin, end, SecondQueue::Replace); // PERF-SGT-496: what a list there still writes is copied over as well
     StampBuffers(begin, end); // FEAT-SGT-084
     Native::MemoCountNow(Native::MemoMoveRegion);
     ++buffer_generation; // OPT-003: regions are taken in or made
@@ -875,6 +876,10 @@ void NativeRenderer::MakePendingMirrors() {
             }
         }
         if (end - begin > 256_MB) {
+            continue;
+        }
+        if (SideStillWrites(begin, end)) { // PERF-SGT-496: its bytes are not all there yet; looked at again later
+            pending_mirrors.emplace_back(ranges[range_index]);
             continue;
         }
         const bool copy_source = CopiedMirrors(); // PERF-SGT-265

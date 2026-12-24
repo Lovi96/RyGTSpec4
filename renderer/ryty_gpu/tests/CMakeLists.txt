@@ -27,6 +27,7 @@ set(NATIVE_RASTERIZER_SOURCES
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_keep.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_vertices.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_sync.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_second_queue.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_draw.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_temporal.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_prepared.cpp"

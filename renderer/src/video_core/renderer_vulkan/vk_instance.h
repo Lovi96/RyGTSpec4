@@ -128,6 +128,10 @@ public:
     u32 GetAsyncComputeFamily() const {
         return async_compute_family;
     }
+    /// PERF-SGT-496: a queue of the same family for GT7's depth grid, or none.
+    vk::Queue GetSecondQueue() const {
+        return second_queue;
+    }
 
     vk::Queue GetPresentQueue() const {
         return present_queue;
@@ -835,6 +839,7 @@ private:
     u32 vr_copy_family{~0u}, vr_copy_index{}; // PERF-GT7-369: the queue that copies pictures to the headset
     u32 async_compute_family{~0u};
     vk::Queue async_compute_queue{};
+    vk::Queue second_queue{}; ///< PERF-SGT-496
     bool custom_border_color{};
     bool fragment_shader_barycentric{};
     bool amd_shader_explicit_vertex_parameter{};

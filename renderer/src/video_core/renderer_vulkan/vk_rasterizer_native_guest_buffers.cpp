@@ -664,7 +664,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
             }
         }
         if (region) {
-            RefreshRegion(*region, address, size);
+            RefreshRegionAfterSide(*region, address, size);
             NATIVE_DIAGNOSTIC(++stats.region_binds);
             Ctx().memo_kind = MemoKind::Region; // OPT-003
             Ctx().memo_region = region;
@@ -1236,6 +1236,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GatherOnGpu(VAddr addr
     if (!gathered) {
         return std::nullopt;
     }
+    AfterSide(lo, hi, SecondQueue::Gather); // PERF-SGT-496
     Stream& s = Begin();
     // Copies run outside rendering, after what earlier work wrote; the draw waits for them
     // (the next barrier: they count as written buffers).

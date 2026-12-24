@@ -31,6 +31,8 @@
 #include "ryty_gpu/native/rhi/rhi_vulkan.h"
 #include "ryty_gpu/native/rhi/completed_resource_worker.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/buffer_families.h"
+#include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -513,6 +515,7 @@ struct VulkanContext {
     VmaAllocator allocator = nullptr;
     u32 queue_family = 0;
     u32 compute_family = ~0u;
+    bool lanes = false; ///< PERF-GT7-318: the game's jobs there may read pictures (those of PERF-SGT-496 use none)
     vk::Queue queue;
     std::mutex* submit_mutex = nullptr;
     bool external_memory_host = false;
@@ -567,7 +570,8 @@ public:
         return queue;
     }
     void Collect() override;
-    void UseExternalTimeline(Fence* fence, std::function<u64()> current) override;
+    void UseExternalTimeline(Fence* fence, std::function<u64()> current,
+                             std::function<u64()> completed) override;
     void RecordPendingImageInit(CommandList& list) override;
     bool PendingImageInit() override {
         return init_work.Any(init_mutex, pending_init);
@@ -636,6 +640,9 @@ public:
         retired.push_back({now + 2, std::move(destroy)});
     }
     u64 CompletedTick() const {
+        if (external_completed) {
+            return external_completed(); // PERF-SGT-496
+        }
         if (external_fence) {
             return external_fence->Completed();
         }
@@ -686,6 +693,7 @@ public:
     std::unique_ptr<VulkanFence> external_fence_owner;
     Fence* external_fence = nullptr;
     std::function<u64()> external_current;
+    std::function<u64()> external_completed; // PERF-SGT-496
 };
 
 void VulkanBuffer::Invalidate(u64 offset, u64 size) {
@@ -1091,10 +1099,11 @@ std::unique_ptr<Buffer> VulkanDevice::CreateBuffer(const BufferDesc& asked) {
             return reused;
         }
     }
-    const VkBufferCreateInfo buffer_ci = static_cast<VkBufferCreateInfo>(vk::BufferCreateInfo{
+    VkBufferCreateInfo buffer_ci = static_cast<VkBufferCreateInfo>(vk::BufferCreateInfo{
         .size = recycle_bytes ? recycle_bytes : desc.size,
         .usage = usage,
     });
+    Vulkan::ShareBuffer(buffer_ci); // PERF-SGT-496
     VmaAllocationCreateInfo alloc_ci{};
     switch (desc.memory) {
     case MemoryKind::DeviceLocal:
@@ -1367,6 +1376,7 @@ std::unique_ptr<Buffer> VulkanDevice::ImportHostMemory(void* memory, u64 size, u
         buffer_info.usage |= VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
                              VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
     }
+    Vulkan::ShareBuffer(buffer_info); // PERF-SGT-496
     VkBuffer buffer{};
     if (d.vkCreateBuffer(device, &buffer_info, nullptr, &buffer) != VK_SUCCESS ||
         d.vkBindBufferMemory(device, buffer, device_memory, 0) != VK_SUCCESS) {
@@ -1429,7 +1439,8 @@ void VulkanDevice::RecordPendingImageInit(CommandList& list) {
     RecordImageInit(static_cast<VulkanCommandList&>(list).C(), images);
 }
 
-void VulkanDevice::UseExternalTimeline(Fence* fence, std::function<u64()> current) {
+void VulkanDevice::UseExternalTimeline(Fence* fence, std::function<u64()> current,
+                                       std::function<u64()> completed) {
     // The caller's wrapper may die before this device. The scheduler owns the
     // underlying semaphore and outlives the renderer/device.
     auto* vulkan_fence = static_cast<VulkanFence*>(fence);
@@ -1438,6 +1449,7 @@ void VulkanDevice::UseExternalTimeline(Fence* fence, std::function<u64()> curren
         : nullptr;
     external_fence = external_fence_owner.get();
     external_current = std::move(current);
+    external_completed = std::move(completed);
 }
 
 std::unique_ptr<Image> VulkanDevice::CreateImage(const ImageDesc& desc) {
@@ -1457,7 +1469,7 @@ std::unique_ptr<Image> VulkanDevice::CreateImage(const ImageDesc& desc) {
     if (desc.dim == ImageDim::D3) flags |= vk::ImageCreateFlagBits::e2DArrayCompatible;
     // PERF-GT7-318: small pictures may be read on the compute queue as well.
     const std::array families{ctx.queue_family, ctx.compute_family};
-    const bool shared = ctx.compute_family != ~0u && ctx.compute_family != ctx.queue_family && desc.samples <= 1 &&
+    const bool shared = ctx.lanes && ctx.compute_family != ~0u && ctx.compute_family != ctx.queue_family && desc.samples <= 1 &&
                         ((desc.width <= 256 && desc.height <= 256) ||
                          // PERF-GT7-399: and the four-layer map one of the particles' programs reads.
                          (desc.width == ::Native::cascade_side && desc.height == ::Native::cascade_side && desc.layers == 4 && desc.mips == 1));
@@ -2721,6 +2733,7 @@ std::unique_ptr<Device> CreateVulkanDevice(const Vulkan::Instance& instance) {
         .allocator = instance.GetAllocator(),
         .queue_family = instance.GetGraphicsQueueFamilyIndex(),
         .compute_family = instance.GetAsyncComputeFamily(),
+        .lanes = Vulkan::AsyncCompute::Asked() != '0',
         .queue = instance.GetGraphicsQueue(),
         .submit_mutex = &Vulkan::Scheduler::submit_mutex,
         .external_memory_host = instance.IsExternalMemoryHostSupported(),
