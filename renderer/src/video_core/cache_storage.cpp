@@ -27,6 +27,8 @@
 #include "video_core/deferred_task_queue.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "video_core/renderer_vulkan/shader_capture.h" // FEAT-SGT-324
+#include <xxhash.h>                                    // FEAT-SGT-324
 
 #include <miniz.h>
 
@@ -44,6 +46,7 @@ namespace {
 Storage::DeferredTaskQueue<std::packaged_task<void()>> requests;
 std::atomic_bool directory_writes_paused{};
 std::atomic_bool reported_blob_error{}; // FIX-SGT-097: not only the I/O worker writes blobs.
+std::atomic<u64> blob_write_failures{};  // FEAT-SGT-324
 
 mz_zip_archive zip_ar{};
 bool ar_is_read_only{true};
@@ -142,12 +145,12 @@ void TidyStores(const std::stop_token& stop, BlobPack* pack, std::filesystem::pa
         }
         const auto start = std::chrono::steady_clock::now();
         const bool gone = Prune::Remove(path, stop);
-        LOG_WARNING(Render, "FIX-SGT-442: {} {} ({} s); a game keeps {} shader stores and driver "
-                            "caches (SHADGT_STORE_KEEP)",
+        LOG_WARNING(Render, "FIX-SGT-442: {} {} ({} s); a game keeps {} driver caches and {} shader "
+                            "stores (SHADGT_STORE_KEEP)",
                     gone ? "deleted" : "could not delete all of", path.string(),
                     std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start)
                         .count(),
-                    Prune::KeepCount());
+                    Prune::KeepCount(), Prune::KeepStores());
     }
 }
 
@@ -402,7 +405,7 @@ void DataBase::Open() {
         }
         tidy_worker = std::jthread{TidyStores, pack.get(), cache_path};
         RemoveLater(Prune::ExtraShaderStores(cache_path.parent_path(), game_info.GameSerial(),
-                                             cache_path, Prune::KeepCount()));
+                                             cache_path, Prune::KeepStores()));
     }
     io_worker = std::jthread{ProcessIO};
     opened = true;
@@ -413,8 +416,8 @@ void DataBase::RemoveLater(std::vector<std::filesystem::path>&& paths) {
         return;
     }
     for (const auto& path : paths) {
-        LOG_WARNING(Render, "FIX-SGT-442: {} is beyond the {} kept for this game; deleting it",
-                    path.filename().string(), Prune::KeepCount());
+        LOG_WARNING(Render, "FIX-SGT-442: {} is beyond the ones kept for this game ({} driver caches, {} stores); deleting it",
+                    path.filename().string(), Prune::KeepCount(), Prune::KeepStores());
     }
     {
         std::scoped_lock lock{removals_mutex};
@@ -517,12 +520,19 @@ bool RefreshSameBlobs() {
     return on;
 }
 
+// FEAT-SGT-324
+u64 Storage::BlobWriteFailures() {
+    return blob_write_failures.load(std::memory_order_relaxed);
+}
+
 /// One blob of a directory store, published at once. True: it is on disk.
 /// PERF-SGT-441: a compressed type is compressed here, on the thread that writes it.
 template <typename T>
 bool PublishBlob(BlobType type, const std::filesystem::path& path, const std::vector<T>& data,
                  BlobPack* pack, const std::string& pack_name) {
     if (directory_writes_paused.load(std::memory_order_relaxed)) {
+        blob_write_failures.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-324: not written either
+        Vulkan::ShaderCapture::NoteTourFailure();
         return false;
     }
     // PERF-SGT-443: into the pack. One stored again unchanged (by content: raw, or a frame of
@@ -538,8 +548,17 @@ bool PublishBlob(BlobType type, const std::filesystem::path& path, const std::ve
         }
         const int level = Compressed(type) ? Codec::WriteLevel() : 0;
         if (pack->Put(pack_name, Codec::Encode(data, level))) {
+            // FEAT-SGT-324: the read-back: the pack gives what was written (its size and XXH3).
+            const u64 hash = Vulkan::ShaderCapture::TourWriting() ? XXH3_64bits(data.data(), size) : 0;
+            Vulkan::ShaderCapture::NoteTourWrite(path, [pack, pack_name, size, hash] {
+                std::vector<u8> bytes;
+                return pack->Get(pack_name, bytes) && Codec::Decode(bytes) && bytes.size() == size &&
+                       XXH3_64bits(bytes.data(), size) == hash;
+            });
             return true;
         }
+        blob_write_failures.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-324
+        Vulkan::ShaderCapture::NoteTourFailure();
         if (!reported_blob_error.exchange(true)) {
             LOG_WARNING(Render, "PERF-SGT-443: could not store {} in the pack; other entries will "
                                 "still be written", pack_name);
@@ -555,6 +574,20 @@ bool PublishBlob(BlobType type, const std::filesystem::path& path, const std::ve
     const auto error = PublishShaderBlob(path, [&](std::FILE* file) {
         return bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
     });
+    if (error) {
+        blob_write_failures.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-324
+        Vulkan::ShaderCapture::NoteTourFailure();
+    } else {
+        // FEAT-SGT-324: the read-back: the file holds what was written (its size and XXH3).
+        const u64 size = data.size() * sizeof(T);
+        const u64 hash = Vulkan::ShaderCapture::TourWriting() ? XXH3_64bits(data.data(), size) : 0;
+        Vulkan::ShaderCapture::NoteTourWrite(path, [path, size, hash] {
+            std::ifstream file{path, std::ios::binary};
+            std::vector<u8> bytes{std::istreambuf_iterator<char>{file}, {}};
+            return Codec::Decode(bytes) && bytes.size() == size &&
+                   XXH3_64bits(bytes.data(), size) == hash;
+        });
+    }
     if (error == std::errc::no_space_on_device) {
         directory_writes_paused = true;
         LOG_WARNING(Render, "Shader cache write failed for {} ({}); pausing cache "
@@ -572,6 +605,8 @@ template <typename T>
 bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector<T>&& v, bool archived,
                  bool now, BlobPack* pack, std::string pack_name) {
     if (!archived && directory_writes_paused.load(std::memory_order_relaxed)) {
+        blob_write_failures.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-324: not written
+        Vulkan::ShaderCapture::NoteTourFailure();
         return false;
     }
     if (now && !archived) { // FIX-SGT-097 (the archive has one writer: always queued)
@@ -579,7 +614,8 @@ bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector
         return PublishBlob(type, path_, v, pack, pack_name);
     }
     {
-        auto request = std::packaged_task<void()>{[type, path=std::move(path_), data=std::move(v), archived,
+        // FEAT-SGT-324: written later, for the tour step that asked for it.
+        auto request = std::packaged_task<void()>{Vulkan::ShaderCapture::WithTourStep([type, path=std::move(path_), data=std::move(v), archived,
                                                    pack, pack_name = std::move(pack_name)]() mutable {
             path.replace_extension(GetBlobFileExtension(type));
             if (archived) {
@@ -592,7 +628,7 @@ bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector
             } else {
                 PublishBlob(type, path, data, pack, pack_name);
             }
-        }};
+        })}; // FEAT-SGT-324
         requests.Push(std::move(request));
     }
 

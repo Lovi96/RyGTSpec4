@@ -2777,7 +2777,7 @@ namespace RyGT
             SwitchWalker.Game = target;
             CustomEnvironment.ExeName = info.ExeName;
             pageNames = !ready ? new[] { "Game", "About" }
-                      : target == GameKind.GT7 ? new[] { "Game", "Display", "Graphics", "Shaders", "Controls", "Account", "Trophies", "Online", "Advanced", "About" }
+                      : target == GameKind.GT7 ? new[] { "Game", "Display", "Graphics", "Shaders", "Controls", "Rig", "Account", "Trophies", "Online", "Advanced", "About" }
                       : new[] { "Game", "Display", "Graphics", "Shaders", "Controls", "Advanced", "About" };
 
             // The sidebar: the game's logo, or its title as text.
@@ -2828,6 +2828,7 @@ namespace RyGT
                 else
                     BuildGtsPages(graphicsPage, pro, upscaling, frameGen);
                 BuildShadersPage(shadersPage);
+                if (target == GameKind.GT7) BuildRigPage(); // FEAT-GT7-793
             }
             BuildAboutPage(ready);
             if (ready) BuildAdvancedPage();
@@ -2941,6 +2942,7 @@ namespace RyGT
                                         "1.73 is recommended if you have it. The launcher recognizes your version from the folders: base game and update " +
                                         "must be the same edition. Leave the update empty when your dump already includes it. Use a separate RyGT folder for each version, and run Set up after a change."));
             }
+            if (game == GameKind.GT7) AddSophyFolder(files, ready);
             string former = game == GameKind.GT7 ? state.FormerGt7Root() : null;
             if (!ready)
                 files.Controls.Add(Hint(game == GameKind.GT7
@@ -2951,6 +2953,53 @@ namespace RyGT
             if (former != null)
                 files.Controls.Add(Hint("GT7 used to have its own folder, " + former + ". Its saves and settings are still there: " +
                                         "copy user\\savedata\\CUSA24769 and CUSA24769.RyGT.ini into this folder to keep them."));
+        }
+
+        /// FEAT-GT7-464: GT7's optional Sophy AI folder. It is the Advanced page's SHADGT_GT7_SOPHY_DIR entry
+        /// (one value, shown in both places): with the three files of a PS5 copy of GT7 1.71 in it, Gran Turismo
+        /// Sophy drives the computer cars; empty, the game's own drivers do.
+        const string SophyFolderName = "SHADGT_GT7_SOPHY_DIR";
+        static readonly string[] SophyFiles = { "eboot.bin", @"contents\0\8\PMRUT", @"contents\9\M\6JKA3" };
+
+        static string SophyFolderState(string folder)
+        {
+            if (folder.Length == 0) return "Empty: the game's own drivers race you.";
+            foreach (string file in SophyFiles)
+            {
+                bool there = false;
+                try { there = File.Exists(Path.Combine(folder, file)); } catch { }
+                if (!there) return "Not found in this folder: " + file + ". Sophy stays off.";
+            }
+            return "All three files are there: Sophy drives the computer cars on the tracks it knows.";
+        }
+
+        void AddSophyFolder(TableLayoutPanel files, bool ready)
+        {
+            var settings = SettingsOf(GameKind.GT7);
+            EnvVar saved = settings.Env.Find(e => e.Name == SophyFolderName);
+            var state = Hint("");
+            TextBox box = null;
+            Action commit = delegate
+            {
+                if (box == null || box.IsDisposed) return;
+                string folder = box.Text.Trim();
+                state.Text = SophyFolderState(folder);
+                var s = SettingsOf(GameKind.GT7);
+                EnvVar entry = s.Env.Find(e => e.Name == SophyFolderName);
+                string before = entry != null && entry.Enabled ? entry.Value : "";
+                if (folder == before) return;
+                if (folder.Length == 0) s.Env.Remove(entry);
+                else if (entry != null) { entry.Value = folder; entry.Enabled = true; }
+                else s.Env.Add(new EnvVar { Enabled = true, Name = SophyFolderName, Value = folder });
+                try { s.Save(); } catch { }
+            };
+            box = AddRow(files, "Sophy AI folder (optional)", saved != null && saved.Enabled ? saved.Value : "", commit);
+            box.Enabled = ready;
+            box.Leave += delegate { commit(); };
+            files.Controls.Add(Hint("Gran Turismo Sophy from your own PS5 copy of GT7 1.71: a folder with eboot.bin, " +
+                                    "contents\\0\\8\\PMRUT and contents\\9\\M\\6JKA3 (laid out as in the PS5 game)."));
+            state.Text = SophyFolderState(box.Text.Trim());
+            files.Controls.Add(state);
         }
 
         /// The Game page's paths into each game's settings (saved when they changed).
@@ -3015,6 +3064,11 @@ namespace RyGT
                 // object sets, and GT7 runs without shader objects.
                 AddOption(shaders, "Precompile shaders on the splash screen", "GPU", "precompile_shaders", false);
                 shaders.Controls.Add(Hint("The splash screen waits until every stored shader is built: up to 15 minutes after a driver or ryGT update."));
+                // FEAT-SGT-400: the preparation tour (SHADGT_PREPARE_SHADERS). On, the launcher sets auto and
+                // the renderer runs it with a new shader store only (FEAT-SGT-322); off sets nothing. Off by
+                // default: with its code in the game, the load of a race hangs now and then.
+                AddOption(shaders, "Prepare shaders with a new shader store (experimental)", "GPU", "prepare_shaders", false);
+                shaders.Controls.Add(Hint("Behind the menus, the game loads every car and track once so dealerships and races compile no shaders later. Pauses during races. A race may hang while it loads."));
             }
             // What the game does while a new shader compiles during play (GPU.compile_mode): GT Sport
             // slows down by default, GT7 keeps going.
@@ -3133,6 +3187,7 @@ namespace RyGT
             var pageGame = target;
             advancedHost.VisibleChanged += delegate
             {
+                if (advancedBuilt && advancedHost.Visible) AdvancedPage.ShowEnv(advancedPage, pageSettings.Env); // FEAT-GT7-793
                 if (advancedBuilt || !advancedHost.Visible) return;
                 advancedBuilt = true;
                 SwitchWalker.Game = pageGame;
@@ -3141,9 +3196,9 @@ namespace RyGT
                 AdvancedPage.Build(advancedPage,
                     PageTitle("Advanced", "Experimental renderer switches for testing and diagnosis. They can break rendering, slow the game " +
                                           "or write large logs; hover a switch for what it does. Saved as you change them; used the next time the game starts."),
-                    Dark.Card, pageRoot, pageSettings.Env, list =>
+                    Dark.Card, pageRoot, CustomEnvironment.Copy(pageSettings.Env), list =>
                     {
-                        pageSettings.Env = list;
+                        pageSettings.Env = CustomEnvironment.Copy(list); // the page keeps its own
                         try { pageSettings.Save(); }
                         catch (Exception e) { MessageBox.Show(this, "Could not save the switches: " + e.Message); }
                     });
@@ -5072,6 +5127,7 @@ namespace RyGT
             autoPlay = args.Contains("--play"); // FEAT-RT-078
             var launcher = new LoaderForm(forced, null, false); // FIX-RT-076: --game opens that game
             mainForm = launcher; // FIX-RT-074: GameEnded closes it, hidden or not
+            launcher.Shown += delegate { launcher.AnnounceRig(); }; // FIX-GT7-851
             Application.Run(launcher);
             return sessionExitCode; // FIX-RT-074: 0 unless RecompLauncher's game session ended otherwise
         }

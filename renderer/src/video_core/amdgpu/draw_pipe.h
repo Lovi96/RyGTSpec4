@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "common/diagnostics.h"
+#include "common/lean_mutex.h"
 #include "common/types.h"
 #include "common/unique_function.h"
 
@@ -27,6 +28,10 @@ inline thread_local u64 t_recorder_jobs = 0;
 /// DIAG-GT7-005 (SHADGT_NATIVE_AB=1 or SHADGT_DIAG_RECORDER_PARTS=1): the recorder thread's time
 /// while it runs jobs, by part. Each part counts its own time only (a draw inside a draw job is
 /// the draw's); the time waiting for jobs is not counted.
+#ifdef RYGT_VR_DEV
+/// DIAG-GT7-402: what the recorder's present job is: 1 a draw, 2 a repeated one, 3 a dispatch; and the picture's size.
+inline u32 g_job_kind = 0, g_job_width = 0, g_job_height = 0; // the recorder's thread only
+#endif
 namespace RecorderParts {
 enum class Part : u32 {
     Jobs,       ///< jobs outside the parts below (copies, waits, events...)
@@ -187,6 +192,13 @@ public:
     /// Any thread; does not wait.
     void PushUrgent(Work&& work);
 
+    /// PERF-GT7-398: work that need not stand behind the graphics jobs pushed before it: the recorder runs it
+    /// between two jobs, in the order of its own kind, once `after` jobs have finished. Whatever is pushed
+    /// later runs after it, as ever.
+    void PushFast(Work&& work, u64 after);
+    u64 FastRan() const noexcept { ///< recorder thread
+        return fast_ran;
+    }
     /// Recorder thread, at a point where no job is half done: runs the queued urgent work.
     void RunUrgent();
 
@@ -246,6 +258,12 @@ public:
 
 private:
     void Run(std::stop_token stop);
+    // PERF-GT7-722: finished jobs that run again on the thread that pushes, 16 at a time.
+    static constexpr size_t ReturnedTogether = 16;
+    static constexpr size_t MaxReturned = 4096; ///< with nobody pushing the rest runs again on the recorder
+    static constexpr size_t ReturnedAPush = 4;  ///< more than come back, few enough not to hold up a push
+    void HandBack(std::vector<Work>& done);
+    void RunReturned();
     // PERF-067
     void Forward(Work&& work);
     void RunStage(std::stop_token stop);
@@ -300,6 +318,16 @@ private:
     // PERF-050
     std::deque<Work> urgent;
     std::atomic<bool> has_urgent{};
+    struct FastJob {
+        Work run;
+        u64 after;
+    };
+    void RunFast();
+    std::deque<FastJob> fast; // PERF-GT7-398
+    std::atomic<u64> fast_after{~u64{0}}; ///< the first one's `after`; ~0: none
+    u64 fast_pushed{};
+    u64 fast_finished{};
+    u64 fast_ran{};
     std::atomic<bool> has_work{}; ///< PERF-GTS-382: jobs are queued (the recorder looks before sleeping)
     bool exclusive{};
     bool recorder_callback_running{}; // an urgent job or the idle hook is using the caches
@@ -318,6 +346,9 @@ private:
     std::mutex idle_mutex; // DIAG-114
     std::array<Idle, 512> idle_ring{};
     u32 idle_next{};
+    alignas(64) Common::LeanMutex returned_mutex; // PERF-GT7-722
+    std::vector<Work> returned;                   ///< under returned_mutex
+    std::atomic<bool> has_returned{};             ///< written under returned_mutex
 };
 
 } // namespace AmdGpu

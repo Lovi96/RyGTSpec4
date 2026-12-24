@@ -1,5 +1,8 @@
 // REFACTOR-SGT-308: Rasterizer's dynamic state, markers and GPU thread queries, moved from vk_rasterizer.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
+#ifdef RYTY_GPU
+#include "video_core/renderer_vulkan/glass_motion.h"
+#endif
 
 #ifdef RYTY_GPU
 #include "ryty_gpu/gt7_pause_backdrop.h"
@@ -76,7 +79,8 @@ void Rasterizer::UpdateChangedState(const GraphicsPipeline* pipeline, const bool
     bool plain_blend = true;
 #ifdef RYTY_GPU
     // GT7's pause picture: its blend constants depend on the pipeline and the target as well.
-    plain_blend = fragment_hash != Gt7PauseBackdrop::FragmentHash;
+    // GFX-GT7-456: glass is asked for each draw (its motion mask, and the tints it notes).
+    plain_blend = !Gt7PauseBackdrop::IsLibraryShader(fragment_hash, Gt7PauseBackdrop::FragmentHash) && !GlassMotion::Concerns(pipeline->GetGraphicsKey());
 #endif
     if (plain_blend && made.blend == now[Versions::Blend] && made.fragment_hash == fragment_hash) {
         kept |= Blend; // but for what the pipeline and the draw's feedback give
@@ -482,7 +486,7 @@ void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) cons
 #ifdef RYTY_GPU
     const auto* fragment = pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
     const u64 fragment_hash = fragment ? fragment->pgm_hash : 0;
-    if (fragment_hash == Gt7PauseBackdrop::FragmentHash &&
+    if (Gt7PauseBackdrop::IsLibraryShader(fragment_hash, Gt7PauseBackdrop::FragmentHash) &&
         (!regs.blend_control[0].enable || regs.color_buffers[0].info.blend_bypass) &&
         pipeline->GetGraphicsKey().blend_controls[0] == Gt7PauseBackdrop::AttenuateColor()) {
         dynamic_state.SetBlendConstants({1.0f, 1.0f, 1.0f, 1.0f});
@@ -492,7 +496,11 @@ void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) cons
 #else
     dynamic_state.SetBlendConstants(regs.blend_constants);
 #endif
-    dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
+    auto masks = pipeline->GetGraphicsKey().write_masks;
+#ifdef RYTY_GPU
+    if (GlassMotion::Leaves(pipeline->GetGraphicsKey(), regs)) masks[1] = {}; // GFX-GT7-456
+#endif
+    dynamic_state.SetColorWriteMasks(masks);
     dynamic_state.SetAttachmentFeedbackLoopEnabled(ctx->attachment_feedback_loop);
 }
 

@@ -1,6 +1,7 @@
 // REFACTOR-SGT-308: PipelineCache's pipeline builds, skipped builds and catch-up, moved from vk_pipeline_cache.cpp.
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
+#include "video_core/renderer_vulkan/shader_work.h"
 
 namespace Vulkan {
 
@@ -68,6 +69,7 @@ static bool KeysAtBuildEnd() {
 
 void PipelineCache::FinishBuild(PipelineBuild& build) {
     if (!build.started.exchange(true)) {
+      ShaderCapture::TourStepScope tour_step{build.tour_step}; // FEAT-SGT-324
       // FIX-SGT-411: built or failed, no longer new-shader work (a built one may wait for its draw).
       SCOPE_EXIT { build.new_shader_work.Release(); };
       const bool diag = DiagPrecompile();
@@ -140,6 +142,7 @@ void PipelineCache::NoteAsyncSkip(const std::shared_ptr<PipelineBuild>& build, b
         t_promote_stop = "its pipeline build";
     }
     catch_up_skips.fetch_add(1, std::memory_order_relaxed);
+    ShaderWork::skipped.fetch_add(1, std::memory_order_relaxed);
     build->skips.fetch_add(1, std::memory_order_relaxed);
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
     build->last_skip_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(now).count(), std::memory_order_relaxed);
@@ -148,7 +151,7 @@ void PipelineCache::NoteAsyncSkip(const std::shared_ptr<PipelineBuild>& build, b
         try {
             { std::scoped_lock lock{on_screen_mutex}; on_screen.push_back(build); }
             // The chosen build is not known until this job runs, so reserve the heavy slot.
-            build_workers->Push([this] { BuildOnScreen(); }, BuildQueue::Kind::Screen, true);
+            build_workers->Push([this] { BuildOnScreen(); }, BuildQueue::Kind::Screen, true, true);
         } catch (const std::exception&) {
             std::scoped_lock lock{on_screen_mutex};
             std::erase(on_screen, build);
@@ -487,7 +490,9 @@ std::shared_ptr<PipelineCache::PipelineBuild> PipelineCache::StartPipelineBuild(
         build->new_shader_work.Take();
     }
     build->urgent = urgent && !in_order;
-    QueueBuild(build, !urgent ? BuildQueue::Kind::Normal
+    // PERF-GT7-806: one the driver's cache has doesn't wait behind the new ones.
+    const bool stored = (!urgent || in_order) && stored_known_ready.load(std::memory_order_acquire) && CacheHas(build->key);
+    QueueBuild(build, stored ? BuildQueue::Kind::Stored : !urgent ? BuildQueue::Kind::Normal
                             : in_order ? BuildQueue::Kind::Soon : BuildQueue::Kind::Urgent);
     return build;
 }

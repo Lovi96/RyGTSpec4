@@ -67,7 +67,7 @@ static std::size_t SrtStorageLimit() {
     if (const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE); pages > 0 && page > 0)
         ram = static_cast<unsigned long long>(pages) * static_cast<unsigned long long>(page);
 #endif
-    return static_cast<std::size_t>(std::clamp<unsigned long long>(ram / 32, 512 * MiB, 1024 * MiB));
+    return static_cast<std::size_t>(std::clamp<unsigned long long>(ram / 32, 512 * MiB, 2048 * MiB));
 }
 
 // Intentionally process-lifetime: the signal handler may inspect the segment table at any time.

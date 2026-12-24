@@ -1,9 +1,89 @@
 // REFACTOR-SGT-308: NativeRenderer's GPU fills, rewrites and dispatches, moved from vk_rasterizer_native.cpp.
+#include "ryty_gpu/native/cascade_side.h"
+#include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_times.h"
+#include "video_core/renderer_vulkan/vk_async_compute.h"
+#include "ryty_gpu/ryty_vr_programs.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "video_core/renderer_vulkan/cull_watch.h"
 
 namespace Vulkan {
 
 namespace {
+
+/// PERF-GT7-734 (SHADGT_VR_SKY_HALF): GT7's program a39432c1 makes the sky as a cube of 64 texels (8x8x6 groups, one
+/// dispatch) and then as one of 512 (64x64x1 groups, face by face); two sets take turns. The small cube is always made.
+/// Of the big one every second round rests, counted for each picture by itself, so both sets stay as fresh as each other.
+/// The first 150 rounds after a break are all made (a new track or time of day).
+bool SkyRoundRests(u32 x, u32 y, u32 z, VAddr address, bool empty, u64 frame) {
+    struct Cube {
+        VAddr address = 0;
+        u64 serial = 0, rounds = 0, seen = 0, made = 0;
+        bool rests = false;
+    };
+    static std::array<Cube, 4> cubes{};
+    static u64 serial = 1;
+    if (z == 6) ++serial;
+    if (x != 64 || y != 64 || z != 1) return false;
+    auto cube = std::ranges::find(cubes, address, &Cube::address);
+    if (cube == cubes.end()) {
+        cube = std::ranges::min_element(cubes, {}, &Cube::seen);
+        *cube = {.address = address};
+    }
+    if (frame > cube->seen + 8) cube->rounds = 0;
+    cube->seen = frame;
+    if (cube->serial != serial) {
+        cube->serial = serial;
+        if (empty) cube->rounds = 0; // the picture was made anew at this address
+        cube->rests = ++cube->rounds > 150 && (cube->rounds & 1) != 0;
+    }
+    if (frame > cube->made + 8) cube->rests = false; // never old for long, whatever the order
+    if (!cube->rests) cube->made = frame;
+    return cube->rests;
+}
+
+/// PERF-GT7-734: GT7's d4886db6 writes one tile of the circuit's shadow map: 8x8 texels a group from the corner in
+/// words 0x24 and 0x25 on, every texel of it, and reads nothing of that picture (its GCN code, read 2026-12-22).
+constexpr u64 ShadowTileProgram = 0xd4886db6;
+
+/// The tile, or none if anything is not as expected.
+std::optional<vk::Rect2D> ShadowTileOf(const Shader::Info& cs, const Native::ImageEntry& target, u32 groups_x, u32 groups_y) {
+    const auto& words = cs.flattened_ud_buf;
+    const auto& info = target.info;
+    if (words.size() <= 0x25 || info.props.is_depth || info.num_bits != 16 || info.num_samples != 1 ||
+        info.resources.levels > 1 || info.resources.layers > 1 || !target.image || target.image->Desc().width != info.size.width ||
+        ((u64(words[25] & 0x3f) << 32 | words[24]) << 8) != info.guest_address) {
+        return std::nullopt;
+    }
+    const u32 x = words[0x24], y = words[0x25];
+    if (x >= info.size.width || y >= info.size.height || groups_x == 0 || groups_y == 0 || groups_x > 2048 || groups_y > 2048) {
+        return std::nullopt;
+    }
+    return vk::Rect2D{{s32(x), s32(y)}, {std::min(groups_x * 8, info.size.width - x), std::min(groups_y * 8, info.size.height - y)}};
+}
+
+/// PERF-GT7-758 (SHADGT_VR_SKY_FACES=0 off): the face of the sky cube a dispatch of a39432c1 stores: its only store goes to
+/// (x, y, group z + word 197 of the constants at s0). None if anything is not as expected.
+template <typename Mapped>
+std::optional<u32> SkyFaceOf(const Shader::Info& cs, u32 groups_z, Mapped&& mapped) {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_VR_SKY_FACES");
+        return !(env && env[0] == '0');
+    }();
+    const auto& words = cs.flattened_ud_buf;
+    if (!on || cs.pgm_hash != 0xa39432c1 || groups_z != 1 || words.size() < 4) return std::nullopt;
+    const VAddr at = (u64(words[1] & 0xfff) << 32 | words[0]) + 197 * 4;
+    const bool known = std::ranges::any_of(cs.buffers, [&](const auto& desc) {
+        if (desc.IsSpecial() || desc.is_written) return false;
+        const auto sharp = desc.GetSharp(cs);
+        return VAddr(sharp.base_address) + 197 * 4 == at && sharp.GetSize() >= 198 * 4;
+    });
+    if (!known || !mapped(at, 4)) return std::nullopt;
+    float face;
+    std::memcpy(&face, reinterpret_cast<const void*>(at), sizeof(face));
+    if (!(face >= 0.0f && face < 6.0f)) return std::nullopt;
+    return u32(face);
+}
 
 constexpr u64 GridLastProgram = 0xebdbf166;
 struct SameTexelProgram {
@@ -22,7 +102,11 @@ struct SameTexelProgram {
 // (x, y, [69] + 6 * [70]) of mip [68] and store that texel of cs_img4[[68]]; cs_img0 to 2 are
 // sampled with textureLod; no buffer write, no atomic. The run rules above apply unchanged.
 constexpr SameTexelProgram SameTexelPrograms[] = {{0xa8d4b6cd, 65, 66, 67, 6, 3, 4},
-                                                  {0x6cb79b73, 68, 69, 70, 6, 3, 4}};
+                                                  {0x6cb79b73, 68, 69, 70, 6, 3, 4},
+                                                  // PERF-GT7-817: the same two in GT7 1.73 (the mip count of a probe shares a
+                                                  // word with another value there; loads, pictures and stores are the same)
+                                                  {0xa48a68ef, 65, 66, 67, 6, 3, 4},
+                                                  {0x4b4e6dc4, 68, 69, 70, 6, 3, 4}};
 
 bool IsSameTexelProgram(u64 program) {
     return std::ranges::find(SameTexelPrograms, program, &SameTexelProgram::program) !=
@@ -328,6 +412,9 @@ bool NativeRenderer::FillImage(Native::ImageEntry& entry, u32 lo, u32 hi, u32 ro
     Stream& s = Begin();
     GlobalBarrier(); // the work before is done with the picture
     const vk::Buffer buffer{Handle<VkBuffer_T>(pattern->NativeHandle())};
+    GpuNote(s, [&](std::string& note) { // DIAG-GT7-749
+        note += fmt::format(" fill {:x} {}x{}x{} {:x},{:x}", info.guest_address, info.size.width, info.size.height, layers, lo, hi);
+    });
     s.cmd.copyBufferToImage(buffer, vk::Image{Handle<VkImage_T>(entry.image->NativeHandle())},
                             vk::ImageLayout::eGeneral,
                             vk::ArrayProxy<const vk::BufferImageCopy>(
@@ -338,19 +425,92 @@ bool NativeRenderer::FillImage(Native::ImageEntry& entry, u32 lo, u32 hi, u32 ro
     return true;
 }
 
-void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
+bool NativeRenderer::NextCopyCovers(Native::ImageEntry& entry) {
+    // PERF-GT7-703: GT7 fills the memory of its small bloom pictures with zeros in every frame, and the texture over
+    // each is then made of the target just drawn there: the clear was overwritten by the very next copy.
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_GT7_DEAD_CLEARS");
+        return Common::IsGt7() && !(env && env[0] == '0');
+    }();
+    const auto& info = entry.info;
+    if (!on || WholeSourcesOn() || !entry.image || !entry.sources_dirty.load(std::memory_order_relaxed) ||
+        info.props.is_depth || info.props.is_block || info.num_samples != 1 ||
+        (entry.possible_depth_twin.load(std::memory_order_acquire) &&
+         LiverpoolToVK::IsFormatDepthCompatible(info.pixel_format))) {
+        return false;
+    }
+    const auto& desc = entry.image->Desc();
+    if (desc.dim != Native::Rhi::ImageDim::D2 || desc.mips > 1 || desc.layers > 1 ||
+        desc.width != info.size.width || desc.height != info.size.height) {
+        return false;
+    }
+    static thread_local std::vector<Native::SourceLink> links;
+    {
+        std::scoped_lock lock{entry.sources_mutex};
+        links.assign(entry.sources.begin(), entry.sources.end());
+    }
+    // The one RefreshSources will copy: the newest, the first of equals.
+    const Native::SourceLink* newest = nullptr;
+    u64 newest_version = 0;
+    for (const auto& link : links) {
+        auto& source = *link.source;
+        if (&source == &entry || !source.image || source.reused.load(std::memory_order_relaxed) ||
+            source.write_version.load(std::memory_order_relaxed) == 0) {
+            continue;
+        }
+        const u64 version = SubVersion(source, u32(link.place.src_mip), u32(link.place.src_layer));
+        if (version > newest_version) {
+            newest = &link;
+            newest_version = version;
+        }
+    }
+    if (!newest) {
+        return false;
+    }
+    const u64 foreign = entry.from_cpu ? entry.foreign_clock.load(std::memory_order_relaxed) : u64{0};
+    const u64 holds = std::max({entry.write_version.load(std::memory_order_relaxed), entry.rewrite_clock, foreign,
+                                held_versions[&entry][0]});
+    const auto& place = newest->place;
+    const auto& size = newest->source->info.size;
+    return newest_version > holds && place.mip == 0 && place.layer == 0 && !place.blocks &&
+           place.width >= info.size.width && place.height >= info.size.height &&
+           (size.width >> place.src_mip) >= info.size.width && (size.height >> place.src_mip) >= info.size.height;
+}
+
+void NativeRenderer::RefreshCleared(Native::ImageEntry& entry, bool skipped) {
+    RefreshSources(entry);
+    if (!skipped || held_versions[&entry][0] > entry.rewrite_clock) {
+        return;
+    }
+    // Another thread took the source away in between, so nothing was copied: the clear after all.
+    Stream& s = Begin();
+    GlobalBarrier();
+    s.cmd.clearColorImage(vk::Image{Handle<VkImage_T>(entry.image->NativeHandle())}, vk::ImageLayout::eGeneral,
+                          vk::ClearColorValue{},
+                          vk::ImageSubresourceRange{.aspectMask = vk::ImageAspectFlagBits::eColor,
+                                                    .levelCount = VK_REMAINING_MIP_LEVELS,
+                                                    .layerCount = VK_REMAINING_ARRAY_LAYERS});
+    s.buffers_written = true;
+    ++s.commands;
+    static std::atomic<u32> count{0};
+    if (const u32 n = ++count; std::has_single_bit(n)) {
+        LOG_WARNING(Render_Vulkan, "PERF-GT7-703: a left-out clear was made after all, {} so far", n);
+    }
+}
+
+bool NativeRenderer::ApplyRewrite(Native::ImageEntry& entry, bool copied_next) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::ApplyRewrite}; // DIAG-SGT-023
     registry->QueueUploadForUse(entry);
     using Rewrite = Native::ImageEntry::Rewrite;
     if (entry.rewrite == Rewrite::None && !entry.stencil_clear_pending) {
-        return;
+        return false;
     }
     // FIX-SGT-072 (review): after an attempt that failed for lack of memory in this frame, a
     // partial 3D fill waits for a later one (a failed allocation can take milliseconds).
     if (entry.volume_fill_failed_frame == frame && entry.rewrite == Rewrite::Clear &&
         !entry.stencil_clear_pending && entry.rewrite_bytes < entry.info.guest_size &&
         entry.image && entry.image->Desc().dim == Native::Rhi::ImageDim::D3) {
-        return;
+        return false;
     }
     auto claim = registry->ClaimRememberedFill(entry);
     bool fill_pending = false; // FIX-SGT-072 (review): the fill is tried again at the next use
@@ -494,10 +654,19 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
     }
     if (!depth_value && !color_zero && !stencil) {
         retire_claim();
-        return;
+        return false;
+    }
+    if (copied_next && color_zero && !stencil && NextCopyCovers(entry)) { // PERF-GT7-703
+        Written(&entry, entry.rewrite_clock);
+        retire_claim();
+        return true;
     }
     Stream& s = Begin();
     GlobalBarrier(); // the work before is done with the picture
+    GpuNote(s, [&](std::string& note) { // DIAG-GT7-749
+        note += fmt::format(" clear {:x} {}x{} m{} l{} {}", info.guest_address, info.size.width, info.size.height, info.resources.levels,
+                            info.resources.layers, vk::to_string(info.pixel_format));
+    });
     const vk::Image image{Handle<VkImage_T>(entry.image->NativeHandle())};
     const auto range = [](vk::ImageAspectFlags aspect) {
         return vk::ImageSubresourceRange{
@@ -528,6 +697,7 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
     ++s.commands;
     NATIVE_DIAGNOSTIC(++stats.rewrite_clears);
     retire_claim();
+    return false;
 }
 
 void NativeRenderer::ReadFillShader(const Shader::Info& cs, DrawBindings& b) {
@@ -614,7 +784,77 @@ bool NativeRenderer::MetaClearDispatch(const Shader::Info& cs) {
     return cleared;
 }
 
+/// FIX-GT7-785: GT7 counts on the GPU what it sees of each mesh: cs 0x5972569e adds to a table of {count, place}, once or more a
+/// round, 0x9c199f98 sums it up. Neither clears the table: the game's CPU stores zeros there. Where guest memory still held 0
+/// (what the GPU counted there before never went back to it) such a store changes nothing, and a refreshed region keeps the
+/// GPU's words the CPU did not change (FIX-GT7-458, FIX-173): the old counts stayed and the new ones went on top, some ten
+/// tables a frame. Draws then had more instances than were seen, and some a first instance past the end of the list (13,087
+/// of 765): zeros for a matrix, the wrong surfaces of single pictures. The table is cleared here when a round starts.
+/// SHADGT_GT7_CLEAR_COUNTERS=0: as before.
+void NativeRenderer::ClearCullCounters(const Shader::Info& stage, u64 program, Stream& s) {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_GT7_CLEAR_COUNTERS");
+        return !(env && env[0] == '0');
+    }();
+    std::optional<AmdGpu::Buffer> table; // the last one it writes: the culling's first is its answer for each instance
+    for (const auto& desc : stage.buffers) {
+        if (desc.IsSpecial() || !desc.is_written) continue;
+        const auto sharp = desc.GetSharp(stage);
+        if (sharp.GetStride() == 8 && sharp.base_address && sharp.GetSize()) table = sharp;
+    }
+    if (!table) return;
+    const VAddr base = table->base_address;
+    static std::vector<VAddr> open; // tables counted into and not summed up yet; the recorder's
+    const auto known = std::ranges::find(open, base);
+    if (program == 0x9c199f98) {
+#ifdef RYGT_VR_DEV
+        if (known == open.end()) {
+            static u32 told = 0;
+            if (told++ < 20) std::fprintf(stderr, "[counters] summed up, not counted: %llx, frame %llu\n", (unsigned long long)base, (unsigned long long)frame);
+        }
+#endif
+        if (known != open.end()) open.erase(known);
+        return;
+    }
+    if (known != open.end()) return;
+    if (open.size() >= 256) open.erase(open.begin());
+    open.push_back(base);
+    const u64 size = table->GetSize();
+    const Region* const region = RegionOver(base, size);
+    const bool inside = region && base >= region->begin && base + size <= region->end && (base & 3) == 0 && (size & 3) == 0;
+#ifdef RYGT_VR_DEV
+    { // DIAG-GT7-785: is it the CPU that clears them?
+        static u64 rounds = 0, outside = 0, not_zero = 0, large = 0, next = 0;
+        static std::vector<u32> words;
+        words.resize(std::min<u64>(size, 1_MB) / 4);
+        ++rounds, outside += !inside, large += size > 64_KB;
+        if (Core::RytyMemory::GuardedCopy(words.data(), reinterpret_cast<const void*>(base), words.size() * 4)) {
+            const auto first = std::ranges::find_if(words, [](u32 w) { return w != 0; });
+            if (first != words.end() && not_zero++ < 20)
+                std::fprintf(stderr, "[counters] guest memory not 0 at the start of a round: %llx+%llx, word %zu is %x, frame %llu%s\n", (unsigned long long)base, (unsigned long long)size, size_t(first - words.begin()), *first, (unsigned long long)frame, in_async ? ", compute queue" : "");
+        }
+        if (frame >= next) {
+            next = frame + 900;
+            std::fprintf(stderr, "[counters] %llu rounds, %llu outside a region, %llu over 64 KB, guest memory not 0 in %llu\n", (unsigned long long)rounds, (unsigned long long)outside, (unsigned long long)large, (unsigned long long)not_zero);
+        }
+    }
+#endif
+    if (!on || !inside) return; // read in guest memory: the game's zeros are there
+    const vk::MemoryBarrier2 before{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                                    .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                                    .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                                    .dstAccessMask = vk::AccessFlagBits2::eTransferWrite};
+    const vk::MemoryBarrier2 after{.srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                                   .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                   .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                                   .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
+    s.cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &before});
+    s.cmd.fillBuffer(vk::Buffer{Handle<VkBuffer_T>(region->buffer->NativeHandle())}, base - region->begin, size, 0);
+    s.cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &after});
+}
+
 void NativeRenderer::DispatchDirect() {
+    const RytyVr::Early::DispatchScope dispatching; // PERF-GT7-769
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DispatchTotal}; // DIAG-SGT-023
     GpuMarkers::ResetInputs(); // DIAG-SGT-474
     YieldToMappingChanges(); // PERF-GTS-368
@@ -647,6 +887,7 @@ void NativeRenderer::DispatchDirect() {
     const ComputePipeline* pipeline = r.AcquireComputePipeline();
     if (!pipeline) {
         NATIVE_DIAGNOSTIC(++stats.no_pipeline);
+        RytyVr::Events::Note("dispatch left out", g_bind_hash); // DIAG-GT7-777
 #if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
         if (r.FrameDumpActive() && r.FrameDumpCollecting()) { // DIAG-SGT-313
             r.FrameDumpEvent(fmt::format("skipped dispatch (no pipeline): cs {:#x}",
@@ -664,7 +905,15 @@ void NativeRenderer::DispatchDirect() {
             reinterpret_cast<std::uintptr_t>(pipeline), 0);
 #endif
     const auto& regs = r.liverpool->DrawRegs();
+#ifdef RYGT_VR_DEV
+    if (RytyVr::LeaveProgramOut('c', pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, frame)) return; // DIAG-GT7-348
+#endif
+#ifdef RYGT_VR_DEV
+    AmdGpu::g_job_kind = 3, AmdGpu::g_job_width = AmdGpu::g_job_height = 0;
+#endif
     MetaClearDispatch(pipeline->GetStage(Shader::SwStage::Compute));
+    const AsyncScope async_scope{*this, &pipeline->GetStage(Shader::SwStage::Compute)}; // FEAT-GT7-300
+    SideJob side{*this, *pipeline}; // PERF-SGT-496
     if (r.FrameDumpActive()) {
         r.FrameDumpDispatch(pipeline->GetStage(Shader::SwStage::Compute), cs_program,
                             false); // NAT-118
@@ -678,15 +927,79 @@ void NativeRenderer::DispatchDirect() {
     bind_phase.emplace(Native::OrderedTiming::BindPhase);
     b.Clear();
     b.push = UserData(regs);
+    // PERF-GT7-734: the depth map is not copied into a picture of which only a tile is written.
+    const u64 bound_program = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
+    const int tile_mode = bound_program == ShadowTileProgram ? ShadowTileMode() : 0;
+    struct TileScope {
+        bool& on;
+        ~TileScope() {
+            on = false;
+        }
+    } tile_scope{tile_dispatch};
+    tile_dispatch = tile_mode == 1 && !in_async && RytyVr::SceneRuns() && cs_program.dim_z == 1 && cs_program.start_x == 0 &&
+                    cs_program.start_y == 0 && cs_program.start_z == 0 && cs_program.num_thread_x.full == 8 &&
+                    cs_program.num_thread_y.full == 8 && cs_program.num_thread_z.full == 1;
+    std::optional<vk::Rect2D> shadow_tile;
     BindStagesStable(pipeline->GetStages(), regs, true, b);
-    WritebacksBefore(b);
+    WritebacksAfterSide(b);
+    if (in_async && std::ranges::any_of(b.sampled, [](const Native::ImageEntry* e) {
+            const bool four_maps = e && e->info.size.width == ::Native::cascade_side && e->info.size.height == ::Native::cascade_side &&
+                                   e->info.resources.layers == 4 && e->info.resources.levels == 1; // PERF-GT7-399
+            return e && (((e->info.size.width > 256 || e->info.size.height > 256) && !four_maps) ||
+                         e->needs_upload.load(std::memory_order_relaxed));
+        })) { // PERF-GT7-318: not the picture AsyncPictureOk looked at
+        LOG_ERROR(Render_Vulkan, "PERF-GT7-318: another picture was bound; the compute queue is off from now on");
+        AsyncCompute::enabled.store(false, std::memory_order_relaxed);
+    }
     if (b.failed) {
         NATIVE_DIAGNOSTIC(++stats.skipped);
         return;
     }
+    if (bound_program == 0xa39432c1) { // PERF-GT7-734
+        static const bool sky_half = [] {
+            const char* env = std::getenv("SHADGT_VR_SKY_HALF");
+            return env && env[0] == '1';
+        }();
+        if (sky_half && RytyVr::SceneRuns() && !b.stored.empty() && b.stored[0] &&
+            SkyRoundRests(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z, b.stored[0]->info.guest_address,
+                          b.stored[0]->write_version.load(std::memory_order_relaxed) == 0, frame)) {
+            NATIVE_DIAGNOSTIC(++stats.skipped);
+            return;
+        }
+    }
+    if (tile_mode != 0 && b.stored.size() == 1 && b.stored[0]) { // PERF-GT7-734
+        const auto& target = *b.stored[0];
+        const auto tile = ShadowTileOf(pipeline->GetStage(Shader::SwStage::Compute), target, cs_program.dim_x, cs_program.dim_y);
+        static u32 told = 0;
+        if (told < 40) {
+            ++told;
+            std::fprintf(stderr, "[vr] shadow map tile: %ux%u groups into %llx %ux%u, %s %d,%d %ux%u, frame %llu\n", u32(cs_program.dim_x),
+                         u32(cs_program.dim_y), (unsigned long long)target.info.guest_address, target.info.size.width, target.info.size.height,
+                         tile ? "tile" : "not a tile as expected", tile ? tile->offset.x : 0, tile ? tile->offset.y : 0,
+                         tile ? tile->extent.width : 0, tile ? tile->extent.height : 0, (unsigned long long)frame);
+        }
+        if (tile_dispatch && tile && ShadowTileReady(target)) shadow_tile = tile;
+    }
+    if (tile_dispatch && !shadow_tile) { // the whole copy after all
+        tile_dispatch = false;
+        for (const auto* stored : b.stored) {
+            if (stored) SyncDepthTwin(*const_cast<Native::ImageEntry*>(stored));
+        }
+    }
     NoteSkippedReads(b, &pipeline->GetStage(Shader::SwStage::Compute)); // FIX-SGT-048
     ReadFillShader(pipeline->GetStage(Shader::SwStage::Compute), b); // NAT-120
     const bool image_work = device->PendingImageInit() || registry->HasPendingUploads();
+#ifdef RYGT_VR_DEV
+    if (RyVr::g_times_on.load(std::memory_order_relaxed)) {
+        const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
+        std::string pictures;
+        for (const auto* e : b.sampled) if (e) pictures += fmt::format(" r{}x{}", e->info.size.width, e->info.size.height);
+        for (const auto* e : b.stored) if (e) pictures += fmt::format(" W{}x{}", e->info.size.width, e->info.size.height);
+        std::fprintf(stderr, "[asc] q%d %llx %ux%ux%u buffers %zu%s dma%d push%d%s\n", int(AmdGpu::t_guest_dispatch.queue),
+                     (unsigned long long)cs.pgm_hash, u32(cs_program.dim_x), u32(cs_program.dim_y), u32(cs_program.dim_z),
+                     b.buffers.size(), b.writes_buffers ? "w" : "", int(cs.uses_dma), int(image_work), pictures.c_str());
+    }
+#endif
 #if !defined(NDEBUG)
     {
         // DIAG-GTS-452: what "image work recorded" is, for listed programs' dispatches.
@@ -700,31 +1013,111 @@ void NativeRenderer::DispatchDirect() {
         ++g_dispatch_work[3];
     }
 #endif
-    PrepareImages();
+    if (!side.taken) PrepareImages(); // (PERF-SGT-496: no pictures in a job of the second queue)
     for (unsigned attempt = 0; b.region_writeback && !RegionPlanValid(*b.region_writeback) && attempt < 4; ++attempt) {
         b.Clear();
         b.push = UserData(regs);
         BindStagesStable(pipeline->GetStages(), regs, true, b);
         if (b.failed) return;
-        WritebacksBefore(b);
+        WritebacksAfterSide(b);
         if (b.failed) return;
         ReadFillShader(pipeline->GetStage(Shader::SwStage::Compute), b);
-        PrepareImages();
+        if (!side.taken) PrepareImages();
     }
     if (b.region_writeback) ValidateRegionPlan(*b.region_writeback);
     const u64 program = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
-    const bool recorded = image_work || s.resource_recording_serial != work_before;
+    // PERF-SGT-496: on the second queue what was recorded for this job ran before the whole list.
+    const bool recorded = !side.taken && (image_work || s.resource_recording_serial != work_before);
+    side.Enter();
     bind_phase.reset();
     Native::OrderedTiming::NoteResolve(recorded); // DIAG-SGT-023
     Native::OrderedTiming::Scope encode_phase{Native::OrderedTiming::EncodePhase};
     const std::optional<u64> texel = b.stored.size() == 1
         ? SameTexelKey(pipeline->GetStage(Shader::SwStage::Compute), b.image_entries)
         : std::nullopt;
-    if (RunNeedsBarrier(s, b, pipeline->GetStage(Shader::SwStage::Compute), recorded, texel)) {
-        GlobalBarrier();
+    bool run_barrier = RunNeedsBarrier(s, b, pipeline->GetStage(Shader::SwStage::Compute), recorded, texel);
+    // PERF-GT7-758: a face of the sky cube need not wait for the others. What the faces read was waited for by the barrier
+    // before the first one, and nothing but faces came since.
+    const auto sky_face = b.stored.size() == 1 && b.stored[0] && !b.writes_buffers
+                              ? SkyFaceOf(pipeline->GetStage(Shader::SwStage::Compute), cs_program.dim_z,
+                                          [this](VAddr at, u64 size) { return r.IsMapped(at, size); })
+                              : std::nullopt;
+    if (run_barrier && sky_face && s.sky_faces != 0 && s.sky_cube == b.stored[0] && !(s.sky_faces >> *sky_face & 1) &&
+        s.run_program == program && s.run_commands == s.commands && s.run_serial == s.resource_recording_serial &&
+        !recorded && writebacks.empty() && !s.buffers_written.foreign && s.attach_dirty.entries.empty() &&
+        std::ranges::none_of(b.sampled, [&](const Native::ImageEntry* e) {
+            const auto& cube = b.stored[0]->info;
+            return e && e->info.guest_address < cube.guest_address + cube.guest_size &&
+                   cube.guest_address < e->info.guest_address + e->info.guest_size;
+        })) {
+        run_barrier = false;
+    }
+    if (!sky_face || (!run_barrier && s.sky_faces == 0)) {
+        s.sky_faces = 0;
+    } else {
+        s.sky_faces = (run_barrier ? 0 : s.sky_faces) | 1u << *sky_face;
+    }
+    s.sky_cube = s.sky_faces ? b.stored[0] : nullptr;
+#ifdef RYGT_VR_DEV
+    if (RyVr::g_times_on.load(std::memory_order_relaxed)) { // DIAG-GT7-819: what orders it after the one before
+        std::string buffers;
+        const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
+        for (const auto& desc : cs.buffers) {
+            if (desc.IsSpecial()) continue;
+            const auto sharp = desc.GetSharp(cs);
+            buffers += fmt::format(" {}{:x}+{:x}", desc.is_written ? "W" : "r", VAddr(sharp.base_address), sharp.GetSize());
+        }
+        std::fprintf(stderr, "[ascb] q%d %llx %s%s%s%s%s async %d%s\n", int(AmdGpu::t_guest_dispatch.queue), (unsigned long long)program, run_barrier ? "BARRIER" : "none",
+                     AmdGpu::t_guest_dispatch.unsynced ? " unsynced" : "", recorded ? " recorded" : "", writebacks.empty() ? "" : " writebacks",
+                     s.run_commands == s.commands && s.run_serial == s.resource_recording_serial ? "" : " serial", int(in_async), buffers.c_str());
+    }
+#endif
+    if (run_barrier) {
+        if (!ComputeBarrier(s, recorded)) GlobalBarrier(); // PERF-GT7-319
     } else {
         EndRendering();
     }
+    if (program == 0x5972569e || program == 0x9c199f98) ClearCullCounters(pipeline->GetStage(Shader::SwStage::Compute), program, s); // FIX-GT7-785
+#ifdef RYGT_VR_DEV
+    // DIAG-GT7-457: the counters before and after the culling, and the arguments made of them.
+    const auto cull_copy = [&](u32 kind, bool written, u32 stride) {
+        const auto& stage = pipeline->GetStage(Shader::SwStage::Compute);
+        std::optional<AmdGpu::Buffer> found;
+        for (const auto& desc : stage.buffers) {
+            if (desc.IsSpecial() || desc.is_written != written) continue;
+            const auto sharp = desc.GetSharp(stage);
+            if (sharp.GetStride() != stride || !sharp.base_address || !sharp.GetSize()) continue;
+            if (!found || sharp.GetSize() < found->GetSize()) found = sharp;
+        }
+        if (!found) return;
+        if (!CullWatch::g_none) CullWatch::g_none = device->CreateBuffer({.size = u64{CullWatch::SlotSize} * CullWatch::Slots,
+            .usage = Native::Rhi::BufferUsageStorage | Native::Rhi::BufferUsageTransferDst, .memory = Native::Rhi::MemoryKind::Readback, .name = "cull watch"});
+        const u32 size = std::min<u64>(found->GetSize(), CullWatch::SlotSize) & ~3u;
+        const auto from = GuestBuffer(found->base_address, size, false);
+        if (!from || !CullWatch::g_none || !CullWatch::g_none->Mapped() || CullWatch::g_copies.size() >= CullWatch::Slots) return;
+        const u32 slot = CullWatch::g_next++ % CullWatch::Slots;
+        s.cmd.copyBuffer(from->first, vk::Buffer{Handle<VkBuffer_T>(CullWatch::g_none->NativeHandle())},
+                         vk::BufferCopy{.srcOffset = from->second, .dstOffset = u64{slot} * CullWatch::SlotSize, .size = size});
+        CullWatch::g_copies.push_back({slot, kind, r.scheduler.CurrentTick() + 1, frame, CullWatch::g_round, CullWatch::g_groups, VAddr(found->base_address), size});
+        if (kind == 2) CullWatch::g_ranges[CullWatch::g_range++ % CullWatch::g_ranges.size()] = {VAddr(found->base_address), found->GetSize(), frame, CullWatch::g_round, from->first, from->second};
+        if (kind == 1) CullWatch::g_counters = {VAddr(found->base_address), found->GetSize(), frame, CullWatch::g_round, from->first, from->second};
+    };
+    static const bool cull_watch = std::getenv("RYGT_CULL_WATCH") != nullptr;
+    if (cull_watch && !in_async) {
+        if (CullWatch::Is(program) || u32(program) == u32(CullWatch::Fill)) CullWatch::Order(program, run_barrier, AmdGpu::t_guest_dispatch.unsynced);
+        if (program == CullWatch::Cull) {
+            if (CullWatch::g_none) CullWatch::Read(CullWatch::g_none->Mapped(), r.scheduler.GetWorkSemaphore()->KnownGpuTick(), frame);
+            CullWatch::Reused(*r.scheduler.GetWorkSemaphore(), frame);
+            ++CullWatch::g_round, CullWatch::g_groups = cs_program.dim_x;
+            cull_copy(0, true, 8);
+        } else if (program == CullWatch::Sum) {
+            cull_copy(1, true, 8);
+        } else if (program == CullWatch::Args) {
+            for (const auto& desc : pipeline->GetStage(Shader::SwStage::Compute).buffers)
+                if (!desc.IsSpecial() && !desc.is_written) CullWatch::Counters(VAddr(desc.GetSharp(pipeline->GetStage(Shader::SwStage::Compute)).base_address), frame);
+        }
+    }
+#endif
     s.run_texels.Note(texel ? b.stored[0]->info.guest_address : 0, texel, !b.stored.empty());
     if (IsSameTexelProgram(program)) {
         for (const auto* entry : b.sampled) {
@@ -826,7 +1219,7 @@ void NativeRenderer::DispatchDirect() {
             b.push=UserData(regs);
             BindStagesStable(pipeline->GetStages(),regs,true,b);
             if (b.failed) { NATIVE_DIAGNOSTIC(++stats.skipped); return; }
-            WritebacksBefore(b);
+            WritebacksAfterSide(b);
             if (b.failed) { NATIVE_DIAGNOSTIC(++stats.skipped); return; }
             PrepareImages();
             GlobalBarrier();
@@ -901,6 +1294,20 @@ void NativeRenderer::DispatchDirect() {
                     transferred = true;
                 }
             }
+        }
+    }
+    static const bool gt7_fill = [] {
+        const char* env = std::getenv("SHADGT_GT7_FILL_TRANSFER");
+        return env && env[0] == '1';
+    }();
+    if (gt7_fill && !transferred && !b.region_writeback && u32(cs.pgm_hash) == 0x8a360b66u && b.fill_pattern &&
+        (*b.fill_pattern)[0] == (*b.fill_pattern)[1] && b.fill_size >= 1_MB && (b.fill_address & 3) == 0 &&
+        (b.fill_size & 3) == 0 && cs_program.dim_y == 1 && cs_program.dim_z == 1 && cs_program.start_x == 0 &&
+        cs_program.num_thread_x.full == 256 && u64(cs_program.dim_x) * 2048 >= b.fill_size &&
+        RegionOver(b.fill_address, b.fill_size)) {
+        if (const auto target = GuestBuffer(b.fill_address, b.fill_size, true); target && (target->second & 3) == 0) {
+            cmdbuf.fillBuffer(target->first, target->second, b.fill_size, (*b.fill_pattern)[0]);
+            transferred = true;
         }
     }
     if (!transferred) {
@@ -1060,6 +1467,13 @@ void NativeRenderer::DispatchDirect() {
         if (pipeline->GetStage(Shader::SwStage::Compute).pgm_hash == GridLastProgram) {
             GridScratch(nullptr, 0, 0); // PERF-SGT-284: the pass is done
         }
+        GpuNote(s, [&](std::string& note) { // DIAG-GT7-749
+            note += fmt::format(" cs {:x} {}x{}x{}", program, u32(cs_program.dim_x), u32(cs_program.dim_y), u32(cs_program.dim_z));
+            for (const auto* stored : b.stored) {
+                if (stored) note += fmt::format(">{:x} {}x{}l{}", stored->info.guest_address, stored->info.size.width, stored->info.size.height,
+                                                stored->info.resources.layers);
+            }
+        });
         if (GpuSegment* seg = GpuSeg()) { // DIAG-GT7-001
             ++seg->dispatches;
             const u64 groups = u64(cs_program.dim_x) * cs_program.dim_y * cs_program.dim_z;
@@ -1073,6 +1487,7 @@ void NativeRenderer::DispatchDirect() {
     SceneTrace::GpuEnd(s.cmd);
     if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-compute-path id={} transfer_rewrite={}",SceneTrace::Id(),transferred));
     NoteWrites(nullptr, b);
+    if (shadow_tile) NoteShadowTile(*b.stored[0], *shadow_tile); // PERF-GT7-734
     for (const auto* stored : b.stored) {
         if (SeqTraced(stored)) {
             // DIAG-208 (diagnosis): with the flattened user data the shader reads its cube and
@@ -1090,6 +1505,12 @@ void NativeRenderer::DispatchDirect() {
                         stored->write_version.load(), static_cast<const void*>(stored), words);
         }
     }
+#ifdef RYGT_VR_DEV
+    if (cull_watch && !in_async && program == CullWatch::Args) {
+        GlobalBarrier();
+        cull_copy(2, true, 20);
+    }
+#endif
     StripDispatch(b); // DIAG-173 (diagnosis)
 #if !defined(NDEBUG)
     if (Native::g_dump_request.exchange(false)) {
@@ -1104,11 +1525,13 @@ void NativeRenderer::DispatchDirect() {
     s.run_commands = s.commands;
     s.run_queue = AmdGpu::t_guest_dispatch.queue; // PERF-SGT-245
     s.run_serial = s.resource_recording_serial;
+    side.Leave(b);
     ChunkFlushCheck();
     Report();
 }
 
 void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+    const RytyVr::Early::DispatchScope dispatching; // PERF-GT7-769
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DispatchTotal}; // DIAG-SGT-023
     GpuMarkers::ResetInputs(); // DIAG-SGT-474
     YieldToMappingChanges(); // PERF-GTS-368
@@ -1127,6 +1550,7 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     const ComputePipeline* pipeline = r.AcquireComputePipeline();
     if (!pipeline) {
         NATIVE_DIAGNOSTIC(++stats.no_pipeline);
+        RytyVr::Events::Note("dispatch left out", g_bind_hash); // DIAG-GT7-777
 #if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
         if (r.FrameDumpActive() && r.FrameDumpCollecting()) { // DIAG-SGT-313
             const auto& cs = r.liverpool->DrawCsRegs();
@@ -1137,6 +1561,12 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         return;
     }
     const auto& regs = r.liverpool->DrawRegs();
+#ifdef RYGT_VR_DEV
+    if (RytyVr::LeaveProgramOut('c', pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, frame)) return; // DIAG-GT7-348
+#endif
+    const AsyncScope async_scope{*this, &pipeline->GetStage(Shader::SwStage::Compute),
+                                 address + offset, std::max<u32>(size, 12)}; // FEAT-GT7-300
+    SideJob side{*this, *pipeline}; // PERF-SGT-496
     if (r.FrameDumpActive()) {
         r.FrameDumpDispatch(pipeline->GetStage(Shader::SwStage::Compute),
                             r.liverpool->DrawCsRegs(), true); // NAT-118
@@ -1166,19 +1596,20 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
             return;
         }
     }
-    WritebacksBefore(b);
+    WritebacksAfterSide(b);
     if (b.failed) return;
-    PrepareImages();
+    if (!side.taken) PrepareImages();
     for (unsigned attempt = 0; b.region_writeback && !RegionPlanValid(*b.region_writeback) && attempt < 4; ++attempt) {
         b.Clear();
         b.push = UserData(regs);
         BindStagesStable(pipeline->GetStages(), regs, true, b);
         if (b.failed) return;
-        WritebacksBefore(b);
+        WritebacksAfterSide(b);
         if (b.failed) return;
-        PrepareImages();
+        if (!side.taken) PrepareImages();
     }
     if (b.region_writeback) ValidateRegionPlan(*b.region_writeback);
+    side.Enter();
     GlobalBarrier();
     if (b.region_writeback) {
         ApplyRegionWritebackFallback(*b.region_writeback);
@@ -1229,6 +1660,7 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     s.buffers_written = true;
     NATIVE_DIAGNOSTIC(++stats.dispatches);
     ++s.commands;
+    side.Leave(b);
     ChunkFlushCheck();
 }
 
@@ -1247,6 +1679,55 @@ void NativeRenderer::ResolveDraw(const AmdGpu::Regs& regs) {
     if (!src || !dst) {
         return;
     }
+    // FIX-GT7-427: GT7 resolves the car mirrors' picture (1024x256, a layer an eye) one eye at a time. The
+    // left eye's names one layer, for which Find makes a picture of its own beside the two-layer one that
+    // the later passes draw into and the mirror's glass reads: the left eye's mirrors stayed dark.
+    // SHADGT_VR_RESOLVE_LAYERS=0: as before.
+    static const bool resolve_layers = [] {
+        const char* env = std::getenv("SHADGT_VR_RESOLVE_LAYERS");
+        return !(env && env[0] == '0');
+    }();
+    if (resolve_layers && RytyVr::InStereo() && dst->info.resources.layers == 1 && dst->info.resources.levels == 1 &&
+        (src->info.resources.layers == 2 ||
+         // FIX-GT7-823: GT7 1.73 draws the left eye's mirrors into a picture of one layer, 1.71 both eyes' into one of two.
+         RytyVr::IsMirrorPicture(dst->info.size.width, dst->info.size.height, 2)) &&
+        dst_desc.view_info.range.base.layer == 0) {
+        const auto& one = dst->info;
+        if (Native::ImageEntry* both = registry->FindExisting(one.guest_address, [&](const Native::ImageEntry& entry) {
+                const auto& c = entry.info;
+                return !entry.from_cpu && entry.image && !entry.reused.load(std::memory_order_relaxed) &&
+                       c.resources.layers == 2 && c.resources.levels == 1 && !c.props.is_depth && c.num_samples == 1 &&
+                       c.pixel_format == one.pixel_format && c.pitch == one.pitch && c.tile_mode == one.tile_mode &&
+                       c.size.width >= one.size.width && c.size.height >= one.size.height;
+            })) {
+            both->last_use.store(frame, std::memory_order_relaxed);
+            dst = both;
+        }
+    }
+#ifdef RYGT_VR_DEV
+    if (RytyVr::InStereo()) { // DIAG-GT7-822: each kind of resolve in a race once, and what lies at its result's address
+        static std::mutex told_mutex;
+        static std::set<std::array<u64, 4>> told;
+        const std::array<u64, 4> kind{src->info.guest_address, dst->info.guest_address,
+            u64(src_desc.view_info.range.base.layer) << 32 | dst_desc.view_info.range.base.layer,
+            u64(src->info.resources.layers) << 32 | dst->info.resources.layers};
+        std::scoped_lock told_lock{told_mutex};
+        if (told.size() < 60 && told.insert(kind).second) {
+            const auto tell = [](const char* what, const Native::ImageEntry& entry) {
+                const auto& i = entry.info;
+                std::fprintf(stderr, "[vr] DIAG-GT7-822   %s %llx %ux%u samples %u layers %u pitch %u tiles %u %s, written %llu, reused %u, cpu %u, used %u\n", what,
+                             (unsigned long long)i.guest_address, i.size.width, i.size.height, i.num_samples, i.resources.layers, i.pitch, u32(i.tile_mode),
+                             vk::to_string(i.pixel_format).c_str(), (unsigned long long)entry.write_version.load(), u32(entry.reused.load()), u32(entry.from_cpu),
+                             u32(entry.last_use.load()));
+            };
+            std::fprintf(stderr, "[vr] DIAG-GT7-822 resolve, frame %u: layer %u to %u, extents %u and %u, names %ux%u and %ux%u\n", u32(frame),
+                         src_desc.view_info.range.base.layer, dst_desc.view_info.range.base.layer, src_desc.view_info.range.extent.layers,
+                         dst_desc.view_info.range.extent.layers, src_desc.info.size.width, src_desc.info.size.height, dst_desc.info.size.width, dst_desc.info.size.height);
+            tell("from", *src), tell("to", *dst);
+            registry->FindExisting(dst->info.guest_address, [&](const Native::ImageEntry& entry) { tell("there", entry); return false; });
+        }
+    }
+#endif
     // GT7-UW: a resolve of a picture drawn with depth this frame (a race's minimaps are drawn
     // with MSAA and resolved before the HUD shows them) passes that on to its result.
     if (HudSplitOn()) {

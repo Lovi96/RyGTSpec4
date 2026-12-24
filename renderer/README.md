@@ -55,6 +55,43 @@ which the RyGT launcher sets from GT7's options (and its Advanced page, per game
   presentation below the refresh rate; it does not increase rendering throughput.
   `SHADGT_FAST_FLIPS=0` restores presentation on vblank ticks. The explicit `=1` override is still
   available; other rendering modes and frame generation keep their previous default.
+- Race rate (FEAT-GT7-317, `SHADGT_RACE_RATE`, the launcher's Race frame rate above 60;
+  experimental, GT7 1.71 and 1.73): GT7 takes one step of its race per vblank, always 1/59.94 s long, so
+  60 Hz was the most it could show and a faster vblank only sped it up. With `30` to `240` (`60` is
+  the game's own) an offline race shows up to that many pictures a second at its normal speed, each
+  with a race step of its own that is as long as the pictures are, or with two or more where that
+  would be longer than the game's own: `30` is for graphics cards that do not reach 60. GT7 gets the
+  vblank of a screen with a variable refresh rate for that: it comes when the renderer can begin the
+  next picture. No step is much shorter than 1/240 s or longer than the game's own, so the physics
+  get no length they have not been driven with, and from one to the next the length hardly changes.
+  Every picture takes one update, because the game moves some things by a fixed share with each. Two
+  parts of the physics only suit the game's own step. How the driveline twists let the driven wheels
+  swing against the road above 60, which was heard, and the computer's cars shift up and down; two
+  of its terms are now worked out as with that step. And where two cars meet the game works with a
+  single point: with its own step they are some way in each other by then and it is near the middle
+  of the door, with shorter ones it was where they touched first, so above 60 hits turned the car
+  and threw it. Contacts are now looked for and solved once per tick, and only the motion has every
+  step. The turn away from a wall that the game gives the player's car after a hard hit, some with
+  each step, goes by the length of the step. Counters that took a step for 1/60 s go by the race's
+  clock now, among them the path behind a car that gives others its slipstream, how long light
+  damage lasts, how long a car is off the course or stuck until it is put back, and the time until
+  the warning about the wrong way. The race's referee goes back over its last steps to judge flags,
+  overtaking and hits, and gets one per tick. How far throttle, brake and handbrake go in a step is
+  a table that the game makes when it sets a race up, with its own step; at 240 the brake was all
+  the way down in 25 ms instead of 100, so the table is made anew for each length. Traction control
+  goes by how fast a car's slide changes from step to step and mistook the pushes along a wall for a
+  spin, so that is spread over a tick. The race's clock keeps ticks of 1/60 s, which rules and
+  replays count; one that falls into a step comes with its end, and what the replay's recorder
+  writes of the cars is turned back to the tick. Lap times come from a counter of whole 1/3000 s
+  that left out what a step has over those, so above 60 laps were up to four hundredths too short;
+  it now counts as much as the clock. A ghost's replay still has 60 frames a second, and the ghost
+  is shown between two of them. The way is flyingkangooroo's, from the VR work (PR 405). With a
+  slower graphics card the race keeps its speed down to 15 pictures a second. Physics and computer
+  drivers cost the CPU as much more as there are updates; a PC that is too slow for more than 60
+  pictures a second goes on with the game's own 60. Menus, also the pause menu, replays and online
+  races stay at 60, and `SHADGT_FPS_LOCK` does not hold such a race. A diagnostics build compares it
+  with the game's own 60 in one race: `SHADGT_DIAG_RACE_RATE=20` lets them take turns of 20 s and
+  logs the race clock, pictures and steps per second of each.
 
 ## Build
 

@@ -362,6 +362,23 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
         if (pending != pending_listings.end()) {
             const bool skip = SkipTranslationWait(sw_stage, params);
             const bool may_skip = regs_override != nullptr || defer_misses || skip;
+            // PERF-GT7-810: the list of a program's stored translations is a file read; a race's draw
+            // waits for it within the stored pipelines' limits instead of being left out at once.
+            // In the lookup's first pass (defer_misses) already: a stage left out there ends the
+            // draw's lookup (translation_skipped), no second pass comes.
+            if (skip && !regs_override &&
+                pending->second.wait_for(std::chrono::seconds{0}) != std::future_status::ready) {
+                bool listed = false;
+                if (StoredBackstopOn()) {
+                    const auto start = std::chrono::steady_clock::now();
+                    listed = pending->second.wait_for(ReleasedRebuildWait()) == std::future_status::ready;
+                    NoteRebuildWaited(std::chrono::steady_clock::now() - start);
+                }
+                if (RytyGtsInRace()) {
+                    (listed ? race_preload.lists_waited : race_preload.lists_left_out)
+                        .fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             if (may_skip && pending->second.wait_for(std::chrono::seconds{0}) != std::future_status::ready) {
                 if (t_promote_skipped && !regs_override) { // FIX-SGT-048
                     store_readers->Prioritize(params.hash);
@@ -847,6 +864,11 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
         // queued for it, so it sets no deferred_miss: with one, the key builder looked each such
         // draw up again up to 8 times, with a read-ahead (094b's race at the wall: 13.5 fps).
         if (!WalkerTranslationAllowed(params.hash, hw_stage)) {
+            return std::make_tuple(nullptr, vk::ShaderModule{}, u64{0});
+        }
+        // FEAT-SGT-127: while a preparation tour runs, nothing new is translated, so nothing is
+        // stored and no menu pipeline is built for what it loads; the draw is skipped.
+        if (ShaderCapture::HoldsTranslations()) {
             return std::make_tuple(nullptr, vk::ShaderModule{}, u64{0});
         }
         const bool unlocked = t_required_lookup_lock && UnlockedShadersEnabled() && !read_ahead &&

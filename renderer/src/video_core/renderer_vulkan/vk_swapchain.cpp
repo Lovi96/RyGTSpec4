@@ -226,7 +226,14 @@ bool os_check = false;
                 std::this_thread::sleep_for(std::chrono::seconds{1});
                 const s64 now = SteadyNanoseconds();
                 const auto calls = WatchedCalls();
-                const bool work_lost = lost_work.Tick(calls, now);
+                // FIX-GT7-786: a reset takes Windows' own device with it. While that one answers, the wait is more likely
+                // for work this process was too slow to hand over: with the drive kept busy by a download a race start
+                // stood still for more than 10 s, and the game was closed just before it went on.
+                bool device_answers = false;
+#ifdef _WIN32
+                device_answers = os_check && os_probe.RemovedReason() == S_OK;
+#endif
+                const bool work_lost = lost_work.Tick(calls, now, device_answers ? 6 : 1);
                 GpuMarkers::Tick(); // DIAG-SGT-473
                 const auto [since, call, work] = OldestCall(calls, false);
                 if (since == 0 || (now - since) < 5'000'000'000) {

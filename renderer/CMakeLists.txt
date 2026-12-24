@@ -1238,12 +1238,15 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/vk_pipeline_cache_keys.cpp
                src/video_core/renderer_vulkan/vk_pipeline_cache_stored.cpp
                src/video_core/renderer_vulkan/vk_pipeline_cache_prewarm.cpp
+               src/video_core/renderer_vulkan/vk_pipeline_cache_race_preload.cpp
                src/video_core/renderer_vulkan/vk_pipeline_cache_modules.cpp
                src/video_core/renderer_vulkan/vk_pipeline_cache_translation.cpp
                src/video_core/renderer_vulkan/vk_pipeline_cache_programs.cpp
                src/video_core/renderer_vulkan/vk_pipeline_cache_retention.cpp
                src/video_core/renderer_vulkan/vk_pipeline_cache_internal.h
                src/video_core/renderer_vulkan/vk_pipeline_cache.h
+               src/video_core/renderer_vulkan/shader_capture.cpp
+               src/video_core/renderer_vulkan/shader_capture.h
                src/video_core/renderer_vulkan/vk_shader_program.h
                src/video_core/renderer_vulkan/vk_pipeline_common.cpp
                src/video_core/renderer_vulkan/vk_pipeline_common.h
@@ -1278,8 +1281,15 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/vk_scheduler.cpp
                src/video_core/renderer_vulkan/vk_scheduler.h
                src/video_core/renderer_vulkan/vk_command_stream.h
+               src/video_core/renderer_vulkan/vk_async_compute.cpp
+               src/video_core/renderer_vulkan/vk_async_compute.h
                src/video_core/renderer_vulkan/vk_semaphore.cpp
                src/video_core/renderer_vulkan/vk_semaphore.h
+               src/video_core/renderer_vulkan/card_time.h
+               src/video_core/renderer_vulkan/second_queue.h
+               src/video_core/renderer_vulkan/frame_copy.h
+               src/video_core/renderer_vulkan/frame_pages.h
+               src/video_core/renderer_vulkan/buffer_families.h
                src/video_core/renderer_vulkan/vk_shader_hle.cpp
                src/video_core/renderer_vulkan/vk_shader_hle.h
                src/video_core/renderer_vulkan/vk_shader_util.cpp

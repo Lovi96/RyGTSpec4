@@ -55,6 +55,12 @@ add_host_shader(post_process.frag post_process_frag)
 add_host_shader(post_process.frag post_process_map_frag GT7_HDR_MAPS=1) # FIX-GT7-302
 add_host_shader(menu_edges.comp menu_edges_comp) # FEAT-SGT-235
 add_host_shader(hud_bar.comp hud_bar_comp) # FEAT-SGT-235
+add_host_shader(vr_focus.comp vr_focus_comp) # FEAT-GT7-300
+add_host_shader(vr_focus.comp vr_focus_aa_comp VR_AA=1) # GFX-GT7-362
+add_host_shader(vr_aa.comp vr_aa_comp) # GFX-GT7-362
+add_host_shader(vr_taa.frag vr_taa_frag) # GFX-GT7-430
+add_host_shader(vr_spray.frag vr_spray_frag) # GFX-GT7-787
+add_host_shader(vr_panel.comp vr_panel_comp) # FEAT-GT7-318
 
 foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)

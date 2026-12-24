@@ -18,6 +18,10 @@ constexpr std::uint16_t VendorSimagic = 0x3670;  // Simagic EVO bases
 constexpr std::uint16_t VendorThrustmaster = 0x044F;
 constexpr std::uint16_t VendorPxn = 0x36E6;  // FIX-RT-167
 constexpr std::array PxnWheels{std::uint16_t{0x400D}};  // FIX-RT-167
+// FIX-RT-169: the Simucube Link Hub, through which a Simucube 3 base reports. SDL's own wheel list has the Simucube 1 and 2
+// (0d5a, 0d5f, 0d60, 0d61). Not the whole vendor: 0x16d0 is shared by many makers.
+constexpr std::uint16_t VendorSimucube = 0x16D0;
+constexpr std::array SimucubeWheels{std::uint16_t{0x0D66}};
 // Simagic's Alpha EVO bases (3670:0500-0502; 0500 is the Alpha EVO Sport). SDL's own wheel list
 // only has the older Simagic bases (0483:0522). Not the whole vendor: 0x3670 also covers Simagic's
 // pedals and shifters.
@@ -146,6 +150,7 @@ bool WheelInput::IsWheel(int deviceIndex) {
     return vendor == VendorMoza || vendor == VendorFanatec || isLogitechWheel(vendor, product) ||
            (vendor == VendorSimagic && contains(SimagicEvoWheels, product)) ||
            (vendor == VendorPxn && contains(PxnWheels, product)) ||  // FIX-RT-167
+           (vendor == VendorSimucube && contains(SimucubeWheels, product)) ||  // FIX-RT-169
            isThrustmasterWheel(vendor, SDL_JoystickGetDeviceType(deviceIndex));
 }
 

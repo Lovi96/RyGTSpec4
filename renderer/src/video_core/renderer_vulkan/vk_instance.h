@@ -120,6 +120,19 @@ public:
         return graphics_queue;
     }
 
+    /// FEAT-GT7-300: a queue of a family that only computes, for guest compute beside the graphics
+    /// work; null when there is none or nothing wants it.
+    vk::Queue GetAsyncComputeQueue() const {
+        return async_compute_queue;
+    }
+    u32 GetAsyncComputeFamily() const {
+        return async_compute_family;
+    }
+    /// PERF-SGT-496: a queue of the same family for GT7's depth grid, or none.
+    vk::Queue GetSecondQueue() const {
+        return second_queue;
+    }
+
     vk::Queue GetPresentQueue() const {
         return present_queue;
     }
@@ -389,6 +402,11 @@ public:
 
     /// Returns true if VK_NV_framebuffer_mixed_samples or
     /// VK_AMD_mixed_attachment_samples is supported
+    /// FEAT-GT7-300: game pipelines take a shading rate attachment (VR's foveated rendering).
+    bool IsShadingRateAttachmentOn() const {
+        return shading_rate_attachment;
+    }
+
     bool IsMixedDepthSamplesSupported() const {
         return nv_framebuffer_mixed_samples || amd_mixed_attachment_samples;
     }
@@ -818,6 +836,10 @@ private:
     std::unordered_map<vk::Format, vk::FormatProperties3> format_properties;
     TracyVkCtx profiler_context{};
     u32 queue_family_index{0};
+    u32 vr_copy_family{~0u}, vr_copy_index{}; // PERF-GT7-369: the queue that copies pictures to the headset
+    u32 async_compute_family{~0u};
+    vk::Queue async_compute_queue{};
+    vk::Queue second_queue{}; ///< PERF-SGT-496
     bool custom_border_color{};
     bool fragment_shader_barycentric{};
     bool amd_shader_explicit_vertex_parameter{};
@@ -828,6 +850,7 @@ private:
     bool conditional_rendering{}; ///< FIX-SGT-314
     bool depth_clip_enable{};
     bool dynamic_state_3{};
+    bool shading_rate_attachment{};
     bool shader_object{}; ///< SO-001
     bool shader_object_tessellation{}; ///< SO-003
     bool shader_independent_sets{};     ///< SO-006

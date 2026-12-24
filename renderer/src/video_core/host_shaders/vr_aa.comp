@@ -1,0 +1,34 @@
+// SPDX-FileCopyrightText: Copyright 2026 RyGT Team
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// GFX-GT7-362 (ryty_gpu/ryty_vr.cpp): the eyes' wide view for the headset, with its edges smoothed.
+
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2DArray eyes;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2DArray shown;
+layout(push_constant) uniform Post { float sharpen; uint smooth_edges; float reach; float dither; uint frame; };
+
+int layer;
+vec3 Fetch(ivec2 at) {
+    return texelFetch(eyes, ivec3(at, layer), 0).rgb;
+}
+#include "vr_fxaa.glsl"
+
+void main() {
+    const ivec3 at = ivec3(gl_GlobalInvocationID);
+    const ivec3 size = imageSize(shown);
+    if (any(greaterThanEqual(at, size))) {
+        return;
+    }
+    layer = at.z;
+    vec3 colour = smooth_edges != 0 ? Smoothed(at.xy, size.xy) : Fetch(at.xy);
+    if (sharpen > 0.0) {
+        colour = clamp(colour + Sharpened(at.xy, size.xy, sharpen, reach) - Fetch(at.xy), 0.0, 1.0);
+    }
+    imageStore(shown, at, vec4(Dithered(colour, uvec3(at), frame, dither), 1.0));
+}

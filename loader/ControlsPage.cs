@@ -1197,6 +1197,11 @@ namespace RyGT
             wheelExtras.Controls.Add(new SettingRow("Strength", WheelSlider(0, 200, 5, "%", () => wheel.Gain, v => wheel.Gain = v)));
             wheelExtras.Controls.Add(new SettingRow("Damping", WheelSlider(0, 100, 5, "%", () => wheel.Damping, v => wheel.Damping = v)));
             wheelExtras.Controls.Add(new SettingRow("Road detail", WheelSlider(0, 200, 5, "%", () => wheel.Detail, v => wheel.Detail = v)));
+            if (game.TitleId == GameInfo.GT7.TitleId) // FEAT-GT7-450: the renderer plays GT7's force
+            {
+                wheelExtras.Controls.Add(new SettingRow("Smoothing", WheelSlider(0, 100, 5, "%", () => wheel.Smoothing, v => wheel.Smoothing = v)));
+                wheelExtras.Controls.Add(Note("Joins the steps in the game's force. Higher is smoother but a little later: 50% adds about a hundredth of a second."));
+            }
             var reverse = new ToggleRow { Text = "Reverse the force direction", Checked = wheel.InvertForces };
             reverse.CheckedChanged += delegate { wheel.InvertForces = reverse.Checked; SaveWheel(); };
             wheelExtras.Controls.Add(reverse);
@@ -1838,6 +1843,7 @@ namespace RyGT
 
         void TickWheel()
         {
+            wheel.WatchGame(); // FIX-GT7-790
             List<Wheel.Device> found;
             Wheel.Device primary;
             bool detected;
@@ -1853,7 +1859,7 @@ namespace RyGT
                 if (row.Source != null) steering = wheel.Live(row) / 1000f - 0.5f;
             }
             pill.Show(primary != null, primary != null ? primary.Name : "No wheel found",
-                      primary != null ? (primary.IsWheel ? "Wheel connected" : "Joystick connected") : wheel.Probing ? "Plug it in and start its software" : "Probe not running");
+                      primary != null ? (primary.IsWheel ? "Wheel connected" : "Joystick connected") : wheel.Paused ? "Paused while the game runs" : wheel.Probing ? "Plug it in and start its software" : "Probe not running");
             if (rawInput.Text != raw) rawInput.Text = raw.Length > 0 ? raw : "Nothing yet.";
             // The drawn wheel turns as far as yours (half the rotation each way).
             wheelView.WheelAngle = steering * wheel.Rotation;

@@ -5,9 +5,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <vector>
 #include <fmt/format.h>
 #include "common/logging/log.h"
@@ -31,6 +33,7 @@ struct Desc {
     Kind kind{};
     u64 frame{}, key{}, detail{};
     std::array<u64, ProgramCount> programs{};
+    bool async{};
 };
 struct Entry {
     std::atomic<u32> id{};
@@ -75,11 +78,43 @@ std::string Describe(u32 id, const Desc& e) {
                                 e.detail >> 42);
         }
         break;
+    case Kind::Command: // DIAG-GT7-300
+        text = fmt::format("#{} {} at {}:{}, {:#x} {:#x} {:#x} {:#x} {:#x}", id,
+                           reinterpret_cast<const char*>(e.frame),
+                           reinterpret_cast<const char*>(e.key), e.detail, e.programs[0],
+                           e.programs[1], e.programs[2], e.programs[3], e.programs[4]);
+        break;
     default:
         text = fmt::format("#{} (unknown kind)", id);
         break;
     }
     return text;
+}
+
+// DIAG-GT7-300: a copy, clear, fill, blit or the renderer's own dispatch.
+u32 BeginCommand(const CmdBuf& cmd, const char* what, const std::source_location& where,
+                 const std::array<u64, 5>& values) {
+    u32 id = g_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (id == 0) id = g_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+    Entry& e = g_entries[id % SlotCount];
+    e.id.store(0, std::memory_order_release);
+    e.d.kind = Kind::Command;
+    e.d.frame = reinterpret_cast<u64>(what);
+    e.d.key = reinterpret_cast<u64>(where.file_name());
+    e.d.detail = where.line();
+    e.d.programs = values;
+    e.d.async = t_async;
+    e.id.store(id, std::memory_order_release);
+    const vk::Buffer buffer = g_buffer;
+    const vk::DeviceSize offset = vk::DeviceSize{id % SlotCount} * 2 * sizeof(u32);
+    cmd.Invoke([buffer, offset, id](vk::CommandBuffer c) {
+        c.writeBufferMarkerAMD(vk::PipelineStageFlagBits::eTopOfPipe, buffer, offset, id);
+    });
+    return id;
+}
+
+void EndCommand(const CmdBuf& cmd, u32 id) {
+    End(cmd, id);
 }
 
 // A copy of a slot's description, if it still holds `id` (the recorders may be overwriting it).
@@ -310,6 +345,7 @@ void Setup(const Instance& instance, bool coherent) {
     g_memory = device_memory;
     g_markers = static_cast<const volatile u32*>(mapped);
     g_on = true;
+    g_command_marks = {BeginCommand, EndCommand}; // DIAG-GT7-300
     const auto flags = memory.memoryTypes[type].propertyFlags;
     LOG_WARNING(Render_Vulkan,
                 "DIAG-SGT-473: GPU markers on: each draw and dispatch writes one before and one "
@@ -328,6 +364,7 @@ u32 Begin(CmdBuf cmd, Kind kind, u64 frame, u64 pipeline_key,
     e.d.frame = frame;
     e.d.key = pipeline_key;
     e.d.detail = detail;
+    e.d.async = t_async;
     for (u32 i = 0; i < ProgramCount; ++i) {
         e.d.programs[i] = i < programs.size() && programs[i] ? programs[i]->pgm_hash : 0;
     }
@@ -365,6 +402,16 @@ void End(CmdBuf cmd, u32 id) {
     });
 }
 
+s64 NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+u32 Newest() {
+    return g_sequence.load(std::memory_order_acquire);
+}
+
 void Report(bool device_lost, const char* note) {
     if (!g_on) return;
     if (!note && (device_lost ? g_lost_reported.test_and_set() : g_stall_reports.fetch_add(1) >= 8)) {
@@ -378,6 +425,8 @@ void Report(bool device_lost, const char* note) {
         Desc entry;
     };
     std::vector<Started> unfinished;
+    // PERF-GT7-332: never started although later work finished: the compute queue's list that hangs.
+    std::vector<Started> overtaken;
     u32 unfinished_count = 0, not_started = 0, last_finished = 0;
     Desc last_finished_entry{};
     for (u32 back = 0; back < span; ++back) {
@@ -393,6 +442,9 @@ void Report(bool device_lost, const char* note) {
         }
         if (began != id) {
             if (!last_finished) ++not_started;
+            else if (Started waiting{.id = id}; overtaken.size() < 4096 && Read(id, waiting.entry)) {
+                overtaken.push_back(waiting);
+            }
             continue;
         }
         ++unfinished_count;
@@ -404,6 +456,33 @@ void Report(bool device_lost, const char* note) {
                  "{} without finishing them; {} recorded after the last one it finished were not "
                  "started (or not submitted)",
                  why, span, unfinished_count, not_started);
+    if (const auto tell = g_tell_async.load()) tell();
+    TellBindings();
+    for (u32 back = 0, shown = 0; back < span && shown < 60; ++back) {
+        const u32 id = newest - back;
+        if (Desc d; Read(id, d) && d.async) {
+            ++shown;
+            LOG_CRITICAL(Render_Vulkan, "PERF-GT7-332:   compute queue, {}: {}",
+                         g_markers[id % SlotCount * 2 + 1] == id ? "finished"
+                         : g_markers[id % SlotCount * 2] == id   ? "STARTED"
+                                                                 : "not started",
+                         Describe(id, d));
+        }
+    }
+    std::ranges::sort(overtaken, {}, &Started::id);
+    for (size_t i = 0; i < overtaken.size() && i < 40; ++i) {
+        LOG_CRITICAL(Render_Vulkan, "DIAG-SGT-473:   never started ({} such): {}", overtaken.size(),
+                     Describe(overtaken[i].id, overtaken[i].entry));
+        if (DrawInputs inputs; i < 4 && ReadInputs(overtaken[i].id, inputs)) LogInputs(inputs);
+    }
+    // DIAG-GT7-300: what was recorded after the last one finished.
+    for (u32 i = 1; last_finished && i <= 12 && last_finished + i <= newest; ++i) {
+        Desc d;
+        if (Read(last_finished + i, d)) {
+            LOG_CRITICAL(Render_Vulkan, "DIAG-SGT-473:   recorded later: {}",
+                         Describe(last_finished + i, d));
+        }
+    }
     // Oldest first: the oldest one the GPU started and never finished is the likeliest to hold
     // the rest up (later ones may only be waiting for it).
     std::ranges::sort(unfinished, {}, &Started::id);
@@ -467,6 +546,100 @@ void Report(bool device_lost, const char* note) {
         }
     }
     if (read_memory) LogMemoryNow(memory_of);
+}
+
+namespace {
+struct Binding {
+    u64 base, size, object;
+    s64 ms;
+    u32 object_type;
+    bool bound, internal;
+};
+constexpr size_t BindingCount = 1u << 20;
+std::mutex g_bindings_mutex;
+std::vector<Binding> g_bindings;
+size_t g_next_binding = 0;
+
+VKAPI_ATTR vk::Bool32 VKAPI_CALL AddressCallback(
+    vk::DebugUtilsMessageSeverityFlagBitsEXT, vk::DebugUtilsMessageTypeFlagsEXT,
+    const vk::DebugUtilsMessengerCallbackDataEXT* data, void*) {
+    for (auto* next = static_cast<const vk::BaseInStructure*>(data->pNext); next;
+         next = next->pNext) {
+        if (next->sType != vk::StructureType::eDeviceAddressBindingCallbackDataEXT) continue;
+        const auto& report =
+            *reinterpret_cast<const vk::DeviceAddressBindingCallbackDataEXT*>(next);
+        Binding entry{report.baseAddress, report.size, 0, NowMs(), 0,
+                      report.bindingType == vk::DeviceAddressBindingTypeEXT::eBind,
+                      bool(report.flags & vk::DeviceAddressBindingFlagBitsEXT::eInternalObject)};
+        if (data->objectCount) {
+            entry.object = data->pObjects[0].objectHandle;
+            entry.object_type = static_cast<u32>(data->pObjects[0].objectType);
+        }
+        std::scoped_lock lock{g_bindings_mutex};
+        if (g_bindings.size() < BindingCount) {
+            g_bindings.push_back(entry);
+        } else {
+            g_bindings[g_next_binding++ % BindingCount] = entry;
+        }
+    }
+    return false;
+}
+} // namespace
+
+void ListenToAddresses(vk::Instance instance) {
+    const auto [result, messenger] =
+        instance.createDebugUtilsMessengerEXT(vk::DebugUtilsMessengerCreateInfoEXT{
+            .messageSeverity = vk::DebugUtilsMessageSeverityFlagBitsEXT::eInfo |
+                               vk::DebugUtilsMessageSeverityFlagBitsEXT::eVerbose |
+                               vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning |
+                               vk::DebugUtilsMessageSeverityFlagBitsEXT::eError,
+            .messageType = vk::DebugUtilsMessageTypeFlagBitsEXT::eDeviceAddressBinding,
+            .pfnUserCallback = AddressCallback,
+        });
+    LOG_WARNING(Render_Vulkan, "DIAG-GT7-300: GPU address reports: {}", vk::to_string(result));
+}
+
+void TellBindings() {
+    std::scoped_lock lock{g_bindings_mutex};
+    const s64 now = NowMs();
+    const size_t count = g_bindings.size();
+    for (size_t back = 0; back < std::min<size_t>(count, 40); ++back) {
+        const size_t at = count < BindingCount ? count - 1 - back : (g_next_binding - 1 - back) % BindingCount;
+        const Binding& b = g_bindings[at];
+        LOG_WARNING(Render_Vulkan, "PERF-GT7-332:   memory {} {} ms ago: {:#x}+{:#x} {}{}", b.bound ? "bound" : "freed",
+                    now - b.ms, b.base, b.size, vk::to_string(static_cast<vk::ObjectType>(b.object_type)),
+                    b.internal ? " (the driver's own)" : "");
+    }
+}
+
+void ReportAddress(u64 address) {
+    std::scoped_lock lock{g_bindings_mutex};
+    const s64 now = NowMs();
+    const size_t count = g_bindings.size();
+    const auto log = [&](const char* what, const Binding& b) {
+        LOG_CRITICAL(Render_Vulkan,
+                     "DIAG-GT7-300:   {} {:.3f} s ago: {} {:#x}+{:#x}, {} {:#x}{}", what,
+                     double(now - b.ms) / 1000.0, b.bound ? "bound" : "unbound", b.base, b.size,
+                     vk::to_string(static_cast<vk::ObjectType>(b.object_type)), b.object,
+                     b.internal ? " (internal)" : "");
+    };
+    LOG_CRITICAL(Render_Vulkan, "DIAG-GT7-300: {:#x}, among {} address reports:", address, count);
+    u32 shown = 0;
+    const Binding *below = nullptr, *above = nullptr;
+    for (size_t back = 0; back < count; ++back) {
+        const size_t at = count < BindingCount ? count - 1 - back
+                                               : (g_next_binding - 1 - back) % BindingCount;
+        const Binding& b = g_bindings[at];
+        if (address >= b.base && address - b.base < b.size) {
+            if (shown++ < 16) log("held it", b);
+        } else if (b.base <= address) {
+            if (!below || b.base > below->base) below = &b;
+        } else if (!above || b.base < above->base) {
+            above = &b;
+        }
+    }
+    if (below) log("next below", *below);
+    if (above) log("next above", *above);
 }
 
 } // namespace Vulkan::GpuMarkers

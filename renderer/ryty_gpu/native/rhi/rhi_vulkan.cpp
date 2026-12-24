@@ -1,4 +1,5 @@
 #include "ryty_gpu/native/rhi/completed_owner_release.h"
+#include "ryty_gpu/native/cascade_side.h"
 #include "ryty_gpu/native/pending_image_work.h"
 #include "ryty_gpu/native/descriptor_dead_handles.h"
 #include "ryty_gpu/native/descriptor_update_batch.h"
@@ -30,6 +31,8 @@
 #include "ryty_gpu/native/rhi/rhi_vulkan.h"
 #include "ryty_gpu/native/rhi/completed_resource_worker.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/buffer_families.h"
+#include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -41,11 +44,27 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "ryty_gpu/ryty_vr_focus.h"
 #undef near
 #undef far
 #endif
 
 namespace Native::Rhi {
+#ifdef RYGT_VR_DEV
+namespace {
+/// DIAG-GT7-805: what was made on the card that is large or was slow to make
+struct BigMade {
+    u64 size;
+    std::string name;
+    std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
+    u64 tick = std::chrono::duration_cast<std::chrono::milliseconds>(from.time_since_epoch()).count();
+    ~BigMade() {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+        if (size >= (u64{48} << 20) || ms > 5) std::fprintf(stderr, "[made] at %llu: %llu MiB in %.1f ms, %s\n", static_cast<unsigned long long>(tick), static_cast<unsigned long long>(size >> 20), ms, name.c_str());
+    }
+};
+} // namespace
+#endif
 namespace {
 
 #ifndef NDEBUG
@@ -495,6 +514,8 @@ struct VulkanContext {
     vk::Device device;
     VmaAllocator allocator = nullptr;
     u32 queue_family = 0;
+    u32 compute_family = ~0u;
+    bool lanes = false; ///< PERF-GT7-318: the game's jobs there may read pictures (those of PERF-SGT-496 use none)
     vk::Queue queue;
     std::mutex* submit_mutex = nullptr;
     bool external_memory_host = false;
@@ -541,7 +562,7 @@ public:
     std::unique_ptr<Fence> CreateFence(u64 initial) override;
     std::unique_ptr<Fence> ImportFence(u64 native_handle) override;
     CommandList* AcquireCommandList(CommandListLevel level) override;
-    CommandList* AcquireDeferredCommandList(void* command_ring) override;
+    CommandList* AcquireDeferredCommandList(void* command_ring, bool compute) override;
     std::unique_ptr<CommandList> WrapCommandBuffer(u64 native_cmdbuf) override;
     void ReleaseUnsubmitted(CommandList* list) override;
     void MarkExecuted(CommandList* list, FenceValue retire) override;
@@ -549,7 +570,8 @@ public:
         return queue;
     }
     void Collect() override;
-    void UseExternalTimeline(Fence* fence, std::function<u64()> current) override;
+    void UseExternalTimeline(Fence* fence, std::function<u64()> current,
+                             std::function<u64()> completed) override;
     void RecordPendingImageInit(CommandList& list) override;
     bool PendingImageInit() override {
         return init_work.Any(init_mutex, pending_init);
@@ -618,6 +640,9 @@ public:
         retired.push_back({now + 2, std::move(destroy)});
     }
     u64 CompletedTick() const {
+        if (external_completed) {
+            return external_completed(); // PERF-SGT-496
+        }
         if (external_fence) {
             return external_fence->Completed();
         }
@@ -656,6 +681,7 @@ public:
     CompletedResourceWorker completed_resources;
     std::mutex pools_mutex;
     std::unordered_map<std::thread::id, std::unique_ptr<ThreadPool>> pools;
+    std::unique_ptr<ThreadPool> compute_pool; ///< FEAT-GT7-300: the compute queue's deferred lists
     // New images go from UNDEFINED to GENERAL in a command buffer submitted before the next list.
     PendingImageWork init_work;
     std::mutex init_mutex;
@@ -667,6 +693,7 @@ public:
     std::unique_ptr<VulkanFence> external_fence_owner;
     Fence* external_fence = nullptr;
     std::function<u64()> external_current;
+    std::function<u64()> external_completed; // PERF-SGT-496
 };
 
 void VulkanBuffer::Invalidate(u64 offset, u64 size) {
@@ -746,6 +773,7 @@ VulkanImage::~VulkanImage() {
         VmaAllocationInfo allocation_info{};
         vmaGetAllocationInfo(alloc, allocation, &allocation_info);
 #endif
+        Vulkan::RytyVr::FocusDropImage(static_cast<VkImage>(image));
         vmaDestroyImage(alloc, static_cast<VkImage>(image), allocation);
 #ifndef NDEBUG
 
@@ -862,6 +890,9 @@ VulkanDevice::~VulkanDevice() {
         VmaStatistics stats{};
         vmaGetPoolStatistics(allocator, upload_reserve, &stats);
         if (stats.allocationCount == 0) vmaDestroyPool(allocator, upload_reserve);
+    }
+    if (compute_pool) {
+        device.destroyCommandPool(compute_pool->pool);
     }
     for (auto& [id, pool] : pools) {
         for (auto& list : pool->all) {
@@ -1026,6 +1057,9 @@ std::unique_ptr<Buffer> VulkanDevice::CreateBuffer(const BufferDesc& asked) {
     if (Common::BindlessOn() && (desc.usage & (BufferUsageStorage | BufferUsageUniform))) {
         desc.usage |= BufferUsageDeviceAddress;
     }
+#ifdef RYGT_VR_DEV
+    const BigMade big{desc.size, std::string(desc.name)}; // DIAG-GT7-805
+#endif
 #ifndef NDEBUG
     const auto allocation_start = std::chrono::steady_clock::now();
 #endif
@@ -1065,10 +1099,11 @@ std::unique_ptr<Buffer> VulkanDevice::CreateBuffer(const BufferDesc& asked) {
             return reused;
         }
     }
-    const VkBufferCreateInfo buffer_ci = static_cast<VkBufferCreateInfo>(vk::BufferCreateInfo{
+    VkBufferCreateInfo buffer_ci = static_cast<VkBufferCreateInfo>(vk::BufferCreateInfo{
         .size = recycle_bytes ? recycle_bytes : desc.size,
         .usage = usage,
     });
+    Vulkan::ShareBuffer(buffer_ci); // PERF-SGT-496
     VmaAllocationCreateInfo alloc_ci{};
     switch (desc.memory) {
     case MemoryKind::DeviceLocal:
@@ -1341,6 +1376,7 @@ std::unique_ptr<Buffer> VulkanDevice::ImportHostMemory(void* memory, u64 size, u
         buffer_info.usage |= VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
                              VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
     }
+    Vulkan::ShareBuffer(buffer_info); // PERF-SGT-496
     VkBuffer buffer{};
     if (d.vkCreateBuffer(device, &buffer_info, nullptr, &buffer) != VK_SUCCESS ||
         d.vkBindBufferMemory(device, buffer, device_memory, 0) != VK_SUCCESS) {
@@ -1403,7 +1439,8 @@ void VulkanDevice::RecordPendingImageInit(CommandList& list) {
     RecordImageInit(static_cast<VulkanCommandList&>(list).C(), images);
 }
 
-void VulkanDevice::UseExternalTimeline(Fence* fence, std::function<u64()> current) {
+void VulkanDevice::UseExternalTimeline(Fence* fence, std::function<u64()> current,
+                                       std::function<u64()> completed) {
     // The caller's wrapper may die before this device. The scheduler owns the
     // underlying semaphore and outlives the renderer/device.
     auto* vulkan_fence = static_cast<VulkanFence*>(fence);
@@ -1412,6 +1449,7 @@ void VulkanDevice::UseExternalTimeline(Fence* fence, std::function<u64()> curren
         : nullptr;
     external_fence = external_fence_owner.get();
     external_current = std::move(current);
+    external_completed = std::move(completed);
 }
 
 std::unique_ptr<Image> VulkanDevice::CreateImage(const ImageDesc& desc) {
@@ -1429,6 +1467,12 @@ std::unique_ptr<Image> VulkanDevice::CreateImage(const ImageDesc& desc) {
         flags |= vk::ImageCreateFlagBits::eMutableFormat | vk::ImageCreateFlagBits::eExtendedUsage;
     }
     if (desc.dim == ImageDim::D3) flags |= vk::ImageCreateFlagBits::e2DArrayCompatible;
+    // PERF-GT7-318: small pictures may be read on the compute queue as well.
+    const std::array families{ctx.queue_family, ctx.compute_family};
+    const bool shared = ctx.lanes && ctx.compute_family != ~0u && ctx.compute_family != ctx.queue_family && desc.samples <= 1 &&
+                        ((desc.width <= 256 && desc.height <= 256) ||
+                         // PERF-GT7-399: and the four-layer map one of the particles' programs reads.
+                         (desc.width == ::Native::cascade_side && desc.height == ::Native::cascade_side && desc.layers == 4 && desc.mips == 1));
     const VkImageCreateInfo image_ci = static_cast<VkImageCreateInfo>(vk::ImageCreateInfo{
         .flags = flags,
         .imageType = desc.dim == ImageDim::D1   ? vk::ImageType::e1D
@@ -1441,6 +1485,9 @@ std::unique_ptr<Image> VulkanDevice::CreateImage(const ImageDesc& desc) {
         .samples = static_cast<vk::SampleCountFlagBits>(desc.samples),
         .tiling = vk::ImageTiling::eOptimal,
         .usage = usage,
+        .sharingMode = shared ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
+        .queueFamilyIndexCount = shared ? 2u : 0u,
+        .pQueueFamilyIndices = shared ? families.data() : nullptr,
         .initialLayout = vk::ImageLayout::eUndefined,
     });
     // An image the device can't make with this format and usage is refused here, so the caller
@@ -1478,6 +1525,9 @@ std::unique_ptr<Image> VulkanDevice::CreateImageFrom(const VkImageCreateInfo& im
     struct AllocationResult {
       VkResult result;
     };
+#ifdef RYGT_VR_DEV
+    const BigMade big{u64(desc.width) * desc.height * 4, std::string("image ") + std::to_string(desc.width) + "x" + std::to_string(desc.height)};
+#endif
     const auto result = Common::AllocateWithPressureRetry(
         [&] {
           image = VK_NULL_HANDLE;
@@ -1519,6 +1569,7 @@ std::unique_ptr<Image> VulkanDevice::CreateImageFrom(const VkImageCreateInfo& im
                        allocation_start, desc.name);
 #endif
     InitImageLayout(image, AspectOf(static_cast<vk::Format>(image_ci.format)));
+    Vulkan::RytyVr::FocusNoteImage(image, image_ci);
     return std::make_unique<VulkanImage>(*this, desc, image, allocation);
 }
 
@@ -1946,7 +1997,7 @@ CommandList* VulkanDevice::AcquireCommandList(CommandListLevel level) {
     return list;
 }
 
-CommandList* VulkanDevice::AcquireDeferredCommandList(void* command_ring) {
+CommandList* VulkanDevice::AcquireDeferredCommandList(void* command_ring, bool compute) {
 #ifndef NDEBUG
     // The existing timing collector owns recorder-thread counters and raw command buffers.
     // Retain that diagnostic path until it can be synchronized across ring replay.
@@ -1958,12 +2009,12 @@ CommandList* VulkanDevice::AcquireDeferredCommandList(void* command_ring) {
     ThreadPool* pool;
     {
         std::scoped_lock lock{pools_mutex};
-        auto& slot = pools[std::thread::id{}];
+        auto& slot = compute ? compute_pool : pools[std::thread::id{}];
         if (!slot) {
             slot = std::make_unique<ThreadPool>();
             const auto [result, command_pool] = device.createCommandPool(vk::CommandPoolCreateInfo{
                 .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
-                .queueFamilyIndex = ctx.queue_family,
+                .queueFamilyIndex = compute ? ctx.compute_family : ctx.queue_family,
             });
             ASSERT_MSG(result == vk::Result::eSuccess, "NAT-011: command pool failed");
             slot->pool = command_pool;
@@ -1988,7 +2039,8 @@ CommandList* VulkanDevice::AcquireDeferredCommandList(void* command_ring) {
     } else {
         // Its command buffer is made by its first Begin, where the ring is replayed.
         pool->all.push_back(std::make_unique<VulkanCommandList>(*this, pool, vk::CommandBuffer{},
-                                                                CommandListLevel::Secondary));
+                                                                compute ? CommandListLevel::Primary
+                                                                        : CommandListLevel::Secondary));
         list = pool->all.back().get();
     }
     list->ring = static_cast<Vulkan::CommandRing*>(command_ring);
@@ -2221,7 +2273,9 @@ void VulkanCommandList::BeginHere() {
             const auto [result, buffers] =
                 device.device.allocateCommandBuffers(vk::CommandBufferAllocateInfo{
                     .commandPool = pool->pool,
-                    .level = vk::CommandBufferLevel::eSecondary,
+                    .level = level == CommandListLevel::Secondary
+                                 ? vk::CommandBufferLevel::eSecondary
+                                 : vk::CommandBufferLevel::ePrimary,
                     .commandBufferCount = 1,
                 });
             ASSERT_MSG(result == vk::Result::eSuccess, "NAT-011: command buffer failed");
@@ -2678,6 +2732,8 @@ std::unique_ptr<Device> CreateVulkanDevice(const Vulkan::Instance& instance) {
         .device = instance.GetDevice(),
         .allocator = instance.GetAllocator(),
         .queue_family = instance.GetGraphicsQueueFamilyIndex(),
+        .compute_family = instance.GetAsyncComputeFamily(),
+        .lanes = Vulkan::AsyncCompute::Asked() != '0',
         .queue = instance.GetGraphicsQueue(),
         .submit_mutex = &Vulkan::Scheduler::submit_mutex,
         .external_memory_host = instance.IsExternalMemoryHostSupported(),

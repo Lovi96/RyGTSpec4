@@ -6,9 +6,11 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
+#include "ryty_gpu/ryty_vr_ab.h"
 #include <source_location>
 #include <stop_token>
 #include <type_traits>
@@ -126,6 +128,15 @@ public:
         PublishHeld(); // PERF-SGT-463: control commands are waited for
     }
 
+    /// PERF-GT7-305: one nobody waits for by itself. While held it is published with the draw's other
+    /// commands (Release, and anything that waits for the command thread, publishes it).
+    template <typename F>
+    void RecordControlHeld(F&& fn) {
+        using G = std::decay_t<F>;
+        auto build = [&](Extra&) -> G { return G(std::forward<F>(fn)); };
+        Emit<G>(0, build, &ExecControl<G>);
+    }
+
     /// Bytes recorded so far (a position the command thread reaches).
     u64 Recorded() const noexcept {
         return head_local;
@@ -139,9 +150,22 @@ public:
     }
     void Release() noexcept {
         if (--hold_depth == 0) {
+            // PERF-GT7-414: several draws are handed over together. Each publication is a full fence and
+            // takes the line back from the command thread, which looks at it all the time. Nobody waits for
+            // a draw by itself: what is waited for is a control command, and those publish (as do the waits).
+            // PERF-GT7-714: a draw that the next one may be put into stays here a little longer.
+            const bool more = std::exchange(expects_more, false);
+            kept_for_more = more;
+            if (++releases_held < DrawsTogether() + (more ? 4u : 0u)) {
+                return; // held_here stays: a wait on this thread publishes them
+            }
             held_here = nullptr;
             PublishHeld();
         }
+    }
+    /// PERF-GT7-714: the command just recorded may still be changed: the next Release keeps it.
+    void ExpectMore() noexcept {
+        expects_more = true;
     }
     /// For waits other threads make too (the presenter's): only the thread that holds the ring
     /// knows what it recorded, and only it may publish.
@@ -150,7 +174,27 @@ public:
             PublishHeld();
         }
     }
+    /// SHADGT_DRAWS_TOGETHER: draws handed to the command thread at once (8; 1 = each by itself).
+    static u32 DrawsTogether() noexcept {
+        static const u32 count = [] {
+            const char* env = std::getenv("SHADGT_DRAWS_TOGETHER");
+            const unsigned long value = env && *env ? std::strtoul(env, nullptr, 10) : 8;
+            return u32(value < 1 ? 1 : value > 64 ? 64 : value);
+        }();
+        return count;
+    }
+    /// PERF-GT7-714: the last draw of this thread may still take the next one in.
+    static bool ThreadExpectsMore() noexcept {
+        return held_here && held_here->kept_for_more;
+    }
+    /// The thread has no more to record for now: what it still holds is handed over.
+    static void PublishThread() noexcept {
+        if (CommandRing* const ring = std::exchange(held_here, nullptr)) {
+            ring->PublishHeld();
+        }
+    }
     void PublishHeld() noexcept {
+        releases_held = 0;
         if (!PublishesAtJobEnd() && head.load(std::memory_order_relaxed) != head_local) {
             head.store(head_local, std::memory_order_seq_cst);
             if (sleeping.load(std::memory_order_seq_cst)) {
@@ -267,8 +311,13 @@ private:
         size_t offset = head_local & (Capacity - 1);
         const bool wrap = offset + bytes > Capacity;
         const size_t needed = wrap ? bytes + (Capacity - offset) : bytes;
-        if (head_local + needed - tail.load(std::memory_order_acquire) > Capacity) {
-            WaitForSpace(needed);
+        // PERF-GT7-420: the command thread writes `tail` all the time; it is read again only when the
+        // space seen last isn't enough.
+        if (head_local + needed - tail_seen > Capacity) {
+            tail_seen = tail.load(std::memory_order_acquire);
+            if (head_local + needed - tail_seen > Capacity) {
+                WaitForSpace(needed);
+            }
         }
         if (wrap) {
             auto* header = reinterpret_cast<Header*>(storage + offset);
@@ -278,6 +327,13 @@ private:
             head_local += Capacity - offset;
             offset = 0;
         }
+#if defined(_M_X64) || defined(__x86_64__)
+        {
+            // PERF-GT7-423: the command thread read these lines a round ago; the ones due soon, to be written.
+            _m_prefetchw(storage + ((offset + 640) & (Capacity - 1)));
+            _m_prefetchw(storage + ((offset + 704) & (Capacity - 1)));
+        }
+#endif
         return storage + offset;
     }
 
@@ -297,12 +353,45 @@ private:
     u8* storage;
     const Publication publication;
     u64 head_local{}; ///< Recorder side.
+    u64 tail_seen{};  ///< Recorder side (PERF-GT7-420).
     u32 hold_depth{}; ///< Recorder side (PERF-SGT-463).
-    static inline thread_local const CommandRing* held_here = nullptr;
+    static inline thread_local CommandRing* held_here = nullptr;
+    u32 releases_held{}; ///< Recorder side (PERF-GT7-414).
+    bool expects_more = false; ///< Recorder side (PERF-GT7-714).
+    bool kept_for_more = false; ///< Recorder side (PERF-GT7-714).
     alignas(64) std::atomic<u64> head{};
     alignas(64) std::atomic<u64> tail{};
     alignas(64) std::atomic<u32> wake{};
     std::atomic<bool> sleeping{};
+};
+
+class CmdBuf;
+
+/// DIAG-GT7-300: SHADGT_GPU_MARKERS=1 also marks the copies, clears, fills, blits and dispatches
+/// recorded through CmdBuf (a GPU fault in one of them left no draw or dispatch unfinished). Null
+/// when the markers are off.
+struct CommandMarkHooks {
+    u32 (*begin)(const CmdBuf& cmd, const char* what, const std::source_location& where,
+                 const std::array<u64, 5>& values){};
+    void (*end)(const CmdBuf& cmd, u32 id){};
+};
+inline CommandMarkHooks g_command_marks{};
+
+class CommandMark {
+public:
+    CommandMark(const CmdBuf& cmd_, const char* what, const std::source_location& where,
+                const std::array<u64, 5>& values)
+        : cmd{cmd_}, id{g_command_marks.begin ? g_command_marks.begin(cmd_, what, where, values)
+                                              : 0} {}
+    ~CommandMark() {
+        if (id) g_command_marks.end(cmd, id);
+    }
+    CommandMark(const CommandMark&) = delete;
+    CommandMark& operator=(const CommandMark&) = delete;
+
+private:
+    const CmdBuf& cmd;
+    const u32 id;
 };
 
 /// PERF-084: what Scheduler::CommandBuffer() returns. Records into the scheduler's command ring
@@ -349,6 +438,13 @@ public:
         ring->RecordControl(std::forward<F>(fn));
     }
 
+    /// PERF-GT7-305: as Control, published with the commands around it.
+    template <typename F>
+    void ControlHeld(F&& fn) const {
+        ASSERT_MSG(ring, "PERF-GT7-305: a control command needs a ring");
+        ring->RecordControlHeld(std::forward<F>(fn));
+    }
+
     /// SO-001: commands recorded by a function of the command buffer (shader object binds).
     template <typename F>
     void Run(F&& fn) const {
@@ -359,7 +455,9 @@ public:
         Call([=](vk::CommandBuffer cmd) { cmd.bindPipeline(bind_point, pipeline); });
     }
 
-    void draw(u32 vertex_count, u32 instance_count, u32 first_vertex, u32 first_instance) const {
+    void draw(u32 vertex_count, u32 instance_count, u32 first_vertex, u32 first_instance,
+              const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "draw", where, {vertex_count, instance_count}};
         Call([=](vk::CommandBuffer cmd) {
             cmd.draw(vertex_count, instance_count, first_vertex, first_instance);
         });
@@ -371,6 +469,30 @@ public:
             cmd.drawIndexed(index_count, instance_count, first_index, vertex_offset,
                             first_instance);
         });
+    }
+
+    /// PERF-GT7-714: a draw whose numbers can be changed until the command thread is given it.
+    struct DrawNumbers {
+        u32 count, instances, first_instance;
+        s32 vertex_offset;
+        bool indexed;
+    };
+    DrawNumbers* drawKept(const DrawNumbers& numbers, u64& at) const {
+        if (!ring) {
+            if (numbers.indexed) direct.drawIndexed(numbers.count, numbers.instances, 0, numbers.vertex_offset, numbers.first_instance);
+            else direct.draw(numbers.count, numbers.instances, u32(numbers.vertex_offset), numbers.first_instance);
+            return nullptr;
+        }
+        at = ring->Recorded();
+        DrawNumbers* kept = nullptr;
+        Record(CommandRing::Bytes<DrawNumbers>(1), [&](CommandRing::Extra& extra) {
+            kept = extra.Copy(&numbers, 1);
+            return [kept](vk::CommandBuffer cmd) {
+                if (kept->indexed) cmd.drawIndexed(kept->count, kept->instances, 0, kept->vertex_offset, kept->first_instance);
+                else cmd.draw(kept->count, kept->instances, u32(kept->vertex_offset), kept->first_instance);
+            };
+        });
+        return kept;
     }
 
     void drawIndirect(vk::Buffer buffer, vk::DeviceSize offset, u32 draw_count,
@@ -402,7 +524,9 @@ public:
         });
     }
 
-    void dispatch(u32 x, u32 y, u32 z) const {
+    void dispatch(u32 x, u32 y, u32 z,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "dispatch", where, {x, y, z}};
 #if !defined(NDEBUG)
         DiagNoteDispatch();
 #endif
@@ -474,14 +598,18 @@ public:
     }
 
     void blitImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
-                   vk::ImageLayout dst_layout, vk::ImageBlit region, vk::Filter filter) const {
+                   vk::ImageLayout dst_layout, vk::ImageBlit region, vk::Filter filter,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "blitImage", where, {reinterpret_cast<u64>(static_cast<VkImage>(src)), reinterpret_cast<u64>(static_cast<VkImage>(dst))}};
         Call([=](vk::CommandBuffer cmd) { cmd.blitImage(src, src_layout, dst, dst_layout, region, filter); });
     }
 
     template <typename F>
     void Invoke(F&& fn) const { Call(std::forward<F>(fn)); }
 
-    void dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset) const {
+    void dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "dispatchIndirect", where, {reinterpret_cast<u64>(static_cast<VkBuffer>(buffer)), offset}};
 #if !defined(NDEBUG)
         DiagNoteDispatch();
 #endif
@@ -654,10 +782,15 @@ public:
             direct.beginRendering(info);
             return;
         }
-        ASSERT(info.pNext == nullptr);
-        Record(CommandRing::Bytes<vk::RenderingAttachmentInfo>(info.colorAttachmentCount + 2),
+        // FEAT-GT7-300: the one structure a pass may chain is its shading rates.
+        using Rates = vk::RenderingFragmentShadingRateAttachmentInfoKHR;
+        const auto* const rates = static_cast<const Rates*>(info.pNext);
+        ASSERT(!rates || (rates->sType == Rates::structureType && !rates->pNext));
+        Record(CommandRing::Bytes<vk::RenderingAttachmentInfo>(info.colorAttachmentCount + 2) +
+                   CommandRing::Bytes<Rates>(rates ? 1 : 0),
                [&](CommandRing::Extra& extra) {
                    vk::RenderingInfo copy = info;
+                   copy.pNext = rates ? extra.Copy(rates, 1) : nullptr;
                    copy.pColorAttachments =
                        extra.Copy(info.pColorAttachments, info.colorAttachmentCount);
                    copy.pDepthAttachment = extra.Copy(info.pDepthAttachment, 1);
@@ -671,7 +804,9 @@ public:
     }
 
     void copyBuffer(vk::Buffer src, vk::Buffer dst,
-                    vk::ArrayProxy<const vk::BufferCopy> const& regions) const {
+                    vk::ArrayProxy<const vk::BufferCopy> const& regions,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "copyBuffer", where, {reinterpret_cast<u64>(static_cast<VkBuffer>(src)), reinterpret_cast<u64>(static_cast<VkBuffer>(dst)), regions.empty() ? 0 : u64(regions.front().srcOffset), regions.empty() ? 0 : u64(regions.front().dstOffset), regions.empty() ? 0 : u64(regions.front().size)}};
         if (!ring) {
             direct.copyBuffer(src, dst, regions);
             return;
@@ -682,7 +817,9 @@ public:
     }
 
     void copyBufferToImage(vk::Buffer src, vk::Image dst, vk::ImageLayout layout,
-                           vk::ArrayProxy<const vk::BufferImageCopy> const& regions) const {
+                           vk::ArrayProxy<const vk::BufferImageCopy> const& regions,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "copyBufferToImage", where, {reinterpret_cast<u64>(static_cast<VkBuffer>(src)), reinterpret_cast<u64>(static_cast<VkImage>(dst)), regions.empty() ? 0 : u64(regions.front().bufferOffset), regions.empty() ? 0 : u64(regions.front().imageExtent.width) << 32 | regions.front().imageExtent.height, regions.size()}};
         if (!ring) {
             direct.copyBufferToImage(src, dst, layout, regions);
             return;
@@ -694,7 +831,9 @@ public:
     }
 
     void copyImageToBuffer(vk::Image src, vk::ImageLayout layout, vk::Buffer dst,
-                           vk::ArrayProxy<const vk::BufferImageCopy> const& regions) const {
+                           vk::ArrayProxy<const vk::BufferImageCopy> const& regions,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "copyImageToBuffer", where, {reinterpret_cast<u64>(static_cast<VkImage>(src)), reinterpret_cast<u64>(static_cast<VkBuffer>(dst)), regions.empty() ? 0 : u64(regions.front().bufferOffset), regions.empty() ? 0 : u64(regions.front().imageExtent.width) << 32 | regions.front().imageExtent.height, regions.size()}};
         if (!ring) {
             direct.copyImageToBuffer(src, layout, dst, regions);
             return;
@@ -707,7 +846,9 @@ public:
 
     void copyImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
                    vk::ImageLayout dst_layout,
-                   vk::ArrayProxy<const vk::ImageCopy> const& regions) const {
+                   vk::ArrayProxy<const vk::ImageCopy> const& regions,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "copyImage", where, {reinterpret_cast<u64>(static_cast<VkImage>(src)), reinterpret_cast<u64>(static_cast<VkImage>(dst)), regions.empty() ? 0 : u64(regions.front().extent.width) << 32 | regions.front().extent.height, regions.size()}};
         if (!ring) {
             direct.copyImage(src, src_layout, dst, dst_layout, regions);
             return;
@@ -719,7 +860,9 @@ public:
 
     void resolveImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
                       vk::ImageLayout dst_layout,
-                      vk::ArrayProxy<const vk::ImageResolve> const& regions) const {
+                      vk::ArrayProxy<const vk::ImageResolve> const& regions,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "resolveImage", where, {reinterpret_cast<u64>(static_cast<VkImage>(src)), reinterpret_cast<u64>(static_cast<VkImage>(dst))}};
         if (!ring) {
             direct.resolveImage(src, src_layout, dst, dst_layout, regions);
             return;
@@ -731,7 +874,9 @@ public:
 
     void clearColorImage(vk::Image image, vk::ImageLayout layout,
                          const vk::ClearColorValue& color,
-                         vk::ArrayProxy<const vk::ImageSubresourceRange> const& ranges) const {
+                         vk::ArrayProxy<const vk::ImageSubresourceRange> const& ranges,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "clearColorImage", where, {reinterpret_cast<u64>(static_cast<VkImage>(image))}};
         if (!ring) {
             direct.clearColorImage(image, layout, color, ranges);
             return;
@@ -744,7 +889,9 @@ public:
 
     void clearDepthStencilImage(vk::Image image, vk::ImageLayout layout,
                                 const vk::ClearDepthStencilValue& value,
-                                vk::ArrayProxy<const vk::ImageSubresourceRange> const& ranges) const {
+                                vk::ArrayProxy<const vk::ImageSubresourceRange> const& ranges,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "clearDepthStencilImage", where, {reinterpret_cast<u64>(static_cast<VkImage>(image))}};
         if (!ring) {
             direct.clearDepthStencilImage(image, layout, value, ranges);
             return;
@@ -755,12 +902,16 @@ public:
                       });
     }
 
-    void fillBuffer(vk::Buffer dst, vk::DeviceSize offset, vk::DeviceSize size, u32 data) const {
+    void fillBuffer(vk::Buffer dst, vk::DeviceSize offset, vk::DeviceSize size, u32 data,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "fillBuffer", where, {reinterpret_cast<u64>(static_cast<VkBuffer>(dst)), offset, size, data}};
         Call([=](vk::CommandBuffer cmd) { cmd.fillBuffer(dst, offset, size, data); });
     }
 
     void updateBuffer(vk::Buffer dst, vk::DeviceSize offset, vk::DeviceSize size,
-                      const void* data) const {
+                      const void* data,
+        const std::source_location& where = std::source_location::current()) const {
+        const CommandMark mark{*this, "updateBuffer", where, {reinterpret_cast<u64>(static_cast<VkBuffer>(dst)), offset, size}};
         if (!ring) {
             direct.updateBuffer(dst, offset, size, data);
             return;

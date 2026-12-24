@@ -24,6 +24,7 @@
 #include "ryty_gpu/ryty_hdr_ui.h"
 #endif
 #include "ryty_gpu/ryty_diag.h"
+#include "ryty_gpu/ryty_vr_times.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #ifdef RYTY_GPU
 #include "common/ryty_param_sfo.h"
@@ -32,6 +33,12 @@
 #endif
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
+
+#ifdef RYTY_GPU
+namespace Vulkan {
+void RytyPrepareFrameTick(); // FEAT-SGT-389, ryty_game_patch.cpp
+}
+#endif
 
 namespace Libraries::VideoOut {
 
@@ -237,6 +244,9 @@ s32 PS4_SYSV_ABI sceVideoOutIsFlipPending(s32 handle) {
 }
 
 s32 PS4_SYSV_ABI sceVideoOutSubmitFlip(s32 handle, s32 bufferIndex, s32 flipMode, s64 flipArg) {
+#ifdef RYTY_GPU
+    Vulkan::RytyPrepareFrameTick(); // FEAT-SGT-389: the game's own thread, each frame
+#endif
     auto* port = driver->GetPort(handle);
     if (!port) {
         LOG_ERROR(Lib_VideoOut, "Invalid handle = {}", handle);
@@ -443,6 +453,7 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, voi
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
     const u64 anti_lag_frame = driver->AntiLagInput();
+    RYVR_TIME('E', buf_id);
     // DIAG-GT7-007: the game asks for a flip at the end of the command buffers it submits next.
     RyDiag::Timeline('E', RyDiag::Seconds(std::chrono::steady_clock::now()), 0.0, 0.0, 0.0, buf_id);
 

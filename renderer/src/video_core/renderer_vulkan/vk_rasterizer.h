@@ -122,6 +122,13 @@ public:
         /// PERF-GT7-031: selected for an indirect draw with these base vertex and instance
         /// SGPRs; the recorder takes it only for the same ones.
         bool indirect{};
+        /// PERF-GT7-384: the selection before it with other user data: the same pictures, samplers,
+        /// vertex buffers and shader variants.
+        bool repeats{};
+        bool other_textures{}; ///< PERF-GT7-389: the same but for pictures and samplers
+        bool other_vertices{}; ///< PERF-GT7-404: and for the vertex buffers
+        bool other_pictures{}; ///< PERF-GT7-768: with other_textures: a picture or sampler did change
+        bool other_eye{}; ///< PERF-GT7-714: repeats, the same buffers too, and a vertex word went from 0 to 1
         /// FEAT-SGT-083: SHADGT_RETAINED_AB's verify phase (the recorder checks its hits).
         bool retained_verify{};
         u16 vertex_sgpr_offset{};
@@ -165,8 +172,61 @@ public:
         const GraphicsPipeline* compare{};
         bool also_fits{};
     };
+    /// PERF-GT7-384: `repeats`: only user data was written since the draw before it.
     SelectedPipelinePtr SelectPipelineAhead(
-        const DrawIndirectParams* indirect = nullptr, SeenCapture* capture = nullptr);
+        const DrawIndirectParams* indirect = nullptr, bool repeats = false, u64 state = 0,
+        SeenCapture* capture = nullptr);
+    /// PERF-GT7-384 (command thread, under the lookup lock): the last selection for this draw's user
+    /// data; false: another variant, picture or vertex buffer (selected the usual way).
+    bool RepeatSelection(SelectedPipeline& selected, bool& other_textures);
+    struct RepeatRules {
+        u64 identity = 0;
+        std::vector<u32> same;                       ///< bits of the flat words that must not change
+        std::vector<u32> tables;                     ///< of those, the ones not of a picture or sampler
+        std::vector<u32> pictures;                   ///< PERF-GT7-768: and the ones of a picture or sampler
+        std::vector<u32> bases;                      ///< bits of the buffers' addresses
+        std::vector<std::pair<u16, u16>> addresses;  ///< buffers' addresses: may, but not to or from 0
+    };
+    struct {
+        const GraphicsPipeline* pipeline = nullptr;
+        std::shared_ptr<const void> keepalive;
+        std::array<std::vector<u32>, Shader::MaxStageTypes> flat;
+        std::array<const RepeatRules*, Shader::MaxStageTypes> rules{};
+        std::unordered_map<const Shader::Info*, RepeatRules> known;
+        u64 key = 0; ///< PERF-GT7-761: 0 of a direct draw, else the indirect one's registers
+    } last_selection;
+    /// PERF-GT7-396: what of a stage's flat words decides which variant and pipeline a draw gets: formats and
+    /// kinds, not which picture or buffer.
+    struct ChoiceRules {
+        struct Zeros { ///< a value over up to four words that is zero in both or in neither
+            std::array<u16, 4> at{};
+            std::array<u32, 4> bits{};
+        };
+        u64 identity = 0;
+        u32 flat_words = 0;
+        std::vector<std::pair<u32, u32>> same; ///< a word's place and its bits that count
+        std::vector<Zeros> zeros;
+        std::vector<std::array<u16, 3>> sizes; ///< PERF-GT7-719: a buffer's first three words: none, bound empty or neither
+    };
+    /// A pipeline chosen for a state of the registers, with a hash of the words it was chosen by.
+    struct Choice {
+        const GraphicsPipeline* pipeline = nullptr;
+        std::shared_ptr<const void> keepalive;
+        std::array<const RepeatRules*, Shader::MaxStageTypes> repeat_rules{};
+        std::array<const ChoiceRules*, Shader::MaxStageTypes> rules{};
+        std::array<u64, Shader::MaxStageTypes> hash{};
+        s64 made = 0;
+        u64 unmaps = 0;
+    };
+    struct StateHash { ///< a register state's hash is one already
+        size_t operator()(u64 state) const noexcept { return size_t(state); }
+    };
+    tsl::robin_map<u64, std::vector<Choice>, StateHash> choices;
+    std::array<const Shader::Info*, Shader::MaxStageTypes> refreshed{}; ///< whose user data was read for this draw
+    std::unordered_map<const Shader::Info*, ChoiceRules> choice_rules;
+    /// Command thread, under the lookup lock: a choice made in the last half second for this state.
+    bool RememberedSelection(SelectedPipeline& selected, u64 state);
+    void RememberSelection(const SelectedPipeline& selected, u64 state);
     /// PERF-055: the same for a direct dispatch it is decoding (-DisablePerf 66: none).
     SelectedPipelinePtr SelectComputePipelineAhead();
     /// FEAT-SGT-080 (SHADGT_SEEN_SELECT=1): on the command thread, a direct draw's selection: the
@@ -309,6 +369,17 @@ public:
         buffer_cache.SetDrawEpoch(epoch);
     }
     /// PERF-047: on the recorder thread, around the draw it selected the pipeline for.
+    /// PERF-GT7-384 (SHADGT_DRAW_REPEAT=0 off): the recorder's job (its number) and whether its
+    /// registers are the last draw job's but for user data. ~0: not in a draw job.
+    static bool RepeatsDraws();
+    static bool ChecksRepeats();
+    /// FIX-GT7-763 (recorder's thread): called once the command thread has done all that is recorded so far
+    /// and the card the compute lists among it (FIX-GT7-764).
+    void AfterReplay(void (*call)(u64), u64 number);
+    void SetDrawRepeats(bool same_registers, u64 job) {
+        Rec().same_registers = same_registers;
+        Rec().job = job;
+    }
     void SetSelectedPipeline(SelectedPipeline* selected) {
         Rec().selected_pipeline = selected;
     }
@@ -411,11 +482,19 @@ public:
     std::atomic<bool> deferred_unflushed{false}; // D5
     /// PERF-014: the dword at address once all deferred fence writes that cover it land.
     std::optional<u32> PendingFenceDword(VAddr address);
+    /// PERF-SGT-496: a wait of this one of the game's queues (0: the draws', else vqid + 1) was ended by a fence that has not
+    /// gone out yet. The one Vulkan queue ran what follows after the fenced work; with jobs on the card's second queue the
+    /// main queue has to wait for them.
+    void TookPendingFence(VAddr address, u32 guest_queue);
     [[nodiscard]] bool HasReadbackFences() const {
         return readback_fences.load() != 0;
     }
     /// Submits recorded GPU work if deferred fences are outstanding (before blocking waits).
     void FlushForDeferredFences();
+    /// FEAT-GT7-300 (recorder): a guest compute submission ends: its part on the compute queue goes.
+    void SubmitAsyncCompute();
+    /// FEAT-GT7-300 (recorder): the guest queue whose job runs passed a wait for this label.
+    void NoteAsyncWait(VAddr address);
     void SubmitChunkIfNeeded();
     void RecordDeferredFenceLatency(std::chrono::steady_clock::time_point deferred_at);
 
@@ -614,6 +693,7 @@ private:
     struct ShadowInfo {
         std::unique_ptr<Shader::Info> info;
         u64 identity{};
+        u8 num_buffers{}, num_images{}, num_samplers{}; ///< PERF-GT7-721: of info, to fetch its lists by
         std::array<u32, Shader::NUM_USER_DATA_REGS> user_data{};
         u64 run{}; ///< FEAT-SGT-094: SelectedStage::run of what was put in last
     };
@@ -625,6 +705,8 @@ private:
         std::array<std::pair<const Shader::Info*, ShadowInfo*>, 512> shadow_lookup{};
         SelectedPipeline* selected_pipeline{}; ///< PERF-047
         BufferPlan* buffer_plan{};             ///< PERF-067
+        bool same_registers{};                 ///< PERF-GT7-384
+        u64 job = ~u64{0};
         u64 pixel_run{}; ///< FEAT-SGT-094: SelectedStage::run of the draw's pixel stage
         /// PERF-SGT-490, 491: of the stages installed last, by SwStage, and the draw's vertex V#s (none: read here).
         std::array<StageContents, Shader::MaxStageTypes> contents{};
@@ -711,11 +793,12 @@ private:
     /// Points the pipeline's stages at copies holding the given user data; with `validate`,
     /// false if a stage's flattened user data now differs from what selection used.
     /// PERF-065: the selection's flattened user data is moved into the stage (swapped).
+    /// PERF-GT7-721: `fetch_lists` asks for the stages' descriptor lists, for a draw that binds them all.
     /// present: SelectedPipeline's, when `stages` are its own.
     bool InstallDrawStages(const Pipeline* pipeline,
                            std::array<SelectedStage, Shader::MaxStageTypes>& stages,
-                           bool validate,
-                           u32 present = SelectedPipeline::AllStages);
+                           bool validate, u32 present = SelectedPipeline::AllStages,
+                           bool fetch_lists = false);
     ShadowInfo& ShadowOf(const Shader::Info* canonical, const Shader::Info* seed);
     /// The user data of the infos the pipeline cache just selected (under its lock).
     /// PERF-055: the compute stage of the pipeline just looked up, in its pipeline slot.
@@ -832,8 +915,25 @@ private:
         u64 total_us{};
         u64 max_us{};
     } deferred_fence_stats;
-    std::unordered_map<VAddr, u32> deferred_fence_addresses;
+    tsl::robin_map<VAddr, u32, Common::AddressHash> deferred_fence_addresses; // PERF-GT7-721: and those below
     std::unordered_map<VAddr, std::vector<u8>> pending_fence_bytes;
+    // FEAT-GT7-300, guarded by deferred_fences_mutex: labels the graphics work still writes (how
+    // many times, its last value), and the last compute fence of a label.
+    tsl::robin_map<VAddr, std::pair<u32, u64>, Common::AddressHash> graphics_fence_ticks;
+    tsl::robin_map<VAddr, u64, Common::AddressHash> async_fence_numbers;
+    std::array<std::atomic<u32>, 32> async_graphics_fences{}; ///< by guest queue
+    /// PERF-GT7-400: fences that wait for graphics work, counted as they are deferred and as they ran (in that
+    /// order); the last one of each queue and label, for a fence of the compute queue that comes after it.
+    u64 graphics_fences_made{};
+    std::atomic<u64> graphics_fences_ran{};
+    std::array<u64, 32> last_graphics_fence{};
+    tsl::robin_map<VAddr, u64, Common::AddressHash> last_label_fence;
+    /// PERF-SGT-496: what a pending fence waits for on the second queue, and whose fence it is.
+    struct FenceSide {
+        u64 value;
+        u32 guest_queue;
+    };
+    std::unordered_map<VAddr, FenceSide> pending_fence_side;
     Shader::FlatSourcesProbe flat_sources_probe{&FlatSourcesMayChange, this}; // FIX-SGT-115
     u64 gpu_constant_refresh_count{};
     u64 next_gpu_constant_refresh_report{1000};

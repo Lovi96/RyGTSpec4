@@ -122,6 +122,26 @@ TEST(StableRegionBindings, DownloadRangesMergeWithoutCoveringUnwrittenBytes) {
     EXPECT_EQ(ranges[1], (Native::PageDownloadRange{30, 40}));
 }
 
+TEST(StableRegionBindings, TakenDownloadRangesLeaveTheRestOnBothSides) {
+    using Ranges = std::vector<Native::PageDownloadRange>;
+    const Ranges all{{4, 20}, {30, 40}, {50, 60}};
+    const auto take = [&](std::uint64_t begin, std::uint64_t end, Ranges& left) {
+        Ranges taken;
+        left = all;
+        Native::TakePageDownloadRanges(left, begin, end, [&](auto from, auto to) { taken.push_back({from, to}); });
+        return taken;
+    };
+    Ranges left;
+    EXPECT_EQ(take(8, 12, left), (Ranges{{8, 12}}));
+    EXPECT_EQ(left, (Ranges{{4, 8}, {12, 20}, {30, 40}, {50, 60}}));
+    EXPECT_EQ(take(10, 55, left), (Ranges{{10, 20}, {30, 40}, {50, 55}}));
+    EXPECT_EQ(left, (Ranges{{4, 10}, {55, 60}}));
+    EXPECT_EQ(take(20, 30, left), Ranges{});
+    EXPECT_EQ(left, all);
+    EXPECT_EQ(take(0, 100, left), all);
+    EXPECT_TRUE(left.empty());
+}
+
 TEST(StableRegionBindings, RegionReplacementIsTransactionalOnAdmissionAndAllocationFailure) {
     struct Region { std::uint64_t begin, end; int contents; };
     std::map<std::uint64_t, Region> regions{{0, {0, 8, 7}}, {8, {8, 16, 9}}};
@@ -146,6 +166,27 @@ TEST(StableRegionBindings, RegionReplacementIsTransactionalOnAdmissionAndAllocat
     EXPECT_THROW(Native::ReplaceOverlappingRegions(regions, begin, end, true, 8, 16,
         [](auto, auto) { return true; }, [](auto, auto) -> bool { throw 1; }, remove), int);
     EXPECT_EQ(regions.size(), 2u);
+}
+
+TEST(StableRegionBindings, RegionGrowingToTheFrontGetsRoomThere) { // PERF-GT7-805
+    struct Region { std::uint64_t begin, end; };
+    constexpr std::uint64_t M = 1 << 20, G = 1 << 30, At = 4 * G;
+    const auto grow = [&](std::map<std::uint64_t, Region>& regions, std::uint64_t begin, std::uint64_t end, std::uint64_t mapped_from) {
+        EXPECT_EQ(Native::ReplaceOverlappingRegions(regions, begin, end, false, end - begin, G,
+                      [&](auto from, auto to) { return to - from <= G && from >= mapped_from; }, [](auto, auto) { return true; }, [](Region&&) {}, 0, 8 * M),
+                  Native::RegionMergeDisposition::Replace);
+        return begin;
+    };
+    std::map<std::uint64_t, Region> regions{{At, {At, At + 879 * M}}};
+    EXPECT_EQ(grow(regions, At - 0x3000, At + 0x1000, 0), At - 0x3000 - 8 * M);
+    regions = {{At - 2 * M, {At - 2 * M, At - M}}, {At, {At, At + 879 * M}}}; // a neighbour is not taken in
+    EXPECT_EQ(grow(regions, At - 0x3000, At + 0x1000, 0), At - M);
+    regions = {{At, {At, At + 879 * M}}}; // memory that begins there: less room
+    EXPECT_GE(grow(regions, At - 0x3000, At + 0x1000, At - 3 * M), At - 3 * M);
+    regions = {{At, {At, At + G - 0x3000}}}; // at the most a region may be
+    EXPECT_EQ(grow(regions, At - 0x3000, At + 0x1000, 0), At - 0x3000);
+    regions = {{At, {At, At + M}}}; // towards the end only
+    EXPECT_EQ(grow(regions, At + M - 0x1000, At + M + 0x1000, 0), At);
 }
 
 TEST(StableRegionBindings, SnapshotPoolWaitsForItsSubmissionAndBoundsRetainedBytes) {

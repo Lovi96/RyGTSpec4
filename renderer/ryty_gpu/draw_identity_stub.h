@@ -17,7 +17,9 @@ namespace DrawIdentityStub {
 
 /// free100: R12 (the register at the call) and RbpR12 (qword [rbp-0x2c0], the interpreter frame slot that holds r12;
 /// design note 52qw-re) for the fifth value of SHADGT_DRAW_TAG_SEND=8 and 9.
-enum Src : std::uint8_t { None, R13, R14, R15, Rdx, RbpModel, R12, RbpR12 };
+/// FEAT-GT7-821, update 1.73's frame slots: RbpModel173 [rbp-0x218], RbpItem173 [rbp-0x1d0] (the batch run's item),
+/// RbpR14_173 [rbp-0x280] (the sub-view number; r14 holds it at the loop's call, but not at the last run's).
+enum Src : std::uint8_t { None, R13, R14, R15, Rdx, RbpModel, R12, RbpR12, RbpModel173, RbpItem173, RbpR14_173 };
 
 inline void Emit(std::vector<std::uint8_t>& out, std::initializer_list<std::uint8_t> bytes) {
     out.insert(out.end(), bytes);
@@ -55,6 +57,18 @@ inline std::vector<std::uint8_t> Build(const std::array<Src, 5>& src, const std:
             break;
         case RbpModel:
             Emit(code, {0x4c, 0x8b, 0x9d, 0x28, 0xfe, 0xff, 0xff}); // mov r11, qword ptr [rbp-0x1d8]
+            StoreReg(code, 0x4c, 3, at);
+            break;
+        case RbpModel173:
+            Emit(code, {0x4c, 0x8b, 0x9d, 0xe8, 0xfd, 0xff, 0xff}); // FEAT-GT7-821: mov r11, qword ptr [rbp-0x218]
+            StoreReg(code, 0x4c, 3, at);
+            break;
+        case RbpItem173:
+            Emit(code, {0x4c, 0x8b, 0x9d, 0x30, 0xfe, 0xff, 0xff}); // mov r11, qword ptr [rbp-0x1d0]
+            StoreReg(code, 0x4c, 3, at);
+            break;
+        case RbpR14_173:
+            Emit(code, {0x4c, 0x8b, 0x9d, 0x80, 0xfd, 0xff, 0xff}); // mov r11, qword ptr [rbp-0x280]
             StoreReg(code, 0x4c, 3, at);
             break;
         case None: StoreImm(code, at, 0); break;

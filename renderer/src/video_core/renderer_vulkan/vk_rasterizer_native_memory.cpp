@@ -1,6 +1,8 @@
 // REFACTOR-SGT-308: NativeRenderer's DMA, mappings, page watches and CPU writes, moved from vk_rasterizer_native.cpp.
+#include <map>
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "ryty_gpu/native/page_key_erase.h"
+#include "ryty_gpu/ryty_vr.h"
 
 namespace Vulkan {
 
@@ -25,6 +27,21 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
     if (!is_gds) {
         SyncUiRange(address, num_bytes, false);
     }
+    std::optional<AsyncScope> async_scope; // FEAT-GT7-300
+    if (AsyncQueueNow() != 0) {
+        bool picture = is_gds || known_meta.contains(address);
+        if (!picture) {
+            registry->ForEachOverlapping(address, address + num_bytes,
+                                         [&](Native::ImageEntry&) { picture = true; });
+        }
+        if (!picture) {
+            async_scope.emplace(*this, nullptr, address, num_bytes);
+        }
+    }
+    if (!in_async) {
+        MainJob(AmdGpu::t_guest_dispatch.queue); // PERF-SGT-496; it may end a submission, so the note comes after it
+        AsyncWaitsFor(r.scheduler.CurrentTick());
+    }
     Stream& s = Begin();
     if (is_gds) {
         GlobalBarrier();
@@ -40,6 +57,7 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
                                      meta ? " (metadata clear)" : "")); // NAT-117
     }
     NATIVE_DIAGNOSTIC(++stats.fills);
+    WriteAfterSide(address, num_bytes); // PERF-SGT-496
     WritebacksBefore(address, num_bytes);
     SendWritebacksDue();                  // FIX-GT7-040
     const auto found = GuestBuffer(address, num_bytes, true);
@@ -112,12 +130,14 @@ void NativeRenderer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gd
     }
     YieldToMappingChanges(); // PERF-GTS-368
     std::scoped_lock lock{mutex};
+    MainJob(AmdGpu::t_guest_dispatch.queue); // PERF-SGT-496
     if (!src_gds) {
         SyncUiRange(src, num_bytes, true);
     }
     if (!dst_gds) {
         SyncUiRange(dst, num_bytes, false);
     }
+    AsyncWaitsFor(r.scheduler.CurrentTick()); // FEAT-GT7-300: copies stay with the graphics work
     Stream& s = Begin();
     NATIVE_DIAGNOSTIC(++stats.copies);
     if (r.FrameDumpActive()) {
@@ -130,6 +150,7 @@ void NativeRenderer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gd
         WritebacksBefore(src, num_bytes);
     }
     if (!dst_gds) {
+        WriteAfterSide(dst, num_bytes); // PERF-SGT-496
         WritebacksBefore(dst, num_bytes);
     }
     SendWritebacksDue(); // FIX-GT7-040
@@ -218,6 +239,7 @@ bool NativeRenderer::InlineWrite(VAddr address, std::span<const u8> data) {
     NoteHistory(address, data.size(), 6, 0); // DIAG-187 (diagnosis)
     YieldToMappingChanges(); // PERF-GTS-368
     std::scoped_lock lock{mutex};
+    MainJob(AmdGpu::t_guest_dispatch.queue); // PERF-SGT-496
     SnapshotLease::MarkUnsafe(address, data.size(), 16);
     auto* direct = r.buffer_cache.GetDirectMemory();
     if (!direct || !direct->EnsureImported(address, data.size())) {
@@ -228,6 +250,7 @@ bool NativeRenderer::InlineWrite(VAddr address, std::span<const u8> data) {
         return false;
     }
     Stream& s = Begin();
+    WriteAfterSide(address, data.size()); // PERF-SGT-496
     WritebacksBefore(address, data.size()); // PERF-GT7-044
     GlobalBarrier();
     CmdBuf{s.cmd}.updateBuffer(found->first->Handle(), found->second, data.size(), data.data());
@@ -327,6 +350,7 @@ void NativeRenderer::OnUnmap(VAddr address, u64 size) {
                                     VideoCore::PageManager::GetNextPageAddr(address + size - 1));
     }
     DropRegionsOver(address, size, MirrorUnmapDrop);
+    Common::ForgetInplace(address, address + size); // FIX-SGT-329: learned there again if needed
     ++buffer_generation;        // OPT-003
     Native::MemoCountNow(Native::MemoMoveHard); // FEAT-SGT-084
     ++buffer_hard_generation;   // PERF-GT7-047: invalidates even disjoint memos
@@ -373,6 +397,7 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
         Native::EraseKeysIn(fault_chunks, Common::AlignDown(address, 64_KB), end, 64_KB);
         Native::EraseKeysIn(downloaded_ranges, first_page, end, 4096);
     }
+    NoteHeldWrite(address, address + size); // PERF-GT7-720
     return dropped;
 }
 
@@ -425,10 +450,13 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
                 ahead_pages.erase(page);
                 downloaded_ranges.erase(page);
             }
+            // PERF-GT7-720: the pictures were in the memory mapped there before.
+            Native::TakePageDownloadRanges(region.held_downloads, range.first, range.end, [](VAddr, VAddr) {});
             region.dirty_sorted = false;
         }
         remapped_pages.merge(prepared_pages);
     }
+    NoteHeldWrite(address, address + size); // PERF-GT7-720
     DropMirrors(address, size, MirrorUnmapDrop);
     ++buffer_generation;
     Native::MemoCountNow(Native::MemoMoveHard); // FEAT-SGT-084
@@ -443,6 +471,39 @@ void NativeRenderer::WatchPages(VAddr address, u64 size) {
     [[maybe_unused]] const auto fresh = page_watches.Track(begin,end,[&](VAddr run,u64 bytes) {
         r.page_manager.UpdatePageWatchers(run,bytes,VideoCore::PageOp::Track);
     });
+#ifdef RYGT_VR_DEV
+    if (RytyVr::InStereo()) { // DIAG-GT7-406: which pages are watched again and again, by whom
+        struct Kind { u64 calls = 0, pages = 0; };
+        static std::mutex mutex;
+        static std::map<std::pair<u64, VAddr>, Kind> kinds; // caller, 64 KB
+        static u64 calls = 0, watched = 0, total = 0;
+        static auto since = std::chrono::steady_clock::now();
+        HMODULE self{};
+        std::scoped_lock lock{mutex};
+        ++total;
+        if (fresh != 0) {
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&calls), &self);
+            Kind& kind = kinds[{reinterpret_cast<uintptr_t>(_ReturnAddress()) - reinterpret_cast<uintptr_t>(self), begin >> 16 << 16}];
+            ++kind.calls, kind.pages += fresh;
+            ++calls, watched += fresh;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - since > std::chrono::seconds(5)) {
+            since = now;
+            std::vector<std::pair<std::pair<u64, VAddr>, Kind>> top(kinds.begin(), kinds.end());
+            std::ranges::sort(top, [](const auto& x, const auto& y) { return x.second.calls > y.second.calls; });
+            std::string text;
+            for (size_t i = 0; i < std::min<size_t>(top.size(), 14); ++i) {
+                text += fmt::format(" +{:x} {:x}: {}/{};", top[i].first.first, top[i].first.second, top[i].second.calls, top[i].second.pages);
+            }
+            std::fprintf(stderr, "[watch] in 5 s: %llu calls, %llu protect, %llu pages, %zu places;%s\n", (unsigned long long)total,
+                         (unsigned long long)calls, (unsigned long long)watched, kinds.size(), text.c_str());
+            kinds.clear();
+            calls = watched = total = 0;
+        }
+    }
+#endif
 #if !defined(NDEBUG)
     if (Native::WatchedTexture(begin,end)) {
         LOG_WARNING(Render_Vulkan, "FIX-153 watch: watch {:#x}-{:#x}, {} pages newly watched",
@@ -677,6 +738,10 @@ void NativeRenderer::OnCpuWrite(VAddr address, u64 size, u64 exact) {
         {
             std::shared_lock map_lock{buffer_map_mutex};
             in_region = RegionOver(begin, end - begin) != nullptr;
+            if (!in_region && begin < region_being_made.second && end > region_being_made.first) { // FIX-GT7-794
+                in_region = true;
+                region_make_snapshots.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         region_fault = in_region;
         if (in_region) {

@@ -22,6 +22,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <tsl/robin_map.h>
 #include <tsl/robin_set.h>
 #include "common/fast_hash.h"
 #include <vector>
@@ -468,6 +469,14 @@ private:
     std::atomic<bool> recorder_in_wait{};
     std::atomic<bool> pipelined{};
     RegsDelta<Regs::NumRegs> regs_dirty;
+    /// PERF-GT7-384: the registers as of the last draw or dispatch, and that draw's job.
+    std::unique_ptr<Regs> sent_regs;
+    u64 sent_job = ~u64{1};
+    u64 sent_key = 0; ///< PERF-GT7-761: 0 a direct draw, else the registers an indirect one's first vertex and instance go to
+    /// PERF-GT7-396: a hash of sent_regs' registers a pipeline depends on, kept up with each delta.
+    u64 pipeline_state = 0;
+    decltype(last_cb_extent) sent_cb_extent{};
+    decltype(last_db_extent) sent_db_extent{};
     u32 verify_interval{};
     u64 verify_count{};
 #ifdef __linux__
@@ -483,9 +492,10 @@ private:
     struct PendingLabel {
         std::vector<u8> bytes;
         u64 job;
+        u64 after = ~u64{0}; ///< PERF-GT7-411: it is written once so many of the recorder's jobs have finished
     };
     std::mutex pending_labels_mutex;
-    std::unordered_map<VAddr, PendingLabel> pending_labels;
+    tsl::robin_map<VAddr, PendingLabel, Common::AddressHash> pending_labels; // PERF-GT7-721
     u64 label_jobs{};
     u64 waits_moved{};
 #ifndef NDEBUG
@@ -553,9 +563,10 @@ private:
     void RecordLabelWrite(VAddr address, std::vector<u8> value,
                           Common::UniqueFunction<void>&& work);
     /// Whether a queued job will write a value that satisfies the memory wait.
-    bool PendingLabelSatisfies(const PM4CmdWaitRegMem& wait);
+    void FastAfterLabel(const PM4CmdWaitRegMem& wait); ///< PERF-GT7-411
+    bool PendingLabelSatisfies(const PM4CmdWaitRegMem& wait, u64* after = nullptr);
     /// Runs on the recorder, in order: waits as the command thread would have.
-    void RecorderWaitRegMem(const PM4CmdWaitRegMem& wait);
+    void RecorderWaitRegMem(const PM4CmdWaitRegMem& wait, u32 guest_queue); ///< PERF-SGT-496: whose wait (GuestDispatch)
 
     // PERF-034: the pipeline read-ahead with the draw pipe, on the command thread.
     std::unique_ptr<ReadAheadStates> read_ahead_states;
@@ -660,6 +671,15 @@ private:
     std::optional<u32> staged_index_offset;
     /// Waits for the recorder thread to finish, before the command thread uses the rasterizer.
     bool WaitsYieldToRecorder() const; ///< PERF-GT7-046
+    bool InFastLane() const;
+    /// PERF-GT7-723: the queue the work being decoded counts for: vqid + 1, or RainLane.
+    u32 GuestLane(u32 vqid) const {
+        const u32 lane = asc_lanes[(vqid + 1) & 63];
+        return lane ? lane : vqid + 1;
+    }
+    std::array<u8, 64> asc_lanes{};          ///< by queue: the lane its open command buffer goes to, 0: none
+    std::array<VAddr, 64> asc_last_labels{}; ///< by queue: the last label of its other command buffers
+    u64 fast_after{}; ///< PERF-GT7-398: jobs that come before the fast lane's next
     void SyncRecorder(std::string_view reason);
     /// Whether [address, address + size) overlaps a command buffer being decoded.
     bool WritesLiveCommands(VAddr address, u64 size) const;

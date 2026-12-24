@@ -1,10 +1,13 @@
+#include <map>
 #include "common/read_once.h"
+#include "common/vr_switch.h"
 #include "common/debug_environment.h"
 #include "common/geometry_trace.h"
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
 #include <immintrin.h> // PERF-SGT-028: _mm_pause
 #endif
 
@@ -54,10 +57,15 @@
 #include "video_core/amdgpu/pm4_type0.h"
 #include "video_core/buffer_cache/region_definitions.h"
 #include "video_core/renderdoc.h"
+#include "video_core/renderer_vulkan/second_queue.h"
 #include "video_core/renderer_vulkan/stage_contents.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "core/libraries/system/systemservice.h"
 #include "ryty_gpu/ryty_diag.h"
+#include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_ab.h"
+#include "video_core/renderer_vulkan/vk_async_compute.h"
+#include "ryty_gpu/ryty_vr_times.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/native/shadow.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native.h"
@@ -111,6 +119,7 @@ static void CheckIbAtDecode(const u32* data, u32 dwords, u64 decoding); // DIAG-
 static std::atomic<u64> g_eop_submit{0}; // DIAG-066: submission of the last EOP signaled
 static std::atomic<u64> g_eop_count{0};
 static void NoteEop(u64 submit = 0) {
+    RYVR_TIME('I', submit);
 #ifndef NDEBUG
     g_last_eop_ns.store(NowNs());
     g_eop_submit.store(submit);
@@ -118,6 +127,27 @@ static void NoteEop(u64 submit = 0) {
     Common::Nvtx::Mark("EOP interrupt"); // DIAG-056
 #endif
 }
+
+// FEAT-GT7-300: the end of a stereo frame, signaled once every queue's work of it is recorded (the game
+// takes the command memory of all of them back), at the latest when the GPU is done.
+static std::mutex g_early_end_mutex;
+static std::function<void()> g_early_end;
+static u64 g_early_end_submit{}; // whose end it is
+static void SignalEarlyEnd(u64 submit = 0) {
+    std::function<void()> signal;
+    {
+        std::scoped_lock lock{g_early_end_mutex};
+        if (submit != 0 && submit != g_early_end_submit) {
+            return; // signaled already; this is a later frame's
+        }
+        signal = std::exchange(g_early_end, nullptr);
+    }
+    if (signal) {
+        signal();
+    }
+}
+
+static bool g_end_at_decode = false; ///< PERF-GT7-395: signal g_early_end once all is decoded. Command thread only.
 
 static void WriteDeferredFence(void* address, const void* data, u32 num_bytes) {
 #ifndef NDEBUG
@@ -271,8 +301,7 @@ static std::vector<u8> FenceValueBytes(DataSelect data_sel, u32 low, u64 qword) 
 
 // PERF-014: whether a WAIT_REG_MEM on memory is satisfied by the value a fence the command
 // thread already processed will write once the GPU reaches it.
-static bool SatisfiedByPendingFence(Vulkan::Rasterizer* rasterizer,
-                                    const PM4CmdWaitRegMem* wait_reg_mem) {
+static bool PendingFenceAnswers(Vulkan::Rasterizer* rasterizer, const PM4CmdWaitRegMem* wait_reg_mem) {
     static constinit Common::ReadOnce<bool> enabled_once;
     const bool enabled = enabled_once([&] { return Common::PerfFeatureEnabled(14); });
     // PERF-014b (id 1402, off by default): also wait while a deferred fence still brings GPU
@@ -285,11 +314,44 @@ static bool SatisfiedByPendingFence(Vulkan::Rasterizer* rasterizer,
     }
     const auto value =
         rasterizer->PendingFenceDword(reinterpret_cast<VAddr>(wait_reg_mem->Address<u32*>()));
-    if (!value || !wait_reg_mem->TestValue(*value)) {
+    return value && wait_reg_mem->TestValue(*value);
+}
+
+/// The same between two jobs, and what follows goes on behind that fence. `guest_queue`: whose wait it is (0: the draws' queue,
+/// else vqid + 1; PERF-SGT-496).
+static bool SatisfiedByPendingFence(Vulkan::Rasterizer* rasterizer, const PM4CmdWaitRegMem* wait_reg_mem, u32 guest_queue) {
+    if (!PendingFenceAnswers(rasterizer, wait_reg_mem)) {
+        return false;
+    }
+    rasterizer->TookPendingFence(reinterpret_cast<VAddr>(wait_reg_mem->Address<u32*>()), guest_queue);
+    ++Common::GetWorkCounters().waits_skipped;
+    return true;
+}
+
+/// PERF-GT7-401 (SHADGT_WAIT_ON_FENCE=0 off): the write a queue waits for is recorded and only the card's word is
+/// missing. What is decoded from here on is recorded after it anyway. The recorder was let run dry before that was
+/// looked at, and nothing was decoded meanwhile. Whoever goes on then tells the recorder (TookPendingFence), which is busy yet.
+static bool RecordedFenceAnswers(Vulkan::Rasterizer* rasterizer, const PM4CmdWaitRegMem* wait) {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_WAIT_ON_FENCE");
+        return !(env && env[0] == '0');
+    }();
+    if (!on || !Vulkan::RytyVr::SceneRuns() || !PendingFenceAnswers(rasterizer, wait)) {
         return false;
     }
     ++Common::GetWorkCounters().waits_skipped;
     return true;
+}
+
+/// PERF-GT7-408 (SHADGT_WAIT_LATE_LABEL=0 off): a wait looks for a queued write of its label on every turn, not only
+/// on the first four. The game hands in the answering queue's work a moment after the wait is read; the wait then went
+/// on until all jobs before that write were recorded (GT7's start pack: 3 ms a frame of the decoder).
+static bool LateLabels() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_WAIT_LATE_LABEL");
+        return !(env && env[0] == '0');
+    }();
+    return on && Vulkan::RytyVr::SceneRuns();
 }
 
 static const char* dcb_task_name{"DCB_TASK"};
@@ -541,12 +603,30 @@ bool Liverpool::WaitTurnsEnabled() {
     return enabled;
 }
 
+/// PERF-GT7-398 (SHADGT_VR_FAST_LANE=0 off): GT7's jobs build a frame on about five answers from the particles' ring,
+/// each asked after the last. Its work runs on the card's compute queue, but stood behind thousands of graphics
+/// jobs before the recorder sent it there. The queues are apart on the console too: only labels order them.
+bool Liverpool::InFastLane() const {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_VR_FAST_LANE");
+        return !(env && env[0] == '0');
+    }();
+    return on && curr_qid > 0 && curr_qid < 32 && !early_fences_mode && !draw_pipe->HasStage() &&
+           (asc_lanes[curr_qid] != 0 ||
+            ((Vulkan::AsyncCompute::guest_queues.load(std::memory_order_relaxed) & ~1u) >> curr_qid & 1)) &&
+           Vulkan::RytyVr::SceneRuns();
+}
+
 void Liverpool::Record(Common::UniqueFunction<void>&& work, const char* reason) {
     if (early_fences_mode) {
         UnsafeWindow(reason);
     }
     if (draw_pipe) {
         DrawPipe::SetPushTag(reason ? reason : "record"); // DIAG-069
+        if (InFastLane()) {
+            draw_pipe->PushFast(std::move(work), fast_after);
+            return;
+        }
         draw_pipe->Push(std::move(work));
     } else {
         work();
@@ -609,7 +689,9 @@ void Liverpool::RecordDma(Common::UniqueFunction<void>&& work, VAddr src, u64 sr
 }
 
 void Liverpool::RecordSafe(Common::UniqueFunction<void>&& work) {
-    if (draw_pipe) {
+    if (draw_pipe && InFastLane()) {
+        draw_pipe->PushFast(std::move(work), fast_after);
+    } else if (draw_pipe) {
         draw_pipe->Push(std::move(work), DrawPipe::JobKind::Neutral);
     } else {
         work();
@@ -882,6 +964,50 @@ void Liverpool::ReportEarlyFences() {
 // FIX-014 (below): draws the rasterizer filters out.
 static bool FilteredDraw(const Regs& state);
 
+/// PERF-GT7-396: what a delta changes in the hash of the registers a pipeline depends on (those of
+/// ReadAheadStates::PipelineStateHash without the instance count). Registers written again with the same
+/// value cost a comparison.
+static u64 PipelineStateChange(std::span<const u32> delta, std::span<const u32, Regs::NumRegs> regs) {
+    using Delta = RegsDelta<Regs::NumRegs>;
+    static const auto marks = [] {
+        std::array<u32, Delta::NumBlocks> result{};
+        for (u32 reg = 0; reg < Regs::NumRegs; ++reg) {
+            // PERF-GT7-719: nor 0xC248, read by nothing, nor the programs of the geometry and tessellation stages
+            // (0x2C80 to 0x2D7F): only draws without them are remembered, and the stages in use are hashed.
+            if (ReadAheadStates::AffectsPipeline(reg, 1) && reg != offsetof(Regs, num_instances) / sizeof(u32) &&
+                reg != 0xC248 && (reg < 0x2C80 || reg >= 0x2D80)) {
+                result[reg / 32] |= 1u << (reg % 32);
+            }
+        }
+        return result;
+    }();
+    const auto mix = [](u32 reg, u32 value) {
+        u64 x = (u64{reg} << 32 | value) * 0x9E3779B97F4A7C15ull;
+        x = (x ^ (x >> 32)) * 0xD6E8FEB86659FD93ull;
+        return x ^ (x >> 32);
+    };
+    u64 change = 0;
+    for (size_t at = 0; at + 2 <= delta.size();) {
+        const u32 block = delta[at], blocks = delta[at + 1];
+        for (u32 i = 0; i < blocks; ++i) {
+            const u32 mark = marks[block + i];
+            if (mark == 0) {
+                continue;
+            }
+            const u32* const now = &delta[at + 2 + i * 32];
+            const u32* const was = &regs[(block + i) * 32];
+            for (u32 k = 0; k < 32; ++k) {
+                if (now[k] != was[k] && (mark >> k & 1)) {
+                    const u32 reg = (block + i) * 32 + k;
+                    change ^= mix(reg, was[k]) ^ mix(reg, now[k]);
+                }
+            }
+        }
+        at += 2 + size_t{blocks} * 32;
+    }
+    return change;
+}
+
 // PERF-SGT-484, 485. Mode 2: a frame has the parts or not as a whole, by its number; the first three frames of a
 // turn are not counted (the recorders still finish the turn before, and their memory settles).
 void Liverpool::SeenPlanFrame() {
@@ -951,7 +1077,7 @@ void Liverpool::SeenPlanFrame() {
 // 0:00) and, with the draws recognised, in GT Sport (0.25 ms paused, nothing in motion).
 void Liverpool::InitLead() {
     lead = {};
-    lead.most[0] = 128;
+    lead.most[0] = Common::VrAsked() ? 0 : 128; // (a race in a headset: not measured, as before)
     if (const char* at = std::getenv("SHADGT_DRAW_PIPE_LEAD"); at && *at) {
         u32 count = 0;
         while (*at && count < lead.most.size()) {
@@ -996,6 +1122,39 @@ void Liverpool::LeadFrame() {
 
 void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bool direct_draw,
                            const IndirectSgprs* indirect) {
+    if (!compute) { // FEAT-GT7-300
+        const CbDbExtent target =
+            (regs.color_target_mask.raw & 0xf) != 0 ? last_cb_extent[0] : last_db_extent;
+        if (Vulkan::RytyVr::SkipMirrorDraw(target.width, target.height)) {
+            return;
+        }
+        if (regs.primitive_type == PrimitiveType::PatchPrimitive && regs.stage_enable.hs_en &&
+            regs.ls_hs_config.hs_input_control_points == 1 && Vulkan::RytyVr::SceneRuns()) {
+            Vulkan::RytyVr::StarBox stars;
+            if (Vulkan::RytyVr::SkipStars(SearchBinaryInfo(regs.ls_program.Address<const u32*>()).shader_hash,
+                                          regs.ls_program.user_data.data(), regs.index_offset, regs.num_indices,
+                                          stars)) {
+                return; // PERF-GT7-332
+            }
+            if (stars.known && direct_draw) { // PERF-GT7-336: known again where its commands are recorded
+                draw = Common::UniqueFunction<void>{[stars, inner = std::move(draw)] {
+                    const Vulkan::RytyVr::StarBoxScope scope{stars};
+                    inner();
+                }};
+            }
+        }
+#ifdef RYGT_VR_DEV
+        if (regs.primitive_type == PrimitiveType::PatchPrimitive && regs.stage_enable.hs_en &&
+            regs.ls_hs_config.hs_input_control_points == 1 && std::popcount(regs.color_target_mask.raw) <= 4 &&
+            (regs.color_target_mask.raw & 0xf) != 0 &&
+            Vulkan::RytyVr::SkipGlowDraw(target.width, target.height, regs.color_buffers[0].Address(),
+                                         regs.depth_buffer.DepthAddress(), std::bit_cast<u32>(regs.blend_control[0]),
+                                         std::bit_cast<u32>(regs.depth_control), regs.ps_program.Address<u64>(),
+                                         regs.num_indices)) {
+            return;
+        }
+#endif
+    }
 #ifndef NDEBUG
     const auto pair_token = !compute ? ReadAheadPair::NewToken() : 0;
     ReadAheadPair::Scope pair_scope{pair_token, false};
@@ -1019,6 +1178,33 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
 #endif
         return;
     }
+    if (compute && InFastLane()) { // PERF-GT7-398: with its own registers only; the graphics' stay as they are
+        Vulkan::Rasterizer::SelectedPipelinePtr picked;
+        const u32 epoch = VideoCore::g_upload_epoch.load(std::memory_order_acquire);
+        if (direct_draw && rasterizer->SelectsPipelinesAhead()) {
+            picked = rasterizer->SelectComputePipelineAhead();
+            if (picked) {
+                rasterizer->HashDrawPagesAhead(*picked, epoch);
+            }
+        }
+        draw_pipe->PushFast(
+            [this, cs = GetCsRegs(), picked = std::move(picked), draw = std::move(draw), epoch]() mutable {
+                RecorderParts::Scope part{RecorderParts::Part::DrawJobs};
+                const ComputeProgram before = std::exchange(recorder->cs, cs);
+                rasterizer->SetDrawRepeats(false, ~u64{0});
+                rasterizer->SetSelectedPipeline(picked.get());
+                rasterizer->SetDrawEpoch(picked ? epoch : 0);
+                draw();
+                rasterizer->SetDrawEpoch(0);
+                rasterizer->SetSelectedPipeline(nullptr);
+                recorder->cs = before;
+                if (picked) {
+                    rasterizer->RecycleSelectedPipeline(std::move(picked));
+                }
+            },
+            fast_after);
+        return;
+    }
     if (frames_decoded != lead.frame) LeadFrame(); // PERF-SGT-488: before this job takes its memory
     if (lead.now != 0) {
         lead.keep.Before(draw_pipe->PushedJobs(), lead.now, [this] { return draw_pipe->JobsLeft(); });
@@ -1032,6 +1218,105 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         seen_regs.blocks |= StateBlocks::Written([this](u32 word) { return regs_dirty.Marks(word); });
     }
     regs_dirty.Collect(std::span<const u32, Regs::NumRegs>{regs.reg_array}, delta);
+    // PERF-GT7-384: the draw before this one, with other user data only (a mesh's second eye)?
+    bool repeats = false;
+    if (rasterizer->RepeatsDraws()) {
+        using Delta = RegsDelta<Regs::NumRegs>;
+        static const std::array<u32, Delta::NumBlocks>& user_data_marks = [] () -> const auto& {
+            static std::array<u32, Delta::NumBlocks> marks{};
+            for (const size_t first : {offsetof(Regs, ps_program), offsetof(Regs, vs_program),
+                                       offsetof(Regs, gs_program), offsetof(Regs, es_program),
+                                       offsetof(Regs, hs_program), offsetof(Regs, ls_program)}) {
+                const size_t at = (first + offsetof(ShaderProgram, user_data)) / sizeof(u32);
+                for (size_t i = 0; i < sizeof(ShaderProgram::user_data) / sizeof(u32); ++i) {
+                    marks[(at + i) / 32] |= 1u << ((at + i) % 32);
+                }
+            }
+            return marks;
+        }();
+        if (!sent_regs) sent_regs = std::make_unique<Regs>(regs);
+        const u64 job = draw_pipe->PushedJobs();
+        const std::span<u32, Regs::NumRegs> sent{sent_regs->reg_array};
+        // PERF-GT7-761 (SHADGT_VR_REPEAT_INDIRECT=0 off): draws whose numbers are in the card's memory too, after one that
+        // takes its first vertex and instance in the same registers. Where the numbers are is told with each.
+        static const bool with_indirect = [] {
+            const char* env = std::getenv("SHADGT_VR_REPEAT_INDIRECT");
+            return !(env && env[0] == '0');
+        }();
+        const u64 key = indirect ? 1ull << 63 | u64{indirect->vertex} << 32 | indirect->instance : 0;
+        const bool plain = (indirect ? with_indirect && Vulkan::RytyVr::Ab::Side('i') : direct_draw) && !compute &&
+                           regs.primitive_type != PrimitiveType::QuadList && !regs.stage_enable.hs_en && !regs.stage_enable.gs_en;
+        const bool same_key = key == sent_key;
+        sent_key = key;
+        bool changes = !plain || !same_key || Delta::Changes(delta, sent, user_data_marks);
+        // PERF-GT7-404 (SHADGT_VR_REPEAT_INDICES=0 off): the same material's next piece of mesh: other indices,
+        // everything else as it was. A third of the draws in traffic. (The draws the renderer knows by their few
+        // indices are not among them.) RepeatDraw binds the indices.
+        static const bool other_indices = [] {
+            const char* env = std::getenv("SHADGT_VR_REPEAT_INDICES");
+            return !(env && env[0] == '0');
+        }();
+        if (changes && plain && same_key && other_indices && (indirect || regs.num_indices > 6) && job == sent_job + 1) {
+            static const std::array<u32, Delta::NumBlocks>& piece_marks = [&] () -> const auto& {
+                static std::array<u32, Delta::NumBlocks> marks = user_data_marks;
+                for (const size_t reg : {offsetof(Regs, index_base_address) / sizeof(u32),
+                                         offsetof(Regs, index_base_address) / sizeof(u32) + 1,
+                                         offsetof(Regs, max_index_size) / sizeof(u32),
+                                         offsetof(Regs, num_indices) / sizeof(u32), size_t{0xC248}}) { // the last: read by nothing
+                    marks[reg / 32] |= 1u << (reg % 32);
+                }
+                return marks;
+            }();
+            changes = Delta::Changes(delta, sent, piece_marks);
+        }
+        repeats = !changes && job == sent_job + 1 &&
+                  std::memcmp(&sent_cb_extent, &last_cb_extent, sizeof(last_cb_extent)) == 0 &&
+                  std::memcmp(&sent_db_extent, &last_db_extent, sizeof(last_db_extent)) == 0;
+#ifdef RYGT_VR_DEV
+        // DIAG-GT7-409: what keeps the draws after a draw from being repeats, by the registers that differ.
+        static const bool count_full = std::getenv("RYGT_VR_FULL_DRAWS") != nullptr;
+        if (count_full && plain && !repeats && Vulkan::RytyVr::InStereo()) {
+            struct Kind { u64 count = 0; u32 width = 0, was = 0, now = 0; };
+            static std::map<std::string, Kind> kinds;
+            static u64 draws = 0;
+            static auto since = std::chrono::steady_clock::now();
+            std::string which = job == sent_job + 1 ? "" : "after another job ";
+            u32 listed = 0, was = 0, now_is = 0;
+            for (size_t at = 0; at + 2 <= delta.size();) {
+                const u32 block = delta[at], blocks = delta[at + 1];
+                for (u32 k = 0; k < blocks * 32; ++k) {
+                    const u32 reg = block * 32 + k;
+                    if (delta[at + 2 + k] == sent[reg] || (user_data_marks[reg / 32] >> (reg % 32) & 1)) continue;
+                    if (listed == 0) was = sent[reg], now_is = delta[at + 2 + k];
+                    if (++listed <= 14) which += fmt::format("{:x} ", reg);
+                }
+                at += 2 + size_t{blocks} * 32;
+            }
+            const u32 width = regs.screen_scissor.GetWidth();
+            Kind& kind = kinds[fmt::format("{} {}n{}", width, which, listed)];
+            ++kind.count, kind.was = was, kind.now = now_is;
+            ++draws;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - since > std::chrono::seconds(5)) {
+                since = now;
+                std::vector<std::pair<std::string, Kind>> top(kinds.begin(), kinds.end());
+                std::ranges::sort(top, [](const auto& x, const auto& y) { return x.second.count > y.second.count; });
+                std::fprintf(stderr, "[full] %llu/s, %zu kinds\n", (unsigned long long)draws / 5, kinds.size());
+                for (size_t i = 0; i < std::min<size_t>(top.size(), 24); ++i) {
+                    std::fprintf(stderr, "[full]   %llu/s %s (first %x -> %x)\n", (unsigned long long)top[i].second.count / 5,
+                                 top[i].first.c_str(), top[i].second.was, top[i].second.now);
+                }
+                kinds.clear();
+                draws = 0;
+            }
+        }
+#endif
+        pipeline_state ^= PipelineStateChange(delta, sent);
+        Delta::Apply(delta, sent);
+        sent_job = plain ? job : ~u64{1};
+        sent_cb_extent = last_cb_extent;
+        sent_db_extent = last_db_extent;
+    }
     std::optional<ComputeProgram> cs;
     if (compute) {
         cs = GetCsRegs();
@@ -1059,9 +1344,10 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     const u64 draw_tag = std::exchange(decode_draw_tag, 0); // FEAT-SGT-080
     if (direct_draw && rasterizer->SelectsPipelinesAhead() && !prepared_draw) {
         seen_regs.frame = u32(frames_decoded);
+        // (PERF-GT7-384 and PERF-GT7-396's selections take part only where SelectSeenAhead does not: RepeatsDraws.)
         selected = compute       ? rasterizer->SelectComputePipelineAhead()
                    : seen_select ? rasterizer->SelectSeenAhead(draw_tag, seen_regs)
-                                 : rasterizer->SelectPipelineAhead();
+                                 : rasterizer->SelectPipelineAhead(nullptr, repeats, pipeline_state);
     }
     // PERF-GT7-031: an indirect draw's pipeline is selected now too, with its parameters (its
     // arguments, in GPU memory, don't change it). In GT7's pause menu a fifth of the draws are
@@ -1082,7 +1368,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             .tessellate_quads = true,
             .is_indirect = true,
         };
-        selected = rasterizer->SelectPipelineAhead(&params);
+        selected = rasterizer->SelectPipelineAhead(&params, repeats, pipeline_state);
         indirect_selected = selected != nullptr;
     }
 #ifdef RYTY_GPU
@@ -1206,28 +1492,43 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     }
     const void* const delta_hint = delta.data();
     const size_t delta_hint_bytes = std::min<size_t>(delta.size() * sizeof(u32), 512);
-    // FEAT-SGT-091: and the first two stages' user data. The job itself asks for it as it installs the
+    // PERF-GT7-722 (SHADGT_RETURN_JOBS=0: off): the recorder doesn't free the job; it comes back here and runs again.
+    static const bool return_jobs = [] {
+        const char* const env = std::getenv("SHADGT_RETURN_JOBS");
+        return !(env && env[0] == '0');
+    }();
+    const bool comes_back = return_jobs && !staged && !expected && !capture;
+    // FEAT-SGT-091, PERF-GT7-424: and the first stages' user data. The job itself asks for it as it installs the
     // stages (PERF-GT7-122), which was too late: its first V# still took 0.35 ms a frame to arrive.
-    std::array<std::pair<const void*, size_t>, 2> data_hints{};
+    std::array<std::pair<const void*, size_t>, 3> data_hints{};
     if (const auto* const chosen = staged ? staged->selected.get() : selected.get();
-        chosen && !compute && (Common::BufferParts() & Common::BufferPlans)) {
+        chosen && ((!compute && (Common::BufferParts() & Common::BufferPlans)) || Vulkan::Rasterizer::RepeatsDraws())) {
+        const u32 most = vertices_hint.first ? 2 : 3; // (the third one's place is the vertex V#s')
         u32 hints = 0;
         for (const auto& stage : chosen->stages) {
             if (!stage.present || stage.flattened.empty()) continue;
             if (stage.same_run) continue; // FEAT-SGT-094: not read
             data_hints[hints] = {stage.flattened.data(),
                                  std::min<size_t>(stage.flattened.size() * sizeof(u32), 1024)};
-            if (++hints == data_hints.size()) break;
+            if (++hints == most) break;
         }
     }
-    DrawPipe::Work job{[this, delta = std::move(delta), cs, cb_extent = last_cb_extent,
+    DrawPipe::Work job{[this, delta = std::move(delta), repeats, cs, cb_extent = last_cb_extent,
                      db_extent = last_db_extent, expected = std::move(expected),
                      selected = std::move(selected), draw = std::move(draw),
-                     decode_epoch, capture = std::move(capture), staged, indirect_selected, ahead_sequence
+                     decode_epoch, capture = std::move(capture), staged, indirect_selected, ahead_sequence,
+                     comes_back, came_back = false
 #ifndef NDEBUG
                      , trace_id, pair_token
 #endif
                      ]() mutable {
+        if (came_back) { // PERF-GT7-722: on the command thread
+            delta_recycler.Give(std::move(delta));
+            if (selected) {
+                rasterizer->RecycleSelectedPipeline(std::move(selected));
+            }
+            return;
+        }
         RecorderParts::Scope part{RecorderParts::Part::DrawJobs}; // DIAG-GT7-005
         if (ahead_sequence && read_ahead_states) read_ahead_states->NoteRecorderStarted(ahead_sequence);
 #ifndef NDEBUG
@@ -1243,6 +1544,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             reinterpret_cast<std::uintptr_t>(sel->compute), indirect_selected, bool(staged));
 #endif
         auto& state = *recorder;
+        rasterizer->SetDrawRepeats(repeats, draw_pipe->FinishedJobs() + draw_pipe->FastRan()); // PERF-GT7-384
         if (StateVersionsOn() || KeepPassOn()) { // FEAT-SGT-088
             ApplyVersioned(delta, state.regs, state.versions);
             if (std::memcmp(&state.cb_extent, &cb_extent, sizeof(cb_extent)) != 0 ||
@@ -1276,17 +1578,25 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         rasterizer->SetReadCapture(nullptr);
         rasterizer->SetDrawEpoch(0);
         rasterizer->SetSelectedPipeline(nullptr);
+        rasterizer->SetDrawRepeats(false, ~u64{0}); // PERF-GT7-384
+        if (comes_back) {
+            came_back = true;
+            return;
+        }
         delta_recycler.Give(std::move(delta));
         if (sel) {
             rasterizer->RecycleSelectedPipeline(std::move(sel));
         }
     }};
+    if (comes_back) {
+        job.SetRunsAgain();
+    }
     job.SetPrefetchHint(0, front_hint.first, front_hint.second);
     job.SetPrefetchHint(5, stages_hint.first, stages_hint.second);
-    job.SetPrefetchHint(4, vertices_hint.first, vertices_hint.second);
+    if (vertices_hint.first) job.SetPrefetchHint(4, vertices_hint.first, vertices_hint.second);
     job.SetPrefetchHint(1, delta_hint, delta_hint_bytes);
     for (u32 i = 0; i < data_hints.size(); ++i) {
-        job.SetPrefetchHint(2 + i, data_hints[i].first, data_hints[i].second);
+        if (data_hints[i].first) job.SetPrefetchHint(2 + i, data_hints[i].first, data_hints[i].second);
     }
     draw_pipe->Push(std::move(job), kind, std::move(prepare), std::move(order));
     if (read_ahead_states && !compute) {
@@ -1324,6 +1634,17 @@ static bool FilteredDraw(const Regs& state) {
 // selected ahead and found built is not queued for read-ahead. Its state was copied (about 8 KB of
 // registers) and hashed three times to be looked up again and found: ~0.75 ms of decoding per GT7
 // submission (pre-race, Proton), for nothing once its pipelines are built.
+/// PERF-GT7-394: how long after a miss each command buffer is read ahead (SHADGT_READ_AHEAD_WINDOW_MS). In a race
+/// in the headset only the miss itself starts a reading: a new pipeline every second or two kept 8,000 readings
+/// a second going, a tenth of the command thread's work.
+static std::chrono::milliseconds ReadAheadWindow() {
+    static const int set = [] {
+        const char* const env = std::getenv("SHADGT_READ_AHEAD_WINDOW_MS");
+        return env && *env ? std::atoi(env) : -1;
+    }();
+    return std::chrono::milliseconds{set >= 0 ? set : Vulkan::RytyVr::RaceRefreshRate() != 0 ? 0 : 5000};
+}
+
 static bool ReadAheadSkipBuilt() {
     static constinit Common::ReadOnce<bool> on_once;
     const bool on = on_once([] {
@@ -1333,6 +1654,8 @@ static bool ReadAheadSkipBuilt() {
     return on;
 }
 
+static u64 read_ahead_scans_diag = 0; // DIAG-GT7-393
+
 void Liverpool::OfferDrawState(u64 sequence, bool built
 #ifndef NDEBUG
     , ReadAheadPair::Metadata metadata
@@ -1340,6 +1663,27 @@ void Liverpool::OfferDrawState(u64 sequence, bool built
 ) {
     // The draw being decoded is still ahead of the recorder. Its state is hashed only when a
     // register its pipeline key comes from was written since the previous draw.
+#ifdef RYGT_VR_DEV
+    { // DIAG-GT7-393
+        static u64 draws = 0, unbuilt = 0, scans = 0;
+        static s64 told = 0;
+        ++draws, unbuilt += pipeline_regs_written && !built;
+        scans += read_ahead_scans_diag, read_ahead_scans_diag = 0;
+        if (draws % 256 == 0) {
+            const s64 now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (now - told > 5000) {
+                static u64 misses_before = 0;
+                const u64 misses = read_ahead_states->Misses();
+                std::fprintf(stderr, "[vr] decoder in %lld ms: %llu draws, %llu not selected built, %llu scans, %llu misses, %llu queued\n",
+                             (long long)(now - told), (unsigned long long)draws, (unsigned long long)unbuilt,
+                             (unsigned long long)scans, (unsigned long long)(misses - misses_before),
+                             (unsigned long long)read_ahead_states->TakeOffered());
+                told = now, draws = unbuilt = scans = 0, misses_before = misses;
+            }
+        }
+    }
+#endif
     if (pipeline_regs_written && read_ahead_states->Space() > 0) {
         pipeline_regs_written = false;
         if (!(built && ReadAheadSkipBuilt()) && !FilteredDraw(regs)) {
@@ -1368,6 +1712,7 @@ void Liverpool::PipeReadAhead() {
 #ifndef NDEBUG
     const auto start = std::chrono::steady_clock::now();
 #endif
+    ++read_ahead_scans_diag;
     read_ahead_stopped_early = ScanAheadForPipelines(
         [&](const Regs& state) {
             return !FilteredDraw(state) && read_ahead_states->Offer(state.reg_array);
@@ -1402,7 +1747,9 @@ void Liverpool::SyncRecorder(std::string_view reason) {
 #ifndef NDEBUG
     const auto start = std::chrono::steady_clock::now();
 #endif
+    RYVR_TIME('f', reason.empty() ? 0 : u64(reason[0]) << 16 | u64(reason[reason.size() / 2]) << 8 | reason.back()); // DIAG-GT7-759
     draw_pipe->Drain();
+    RYVR_TIME('F');
 #ifndef NDEBUG
     auto& entry = sync_reasons[reason];
     ++entry.first;
@@ -1440,7 +1787,8 @@ void Liverpool::RecordLabelWrite(VAddr address, std::vector<u8> value,
     const u64 label_size = value.size();
     {
         std::scoped_lock lk{pending_labels_mutex};
-        pending_labels[address] = PendingLabel{std::move(value), job};
+        // PERF-GT7-411: the fast lane keeps its order, so what comes after its write needs nothing more.
+        pending_labels[address] = PendingLabel{std::move(value), job, InFastLane() ? fast_after : ~u64{0}};
     }
     // PERF-082: with the buffer stage, a label write does not stop it: the recorder redoes a
     // planned buffer the label lands in. -DisablePerf 95 keeps label writes as barriers.
@@ -1456,7 +1804,7 @@ void Liverpool::RecordLabelWrite(VAddr address, std::vector<u8> value,
         labels_pushed.store(label_seq, std::memory_order_release);
     }
     DrawPipe::SetPushTag("label write"); // DIAG-069
-    draw_pipe->Push([this, address, job, label_seq, work = std::move(work)] {
+    DrawPipe::Work label_job{[this, address, job, label_seq, work = std::move(work)] {
         RecorderParts::Scope part{RecorderParts::Part::Labels}; // DIAG-GT7-005
         work();
         if (label_seq != 0) {
@@ -1470,7 +1818,37 @@ void Liverpool::RecordLabelWrite(VAddr address, std::vector<u8> value,
             it != pending_labels.end() && it->second.job == job) {
             pending_labels.erase(it);
         }
-    }, neutral ? DrawPipe::JobKind::Neutral : DrawPipe::JobKind::Barrier);
+    }};
+    if (InFastLane()) {
+        draw_pipe->PushFast(std::move(label_job), fast_after);
+        return;
+    }
+    draw_pipe->Push(std::move(label_job), neutral ? DrawPipe::JobKind::Neutral : DrawPipe::JobKind::Barrier);
+    if (Vulkan::RytyVr::SceneRuns()) { // PERF-GT7-411: this job's place in the order
+        std::scoped_lock lk{pending_labels_mutex};
+        if (const auto it = pending_labels.find(address); it != pending_labels.end() && it->second.job == job) {
+            it.value().after = draw_pipe->PushedJobs();
+        }
+    }
+}
+
+/// PERF-GT7-411 (SHADGT_VR_FAST_EXACT=0 off): what the fast lane does after a wait comes after the job that writes the
+/// awaited label, not after all jobs queued so far: a frame's tail is up to 1,000 of them, 2 ms in each step of the
+/// chain of answers the game waits for.
+void Liverpool::FastAfterLabel(const PM4CmdWaitRegMem& wait) {
+    static const bool exact = [] {
+        const char* env = std::getenv("SHADGT_VR_FAST_EXACT");
+        return !(env && env[0] == '0');
+    }();
+    if (exact && !InFastLane()) {
+        return; // the other queues' waits don't hold it up: it waits for their labels itself
+    }
+    u64 after = ~u64{0};
+    if (exact && !PendingLabelSatisfies(wait, &after) && after == ~u64{0}) {
+        return; // written meanwhile: its job has finished
+    }
+    const u64 pushed = draw_pipe->PushedJobs();
+    fast_after = std::max(fast_after, exact ? std::min(after, pushed) : pushed);
 }
 
 bool Liverpool::LabelWrittenOver(u64 done, u64 pushed, VAddr address, u64 size) const {
@@ -1492,7 +1870,7 @@ bool Liverpool::LabelWrittenOver(u64 done, u64 pushed, VAddr address, u64 size) 
     return false;
 }
 
-bool Liverpool::PendingLabelSatisfies(const PM4CmdWaitRegMem& wait) {
+bool Liverpool::PendingLabelSatisfies(const PM4CmdWaitRegMem& wait, u64* after) {
     if (!draw_pipe || wait.mem_space != PM4CmdWaitRegMem::MemSpace::Memory) {
         return false;
     }
@@ -1505,12 +1883,13 @@ bool Liverpool::PendingLabelSatisfies(const PM4CmdWaitRegMem& wait) {
         }
         u32 value;
         std::memcpy(&value, it->second.bytes.data() + (address - start), sizeof(u32));
+        if (after) *after = it->second.after;
         return wait.TestValue(value);
     }
     return false;
 }
 
-void Liverpool::RecorderWaitRegMem(const PM4CmdWaitRegMem& wait) {
+void Liverpool::RecorderWaitRegMem(const PM4CmdWaitRegMem& wait, u32 guest_queue) {
     // PERF-063: a CPU fault does not wait for the recorder while it may wait for that CPU.
     recorder_in_wait.store(true, std::memory_order_release);
     SCOPE_EXIT {
@@ -1519,14 +1898,16 @@ void Liverpool::RecorderWaitRegMem(const PM4CmdWaitRegMem& wait) {
     // The job that writes the label ran before this one. If its fence was deferred, the value
     // reaches memory when the GPU finishes, written by the scheduler's completion thread.
     const auto& state_regs = recorder->regs.reg_array;
-    if (wait.Test(state_regs) || SatisfiedByPendingFence(rasterizer, &wait)) {
+    if (wait.Test(state_regs) || SatisfiedByPendingFence(rasterizer, &wait, guest_queue)) {
         return;
     }
 #ifndef NDEBUG
     const auto start = std::chrono::steady_clock::now();
 #endif
+    RYVR_TIME('u', reinterpret_cast<uintptr_t>(wait.Address<u32*>())); // DIAG-GT7-759
+    SCOPE_EXIT { RYVR_TIME('U', reinterpret_cast<uintptr_t>(wait.Address<u32*>())); };
     rasterizer->FlushForDeferredFences();
-    while (!wait.Test(state_regs) && !SatisfiedByPendingFence(rasterizer, &wait)) {
+    while (!wait.Test(state_regs) && !SatisfiedByPendingFence(rasterizer, &wait, guest_queue)) {
         draw_pipe->RunUrgent(); // PERF-050: no job is half done here
         std::this_thread::yield();
     }
@@ -1893,6 +2274,24 @@ void Liverpool::Process(std::stop_token stoken) {
                     if (curr_qid != GfxQueueId) queue.pending.fetch_sub(1, std::memory_order_relaxed);
                 }
                 --num_tasks;
+                if (g_end_at_decode && num_tasks == 0 && num_commands == 0) { // PERF-GT7-395
+                    g_end_at_decode = false;
+                    fast_after = draw_pipe ? draw_pipe->PushedJobs() : 0; // what the game takes for done comes first
+                    SignalEarlyEnd();
+                }
+#ifdef RYGT_VR_DEV
+                if (curr_qid == GfxQueueId) {
+                    static u64 decoded_submits = 0;
+                    const u64 number = ++decoded_submits;
+                    RYVR_TIME('d', number);
+                    RecordSafe([this, number] {
+                        RYVR_TIME('r', number);
+                        if (rasterizer && RyVr::g_times_on.load(std::memory_order_relaxed)) {
+                            rasterizer->WhenGpuDone([number] { RYVR_TIME('G', number); });
+                        }
+                    });
+                }
+#endif
 #ifndef NDEBUG
                 // DIAG-051: a graphics submission is decoded; time it through the pipeline.
                 std::optional<std::chrono::steady_clock::time_point> submitted;
@@ -1917,7 +2316,9 @@ void Liverpool::Process(std::stop_token stoken) {
                     , submitted, decoded, ranges
 #endif
                 ] {
-                    --num_submits;
+                    if (--num_submits == 0) {
+                        SignalEarlyEnd();
+                    }
 #ifndef NDEBUG
                     u64 gpu_range = 0;
                     if (ranges) {
@@ -2191,6 +2592,27 @@ static bool OrdersDispatches(PM4ItOpcode opcode) {
     }
 }
 
+/// PERF-GT7-393 (SHADGT_USER_DATA_PREFETCH=0: off): the tables a draw's user data points to were just written by
+/// a game thread. The draw's pipeline selection reads them a few hundred ns later and waited for each line.
+static void PrefetchUserData(u32 first, const u32* values, u32 count) {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_USER_DATA_PREFETCH");
+        return !(env && env[0] == '0');
+    }();
+    if (!on || !ReadAheadStates::IsUserData(first)) {
+        return;
+    }
+    for (u32 i = 0; i + 1 < count; ++i) {
+        // A pointer: 40 bits, above 4 GB, aligned. A wrong guess only fetches a line for nothing.
+        if (const u32 high = values[i + 1]; high != 0 && high < 0x100 && (values[i] & 3) == 0) {
+            const char* const at = reinterpret_cast<const char*>(u64{high} << 32 | values[i]);
+            _mm_prefetch(at, _MM_HINT_T0);
+            _mm_prefetch(at + 64, _MM_HINT_T0);
+            ++i;
+        }
+    }
+}
+
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
                                            std::span<const u32> original_dcb) {
     FIBER_ENTER(dcb_task_name);
@@ -2252,7 +2674,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     // PERF-034: with the draw pipe the command thread reads ahead itself, from each command
     // buffer's start while new pipelines keep appearing (PERF-020).
     if (read_ahead_states && !dcb.empty() &&
-        read_ahead_states->MissWithin(std::chrono::seconds{5}) &&
+        read_ahead_states->MissWithin(ReadAheadWindow()) &&
         !(Common::PerfFeatureEnabled(23) && scanned_packets.contains(dcb.data()))) {
         lookahead_dcb = dcb;
         PipeReadAhead();
@@ -2521,6 +2943,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 } else {
                     WriteRegs(Regs::ShRegWordOffset + set_data->reg_offset,
                               reinterpret_cast<const u32*>(header + 2), count - 1);
+                    PrefetchUserData(Regs::ShRegWordOffset + set_data->reg_offset,
+                                     reinterpret_cast<const u32*>(header + 2), count - 1);
                 }
                 break;
             }
@@ -3091,17 +3515,66 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     }
                     break;
                 }
+                // PERF-GT7-395: a stereo frame's end already when all of it is decoded. The game has its next
+                // frame built and only waited to submit it. Nothing of this frame is given back before the GPU
+                // is done with it (PERF-GT7-316); prepared draws stay until the recorder has used them.
+                const bool at_decode = draw_pipe && rasterizer && event.int_sel.Value() != InterruptSelect::None &&
+                                       Vulkan::RytyVr::EndsAtDecode() && Vulkan::RytyVr::TakeEarlyFrameEnd();
+                if (at_decode) {
+                    std::scoped_lock lock{g_early_end_mutex};
+                    g_early_end_submit = eop_submit;
+                    g_early_end = [event, eop_submit] {
+                        event.SignalFence(
+                            [](void* address, u64 data, u32 num_bytes) { WriteDeferredFence(address, &data, num_bytes); },
+                            [eop_submit] {
+                                NoteEop(eop_submit);
+                                Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop);
+                            });
+                    };
+                    g_end_at_decode = true;
+                }
                 // PERF-031: fences are signaled in order behind the recorded work.
                 RecordLabelWrite(
                     reinterpret_cast<VAddr>(event.Address<u32>()),
                     FenceValueBytes(event.data_sel.Value(), event.DataDWord(), event.DataQWord()),
-                    [this, event, eop_submit, retire_prepared] {
+                    [this, event, eop_submit, retire_prepared, at_decode] {
                         const auto* event_eop = &event;
+                        // FEAT-GT7-300: a stereo frame's end is signaled here, the recorder being
+                        // done with it; the game waits for the GPU before it builds another.
+                        const bool early = at_decode || (rasterizer &&
+                                           event.int_sel.Value() != InterruptSelect::None &&
+                                           Vulkan::RytyVr::TakeEarlyFrameEnd());
+                        if (early) {
+                            Vulkan::RytyVr::FrameEndRecorded(*rasterizer);
+                        }
+                        if (at_decode) {
+                            retire_prepared();
+                        } else if (early) {
+                            std::scoped_lock lock{g_early_end_mutex};
+                            g_early_end_submit = eop_submit;
+                            g_early_end = [event, eop_submit, retire_prepared] {
+                                retire_prepared();
+                                event.SignalFence(
+                                    [](void* address, u64 data, u32 num_bytes) {
+                                        WriteDeferredFence(address, &data, num_bytes);
+                                    },
+                                    [eop_submit] {
+                                        NoteEop(eop_submit);
+                                        Platform::IrqC::Instance()->Signal(
+                                            Platform::InterruptId::GfxEop);
+                                    });
+                            };
+                        }
                         const bool deferred =
                             rasterizer &&
                             rasterizer->DeferFenceSignal(
                                 reinterpret_cast<VAddr>(event_eop->Address<u32>()),
-                                [event, eop_submit, retire_prepared] {
+                                [event, eop_submit, retire_prepared, early] {
+                                    if (early) {
+                                        SignalEarlyEnd(eop_submit);
+                                        Vulkan::RytyVr::FrameEndOnGpu();
+                                        return;
+                                    }
                                     retire_prepared();
                                     event.SignalFence(
                                         [](void* address, u64 data, u32 num_bytes) {
@@ -3120,7 +3593,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                 FenceValueBytes(event_eop->data_sel.Value(), event_eop->DataDWord(),
                                                 event_eop->DataQWord()),
                                 true); // D5: EOP submits; labels before it ride along
-                        if (!deferred) {
+                        if (early && !deferred) {
+                            SignalEarlyEnd();
+                            Vulkan::RytyVr::FrameEndOnGpu();
+                        } else if (!deferred) {
                             if (rasterizer) {
                                 rasterizer->OnFence(Vulkan::Rasterizer::DrainSource::GfxEop);
                             }
@@ -3362,6 +3838,41 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 #ifndef NDEBUG
                 bool diag_drained = false; // DIAG-SGT-027
 #endif
+                [[maybe_unused]] const bool note_wait = !wait_reg_mem->Test(regs.reg_array);
+                if (note_wait) RYVR_TIME('v', reinterpret_cast<uintptr_t>(wait_addr));
+                SCOPE_EXIT { if (note_wait) RYVR_TIME('V', reinterpret_cast<uintptr_t>(wait_addr)); };
+#ifdef RYGT_VR_DEV
+                // DIAG-GT7-405: what a long wait looked like when it began and when it ended.
+                const auto say = [&] {
+                    std::string text = fmt::format("mem {:x}", *wait_reg_mem->Address<const u32*>());
+                    const auto at = reinterpret_cast<VAddr>(wait_reg_mem->Address<u32*>());
+                    {
+                        std::scoped_lock lk{pending_labels_mutex};
+                        for (const VAddr start : {at, at - 4}) {
+                            if (const auto it = pending_labels.find(start); it != pending_labels.end()) {
+                                u32 value = 0;
+                                if (at + 4 <= start + it->second.bytes.size()) std::memcpy(&value, it->second.bytes.data() + (at - start), 4);
+                                text += fmt::format(" to be recorded {:x}", value);
+                            }
+                        }
+                    }
+                    if (const auto value = rasterizer ? rasterizer->PendingFenceDword(at) : std::nullopt) text += fmt::format(" recorded {:x}", *value);
+                    return text + fmt::format(" readbacks {} done {}/{} vo {} tasks {}", rasterizer && rasterizer->HasReadbackFences(),
+                                              draw_pipe ? draw_pipe->FinishedJobs() : 0, draw_pipe ? draw_pipe->PushedJobs() : 0,
+                                              vo_port->IsVoLabel(wait_addr), num_tasks.load());
+                };
+                const bool watch_wait = note_wait && RyVr::g_times_on.load(std::memory_order_relaxed);
+                const auto watch_from = std::chrono::steady_clock::now();
+                const std::string watch_first = watch_wait ? say() : std::string{};
+                SCOPE_EXIT {
+                    if (watch_wait && std::chrono::steady_clock::now() - watch_from > std::chrono::microseconds(300)) {
+                        std::fprintf(stderr, "[wait] %llx fn %u ref %x mask %x: %s | %s | %.2f ms\n",
+                                     (unsigned long long)wait_addr, u32(wait_reg_mem->function.Value()), wait_reg_mem->ref, wait_reg_mem->mask,
+                                     watch_first.c_str(), say().c_str(),
+                                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - watch_from).count());
+                    }
+                };
+#endif
                 // PERF-031: what is waited on may be written by recorded work (a fence, a copy, a
                 // flip); let the recorder finish before waiting.
                 if (!wait_reg_mem->Test(regs.reg_array)) {
@@ -3393,7 +3904,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         const u64 after_hash = XXH3_64bits(after, after_dwords * sizeof(u32));
                         RecordSafe([this, wait = *wait_reg_mem, after, after_dwords,
                                     after_hash] {
-                            RecorderWaitRegMem(wait);
+                            RecorderWaitRegMem(wait, 0);
                             ++diag_moved_waits_checked;
                             if (XXH3_64bits(after, after_dwords * sizeof(u32)) != after_hash) {
                                 static std::atomic<u32> logged{};
@@ -3409,14 +3920,31 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                             }
                         });
 #else
-                        RecordSafe([this, wait = *wait_reg_mem] { RecorderWaitRegMem(wait); });
+                        RecordSafe([this, wait = *wait_reg_mem] { RecorderWaitRegMem(wait, 0); });
 #endif
                         break;
                     }
                     // PERF-GT7-046: until the recorder has run dry, other queues decode.
+                    bool answered = false, queued = false; // PERF-GT7-401, 408
                     while (WaitsYieldToRecorder() && !wait_reg_mem->Test(regs.reg_array) &&
+                           !(answered = RecordedFenceAnswers(rasterizer, wait_reg_mem)) &&
+                           !(queued = LateLabels() && PendingLabelSatisfies(*wait_reg_mem)) &&
                            !draw_pipe->QueueIdle()) {
                         YIELD_GFX();
+                    }
+                    if (queued) {
+                        ++waits_moved;
+                        ++waits_moved_after_turns;
+                        RecordSafe([this, wait = *wait_reg_mem] { RecorderWaitRegMem(wait, 0); });
+                        break;
+                    }
+                    if (answered) {
+                        if (Vulkan::SecondQueueMode() != 0) { // PERF-SGT-496
+                            RecordSafe([this, at = reinterpret_cast<VAddr>(wait_reg_mem->Address<u32*>())] {
+                                rasterizer->TookPendingFence(at, 0);
+                            });
+                        }
+                        break;
                     }
                     if (!wait_reg_mem->Test(regs.reg_array)) {
                         SyncRecorder("wait reg mem");
@@ -3441,7 +3969,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 #ifndef NDEBUG
                 if (diag_drained && !waited) ++wait_drains[0].label_first; // DIAG-SGT-027
 #endif
-                if (waited && SatisfiedByPendingFence(rasterizer, wait_reg_mem)) {
+                if (waited && SatisfiedByPendingFence(rasterizer, wait_reg_mem, 0)) {
 #ifndef NDEBUG
                     ++wait_drains[0].fence_first; // DIAG-SGT-027
 #endif
@@ -3464,7 +3992,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     ++tally.loop_drains;
                     SyncRecorder("wait reg mem");
                     const bool fence = !wait_reg_mem->Test(regs.reg_array) &&
-                                       SatisfiedByPendingFence(rasterizer, wait_reg_mem);
+                                       SatisfiedByPendingFence(rasterizer, wait_reg_mem, 0);
                     tally.loop_end_fence += fence;
                     return !fence;
                 };
@@ -3472,7 +4000,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 #else
                 while (!wait_reg_mem->Test(regs.reg_array) &&
                        (SyncRecorder("wait reg mem"),
-                        !SatisfiedByPendingFence(rasterizer, wait_reg_mem))) {
+                        !SatisfiedByPendingFence(rasterizer, wait_reg_mem, 0))) {
 #endif
                     if (diagnostics.Ready()) {
                         report_wait();
@@ -3798,16 +4326,79 @@ struct ComputeParkedScope {
     ~ComputeParkedScope() { --parked; }
 };
 
+/// PERF-GT7-723 (SHADGT_VR_RAIN_LANE=0 off): in the rain a job of GT7 spins until the card has counted the living drops
+/// (program 27914ee1), and the frame's drawing starts only after it. The simulation shares its queue with work for the
+/// graphics and stood behind all of it: recorded 2 ms after the submit, answered 3.5 ms after that. The drops on the
+/// windows are asked for twice in a row the same way. True for a command buffer with these programs and no other.
+static bool OnlyRain(std::span<const u32> acb) {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_VR_RAIN_LANE");
+        return !(env && env[0] == '0');
+    }();
+    const auto& programs = Vulkan::AsyncCompute::rain_programs;
+    const auto is_rain = [&](u32 low) {
+        return low != 0 && std::ranges::any_of(programs, [&](const auto& program) {
+            return low == u32(program.load(std::memory_order_relaxed) >> 8);
+        });
+    };
+    if (!on || acb.size() > 4096 || !Vulkan::RytyVr::SceneRuns()) {
+        return false;
+    }
+    constexpr u32 ProgramLow = 0x20c;
+    bool found = false;
+    while (!acb.empty()) {
+        const auto* header = reinterpret_cast<const PM4Header*>(acb.data());
+        if (header->type == 2) {
+            acb = acb.subspan(1);
+            continue;
+        }
+        const size_t size = header->type == 3 ? header->type3.NumWords() + 1 : 0;
+        if (size < 2 || size > acb.size()) {
+            return false;
+        }
+        const PM4ItOpcode opcode = header->type3.opcode;
+        if (opcode == PM4ItOpcode::IndirectBuffer) {
+            return false;
+        }
+        if (opcode == PM4ItOpcode::SetShReg) {
+            const u32 first = reinterpret_cast<const PM4CmdSetData*>(header)->reg_offset;
+            if (first <= ProgramLow && ProgramLow < first + size - 2) {
+                if (!is_rain(acb[2 + ProgramLow - first])) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        acb = acb.subspan(size);
+    }
+    return found;
+}
+
 template <bool is_indirect>
 Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     FIBER_ENTER(acb_task_name[vqid]);
     auto& queue = asc_queues[{vqid}];
+    const u8 outer_lane = asc_lanes[(vqid + 1) & 63];
+    SCOPE_EXIT { asc_lanes[(vqid + 1) & 63] = outer_lane; };
+    if (OnlyRain(acb)) {
+        asc_lanes[(vqid + 1) & 63] = Vulkan::AsyncCompute::RainLane;
+    }
 
     struct IndirectPatch {
         const PM4Header* header;
         VAddr indirect_addr;
     };
     boost::container::small_vector<IndirectPatch, 4> indirect_patches;
+
+    // The renderer is told which of the game's queues a copy or a signal comes from, as it is for dispatches (PERF-SGT-496),
+    // and whose lane it counts for (FEAT-GT7-300).
+    const auto of_this_queue = [this, vqid](auto&& work) {
+        return [vqid, lane = GuestLane(vqid), work = std::forward<decltype(work)>(work)]() mutable {
+            const GuestDispatchScope guest{vqid + 1, false};
+            const GuestQueueScope queue_of{lane};
+            work();
+        };
+    };
 
     auto base_addr = reinterpret_cast<VAddr>(acb.data());
     size_t acb_size = acb.size_bytes();
@@ -3904,30 +4495,30 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             BumpPendingAscEpoch(); // PERF-095: this queue now reads memory
             // PERF-031: copies run on the recorder thread in order with the dispatches around them.
             if (dma_data->src_sel == DmaDataSrc::Data && dma_data->dst_sel == DmaDataDst::Gds) {
-                RecordDma(
+                RecordDma(of_this_queue(
                     [this, dst = dma_data->dst_addr_lo, bytes = dma_data->NumBytes(),
-                     value = dma_data->data] { rasterizer->FillBuffer(dst, bytes, value, true); });
+                     value = dma_data->data] { rasterizer->FillBuffer(dst, bytes, value, true); }));
             } else if ((dma_data->src_sel == DmaDataSrc::Memory ||
                         dma_data->src_sel == DmaDataSrc::MemoryUsingL2) &&
                        dma_data->dst_sel == DmaDataDst::Gds) {
-                RecordDma([this, dst = dma_data->dst_addr_lo, src = dma_data->SrcAddress<VAddr>(),
+                RecordDma(of_this_queue([this, dst = dma_data->dst_addr_lo, src = dma_data->SrcAddress<VAddr>(),
                         bytes = dma_data->NumBytes()] {
                     rasterizer->CopyBuffer(dst, src, bytes, true, false);
-                }, dma_data->SrcAddress<VAddr>(), dma_data->NumBytes());
+                }), dma_data->SrcAddress<VAddr>(), dma_data->NumBytes());
             } else if (dma_data->src_sel == DmaDataSrc::Data &&
                        (dma_data->dst_sel == DmaDataDst::Memory ||
                         dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
                 RecordDma(
-                    [this, dst = dma_data->DstAddress<VAddr>(), bytes = dma_data->NumBytes(),
-                     value = dma_data->data] { rasterizer->FillBuffer(dst, bytes, value, false); },
+                    of_this_queue([this, dst = dma_data->DstAddress<VAddr>(), bytes = dma_data->NumBytes(),
+                     value = dma_data->data] { rasterizer->FillBuffer(dst, bytes, value, false); }),
                     0, 0, dma_data->DstAddress<VAddr>(), dma_data->NumBytes());
             } else if (dma_data->src_sel == DmaDataSrc::Gds &&
                        (dma_data->dst_sel == DmaDataDst::Memory ||
                         dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
-                RecordDma([this, dst = dma_data->DstAddress<VAddr>(), src = dma_data->src_addr_lo,
+                RecordDma(of_this_queue([this, dst = dma_data->DstAddress<VAddr>(), src = dma_data->src_addr_lo,
                         bytes = dma_data->NumBytes()] {
                     rasterizer->CopyBuffer(dst, src, bytes, false, true);
-                }, 0, 0, dma_data->DstAddress<VAddr>(), dma_data->NumBytes());
+                }), 0, 0, dma_data->DstAddress<VAddr>(), dma_data->NumBytes());
             } else if ((dma_data->src_sel == DmaDataSrc::Memory ||
                         dma_data->src_sel == DmaDataSrc::MemoryUsingL2) &&
                        (dma_data->dst_sel == DmaDataDst::Memory ||
@@ -3942,9 +4533,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                     header->type == 3 && header->type3.opcode == PM4ItOpcode::DispatchDirect) {
                     indirect_patches.emplace_back(header, src_addr);
                 } else {
-                    RecordDma([this, dst_addr, src_addr, num_bytes] {
+                    RecordDma(of_this_queue([this, dst_addr, src_addr, num_bytes] {
                         rasterizer->CopyBuffer(dst_addr, src_addr, num_bytes, false, false);
-                    }, src_addr, num_bytes, dst_addr, num_bytes);
+                    }), src_addr, num_bytes, dst_addr, num_bytes);
                 }
             } else {
                 UNREACHABLE_MSG("WriteData src_sel = {}, dst_sel = {}", u32(dma_data->src_sel),
@@ -4000,8 +4591,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if (auto it = std::ranges::find(indirect_patches, header, &IndirectPatch::header);
                 it != indirect_patches.end()) {
                 const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
-                RecordDraw([this, args = it->indirect_addr,
-                            size] { rasterizer->DispatchIndirect(args, 0, size); },
+                RecordDraw(of_this_queue([this, args = it->indirect_addr,
+                            size] { rasterizer->DispatchIndirect(args, 0, size); }),
                            true);
                 break;
             }
@@ -4020,8 +4611,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto cmd_address = reinterpret_cast<const void*>(header);
             const bool unsynced = !std::exchange(guest_synced[(vqid + 1) & 63], false); // PERF-SGT-245
             RecordDraw(
-                [this, vqid, cmd_address, unsynced] {
-                    GuestDispatchScope guest{vqid + 1, unsynced};
+                [this, vqid, cmd_address, unsynced, lane = GuestLane(vqid)] {
+                    GuestDispatchScope guest{lane, unsynced};
+                    const GuestQueueScope guest_queue{lane};
                     rasterizer->ScopeMarker("asc[{}]:{}:DispatchDirect",
                                             fmt::make_format_args(vqid, cmd_address),
                                             [&] { rasterizer->DispatchDirect(); });
@@ -4045,11 +4637,16 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             }
             const auto cmd_address = reinterpret_cast<const void*>(header);
             RecordDraw(
-                [this, vqid, cmd_address, ib_address, size] {
+                of_this_queue([this, vqid, cmd_address, ib_address, size] {
+#ifdef RYGT_VR_DEV
+                    if (RyVr::g_times_on.load(std::memory_order_relaxed)) {
+                        std::fprintf(stderr, "[asc] q%d indirect\n", int(vqid + 1));
+                    }
+#endif
                     rasterizer->ScopeMarker(
                         "asc[{}]:{}:DispatchIndirect", fmt::make_format_args(vqid, cmd_address),
                         [&] { rasterizer->DispatchIndirect(ib_address, 0, size); });
-                },
+                }),
                 true);
             break;
         }
@@ -4072,7 +4669,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                     break; // PERF-069: written at decode
                 }
                 RecordLabelWrite(
-                    write_data->Address<VAddr>(), std::move(label),
+                    write_data->Address<VAddr>(), std::move(label), of_this_queue(
                     [this, address = write_data->Address<VAddr>(), data = std::move(data)] {
 #ifdef RYTY_GPU
                         // NAT-100: native mode writes it on the GPU in command order.
@@ -4105,7 +4702,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                         Core::MemoryManager::NoteEmulatorWrite(address, data.size(), data.data());
                         std::memcpy(reinterpret_cast<void*>(address), data.data(), data.size());
                         VideoCore::BumpUploadEpoch();
-                    });
+                    }));
             } else {
                 UNREACHABLE();
             }
@@ -4152,16 +4749,43 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 // PERF-031: a queued fence writes the label; the recorder waits for it in order.
                 ++waits_moved;
                 waits_moved_after_turns += yielded;
-                RecordSafe([this, wait = *wait_reg_mem] { RecorderWaitRegMem(wait); });
+                FastAfterLabel(*wait_reg_mem); // PERF-GT7-398: the label may be a graphics job's
+                RecordSafe([this, wait = *wait_reg_mem, vqid, lane = GuestLane(vqid)] {
+                    RecorderWaitRegMem(wait, vqid + 1);
+                    const GuestQueueScope guest{lane}; // FEAT-GT7-300
+                    rasterizer->NoteAsyncWait(reinterpret_cast<VAddr>(wait.Address<u32*>()));
+                });
                 break;
             }
             // PERF-GT7-046: until the recorder has run dry, other queues decode.
 #ifndef NDEBUG
             const auto diag_idle_from = std::chrono::steady_clock::now(); // DIAG-SGT-027
 #endif
+            bool answered = false, queued = false; // PERF-GT7-401, 408
             while (WaitsYieldToRecorder() && !wait_reg_mem->Test(regs.reg_array) &&
-                   !draw_pipe->QueueIdle()) {
+                   !(answered = RecordedFenceAnswers(rasterizer, wait_reg_mem)) &&
+                   !(queued = LateLabels() && PendingLabelSatisfies(*wait_reg_mem)) && !draw_pipe->QueueIdle()) {
                 YIELD_ASC(vqid);
+            }
+            if (queued) {
+                ++waits_moved;
+                ++waits_moved_after_turns;
+                FastAfterLabel(*wait_reg_mem); // PERF-GT7-398: the label may be a graphics job's
+                RecordSafe([this, wait = *wait_reg_mem, vqid, lane = GuestLane(vqid)] {
+                    RecorderWaitRegMem(wait, vqid + 1);
+                    const GuestQueueScope guest{lane}; // FEAT-GT7-300
+                    rasterizer->NoteAsyncWait(reinterpret_cast<VAddr>(wait.Address<u32*>()));
+                });
+                break;
+            }
+            if (answered) {
+                FastAfterLabel(*wait_reg_mem); // PERF-GT7-398
+                RecordSafe([this, vqid, lane = GuestLane(vqid), at = reinterpret_cast<VAddr>(wait_reg_mem->Address<u32*>())] {
+                    rasterizer->TookPendingFence(at, vqid + 1); // PERF-SGT-496
+                    const GuestQueueScope guest{lane};
+                    rasterizer->NoteAsyncWait(at);
+                });
+                break;
             }
 #ifndef NDEBUG
             auto& tally = wait_drains[1]; // DIAG-SGT-027
@@ -4187,6 +4811,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             u32 skipped = 0;
             // PERF-031: what is waited on may be written by recorded work; the pending-fence
             // check reads the rasterizer, which only the drained recorder lets the command use.
+            bool on_pending_fence = false;
             const auto unmet = [&](bool first) {
                 if (wait_reg_mem->Test(regs.reg_array)) {
                     return false;
@@ -4213,7 +4838,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 label_writes_at_drain = label_writes_over_wait[slot];
                 SyncRecorder("wait reg mem");
                 const bool label = wait_reg_mem->Test(regs.reg_array);
-                const bool fence = !label && SatisfiedByPendingFence(rasterizer, wait_reg_mem);
+                const bool fence = !label && SatisfiedByPendingFence(rasterizer, wait_reg_mem, vqid + 1);
+                on_pending_fence = fence;
 #ifndef NDEBUG
                 if (first) {
                     tally.label_first += label;
@@ -4239,6 +4865,13 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 #endif
             waited_labels[slot] = 0;
             --waiting_queues;
+            if (rasterizer && on_pending_fence) { // FEAT-GT7-300
+                fast_after = draw_pipe ? draw_pipe->PushedJobs() : 0; // PERF-GT7-398
+                RecordSafe([this, lane = GuestLane(vqid), at = reinterpret_cast<VAddr>(wait_reg_mem->Address<u32*>())] {
+                    const GuestQueueScope guest{lane};
+                    rasterizer->NoteAsyncWait(at);
+                });
+            }
             if (waited) {
                 RecordFrontendWait(FrontendWait::AscWaitRegMem,
                                    reinterpret_cast<uintptr_t>(wait_reg_mem->Address<u64*>()),
@@ -4253,6 +4886,15 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             // this fence once the GPU has executed the work and the data is in guest memory,
             // instead of letting the CPU access drain the GPU.
             const auto pipe_id = queue.pipe_id;
+#ifdef RYGT_VR_DEV
+            // Each compute fence: read here (k), recorded (j), signaled (c).
+            static u64 releases = 0;
+            const u64 release_number = ++releases;
+            RYVR_TIME('k', release_number);
+            RYVR_TIME('l', u64(vqid + 1) << 48 | release.Address<VAddr>());
+#else
+            constexpr u64 release_number = 0;
+#endif
             if (release.data_sel != DataSelect::GdsMemStore &&
                 release.data_sel != DataSelect::None) {
                 const auto bytes = FenceValueBytes(release.data_sel.Value(), release.DataDWord(),
@@ -4263,17 +4905,29 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                     break; // PERF-069: signaled at decode
                 }
             }
+            // PERF-GT7-723: the queue's own label ("this submit is done") keeps its order with the submits before,
+            // which are with the graphics; only what the rain itself is waited for by goes ahead.
+            u8& lane_now = asc_lanes[(vqid + 1) & 63];
+            const u8 lane_before = lane_now;
+            SCOPE_EXIT { lane_now = lane_before; };
+            if (lane_now == 0) {
+                asc_last_labels[(vqid + 1) & 63] = release.Address<VAddr>();
+            } else if (release.Address<VAddr>() == asc_last_labels[(vqid + 1) & 63]) {
+                lane_now = 0;
+            }
             // PERF-031: signaled in order behind the recorded work.
             RecordLabelWrite(
                 release.data_sel != DataSelect::GdsMemStore ? release.Address<VAddr>() : 0,
                 FenceValueBytes(release.data_sel.Value(), release.DataDWord(), release.DataQWord()),
-                [this, release, pipe_id] {
+                of_this_queue([this, release, pipe_id, release_number] {
                     const auto* release_mem = &release;
+                    RYVR_TIME('j', release_number);
                     const bool deferred =
                         rasterizer && release.data_sel != DataSelect::GdsMemStore &&
                         rasterizer->DeferFenceSignal(
                             release.Address<VAddr>(),
-                            [release, pipe_id] {
+                            [release, pipe_id, release_number] {
+                                RYVR_TIME('c', release_number);
                                 u64 value{};
                                 u32 num_bytes = sizeof(u64);
                                 switch (release.data_sel.Value()) {
@@ -4333,7 +4987,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                                 std::memcpy(address, &data, num_bytes);
                             }
                         });
-                });
+                }));
             break;
         }
         case PM4ItOpcode::EventWrite: {
@@ -4350,6 +5004,12 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         if constexpr (!is_indirect) {
             *queue.read_addr += next_dw_off;
             *queue.read_addr %= queue.ring_size_dw;
+        }
+    }
+
+    if constexpr (!is_indirect) {
+        if (rasterizer) {
+            RecordSafe([this] { rasterizer->SubmitAsyncCompute(); }); // FEAT-GT7-300
         }
     }
 
@@ -4633,6 +5293,8 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
     const auto original_dcb = dcb;
     if (!dcb.empty()) {
         const u64 submit = submitted_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        RYVR_TIME('S', submit);
+        RYVR_TIME('A', reinterpret_cast<u64>(dcb.data()));
         if (TessSubmitCheckEnabled()) {
             static std::array<u32, 16> hs{}; // only this thread submits graphics work
             const s64 now = NowNs();
@@ -4741,6 +5403,7 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
 
 void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
     ASSERT_MSG(gnm_vqid > 0 && gnm_vqid < NumTotalQueues, "Invalid virtual ASC queue index");
+    RYVR_TIME('C', reinterpret_cast<u64>(acb.data()));
     auto& queue = mapped_queues[gnm_vqid];
 
     const auto vqid = gnm_vqid - 1;

@@ -1407,7 +1407,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
             ++t.stats.verified;
             SeenCapture compared;
             compared.compare = rec.pipeline;
-            auto full = SelectPipelineAhead(nullptr, &compared);
+            auto full = SelectPipelineAhead(nullptr, false, 0, &compared);
             const bool alike = full && std::ranges::all_of(std::views::iota(0u, u32(Shader::MaxStageTypes)),
                                                   [&](u32 s) {
                                                       const auto& a = full->stages[s];
@@ -1464,7 +1464,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
     // What the lookup matched is taken under its lock; read after it, it could be that of a lookup of the
     // recorder's, and this draw's record would have read its descriptors by another shader's layout.
     SeenCapture capture;
-    auto full = SelectPipelineAhead(nullptr, &capture);
+    auto full = SelectPipelineAhead(nullptr, false, 0, &capture);
     const auto record = [&]() -> SeenRefuse {
         if (!full || !full->pipeline || !capture.taken) return RefuseNoPipeline;
         if (full->is_quad_list) return RefuseQuad;

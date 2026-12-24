@@ -277,7 +277,7 @@ Join our server for more updates: https://discord.gg/wXs3YQujSt
 - [GT7's stub libraries](runtime/gt7/README.md), [online server](server/README.md)
 - [Linux (Steam Proton)](docs/user/LINUX.md)
 - Ryty's general documentation: [index](docs/README.md), [building](docs/user/BUILDING.md),
-  [usage](docs/user/USAGE.md), [input mapping](docs/user/INPUT_MAPPING.md),
+  [usage](docs/user/USAGE.md), [input mapping](docs/user/INPUT_MAPPING.md), [sim rig](docs/user/RIG.md),
   [porting pipeline](docs/dev/PORTING_PIPELINE.md)
 
 ## Credits

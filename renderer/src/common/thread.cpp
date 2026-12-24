@@ -24,6 +24,7 @@
 
 #include "common/error.h"
 #include "common/logging/log.h"
+#include "common/recorder_mutex.h"
 #include "common/thread.h"
 #include "ntapi.h"
 #ifdef __APPLE__
@@ -1336,6 +1337,12 @@ void AccurateTimer::End() {
     auto now = std::chrono::high_resolution_clock::now();
     total_wait +=
         target_interval - std::chrono::duration_cast<std::chrono::nanoseconds>(now - start_time);
+}
+
+void RecorderMutex::FlushOthers() noexcept { // PERF-GT7-722
+#ifdef _WIN32
+    FlushProcessWriteBuffers();
+#endif
 }
 
 std::string GetCurrentThreadName() {

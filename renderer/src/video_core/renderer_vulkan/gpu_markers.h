@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <span>
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
@@ -41,6 +42,16 @@ inline bool On() noexcept {
     return g_on;
 }
 
+/// PERF-GT7-332: this thread records for the card's compute queue.
+inline thread_local bool t_async = false;
+/// Says what the compute queue and the graphics wait for, with the report.
+inline std::atomic<void (*)()> g_tell_async{nullptr};
+/// The number of the last work recorded.
+u32 Newest();
+s64 NowMs();
+/// The last objects the driver bound to or took off GPU addresses.
+void TellBindings();
+
 /// Before the device is made: whether SHADGT_GPU_MARKERS=1 asks for the markers.
 bool Requested();
 
@@ -48,7 +59,7 @@ bool Requested();
 /// device-coherent memory feature too, so the GPU's writes do not wait in its caches).
 void Setup(const Instance& instance, bool coherent);
 
-enum class Kind : u8 { Draw = 1, Dispatch = 2, DispatchIndirect = 3 };
+enum class Kind : u8 { Draw = 1, Dispatch = 2, DispatchIndirect = 3, Command = 4 };
 
 /// The work's marker before it starts (top of the pipe); returns the work's number for End.
 /// `programs`: the stages' shader infos (null entries are skipped).
@@ -63,6 +74,11 @@ void End(CmdBuf cmd, u32 id);
 /// `note`, if given, names the moment and skips those limits. Reads the marker memory, then, last
 /// (DIAG-SGT-474), the stuck work's guest ranges through guarded reads.
 void Report(bool device_lost, const char* note = nullptr);
+
+/// DIAG-GT7-300: which objects the driver bound to GPU addresses and when
+/// (VK_EXT_device_address_binding_report), kept so a fault's address can be named.
+void ListenToAddresses(vk::Instance instance);
+void ReportAddress(u64 address);
 
 /// The present watchdog's tick, once a second: with SHADGT_GPU_MARKERS=2, one report 60 s after
 /// start, so a player can check the markers work on their GPU.

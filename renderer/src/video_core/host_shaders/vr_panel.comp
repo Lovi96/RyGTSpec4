@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: Copyright 2026 RyGT Team
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// FEAT-GT7-318 (ryty_gpu/ryty_vr.cpp): draws the game's flat picture, a panel in the room, into both eyes' views.
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D picture;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2DArray shown;
+
+layout(push_constant) uniform Push {
+    vec4 turned[2];   // each eye's rotation
+    vec4 at[2];       // and place
+    vec4 tangents[2]; // left, right, up, down
+    vec4 panel;       // half its width and height, how far away; 1: fades out towards the view's edges
+};
+
+vec2 Hit(vec2 pixel, vec2 size) {
+    const uint eye = gl_GlobalInvocationID.z;
+    const vec2 part = pixel / size;
+    const vec3 ray = vec3(mix(tangents[eye].x, tangents[eye].y, part.x), mix(tangents[eye].z, tangents[eye].w, part.y), -1.0);
+    const vec4 q = turned[eye];
+    const vec3 d = ray + 2.0 * cross(q.xyz, cross(q.xyz, ray) + q.w * ray);
+    const float far = (-panel.z - at[eye].z) / d.z;
+    if (d.z > -0.01 || far <= 0.0) {
+        return vec2(-10.0);
+    }
+    const vec2 p = at[eye].xy + far * d.xy;
+    return vec2(0.5 + 0.5 * p.x / panel.x, 0.5 - 0.5 * p.y / panel.y);
+}
+
+void main() {
+    const ivec3 at = ivec3(gl_GlobalInvocationID);
+    const ivec3 size = imageSize(shown);
+    if (any(greaterThanEqual(at, size))) {
+        return;
+    }
+    const vec2 middle = vec2(at.xy) + 0.5;
+    const vec2 uv = Hit(middle, vec2(size.xy));
+    vec3 colour = vec3(0.0);
+    if (all(greaterThan(uv, vec2(-0.1))) && all(lessThan(uv, vec2(1.1)))) {
+        const vec2 right = Hit(middle + vec2(1.0, 0.0), vec2(size.xy)) - uv;
+        const vec2 down = Hit(middle + vec2(0.0, 1.0), vec2(size.xy)) - uv;
+        // A little finer than one texel a pixel: letters stay crisp.
+        colour = textureGrad(picture, uv, right * 0.7, down * 0.7).rgb;
+        const vec2 inside = (0.5 - abs(uv - 0.5)) / max(abs(right) + abs(down), vec2(1e-6));
+        colour *= clamp(min(inside.x, inside.y) + 0.5, 0.0, 1.0); // the panel's edge, smooth
+    }
+    float alpha = 1.0;
+    if (panel.w != 0.0) {
+        const vec2 inside = smoothstep(0.0, 0.12, 1.0 - abs(middle / vec2(size.xy) * 2.0 - 1.0));
+        alpha = inside.x * inside.y;
+    }
+    imageStore(shown, at, vec4(colour, alpha));
+}

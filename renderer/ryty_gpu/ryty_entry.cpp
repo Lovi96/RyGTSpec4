@@ -23,6 +23,7 @@
 #include "common/diagnostics.h"
 #include "common/game_title.h"
 #include "common/old_switch_names.h"
+#include "ryty_gpu/ryty_rig.h"
 #include "ryty_gpu/ryty_upscale.h"
 #include "common/guest_clock.h"
 #include "common/mapping_writeback_gate.h"
@@ -79,6 +80,8 @@ namespace Libraries::SystemService {
 void NoteGameDrew(); // ryty_stubs.cpp: the splash screen ends at the game's first drawn frame
 }
 namespace Vulkan {
+bool RytyPrepareStatus(std::string& title, std::string& detail, float& fraction, bool& paused); // FEAT-SGT-315
+void RytyPrepareCleanExit(); // FEAT-SGT-332
 void RytyWatchWrites(std::uint64_t address, std::uint32_t ms, std::string label); // ryty_write_watch.cpp
 }
 
@@ -185,6 +188,7 @@ void RunWindowThread() {
     // The window was closed: end the game without DLL teardown (see Emulator::Shutdown).
     // Stop trigger effects before the deliberate TerminateProcess skips SDL cleanup.
     Input::TriggerFeedback::stopping = true;
+    RytyRig::Stop(); // FEAT-GT7-793
     const auto released = Input::TriggerFeedback::Vibration(0);
     for (int slot = 0; slot < 4; ++slot) {
         (*controllers)[slot]->SetTriggerFeedback(released, released, 0, 0);
@@ -202,6 +206,7 @@ void RunWindowThread() {
     } catch (const std::exception& error) {
         LOG_WARNING(Render_Vulkan, "CACHE-EXIT: save failed: {}", error.what());
     }
+    Vulkan::RytyPrepareCleanExit(); // FEAT-SGT-332: not a crash
     Common::Log::Flush();
 #ifdef RYGT_PGO_TRAIN
     // The runtime's own initializer did not run in this module on 2026-11-12 ("Filename not
@@ -350,6 +355,69 @@ void DrawPrecompileProgress() {
     DrawProgressBar(shown, state, doing, "Shaders ready", 0.90f);
 }
 
+// FEAT-SGT-315: a preparation run's tour, its progress. FEAT-SGT-327: bottom left, one line
+// ("Preparing Shaders") and the bar; a detail line only if one is given.
+void DrawPrepareProgress() {
+    static std::string title, detail;
+    static float fraction = -1.0f;
+    static bool paused = false;
+    if (!Vulkan::RytyPrepareStatus(title, detail, fraction, paused)) {
+        return;
+    }
+    auto* draw = ImGui::GetForegroundDrawList();
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImFont* font = ImGui::GetFont();
+    // Small: a 72nd of the window's height, 13 to 20 px (a 50th, at least 15 px, was a large
+    // panel in a fullscreen 1440p or 4K window).
+    const float title_px = std::clamp(viewport->Size.y / 72.0f, 13.0f, 20.0f);
+    const float detail_px = title_px * 0.8f;
+    const ImVec2 title_size = font->CalcTextSizeA(title_px, FLT_MAX, 0.0f, title.c_str());
+    const ImVec2 detail_size = detail.empty() ? ImVec2{0.0f, 0.0f}
+                                              : font->CalcTextSizeA(detail_px, FLT_MAX, 0.0f, detail.c_str());
+    const float pad = title_px * 0.6f;
+    const float bar_height = fraction >= 0.0f ? title_px * 0.25f : 0.0f;
+    // The compile notice's spinner (compile_notice_layer.cpp) before the title: a three-quarter
+    // ring turning once a second; still and grey while the tour is paused.
+    const float spin_radius = title_size.y * 0.45f;
+    const float spin_width = spin_radius * 3.0f;
+    const float width = std::max(spin_width + title_size.x, detail_size.x) + 2.0f * pad;
+    const float height = title_size.y + (detail.empty() ? 0.0f : detail_size.y + pad * 0.3f) + 2.0f * pad +
+                         (bar_height > 0.0f ? bar_height + pad * 0.6f : 0.0f);
+    // In the bottom-left corner: PERF-100's compile notice it sat above is gone (FIX-SGT-411's
+    // notice is bottom right).
+    const float margin = 18.0f;
+    const ImVec2 box_min{viewport->Pos.x + margin, viewport->Pos.y + viewport->Size.y - margin - height};
+    const ImVec2 box_max{box_min.x + width, box_min.y + height};
+    draw->AddRectFilled(box_min, box_max, IM_COL32(15, 15, 20, 190), pad * 0.5f);
+    float y = box_min.y + pad;
+    {
+        const ImVec2 center{box_min.x + pad + spin_radius, y + title_size.y * 0.5f};
+        const float turn = paused ? 0.0f : static_cast<float>(std::fmod(ImGui::GetTime(), 1.0)) * 6.2831853f;
+        draw->PathArcTo(center, spin_radius, turn, turn + 4.7f, 16);
+        draw->PathStroke(paused ? IM_COL32(150, 150, 155, 200) : IM_COL32(255, 255, 255, 230), 0,
+                         spin_radius * 0.35f);
+    }
+    draw->AddText(font, title_px, {box_min.x + pad + spin_width, y}, IM_COL32(255, 255, 255, 240),
+                  title.c_str());
+    y += title_size.y;
+    if (!detail.empty()) {
+        y += pad * 0.3f;
+        draw->AddText(font, detail_px, {box_min.x + pad, y}, IM_COL32(210, 220, 235, 230), detail.c_str());
+        y += detail_size.y;
+    }
+    y += pad * 0.6f;
+    if (bar_height > 0.0f) {
+        const ImVec2 bar_min{box_min.x + pad, y};
+        const ImVec2 bar_max{box_max.x - pad, y + bar_height};
+        // FEAT-SGT-330: grey while the tour is paused (GT Auto has its own renderer)
+        draw->AddRectFilled(bar_min, bar_max, paused ? IM_COL32(90, 90, 95, 90) : IM_COL32(25, 80, 190, 90),
+                            bar_height * 0.5f);
+        draw->AddRectFilled(bar_min, {bar_min.x + (bar_max.x - bar_min.x) * fraction, bar_max.y},
+                            paused ? IM_COL32(150, 150, 155, 200) : IM_COL32(70, 150, 255, 220),
+                            bar_height * 0.5f);
+    }
+}
+
 // FEAT-SGT-045: the renderer's build type, so a screenshot says whether it shows a Release build
 // or one with diagnostics (RelWithDebInfo, slower) or a Debug one.
 constexpr const char* BuildType() {
@@ -420,6 +488,7 @@ void DrawFpsCounter() {
     Ryty::DrawControllerOverlay();
     Ryty::Camera::DrawOverlay();
     DrawPrecompileProgress(); // FIX-SGT-411: PERF-100's "Compiling new shaders..." notice is gone
+    DrawPrepareProgress();    // FEAT-SGT-315
     if (!EmulatorSettings.IsShowFpsCounter()) {
         return;
     }

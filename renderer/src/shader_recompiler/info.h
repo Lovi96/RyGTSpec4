@@ -191,6 +191,8 @@ struct Info : InfoPersistent {
     bool stores_tess_level_outer{};
     bool stores_tess_level_inner{};
     bool translation_failed{};
+    /// PERF-GT7-714: its SPIR-V reads the flat words of the right eye this many words on (0: it doesn't).
+    u16 eye_words{};
 
     // FIX-043: which bound-resource properties translation read, so StageSpecialization keys a
     // permutation only on those. Set by the resource patching pass; false for a shader loaded

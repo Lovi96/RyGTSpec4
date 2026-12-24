@@ -19,6 +19,7 @@ bool RytyWideScene(); // WIDE-001 (ryty_game_patch.cpp)
 #include <cstring>
 
 #include "common/diagnostics.h"
+#include "common/game_title.h"
 #include "common/lean_switch.h"
 #include "common/logging/log.h"
 #include "core/guest_hash.h"
@@ -639,6 +640,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
             for (auto it = first; it != last; ++it) {
                 const ImageEntry& old = *it->second;
                 if (!old.image || SameLayout(old.info, info) ||
+                    (render_target && !old.from_cpu && old.info.props.is_depth != info.props.is_depth && MapTwin(old.info) && MapTwin(info)) ||
                     (!old.from_cpu && !render_target &&
                      !old.reused.load(std::memory_order_relaxed))) {
                     continue;
@@ -1129,7 +1131,7 @@ void ImageRegistry::UnindexEntry(ImageEntry& entry) {
         if (it == granules.end()) {
             continue;
         }
-        auto& list = it->second;
+        auto& list = it.value();
         if (const auto at = std::ranges::find(list, &entry); at != list.end()) {
             *at = list.back();
             list.pop_back();
@@ -1341,7 +1343,7 @@ void ImageRegistry::ForEachOverlapping(VAddr begin, VAddr end,
         }
     };
     std::shared_lock lock{granule_mutex};
-    if (last - first >= granules.size()) {
+    if (last - first >= std::max(granules.size(), granules.bucket_count() / 8)) { // PERF-GT7-721: the walk sees every place
         for (const auto& [g, list] : granules) {
             if (g >= first && g <= last) {
                 visit(g, list);
@@ -1423,11 +1425,11 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
         const char* env = std::getenv("SHADGT_EVICT_SCAN_SHARDS");
         return env && *env ? std::clamp<u32>(u32(std::strtoul(env, nullptr, 10)), 1, NumShards) : 0u;
     }();
-    // PERF-GTS-407: 8 shards a frame unless set. PERF-SGT-474: 2. GT7's replay drops one picture a
+    // PERF-GTS-407: 8 shards a frame unless set; PERF-GT7-767: 4. PERF-SGT-474: 2. GT7's replay drops one picture a
     // frame, and each shard is still looked at every 32 frames, for pictures idle for 120.
-    const u32 scan_shards = set_shards != 0 ? set_shards : Common::LeanOn() ? 2u : 8u;
+    const u32 scan_shards = set_shards != 0 ? set_shards : Common::LeanOn() ? 2u : 4u;
     const u32 visits = bounded ? scan_shards : NumShards;
-    if (bounded) eviction_shard_cursor = (first + visits) % NumShards;
+    if (bounded) eviction_shard_cursor = (first + visits + (first + visits >= NumShards ? 1 : 0)) % NumShards; // others together each round
     for (u32 i = 0; i < visits; ++i) {
         Shard& shard = shards[(first + i) % NumShards];
         std::shared_lock lock{shard.mutex};
@@ -1468,6 +1470,15 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
         }
     }
     return RetireTaken(taken, on_evict);
+}
+
+bool ImageRegistry::MapTwin(const VideoCore::ImageInfo& info) {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_KEPT_MAP_TWINS");
+        return Common::IsGt7() && !(env && env[0] == '0');
+    }();
+    return on && info.num_bits == 16 && info.num_samples == 1 && info.size.width >= 4096 && info.size.width == info.size.height &&
+           info.resources.levels == 1 && info.resources.layers == 1;
 }
 
 u32 ImageRegistry::EvictSuperseded(u64 frame, const std::function<void(ImageEntry&)>& on_evict) {
@@ -1861,7 +1872,13 @@ bool ImageRegistry::LayersRewritten(ImageEntry& entry, u64 frame) {
         size % layers != 0 || entry.gpu_backing_written.load(std::memory_order_acquire) ||
         !memory_clamp) return false;
     // PERF-GTS-452: a change the background check found since the last look.
-    if (shared.changed.exchange(false, std::memory_order_acq_rel)) {
+    // PERF-GT7-722 (SHADGT_LAYER_LOOK=0: off): it is almost never set, and this runs for every such texture bound.
+    static const bool look_first = [] {
+        const char* const env = std::getenv("SHADGT_LAYER_LOOK");
+        return !(env && env[0] == '0');
+    }();
+    if ((!look_first || shared.changed.load(std::memory_order_acquire)) &&
+        shared.changed.exchange(false, std::memory_order_acq_rel)) {
         MarkStale(entry, Stale::CpuWrite);
         return true;
     }
@@ -2440,6 +2457,16 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
                                   std::memory_order_relaxed);
         const VideoCore::ImageInfo& info = entry->info;
         const u64 size = info.guest_size;
+        if (size >= (4ull << 20)) { // DIAG-GT7-754
+            static const bool told = std::getenv("SHADGT_DIAG_GPU_FRAME") != nullptr;
+            if (told) {
+                std::fprintf(stderr, "[up] frame %llu: %llx %ux%ux%u %u bits %llu KB, %s%s, uploaded %u times before\n",
+                             (unsigned long long)upload_frame_now.load(std::memory_order_relaxed), (unsigned long long)info.guest_address,
+                             info.size.width, info.size.height, u32(info.resources.layers), u32(info.num_bits), (unsigned long long)(size >> 10),
+                             entry->from_cpu ? "texture" : "target", entry->force_upload.load() ? ", forced" : "",
+                             u32(entry->total_uploads.load(std::memory_order_relaxed)));
+            }
+        }
 #ifndef NDEBUG
         GpuCheckpoints::Record(reinterpret_cast<VkCommandBuffer>(list.NativeHandle()),
                                3, entry->last_use.load(std::memory_order_relaxed),

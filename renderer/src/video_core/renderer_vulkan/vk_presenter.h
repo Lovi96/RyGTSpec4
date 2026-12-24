@@ -179,7 +179,15 @@ private:
     HostPasses::PostProcessingPass::Settings pp_settings{};
     HostPasses::PostProcessingPass pp_pass;
     AmdGpu::Liverpool* liverpool;
+    vk::UniqueCommandPool monitor_pool; ///< before the scheduler: it goes after the work is done
     Scheduler draw_scheduler;
+    /// PERF-GT7-388: secondary command buffers for the monitor's picture in VR, each until the card ran it.
+    struct MonitorList {
+        vk::CommandBuffer commands;
+        u64 tick;
+    };
+    std::vector<MonitorList> monitor_lists;
+    vk::CommandBuffer BeginMonitorList();
     Scheduler present_scheduler;
     Scheduler flip_scheduler;
     Swapchain swapchain;

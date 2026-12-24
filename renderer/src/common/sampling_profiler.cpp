@@ -19,7 +19,7 @@
 
 #include <windows.h>
 #include <timeapi.h>
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
 #pragma comment(lib, "winmm.lib")
 #endif
 
@@ -47,7 +47,7 @@ std::string DescribeAddress(u64 address) {
     return fmt::format("{}+{:#x}", name, address - reinterpret_cast<u64>(module));
 }
 
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
 bool Enabled() {
     static const bool enabled = [] {
         const char* env = Common::DiagEnv("SHADGT_PROFILE");
@@ -334,7 +334,7 @@ private:
 
 } // namespace
 
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
 void RegisterCurrentThread(const char* name) {
     if (Enabled()) {
         ULONG_PTR low{};
@@ -366,7 +366,7 @@ std::string DescribeCode(u64 address) {
     return DescribeAddress(address);
 }
 
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
 bool IsProfilerThread() {
     return t_profiler_thread;
 }
@@ -389,7 +389,7 @@ std::string DescribeStack() {
 #include <fmt/format.h>
 
 namespace Common::SamplingProfiler {
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
 void RegisterCurrentThread(const char*) {}
 void RegisterGuestThread(const char*, const void*, const void*) {}
 #endif
@@ -399,7 +399,7 @@ std::string DescribeCode(u64 address) {
 std::string DescribeStack() {
     return {};
 }
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
 bool IsProfilerThread() {
     return false;
 }

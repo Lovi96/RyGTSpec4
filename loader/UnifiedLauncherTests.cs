@@ -1364,6 +1364,43 @@ namespace RyGT
             Check(CustomEnvironment.Describe(new List<EnvVar>()) == null, "No line without custom variables");
         }
 
+        /// FEAT-GT7-317: GT7's race frame rates: the Graphics page's list and what it saves, what the renderer gets
+        /// for each, and RecompLauncher's list (recomplauncher.json), which has to offer the same.
+        static void RaceFrameRateChecks(string root, string recompLauncher)
+        {
+            foreach (object saved in new object[] { null, "120", true, 0, 45, 100, 1000, 120.0 })
+                Check(LoaderForm.OfferedRaceFrameRate(saved) == 30, "A race frame rate that is not offered counts as 30: " + saved);
+            string folder = Folder(root, "race-frame-rate"), config = GameInfo.GT7.ConfigPath(folder);
+            Put(Path.Combine(folder, "GT7.exe"), "MZ");
+            Put(config, "{\"GPU\":{\"race_fps_lock\":120}}");
+            using (var form = new LoaderForm(GameKind.GT7, folder))
+            {
+                var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
+                    .GetField("pages", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(form);
+                var list = (System.Windows.Forms.ComboBox)pages["Graphics"].Controls.Find("RaceFrameRate", true).Single();
+                Check(list.Items.Cast<string>().SequenceEqual(new[] { "30 fps (steady)", "60 fps", "90 fps", "120 fps", "144 fps", "240 fps" }),
+                      "The race frame rates offered");
+                Check((string)list.SelectedItem == "120 fps", "The saved race frame rate is selected");
+                for (int i = 0; i < list.Items.Count; ++i)
+                {
+                    int rate = LoaderForm.RaceFrameRates[i];
+                    list.SelectedIndex = i;
+                    Check(File.ReadAllText(config).Contains("\"race_fps_lock\":" + rate), list.SelectedItem + " is saved as " + rate);
+                    Check(LoaderForm.OfferedRaceFrameRate(rate) == rate, "A saved " + rate + " is kept");
+                    var environment = new System.Collections.Specialized.StringDictionary();
+                    LoaderForm.SetRaceFrameRate(environment, rate);
+                    Check(environment["SHADGT_FPS_LOCK"] == (rate == 30 ? "30" : "60") && environment["SHADGT_RACE_RATE"] == (rate > 60 ? rate : 60).ToString(),
+                          rate + " fps: the lock and the race's steps");
+                }
+            }
+            if (recompLauncher == null) return;
+            var settings = (object[])((Dictionary<string, object>)new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = int.MaxValue }
+                .DeserializeObject(File.ReadAllText(recompLauncher)))["settings"];
+            var choices = (object[])settings.Cast<Dictionary<string, object>>().Single(setting => (string)setting["id"] == "gt7_race_fps")["choices"];
+            Check(choices.Select(choice => (string)((Dictionary<string, object>)((Dictionary<string, object>)choice)["set"])["GPU/race_fps_lock"])
+                  .SequenceEqual(LoaderForm.RaceFrameRates.Select(rate => rate.ToString())), "RecompLauncher offers the same race frame rates");
+        }
+
         /// The Controls page's feel sliders (FEAT-RT-062), by key.
         static Dictionary<string, Slider> FeelSliders(LoaderForm form)
         {
@@ -1439,6 +1476,133 @@ namespace RyGT
         // FEAT-RT-056: the wheel UI writes H-shifter gears as joystick lines with an optional
         // device suffix; the runtime reads those exact lines.
         // FIX-RT-067: a config-only Handbrake line and an external edit survive both save paths.
+        static List<string> GridNames(System.Windows.Forms.Control of)
+        {
+            var names = new List<string>();
+            var grid = of as System.Windows.Forms.DataGridView;
+            if (grid != null)
+                foreach (System.Windows.Forms.DataGridViewRow row in grid.Rows)
+                    foreach (System.Windows.Forms.DataGridViewCell cell in row.Cells) names.Add(Convert.ToString(cell.Value));
+            foreach (System.Windows.Forms.Control child in of.Controls) names.AddRange(GridNames(child));
+            return names;
+        }
+
+        static void RigChecks(string root) // FEAT-GT7-793
+        {
+            string data = Folder(root, "rig-appdata"), game = Folder(root, "rig game");
+            string link = RigPrograms.SimHubLink(data);
+            Check(RigPrograms.RegisterSimHub(game, data, false) == null && !File.Exists(link), "SimHub: nothing is written while it is off");
+            Check(RigPrograms.RegisterSimHub(game, data, true) != null, "SimHub: registered");
+            string definition = File.ReadAllText(link);
+            Check(Path.IsPathRooted(definition) && definition.StartsWith(game) && File.Exists(definition), "SimHub's link holds the definition's path, nothing else");
+            string text = File.ReadAllText(definition);
+            Check(text.Contains(RigPrograms.SimHubId) && text.Contains("\"DefaultUDPPort\": 33760") && text.Contains("\"ProcessName\": \"Gran Turismo 7\""),
+                  "The definition names the game, its port and its process");
+            // FIX-GT7-851: SimHub reads both while it runs, so what is right already is not written again.
+            var old = new DateTime(2020, 1, 1);
+            File.SetLastWriteTime(link, old);
+            File.SetLastWriteTime(definition, old);
+            Check(RigPrograms.RegisterSimHub(game, data, true).Contains("already") && File.GetLastWriteTime(link) == old && File.GetLastWriteTime(definition) == old,
+                  "SimHub: registered once more, nothing is written");
+            File.WriteAllText(definition, "old");
+            Check(!RigPrograms.RegisterSimHub(game, data, true).Contains("already") && File.ReadAllText(definition) == text, "SimHub: an older definition is replaced");
+            Check(RigPrograms.RegisterSimHub(game, data, false) != null && !File.Exists(link), "SimHub: taken out again");
+
+            var env = new List<EnvVar> { new EnvVar { Name = RigPrograms.Pedal, Value = "1" }, new EnvVar { Name = RigPrograms.SimHub, Value = "1", Enabled = false }, new EnvVar { Name = RigPrograms.Qubic, Value = "0" } };
+            Check(RigPrograms.On(env, RigPrograms.Pedal) && !RigPrograms.On(env, RigPrograms.SimHub) && !RigPrograms.On(env, RigPrograms.Qubic) && !RigPrograms.On(env, RigPrograms.Sensit),
+                  "A rig switch is on only with a value, enabled");
+
+            var other = CustomEnvironment.Copy(env);
+            other.Reverse();
+            Check(AdvancedPage.Same(env, other), "The Advanced page stays as it is while the list says the same");
+            other[0].Enabled = !other[0].Enabled;
+            Check(!AdvancedPage.Same(env, other), "The Advanced page reads the list again when the Rig page changed it");
+
+            // The page itself: what another page switched off is gone from it, and does not come back with its next change.
+            using (var form = new System.Windows.Forms.Form())
+            using (var page = new System.Windows.Forms.TableLayoutPanel { Dock = System.Windows.Forms.DockStyle.Fill })
+            {
+                form.Controls.Add(page);
+                var both = new List<EnvVar> { new EnvVar { Enabled = true, Name = RigPrograms.Qubic, Value = "1" }, new EnvVar { Enabled = true, Name = "RYGT_KEPT", Value = "2" } };
+                AdvancedPage.Build(page, new System.Windows.Forms.Label(), System.Drawing.Color.Black, game, both, delegate { });
+                Check(GridNames(page).Contains(RigPrograms.Qubic) && GridNames(page).Contains("RYGT_KEPT"), "The Advanced page shows a rig switch");
+                AdvancedPage.ShowEnv(page, new List<EnvVar> { both[1] });
+                Check(!GridNames(page).Contains(RigPrograms.Qubic) && GridNames(page).Contains("RYGT_KEPT"), "Shown again after the Rig page switched it off, it is gone there too");
+            }
+
+            // Cockpit's one button for both ways: it answers with what it became.
+            bool active = false, done;
+            int presses = 0;
+            Func<string> press = delegate { presses++; active = !active; return "<button hx-post=\"/games/gt7/force-active\">" + (active ? "Stop Forcing Active" : "Force Active") + "</button>"; };
+            RigPrograms.SwitchCockpit(true, press, out done);
+            Check(done && active && presses == 1, "Cockpit is switched on");
+            RigPrograms.SwitchCockpit(true, press, out done);
+            Check(done && active && presses == 3, "Cockpit already on stays on");
+            RigPrograms.SwitchCockpit(false, press, out done);
+            Check(done && !active && presses == 4, "Cockpit is let go");
+            presses = 0;
+            RigPrograms.SwitchCockpit(true, delegate { presses++; return "404"; }, out done);
+            Check(!done && presses == 1, "An unknown answer is not pressed again");
+
+            // FIX-GT7-851: Cockpit without an address for GT7 does not reach it. The field as Cockpit 2.1.1 writes it.
+            string ip = "", asked = null;
+            int sent = 0;
+            Func<string, string> cockpit = delegate (string f)
+            {
+                if (f != null) { sent++; asked = f; ip = f.Substring(3); }
+                return "<input type=\"text\" class=\"x\" name=\"port\" value=\"33740\"/><input type=\"text\" name=\"ip\" id=\"ip\" value=\"" + ip + "\"\n placeholder=\"192.168.1.50\" hx-post=\"/settings/games/gt7/device-ip\" />";
+            };
+            Check(RigPrograms.PointCockpitHere(cockpit).Contains("is now") && sent == 1 && asked == "ip=127.0.0.1", "Cockpit's empty device IP becomes this PC");
+            Check(RigPrograms.PointCockpitHere(cockpit) == null && sent == 1, "This PC already: nothing is sent");
+            ip = "192.168.1.50";
+            Check(RigPrograms.PointCockpitHere(cockpit).Contains(ip) && sent == 1 && ip == "192.168.1.50", "A console's address stays");
+            ip = "";
+            Check(RigPrograms.PointCockpitHere(delegate (string f) { return cockpit(null); }).Contains("did not take"), "An address that was not taken is said");
+            Check(RigPrograms.PointCockpitHere(delegate (string f) { if (f != null) sent += 100; return "<html>404</html>"; }).Contains("not understood") && sent == 1, "An unknown page gets nothing sent");
+
+            // The request itself, to a stand-in on a port of its own.
+            var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            listener.Start();
+            string got = null;
+            var server = new System.Threading.Thread(delegate ()
+            {
+                using (var client = listener.AcceptTcpClient())
+                using (var stream = client.GetStream())
+                {
+                    var buffer = new byte[4096];
+                    got = "";
+                    while (!got.EndsWith("ip=127.0.0.1")) { int n = stream.Read(buffer, 0, buffer.Length); if (n <= 0) break; got += System.Text.Encoding.ASCII.GetString(buffer, 0, n);
+                        if (got.Contains("100-continue") && got.EndsWith("\r\n\r\n")) { var go = System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n"); stream.Write(go, 0, go.Length); } }
+                    var answer = System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    stream.Write(answer, 0, answer.Length);
+                }
+            });
+            server.IsBackground = true;
+            server.Start();
+            string reply = RigPrograms.AskCockpit("http://127.0.0.1:" + ((System.Net.IPEndPoint)listener.LocalEndpoint).Port + "/settings/games/gt7/device-ip", "ip=127.0.0.1");
+            server.Join(3000);
+            listener.Stop();
+            Check(reply == "ok" && got.StartsWith("POST /settings/games/gt7/device-ip ") && got.Contains("application/x-www-form-urlencoded") && got.Contains("HX-Request: true") && got.EndsWith("ip=127.0.0.1"),
+                  "Cockpit gets the address as its own page sends it");
+        }
+
+        static void SimucubeChecks(string root) // FIX-RT-169, FEAT-GT7-450
+        {
+            var start = new System.Diagnostics.ProcessStartInfo("x.exe") { UseShellExecute = false };
+            start.EnvironmentVariables.Remove(Wheel.WheelVariable);
+            Wheel.NameSimucube(start);
+            Wheel.NameSimucube(start);
+            Check(start.EnvironmentVariables[Wheel.WheelVariable] == "0x16d0/0x0d66", "The Simucube Link Hub is named to SDL, once");
+            start.EnvironmentVariables[Wheel.WheelVariable] = "0x1234/0x5678";
+            Wheel.NameSimucube(start);
+            Check(start.EnvironmentVariables[Wheel.WheelVariable] == "0x1234/0x5678,0x16d0/0x0d66", "A player's own list of wheels is kept");
+            var folder = Path.Combine(root, "wheel-smoothing");
+            Directory.CreateDirectory(folder);
+            Check(new Wheel(folder, GameInfo.GT7).Smoothing == 50, "Smoothing starts at half");
+            new Wheel(folder, GameInfo.GT7) { Smoothing = 40 }.Save();
+            Check(new Wheel(folder, GameInfo.GT7).Smoothing == 40, "Smoothing is saved and read back");
+        }
+
         static void WheelBindingChecks(string root)
         {
             var folder = Path.Combine(root, "wheel-bindings");
@@ -1559,6 +1723,8 @@ namespace RyGT
                 SettingsChecks(root);
                 WheelSettingsChecks(root);
                 WheelBindingChecks(root);
+                SimucubeChecks(root);
+                RigChecks(root);
                 AccentChecks();
                 FontChecks();
                 FormChecks(root);
@@ -1570,6 +1736,7 @@ namespace RyGT
                 SharedControlsChecks(root);
                 DumpChecks(root);
                 CustomEnvironmentLogChecks();
+                RaceFrameRateChecks(root, args.Length > 0 ? args[0] : null);
                 PlayerProfileChecks(root);
             }
             catch (Exception e) { Console.Error.WriteLine("FAIL: " + e); return 1; }

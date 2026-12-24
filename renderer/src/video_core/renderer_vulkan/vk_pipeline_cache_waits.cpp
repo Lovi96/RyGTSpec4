@@ -82,6 +82,21 @@ std::chrono::microseconds PipelineCache::QuickWait() {
     return wait;
 }
 
+// PERF-GT7-807: what a thread has waited for rebuilds in its 16 ms window: the time really waited.
+// It was charged up front (3 ms a draw of 6), so two draws a window waited and the others were left
+// out, though a load from the driver's cache takes 0.7 ms.
+namespace {
+struct RebuildWaited {
+    std::chrono::steady_clock::time_point window{};
+    std::chrono::microseconds used{};
+};
+thread_local RebuildWaited t_rebuild_waited;
+} // namespace
+
+void PipelineCache::NoteRebuildWaited(std::chrono::steady_clock::duration waited) {
+    t_rebuild_waited.used += std::chrono::duration_cast<std::chrono::microseconds>(waited);
+}
+
 std::chrono::microseconds PipelineCache::ReleasedRebuildWait() {
     // FIX-SGT-036: in a race, a draw whose pipeline was released (GT Sport's precompile keeps
     // 1024 of ~8000) waits for its rebuild a little longer than for a new pipeline: almost all
@@ -95,16 +110,13 @@ std::chrono::microseconds PipelineCache::ReleasedRebuildWait() {
             env && *env ? std::max(0ll, std::strtoll(env, nullptr, 10)) : 3000ll};
     }();
     using namespace std::chrono;
-    static thread_local steady_clock::time_point window{};
-    static thread_local microseconds used{};
+    auto& [window, used] = t_rebuild_waited;
     const auto now = steady_clock::now();
     if (now - window > milliseconds{16}) {
         window = now;
         used = microseconds{0};
     }
-    const auto wait = std::clamp(per_draw * 2 - used, microseconds{0}, per_draw);
-    used += wait;
-    return wait;
+    return std::clamp(per_draw * 2 - used, microseconds{0}, per_draw); // PERF-GT7-807: NoteRebuildWaited
 }
 
 bool PipelineCache::MenusWait() {

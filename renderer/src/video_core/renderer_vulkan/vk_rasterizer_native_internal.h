@@ -55,6 +55,7 @@
 #include "ryty_gpu/native/upload_cause.h"
 #include "ryty_gpu/native/local_tiled_source.h"
 #include "video_core/renderer_vulkan/async_mirror_buffer.h"
+#include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/descriptor_write_groups.h"
 #include "video_core/renderer_vulkan/upload_bytes_equal.h"
 #include "video_core/renderer_vulkan/immutable_upload_memo.h"
@@ -100,6 +101,7 @@
 #include "common/thread.h"
 #include "common/native_thread_priority.h"
 #include "common/game_title.h"
+#include "common/learned_inplace.h" // FIX-SGT-329
 #include "video_core/title_defaults.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
@@ -1745,7 +1747,27 @@ inline const std::vector<std::pair<VAddr, VAddr>>& NativeInplaceRanges() {
         }
         return result;
     }();
-    return ranges;
+    static Common::LearnedInplaceCache learned; // FIX-SGT-329
+    return Common::WithLearnedInplace(ranges, learned);
+}
+
+// FIX-SGT-329 (GT7 with listed ranges; SHADGT_GT7_LEARN_CULLING=0: as before).
+inline bool LearnCullingOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_GT7_LEARN_CULLING");
+        return Common::IsGt7() && Common::NativeInplaceRangesSetting() != nullptr &&
+               !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+/// Whether [address, address + size) is one to learn: not yet in a listed or learned range.
+inline bool CullingRangeToLearn(VAddr address, u64 size) {
+    if (!LearnCullingOn() || size == 0) return false;
+    const VAddr end = address + size;
+    return !std::ranges::any_of(NativeInplaceRanges(), [&](const auto& range) {
+        return range.first <= address && end <= range.second;
+    });
 }
 
 inline bool NativeInplaceWritebackEnabled() {
@@ -1804,6 +1826,8 @@ bool InPerFrameMemory(VAddr address, u64 size);
 
 /// FIX-GT7-122: where SHADGT_NATIVE_INPLACE_EXTRA's ranges start in InplaceRanges().
 inline size_t g_inplace_extra_from = ~size_t{0};
+/// FIX-SGT-329: how many of InplaceRanges() are listed (the learned ones come after them).
+inline size_t g_inplace_listed_count = 0;
 
 /// FIX-172 (diagnosis, SHADGT_NATIVE_INPLACE_RANGES=<hex address>+<hex size>,...): written ranges
 /// meeting one of these stay in guest memory too.
@@ -1837,9 +1861,13 @@ inline const std::vector<std::pair<VAddr, VAddr>>& InplaceRanges() {
                 at = *end == ',' ? end + 1 : end;
             }
         }
+        g_inplace_listed_count = list.size();
         return list;
     }();
-    return inplace_ranges;
+    // FIX-SGT-329: the learned ranges come after the listed and extra ones (g_inplace_extra_from
+    // still points at the first extra one).
+    static Common::LearnedInplaceCache learned;
+    return Common::WithLearnedInplace(inplace_ranges, learned);
 }
 
 // FIX-GT7-122: GT7's per-frame memory as listed: FIX-GT7-029's tail (the first range of
@@ -1982,7 +2010,11 @@ inline u64 ListedReadCut(VAddr base, u64 size, bool written) {
     }
     const VAddr per_frame = PerFrameListed().first;
     const VAddr per_frame_end = PerFrameEnd();
-    for (const auto& [range_begin, range_end] : InplaceRanges()) {
+    // FIX-SGT-329: listed ranges only; a learned occlusion block sits in course memory, where
+    // the course's own long reads cross it.
+    const auto& ranges = InplaceRanges();
+    for (const auto& [range_begin, range_end] :
+         std::span{ranges}.first(std::min(ranges.size(), g_inplace_listed_count))) {
         if (per_frame != 0 && range_begin >= per_frame && range_end <= per_frame_end) {
             continue; // FIX-GT7-195's
         }
@@ -2124,10 +2156,44 @@ inline u64 gpu_writes_pruned = 0, gpu_pages_pruned = 0;
 // PERF-SGT-463: the latest frame + 1 that wrote any page whose number hashes to a slot, and the
 // latest frame + 1 of a kept range. Only raised, by writers holding the mutex. A slot can say
 // "lately" for a page that was not written (the record above is asked then), never the reverse.
+// PERF-GT7-390: the frame + 1 in the upper half, the page that raised it in the lower one: when it is the
+// page asked for, the answer is a certain "lately" and needs no record either (GT7's Tokyo: the mutex was
+// 5 % of the recorder's time).
 inline std::array<std::atomic<u64>, 65536> gpu_write_stamps{};
 inline std::atomic<u64> gpu_write_range_stamp{0};
+// PERF-GT7-387: the kept ranges, read without the mutex (GT7's Tokyo has one every frame, so the range stamp
+// alone sent every ask to the record: 5 % of the recorder's time). Changed by writers holding the mutex: the
+// stamp goes to 0 before a slot's range changes and is set after it. More ranges than slots: the stamp above.
+struct GpuWriteRange {
+    std::atomic<u64> stamp{0}, begin{0}, end{0};
+};
+inline std::array<GpuWriteRange, 32> gpu_write_range_slots{};
 inline size_t GpuWriteSlot(u64 page) {
     return size_t((page * 0x9E3779B97F4A7C15ull) >> 48);
+}
+// PERF-GT7-721: the frame + 1 of the last write of every 16 KiB page below 2^40, in blocks of 1,024 pages made
+// at their first write and never freed. In place of gpu_write_pages and gpu_write_stamps, which cost a hash map
+// look-up for each page of each written buffer, under the mutex. Nothing has to be pruned: a stamp is compared
+// with the frame that asks. SHADGT_GPU_WRITE_TABLE=0 (or SHADGT_GPU_WRITE_STAMPS=0): the record above.
+constexpr u64 GpuWriteTableEnd = u64{1} << 40;
+constexpr u64 GpuWriteBlockPages = 1024;
+inline std::array<std::atomic<std::atomic<u32>*>, (GpuWriteTableEnd >> 14) / GpuWriteBlockPages> gpu_write_blocks{};
+inline bool InGpuWriteTable(VAddr address, u64 size) {
+    static const bool on = [] {
+        const char* const table = std::getenv("SHADGT_GPU_WRITE_TABLE");
+        const char* const stamps = std::getenv("SHADGT_GPU_WRITE_STAMPS");
+        return !(table && table[0] == '0') && !(stamps && stamps[0] == '0');
+    }();
+    return on && address < GpuWriteTableEnd && size <= GpuWriteTableEnd - address;
+}
+inline std::atomic<u32>* GpuWriteBlock(u64 page) {
+    auto& place = gpu_write_blocks[page / GpuWriteBlockPages];
+    if (auto* const block = place.load(std::memory_order_acquire)) return block;
+    std::scoped_lock lock{gpu_writes_mutex};
+    if (auto* const block = place.load(std::memory_order_relaxed)) return block;
+    auto* const block = new std::atomic<u32>[GpuWriteBlockPages]{};
+    place.store(block, std::memory_order_release);
+    return block;
 }
 // PERF-SGT-472: the pages again, each in a place of its own: noted and asked without the mutex, a
 // hash or an allocation. A note cost a node of the map and a line of the stamps a page, both
@@ -2144,6 +2210,7 @@ inline std::atomic<u64> gpu_notes_checked_from{~u64{0}};
 
 inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
     gpu_write_notes.fetch_add(1, std::memory_order_release); // FEAT-SGT-094
+    if (g_frame_copy) g_frame_copy->Written(address, size); // PERF-GT7-303
     if (!ComputePrefixSnapshotOn() || size == 0) return;
     const bool ranged = size > 16_MB || !Native::GpuWritePages::Covers(address, size);
     if (!ranged) { // PERF-SGT-472
@@ -2151,6 +2218,21 @@ inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
         const bool both = frame < gpu_notes_both_until.load();
         if (lean || both) gpu_write_table.Note(address, size, frame);
         if (lean && !both) return;
+    }
+    if (!ranged && InGpuWriteTable(address, size)) { // PERF-GT7-721: in place of the pages below
+        const u32 now = u32(frame + 1);
+        const u64 last = (address + size - 1) >> 14;
+        for (u64 page = address >> 14; page <= last;) {
+            std::atomic<u32>* const block = GpuWriteBlock(page);
+            const u64 end = std::min(last + 1, (page / GpuWriteBlockPages + 1) * GpuWriteBlockPages);
+            for (; page < end; ++page) {
+                auto& stamp = block[page % GpuWriteBlockPages];
+                u32 was = stamp.load(std::memory_order_relaxed);
+                while (was < now && !stamp.compare_exchange_weak(was, now)) { // only raised
+                }
+            }
+        }
+        return;
     }
     std::scoped_lock lock{gpu_writes_mutex};
     if (frame != gpu_writes_pruned) { // drop what is older than four frames
@@ -2165,7 +2247,22 @@ inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
     const u64 stamp = frame + 1;
     if (ranged) {
         gpu_write_ranges.emplace_back(frame, address, address + size);
-        if (gpu_write_range_stamp.load(std::memory_order_relaxed) < stamp) {
+        GpuWriteRange* place = nullptr;
+        for (auto& slot : gpu_write_range_slots) {
+            const u64 was = slot.stamp.load(std::memory_order_relaxed);
+            if (was != 0 && slot.begin.load(std::memory_order_relaxed) == address &&
+                slot.end.load(std::memory_order_relaxed) == address + size) {
+                if (was < stamp) slot.stamp.store(stamp);
+                return;
+            }
+            if (!place && was + 8 < stamp) place = &slot;
+        }
+        if (place) {
+            place->stamp.store(0);
+            place->begin.store(address);
+            place->end.store(address + size);
+            place->stamp.store(stamp);
+        } else if (gpu_write_range_stamp.load(std::memory_order_relaxed) < stamp) {
             gpu_write_range_stamp.store(stamp);
         }
         return;
@@ -2173,8 +2270,8 @@ inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
     for (u64 page = address >> 14; page <= (address + size - 1) >> 14; ++page) {
         gpu_write_pages[page] = frame;
         auto& slot = gpu_write_stamps[GpuWriteSlot(page)];
-        if (slot.load(std::memory_order_relaxed) < stamp) {
-            slot.store(stamp);
+        if ((slot.load(std::memory_order_relaxed) >> 32) < stamp) {
+            slot.store(stamp << 32 | u32(page));
         }
     }
 }
@@ -2188,10 +2285,35 @@ inline bool GpuWroteLatelyByMap(u64 frame, VAddr address, u64 size) { // PERF-SG
         const char* env = std::getenv("SHADGT_GPU_WRITE_STAMPS");
         return !(env && env[0] == '0');
     }();
-    if (stamps) {
+    if (InGpuWriteTable(address, size)) { // PERF-GT7-721
+        for (u64 page = address >> 14; page << 14 < address + size; ++page) {
+            const auto* const block = gpu_write_blocks[page / GpuWriteBlockPages].load(std::memory_order_acquire);
+            if (!block) {
+                page |= GpuWriteBlockPages - 1; // nothing wrote any page of this block
+                continue;
+            }
+            const u64 stamp = block[page % GpuWriteBlockPages].load();
+            if (stamp != 0 && stamp + 4 > frame) return true;
+        }
+        for (const auto& slot : gpu_write_range_slots) {
+            if (slot.stamp.load() + 4 > frame && slot.begin.load() < address + size && address < slot.end.load()) return true;
+        }
+        if (gpu_write_range_stamp.load() + 4 <= frame) {
+            return false; // every range written lately has a slot
+        }
+    } else if (stamps) {
         bool maybe = gpu_write_range_stamp.load() + 4 > frame; // a stamp is its frame + 1
         for (u64 page = address >> 14; !maybe && page <= (address + size - 1) >> 14; ++page) {
-            maybe = gpu_write_stamps[GpuWriteSlot(page)].load() + 4 > frame;
+            const u64 stamp = gpu_write_stamps[GpuWriteSlot(page)].load();
+            if ((stamp >> 32) + 4 > frame) {
+                if (u32(stamp) == u32(page) && page >> 32 == 0) return true;
+                maybe = true;
+            }
+        }
+        for (size_t i = 0; !maybe && i < gpu_write_range_slots.size(); ++i) {
+            const auto& slot = gpu_write_range_slots[i];
+            // As the record says it: a range that changes meanwhile can only make a "no" a "lately".
+            if (slot.stamp.load() + 4 > frame && slot.begin.load() < address + size && address < slot.end.load()) return true;
         }
         if (!maybe) {
             return false;
@@ -2211,6 +2333,9 @@ inline bool GpuWroteLatelyByMap(u64 frame, VAddr address, u64 size) { // PERF-SG
 inline bool GpuWroteLately(u64 frame, VAddr address, u64 size) { // PERF-SGT-472
     const auto by_table = [&] {
         if (gpu_write_table.WroteLately(address, size, frame, 4)) return true;
+        for (const auto& slot : gpu_write_range_slots) { // PERF-GT7-387: a range has a slot, or raised the stamp below
+            if (slot.stamp.load() + 4 > frame && slot.begin.load() < address + size && address < slot.end.load()) return true;
+        }
         if (gpu_write_range_stamp.load() + 4 <= frame) return false; // a stamp is its frame + 1
         std::scoped_lock lock{gpu_writes_mutex};
         return std::ranges::any_of(gpu_write_ranges, [&](const auto& w) {
@@ -2351,6 +2476,20 @@ inline bool InPlaceDmaWritebackKept() {
 inline std::array<std::atomic<u64>, 5> g_fault_part_ns{};
 inline std::atomic<u64> g_fault_count{};
 
+/// PERF-GT7-351: copying a query's count with a wait on the card (VK_QUERY_RESULT_WAIT_BIT) hung the
+/// card in every dark race (headlight glares are counted there) while the particles' ring had a queue of its
+/// own (SHADGT_VR_PARTICLE_QUEUE). SHADGT_OCCLUSION_MODE: 0 with the wait (the default without the ring);
+/// 1 without it, behind a full barrier, and a count that is not there draws (the default with the ring or PERF-SGT-496);
+/// for tests 2 counts only, no conditional rendering, and 3 conditional rendering only, no queries.
+inline int OcclusionMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("SHADGT_OCCLUSION_MODE");
+        if (env && *env) return std::atoi(env);
+        return AsyncCompute::Asked() != '0' || SecondQueueMode() != 0 ? 1 : 0;
+    }();
+    return mode;
+}
+
 // FIX-SGT-314: one issue of a draw in the scene's list: a Vulkan occlusion query around it when
 // an open guest query counts it, conditional rendering when it is predicated. Defined here
 // as the other nested types (_draw issues it).
@@ -2368,12 +2507,13 @@ public:
         constexpr u32 DbCountControl = AmdGpu::Regs::ContextRegWordOffset + 1;
         if (o->book.IsOpen() && (regs.reg_array[DbCountControl] & 1) == 0) {
             query = o->book.CountDraw(s.rendering);
+            if (OcclusionMode() == 3) query = OcclusionQueryBook::NoSlot;
             if (query != OcclusionQueryBook::NoSlot) {
                 pool = o->pool;
                 cmd.beginQuery(pool, query);
             }
         }
-        if (o->predicate != OcclusionQueryBook::NoSlot) {
+        if (o->predicate != OcclusionQueryBook::NoSlot && OcclusionMode() != 2) {
             predicated = true;
             cmd.beginConditionalRenderingEXT(
                 vk::Buffer{Handle<VkBuffer_T>(o->words->NativeHandle())},

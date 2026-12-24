@@ -10,6 +10,7 @@
 
 #pragma once
 #include "common/read_once.h"
+#include "common/vr_switch.h"
 #include "ryty_gpu/native/layer_hash.h"
 #include "ryty_gpu/native/pending_image_work.h"
 #include "ryty_gpu/native/picture_ids.h"
@@ -26,6 +27,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include <tsl/robin_map.h>
+#include "common/fast_hash.h"
 #include "common/lean_mutex.h"
 #include "common/types.h"
 #include "ryty_gpu/native/recent_fills.h"
@@ -180,6 +183,10 @@ public:
     std::atomic<bool> force_upload{false};
     // Sticky: a later CPU write does not replace untouched GPU-owned bytes.
     std::atomic<bool> gpu_backing_written{false};
+    /// PERF-GT7-765 (recorder only): what DepthTwinOf found, and the registry's generation before it looked
+    /// (0: ask each time, as with several candidates, among which the last use decides).
+    ImageEntry* twin_seen = nullptr;
+    u64 twin_generation = 0;
     /// PERF-GTS-384: the frame of its last upload (see ImageRegistry::UploadDue).
     std::atomic<u64> upload_frame{UINT64_MAX};
     /// FIX-157: the frame it was made (how long a picture has been in use). A picture the GPU
@@ -430,6 +437,9 @@ public:
     /// FIX-SGT-072 (review): puts back a claim whose fill was not recorded and is tried again,
     /// so its receipt stays live until an attempt records the fill or drops it.
     void ReturnRememberedFill(ImageEntry& entry, FillClaim& claim);
+    /// PERF-GT7-755 (SHADGT_KEPT_MAP_TWINS=0: off): GT7's moving shadow map: two of 5120x5120 with 16 bits, each a depth
+    /// picture and a storage picture of the same memory (FIX-212). It goes on to the other one every hundred frames or so.
+    static bool MapTwin(const VideoCore::ImageInfo& info);
     /// NAT-120: uploads the image from guest memory before its next use.
     // Admission happens on actual image use, not on each intermediate streaming write.
     // Duplicate requests are harmless: RecordUploads atomically consumes needs_upload.
@@ -579,7 +589,7 @@ public:
 
 private:
     std::shared_mutex granule_mutex;
-    std::unordered_map<u64, std::vector<ImageEntry*>> granules;
+    tsl::robin_map<u64, std::vector<ImageEntry*>, Common::AddressHash> granules; // PERF-GT7-721
     /// PERF-SGT-475: a bit for each granule listed above, under the same mutex. Most ranges GPU work
     /// writes hold no picture: that is seen here (a line covers 32 MB of guest memory) and not by a
     /// failed look into the table for each granule.
@@ -856,7 +866,7 @@ inline bool RangeMemosOn() {
     static constinit Common::ReadOnce<bool> env_once;
     const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_RANGE_MEMOS");
-        return !(v && v[0] == '0');
+        return v && *v ? v[0] != '0' : !Common::VrAsked();
     });
     return env && g_range_memos.load(std::memory_order_relaxed);
 }
@@ -950,7 +960,7 @@ inline bool VertexRecordsOn() {
     static constinit Common::ReadOnce<bool> env_once;
     const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_VERTEX_RECORDS");
-        return !(v && v[0] == '0');
+        return v && *v ? v[0] != '0' : !Common::VrAsked();
     });
     return env && g_vertex_records.load(std::memory_order_relaxed);
 }

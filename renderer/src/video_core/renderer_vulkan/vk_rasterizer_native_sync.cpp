@@ -1,6 +1,8 @@
 // REFACTOR-SGT-308: NativeRenderer's barriers between runs, write versions and source refreshes, moved from vk_rasterizer_native.cpp.
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_ab.h"
 
 namespace Vulkan {
 
@@ -624,6 +626,11 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
         };
         CmdBuf{s.cmd}.copyImage(vk::Image{Handle<VkImage_T>(pick.source->image->NativeHandle())},
                                 vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral, region);
+        GpuNote(s, [&](std::string& note) { // DIAG-GT7-749
+            note += fmt::format(" copy {:x} {}x{}m{}l{}->{:x} {}x{}m{}l{}x{} {}", pick.source->info.guest_address, width, height, place.src_mip,
+                                place.src_layer, texture.info.guest_address, texture.info.size.width, texture.info.size.height, place.mip,
+                                place.layer, layers, vk::to_string(texture.info.pixel_format));
+        });
         // FIX-207: a whole made of targets gives its other mips too (brought up to date above).
         bool whole = false;
         if (WholeSourcesOn()) {
@@ -704,6 +711,153 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
 }
 
 
+namespace {
+std::atomic<bool> g_shadow_tiles_off{}; ///< PERF-GT7-734: something else wrote the map: whole copies from then on
+
+/// PERF-GT7-734: what the carrying costs, every ten seconds (SHADGT_VR_SHADOW_TILE=1 or 2).
+void CountShadowCarry(bool to_depth, bool tile, u64 bytes, u64 frame) {
+    static std::array<u64, 4> copies{}, sizes{};
+    static u64 pictures = 0, last_frame = ~u64{0}, first_frame = frame;
+    static auto from = std::chrono::steady_clock::now();
+    const u32 kind = (tile ? 2 : 0) + (to_depth ? 1 : 0);
+    ++copies[kind], sizes[kind] += bytes;
+    if (frame != last_frame) ++pictures, last_frame = frame;
+    const auto now = std::chrono::steady_clock::now();
+    const double seconds = std::chrono::duration<double>(now - from).count();
+    if (seconds < 10.0) return;
+    std::fprintf(stderr, "[vr] shadow map carried over in %llu of %llu frames, %.1f s: whole to R16 %llu (%llu MiB), whole to depth %llu (%llu MiB), "
+                 "tiles to depth %llu (%llu MiB)\n", (unsigned long long)pictures, (unsigned long long)(frame - first_frame), seconds,
+                 (unsigned long long)copies[0], (unsigned long long)(sizes[0] >> 20), (unsigned long long)copies[1],
+                 (unsigned long long)(sizes[1] >> 20), (unsigned long long)copies[3], (unsigned long long)(sizes[3] >> 20));
+    copies = {}, sizes = {}, pictures = 0, first_frame = frame, from = now;
+}
+} // namespace
+
+int NativeRenderer::ShadowTileMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("SHADGT_VR_SHADOW_TILE");
+        return env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
+    }();
+    return mode == 1 && (g_shadow_tiles_off.load(std::memory_order_relaxed) || !RytyVr::Ab::Side('s')) ? 2 : mode;
+}
+
+NativeRenderer::ShadowTiles* NativeRenderer::PendingTiles(const Native::ImageEntry& color) {
+    for (auto& tiles : shadow_tiles) {
+        if (tiles.count != 0 && tiles.color == &color) return &tiles;
+    }
+    return nullptr;
+}
+
+/// PERF-GT7-734: before the dispatch: whether all but its tile is in the depth picture, so that the tile alone is to
+/// be carried over later. If not, the R16 picture is whole and is copied whole, as before.
+bool NativeRenderer::ShadowTileReady(const Native::ImageEntry& color) {
+    Native::ImageEntry* const depth = DepthTwinOf(color);
+    if (!depth) return false;
+    {
+        auto& target = const_cast<Native::ImageEntry&>(color);
+        std::scoped_lock lock{target.sources_mutex};
+        if (!target.dependents.empty()) { // a texture is made of this picture and would copy its old parts too
+            static bool told = false;
+            if (!std::exchange(told, true)) {
+                std::fprintf(stderr, "[vr] SHADGT_VR_SHADOW_TILE: a texture is made of the shadow map's R16 picture; it is copied whole\n");
+            }
+            return false;
+        }
+    }
+    const u64 own = color.write_version.load(std::memory_order_relaxed);
+    ShadowTiles* const tiles = PendingTiles(color);
+    if (tiles && tiles->depth == depth && tiles->version == own && depth->write_version.load(std::memory_order_relaxed) < own &&
+        tiles->uploads == color.total_uploads.load(std::memory_order_relaxed)) {
+        if (tiles->count < tiles->rects.size()) return true;
+        SyncDepthTwin(*depth); // the list is full
+    }
+    const u64 version = depth->write_version.load(std::memory_order_relaxed);
+    return version != 0 && version >= own;
+}
+
+/// PERF-GT7-734: after the dispatch (ShadowTileReady said yes).
+void NativeRenderer::NoteShadowTile(const Native::ImageEntry& color, const vk::Rect2D& rect) {
+    Native::ImageEntry* const depth = DepthTwinOf(color);
+    ShadowTiles* tiles = nullptr;
+    for (auto& one : shadow_tiles) {
+        if (one.color == &color) tiles = &one;
+    }
+    for (auto& one : shadow_tiles) {
+        if (!tiles && one.count == 0) tiles = &one;
+    }
+    if (!tiles) { // four other maps wait: one of them now
+        tiles = &shadow_tiles[0];
+        SyncDepthTwin(*tiles->depth);
+        tiles->count = 0;
+    }
+    if (tiles->color != &color || tiles->depth != depth || depth->write_version.load(std::memory_order_relaxed) >= tiles->version) {
+        tiles->count = 0; // the depth picture has had them
+    }
+    tiles->color = &color;
+    tiles->depth = depth;
+    tiles->version = color.write_version.load(std::memory_order_relaxed);
+    tiles->uploads = color.total_uploads.load(std::memory_order_relaxed);
+    for (u32 i = 0; i < tiles->count; ++i) {
+        if (tiles->rects[i] == rect) return;
+    }
+    tiles->rects[tiles->count++] = rect;
+}
+
+void NativeRenderer::CarryShadowTiles(Native::ImageEntry& depth, Native::ImageEntry& color, ShadowTiles& tiles) {
+    const u32 texel = std::max<u32>(depth.info.num_bits / 8, 1);
+    boost::container::small_vector<vk::BufferImageCopy, 4> from, into;
+    u64 offset = 0;
+    for (u32 i = 0; i < tiles.count; ++i) {
+        const vk::Rect2D& rect = tiles.rects[i];
+        vk::BufferImageCopy copy{
+            .bufferOffset = offset,
+            .imageSubresource{.aspectMask = vk::ImageAspectFlagBits::eColor, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1},
+            .imageOffset = {rect.offset.x, rect.offset.y, 0},
+            .imageExtent = {rect.extent.width, rect.extent.height, 1},
+        };
+        from.push_back(copy);
+        copy.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eDepth;
+        into.push_back(copy);
+        offset += (u64(rect.extent.width) * rect.extent.height * texel + 15) & ~u64{15};
+    }
+    auto staging = device->CreateBuffer({.size = offset,
+                                         .usage = Native::Rhi::BufferUsageTransferSrc | Native::Rhi::BufferUsageTransferDst,
+                                         .memory = Native::Rhi::MemoryKind::DeviceLocal,
+                                         .name = "native shadow tile copy"});
+    if (!staging) return; // the tiles wait for the next use
+    Stream& s = Begin();
+    ApplyRewrite(depth);
+    const std::array<const Native::ImageEntry*, 2> both{&depth, &color};
+    PrepareImages(std::span<const Native::ImageEntry* const>{both});
+    GlobalBarrier(); // the tiles are written
+    const vk::Buffer buffer{Handle<VkBuffer_T>(staging->NativeHandle())};
+    s.cmd.copyImageToBuffer(vk::Image{Handle<VkImage_T>(color.image->NativeHandle())}, vk::ImageLayout::eGeneral, buffer, from);
+    GlobalBarrier();
+    s.cmd.copyBufferToImage(buffer, vk::Image{Handle<VkImage_T>(depth.image->NativeHandle())}, vk::ImageLayout::eGeneral, into);
+    s.keep.push_back(std::move(staging));
+    s.written.Add(&depth, s.hud);
+    ++s.commands;
+    WrittenSubresources(&depth, 0, nullptr); // newer than the R16 picture, which is old outside its tiles
+    tiles.count = 0;
+    CountShadowCarry(true, true, offset, frame);
+}
+
+Native::ImageEntry* NativeRenderer::DepthTwinOf(const Native::ImageEntry& entry, u32* candidates) {
+    const auto& info = entry.info;
+    return registry->FindExisting(info.guest_address, [&](const Native::ImageEntry& other) {
+        const auto& o = other.info;
+        const bool fits = &other != &entry && !other.from_cpu && other.image &&
+               o.props.is_depth != info.props.is_depth && !o.props.has_stencil &&
+               o.num_samples == 1 && o.num_bits == info.num_bits &&
+               o.size.width == info.size.width && o.size.height == info.size.height &&
+               o.resources.levels == info.resources.levels &&
+               o.resources.layers == info.resources.layers && o.type == info.type &&
+               (o.props.is_depth || LiverpoolToVK::IsFormatDepthCompatible(o.pixel_format));
+        if (fits && candidates) ++*candidates;
+        return fits;
+    });
+}
+
 void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
     // FIX-212: on the PS4 a depth buffer and a colour picture of its layout at its address are
     // the same memory. GT7 double-buffers its 5120x5120 static shadow map (D16 at 0x2900000000
@@ -725,23 +879,55 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
         !entry.possible_depth_twin.load(std::memory_order_acquire)) {
         return;
     }
-    Native::ImageEntry* twin =
-        registry->FindExisting(info.guest_address, [&](const Native::ImageEntry& other) {
-            const auto& o = other.info;
-            return &other != &entry && !other.from_cpu && other.image &&
-                   o.props.is_depth != info.props.is_depth && !o.props.has_stencil &&
-                   o.num_samples == 1 && o.num_bits == info.num_bits &&
-                   o.size.width == info.size.width && o.size.height == info.size.height &&
-                   o.resources.levels == info.resources.levels &&
-                   o.resources.layers == info.resources.layers && o.type == info.type &&
-                   (o.props.is_depth || LiverpoolToVK::IsFormatDepthCompatible(o.pixel_format));
-        });
+    // PERF-GT7-765: the lookup took the shard's shared lock and walked its map for each bound target: 2.6 % of the
+    // recorder in the pack at High Speed Ring. What it finds changes only with the registry's generation (a picture
+    // made, dropped or reused).
+    static const bool remembered = [] {
+        const char* env = std::getenv("SHADGT_TWIN_MEMO");
+        return !(env && env[0] == '0');
+    }();
+    Native::ImageEntry* twin;
+    const u64 generation_now = registry->Generation();
+    if (remembered && RytyVr::Ab::Side('r') && generation_now != 0 && entry.twin_generation == generation_now) {
+        twin = entry.twin_seen;
+    } else {
+        u32 candidates = 0;
+        twin = DepthTwinOf(entry, &candidates);
+        entry.twin_seen = twin;
+        entry.twin_generation = candidates <= 1 ? generation_now : 0;
+    }
     if (!twin) {
         return;
+    }
+    if (!tile_dispatch && !info.props.is_depth && PendingTiles(entry)) {
+        SyncDepthTwin(*twin); // PERF-GT7-734: the tiles into the depth picture, then all of it back
     }
     const u64 version = twin->write_version.load(std::memory_order_relaxed);
     if (version == 0 || version <= entry.write_version.load(std::memory_order_relaxed)) {
         return;
+    }
+    if (entry.image->Desc().width != twin->image->Desc().width) { // GFX-GT7-454: a copy would fill a corner; what is there stays
+        if (!g_far_shadow.off.exchange(true)) {
+            std::fprintf(stderr, "[gt7] the shadow map %ux%u is carried over: maps made from now on keep the game's size\n",
+                         info.size.width, info.size.height);
+        }
+        return;
+    }
+    if (tile_dispatch && !info.props.is_depth && DepthTwinOf(*twin) == &entry) {
+        return; // PERF-GT7-734: the dispatch writes its tile and reads nothing of this picture
+    }
+    if (ShadowTiles* const tiles = info.props.is_depth ? PendingTiles(*twin) : nullptr) { // PERF-GT7-734
+        ApplyRewrite(*twin);
+        if (tiles->depth == &entry && tiles->version == twin->write_version.load(std::memory_order_relaxed) &&
+            tiles->uploads == twin->total_uploads.load(std::memory_order_relaxed) &&
+            !twin->needs_upload.load(std::memory_order_relaxed) && twin->rewrite == Native::ImageEntry::Rewrite::None) {
+            CarryShadowTiles(entry, *twin, *tiles);
+            return;
+        }
+        tiles->count = 0;
+        if (!g_shadow_tiles_off.exchange(true)) {
+            std::fprintf(stderr, "[vr] SHADGT_VR_SHADOW_TILE: something else wrote the shadow map; it is copied whole from now on\n");
+        }
     }
     const u32 texel = std::max<u32>(info.num_bits / 8, 1);
     const u32 mips = std::max<u32>(info.resources.levels, 1);
@@ -791,6 +977,10 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
     s.written.Add(&entry, s.hud);          // read after the next barrier
     ++s.commands;
     WrittenSubresources(&entry, version, nullptr);
+    if (ShadowTileMode() != 0) { // PERF-GT7-734
+        if (ShadowTiles* const tiles = PendingTiles(info.props.is_depth ? *twin : entry)) tiles->count = 0;
+        CountShadowCarry(info.props.is_depth, false, offset, frame);
+    }
     static std::atomic<u32> logged{};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 40) {
         LOG_INFO(Render_Vulkan, "FIX-212: {} {:#x} {}x{} {} <- {} {} (version {}, frame {})",
@@ -1085,7 +1275,7 @@ void NativeRenderer::VerifyNotedWrites(const Targets& targets) {
     }
 }
 
-void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
+void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, bool depth_only_read) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::NoteWrites}; // DIAG-SGT-023
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     DiagWrites(targets, b);               // DIAG-178 (diagnosis)
@@ -1172,7 +1362,7 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
         for (const auto* entry : targets->colors) {
             attached(entry);
         }
-        attached(targets->depth);
+        if (!depth_only_read) attached(targets->depth);
         for (size_t cb = 0; cb < targets->colors.size(); ++cb) {
             const auto* entry = targets->colors[cb];
             note(entry, &targets->color_ranges[cb]);
@@ -1230,8 +1420,8 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
                 }
             }
         }
-        note(targets->depth);
-        KeepPass(*targets, !each_draw); // FEAT-SGT-089
+        if (!depth_only_read) note(targets->depth); // PERF-GT7-426: attached for reading, nothing stored
+        KeepPass(*targets, !each_draw && !depth_only_read); // FEAT-SGT-089 (only a pass whose writes were all noted)
     }
     for (const auto* entry : b.stored) {
         note(entry);

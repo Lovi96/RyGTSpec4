@@ -1,3 +1,4 @@
+#include "video_core/renderer_vulkan/shader_capture.h" // FEAT-SGT-324
 #include "video_core/renderer_vulkan/compile_cpu_batch.h"
 #include "video_core/renderer_vulkan/fragment_descriptor_policy.h"
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
@@ -51,6 +52,8 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_binary_store.h" // BIN-001
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_focus.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 #ifdef _WIN32
@@ -436,7 +439,10 @@ void GraphicsPipeline::NotePipelineMiss() {
 class PipelineLinkWorkers {
 public:
     static PipelineLinkWorkers& Instance() { static PipelineLinkWorkers workers; return workers; }
-    bool TryPush(IdleCompileQueue::Job job) { return queue.TryPush(std::move(job)); }
+    // FEAT-SGT-324: a link runs for the tour step it was queued in.
+    bool TryPush(IdleCompileQueue::Job job) {
+        return queue.TryPush(ShaderCapture::WithTourStep(std::move(job)));
+    }
 private:
     IdleCompileQueue queue{32, [] {
         Common::SetCurrentThreadName("shadGT:PipelineLink");
@@ -561,8 +567,28 @@ GraphicsPipeline::GraphicsPipeline(
     // user data and there are no guest buffers to read: vertex inputs and the tessellation
     // helpers come from the stored serialization data; the runtime infos are the ones stored
     // with each stage's specialization, so the pipeline is the one a draw would build.
+    glass.binding = RytyVr::GlassBindingOf(modules[u32(Shader::SwStage::Fragment)]); // GFX-GT7-452
+    { // PERF-GT7-714
+        bool fits = true;
+        for (u32 i = 0; i < MaxShaderStages && i < modules.size(); ++i) {
+            if (!infos[i]) continue;
+            const u32 words = RytyVr::EyesWordsOf(modules[i]);
+            eye_words[i] = static_cast<u16>(words);
+            const bool vertex = i == u32(Shader::SwStage::Vertex), fragment = i == u32(Shader::SwStage::Fragment);
+            const bool reads = std::ranges::any_of(infos[i]->buffers, [](const auto& one) { return one.buffer_type == Shader::BufferType::Flatbuf; });
+            fits &= vertex ? words != 0 : fragment && (words != 0 || !reads);
+        }
+        fits &= infos[u32(Shader::SwStage::Vertex)] != nullptr;
+        for (const auto& attribute : fetch_shader.attributes) {
+            fits &= attribute.GetStepRate() == Shader::Gcn::VertexAttribute::InstanceIdType::None;
+        }
+        joins_eyes = fits;
+    }
     BuildDescSetLayout(preloading);
     const auto debug_str = GetDebugString();
+    const bool window_places = std::ranges::any_of(runtime_infos, [](const auto& one) { // GFX-GT7-371
+        return one.hw_stage == Shader::HwStage::Vertex && one.hw.vs.clip_disable;
+    });
     BuildWatch watch{debug_str, preloading ? "stored pipeline build" : "pipeline build"};
     const bool tessellated = canonical_stages[u32(Shader::SwStage::TessellationControl)] != nullptr;
 
@@ -906,8 +932,20 @@ GraphicsPipeline::GraphicsPipeline(
             LiverpoolToVK::NumSamples(key.depth_samples, instance.GetDepthSampleCounts()),
     };
 
-    const vk::PipelineRenderingCreateInfo pipeline_rendering_ci = {
+    // FEAT-GT7-300: in VR a pass may bring a shading rate attachment, whose rate then counts.
+    const bool takes_rates = instance.IsShadingRateAttachmentOn();
+    const vk::PipelineFragmentShadingRateStateCreateInfoKHR shading_rate = {
         .pNext = instance.IsMixedDepthSamplesSupported() ? &mixed_samples : nullptr,
+        .fragmentSize = {1, 1},
+        .combinerOps = std::array{vk::FragmentShadingRateCombinerOpKHR::eKeep,
+                                  vk::FragmentShadingRateCombinerOpKHR::eReplace},
+    };
+    const vk::PipelineCreateFlags rate_flags =
+        takes_rates ? vk::PipelineCreateFlagBits::eRenderingFragmentShadingRateAttachmentKHR
+                    : vk::PipelineCreateFlags{};
+
+    const vk::PipelineRenderingCreateInfo pipeline_rendering_ci = {
+        .pNext = takes_rates ? static_cast<const void*>(&shading_rate) : shading_rate.pNext,
         .colorAttachmentCount = key.num_color_attachments,
         .pColorAttachmentFormats = color_formats.data(),
         .depthAttachmentFormat = key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid
@@ -1228,7 +1266,26 @@ GraphicsPipeline::GraphicsPipeline(
 
     // Protect both library and whole-pipeline tessellation builds from the optimizer.
     const bool amd_policy = AmdPipelinePolicyEnabled(instance.GetVendorID()); // AMD-320
-    const bool plain_tessellated = tessellated && !amd_policy;
+    // PERF-GT7-750 (SHADGT_TESS_OPTIMIZE=<hull shader>,..|1 = all|0 = none): these are built with the optimizer all the same.
+    // By default GT7's falling rain, whose hull shader works out the light of every drop from the lamps around it.
+    // The rule is from GT Sport's menus, where hundreds of cars' pipelines were built at once (FIX-057).
+    static const std::string tess_optimized = [] {
+        const char* const env = std::getenv("SHADGT_TESS_OPTIMIZE");
+        return std::string{env ? env : Common::IsGt7() ? "11dde19e" : ""};
+    }();
+    bool optimize_tess = tessellated && tess_optimized == "1";
+    for (size_t at = 0; tessellated && !optimize_tess && at < tess_optimized.size();) {
+        const size_t end = std::min(tess_optimized.find(',', at), tess_optimized.size());
+        const auto one = tess_optimized.substr(at, end - at);
+        optimize_tess = one.size() == 8 && debug_str.find("hs_0x00000000" + one) != std::string::npos;
+        at = end + 1;
+    }
+    if (optimize_tess) {
+        static std::atomic<u32> told{};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 40)
+            std::fprintf(stderr, "[tess] with the optimizer: %s\n", debug_str.c_str());
+    }
+    const bool plain_tessellated = tessellated && !amd_policy && !optimize_tess;
 
     // NEO-GT7-016: a colour target with fewer samples than the rasterization (the PS4 Pro mode's
     // checkerboard on NVIDIA's mixed samples) takes its colour from sample 0, as on the console
@@ -1299,8 +1356,9 @@ GraphicsPipeline::GraphicsPipeline(
 
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
         .pNext = &pipeline_rendering_ci,
-        .flags = tessellated && plain_tessellated ? vk::PipelineCreateFlagBits::eDisableOptimization
-                                                  : vk::PipelineCreateFlags{},
+        .flags = rate_flags | (tessellated && plain_tessellated
+                                   ? vk::PipelineCreateFlagBits::eDisableOptimization
+                                   : vk::PipelineCreateFlags{}),
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
         .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
@@ -1341,6 +1399,7 @@ GraphicsPipeline::GraphicsPipeline(
             pipeline = PipelineBinaryStore::TryLoadWholeGraphics(instance, device, pipeline_info);
             if (pipeline) {
                 SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+                RytyVr::FocusNotePipeline(*pipeline, debug_str, window_places, NotedGlass());
 #ifdef SHADGT_DIAGNOSTICS
                 const auto elapsed = std::chrono::steady_clock::now() - create_start;
                 LOG_INFO(Render_Vulkan, "PERF-SGT-471: {} restored from whole binary in {:.1f} ms",
@@ -1678,6 +1737,7 @@ GraphicsPipeline::GraphicsPipeline(
                    vk::to_string(link_result));
         pipeline = std::move(linked);
         SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+        RytyVr::FocusNotePipeline(*pipeline, debug_str, window_places, NotedGlass());
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
         const double library_ms =
             std::chrono::duration<double, std::milli>(libraries_done - create_start).count();
@@ -1719,7 +1779,7 @@ GraphicsPipeline::GraphicsPipeline(
         library_link->optimized = promise->get_future();
         const auto layout = *pipeline_layout;
         const bool queued = PipelineLinkWorkers::Instance().TryPush(
-            [this, device, layout, library_handles, promise,
+            [this, device, layout, library_handles, promise, rate_flags,
              cache = pipeline_cache, debug_str, tessellated,
              store_instance = &instance](bool stopping) {
             struct Complete {
@@ -1747,7 +1807,7 @@ GraphicsPipeline::GraphicsPipeline(
             };
             const vk::GraphicsPipelineCreateInfo optimized_info = {
                 .pNext = &libraries_info,
-                .flags = vk::PipelineCreateFlagBits::eLinkTimeOptimizationEXT,
+                .flags = vk::PipelineCreateFlagBits::eLinkTimeOptimizationEXT | rate_flags,
                 .layout = layout,
             };
             BuildWatch watch{debug_str, "optimized link"};
@@ -1812,6 +1872,7 @@ GraphicsPipeline::GraphicsPipeline(
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+    RytyVr::FocusNotePipeline(*pipeline, debug_str, window_places, NotedGlass());
 }
 
 bool GraphicsPipeline::CreateShaderObjects(
@@ -2527,6 +2588,10 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
         });
     }
 #endif
+    // FEAT-GT7-300: the second, sharp view exchanges the descriptors of a few shaders.
+    if (const auto* const fragment = canonical_stages[u32(Shader::SwStage::Fragment)]) {
+        cached_fragment = cached_fragment && !RytyVr::FocusPushes(fragment->pgm_hash);
+    }
     push_set = NoPushSet;
     // DIAG-GTS-426: SHADGT_PUSH_DESCRIPTORS=0 gives graphics pipelines no push set (every stage
     // binds allocated sets), to test the push path and to get validation past its push crash.
@@ -2611,6 +2676,11 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
         desc_layouts[set] = std::move(layout);
         set_layouts[set] = *desc_layouts[set];
         num_sets = set + 1;
+        if (glass.binding != ~0u && set == Shader::Backend::StageSet(u32(Shader::SwStage::Fragment))) {
+            glass.set = set;
+            glass.layout = set_layouts[set];
+            glass.bindings.assign(bindings.begin(), bindings.end());
+        }
     }
     // Sets between stage sets: an empty layout.
     for (u32 set = 0; set < num_sets; ++set) {

@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: Rasterizer's draws, dispatches, flushes and submission, moved from vk_rasterizer.cpp.
+#include "common/recorder_mutex.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
 
 namespace Vulkan {
@@ -139,7 +140,12 @@ void Rasterizer::applyTemporalDlss(const GraphicsPipeline* pipeline, const Rende
 
 void Rasterizer::Draw(bool is_indexed, u32 index_offset, bool world_hud) {
     RENDERER_TRACE;
-    ++Common::GetWorkCounters().draws;
+    if (auto& draws = Common::GetWorkCounters().draws; Common::RecorderMutex::On()) {
+        // PERF-GT7-722: one thread draws at a time; a locked count would wait for the last draw's stores.
+        draws.store(draws.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    } else {
+        ++draws;
+    }
 #ifdef RYTY_GPU
     if (native) {
         Common::PhaseTimer native_total_timer{Common::Phase::DrawTotal};

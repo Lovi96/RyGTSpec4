@@ -97,6 +97,7 @@ void PipelineCache::TrimUnusedPipelines() {
 #endif
     // FIX-SGT-275: RAM or commit; both mean the game is about to page or fail an allocation.
     const bool system_pressure = ram_pressure || commit_pressure;
+    race_preload.commit_short.store(commit_pressure, std::memory_order_relaxed); // PERF-GT7-810
     // Retain reusable pipelines until the live device-local budget needs headroom.
     // VMA allocation totals omit driver-owned pipeline memory; query the driver.
     // Without budget reporting we cannot establish VRAM pressure (reports_budget below).
@@ -129,8 +130,12 @@ void PipelineCache::TrimUnusedPipelines() {
     if (!lock.owns_lock()) return;
     retention_now = now;
     if (PipelineRetirementWorker().PendingCount() >= 512) return;
+    // FEAT-SGT-392: the preparation tour's step: what no draw used since a little before it goes,
+    // pressure or not. Each step's pipelines are in the store and the driver's cache once built; kept,
+    // the showroom pass held 9,000 of them and filled the system's commit (2026-12-07).
+    const s64 tour_step = g_tour_step_retire.load(std::memory_order_relaxed);
     // Queued selections hold a shared reference; retirement cannot invalidate them.
-    constexpr size_t retire_batch = 128;
+    const size_t retire_batch = tour_step != 0 ? 256 : 128;
     // FIX-GTS-523: a pipeline unused for this long may be retired under pressure (it was 5 s). On
     // an 8 GB GPU GT7 is always within the reserve, so the trim ran all the time and retired every
     // pipeline five seconds out of view; back in view, its draw was skipped while it was rebuilt
@@ -148,11 +153,43 @@ void PipelineCache::TrimUnusedPipelines() {
         const char* env = std::getenv("SHADGT_PIPELINE_IDLE_RAM_S");
         return seconds{env && *env ? std::max<long long>(1, std::strtoll(env, nullptr, 10)) : 10};
     }();
-    const auto cutoff = now - (system_pressure ? std::min(idle, idle_ram) : idle);
+    auto cutoff = now - (system_pressure ? std::min(idle, idle_ram) : idle);
+    if (tour_step != 0) { // FEAT-SGT-392
+        cutoff = std::max(cutoff, steady_clock::time_point{steady_clock::duration{tour_step}} - seconds{2});
+    }
     std::vector<std::shared_ptr<const void>> retired;
     // FIX-GTS-468: without pressure too, the precompile's pipelines no draw used go once it is
     // done (beyond SHADGT_PRECOMPILE_KEEP); the driver's cache rebuilds one quickly if needed.
     RetireUnclaimedPrewarm(retired);
+    if (tour_step != 0) {
+        // FEAT-SGT-392: at the preparation tour's step, a build done in the background before it goes
+        // at once, not after FIX-SGT-395's idle time: it is installed only when a draw of its key
+        // comes again, and the tour's car is gone by then (11,748 stayed after 103 showroom loads,
+        // 2026-12-07). Its key is stored once built (FIX-SGT-086); a draw would build it again from
+        // the driver's cache.
+        const auto step_time = steady_clock::time_point{steady_clock::duration{tour_step}} - seconds{2};
+        size_t dropped = 0;
+        for (auto it = pending_builds.begin(); it != pending_builds.end();) {
+            const auto& build = it->second;
+            if (build && !build->preloading && !build->libraries_only && build->required_waiters == 0 &&
+                build->queued < step_time && build->done.valid() &&
+                build->done.wait_for(seconds{0}) == std::future_status::ready) {
+                retired.emplace_back(build);
+                it = pending_builds.erase(it);
+                ++dropped;
+            } else {
+                ++it;
+            }
+        }
+        if (dropped != 0) {
+            stored_modules_dirty = true; // FIX-SGT-396 then releases the step's store-read modules
+            static u64 dropped_total = 0;
+            if ((dropped_total += dropped) % 1024 < dropped) {
+                LOG_INFO(Render_Vulkan, "FEAT-SGT-392: {} built pipelines no draw took dropped at the tour's "
+                         "steps, {} builds pending", dropped_total, pending_builds.size());
+            }
+        }
+    }
     // FIX-SGT-395: finished builds no draw took go once no draw has asked for them for
     // SHADGT_BUILT_UNCLAIMED_S (60; 0 keeps them), or for the RAM time under RAM or commit pressure.
     static const auto built_idle = [] {
@@ -180,9 +217,11 @@ void PipelineCache::TrimUnusedPipelines() {
     // FIX-SGT-396: then, in a later pass than any retirement (the stage-library cache keys
     // libraries by module handle: a module is destroyed only once the pipelines built from it are),
     // store-read modules and programs nothing uses any more go back to the stored state. At most
-    // every 5 s, after pipelines or builds went.
+    // every 5 s, after pipelines or builds went. FEAT-SGT-392: during the preparation tour too, whatever
+    // FIX-SGT-404 says: its showroom pass held 26,000 programs after 140 loads (about 12 MB a load).
     static steady_clock::time_point stored_released_at{};
-    if (stored_modules_dirty && PlayBuildMemory() && retired.empty() && PipelineRetirementWorker().PendingCount() == 0 &&
+    if (stored_modules_dirty && (PlayBuildMemory() || tour_step != 0) && retired.empty() &&
+        PipelineRetirementWorker().PendingCount() == 0 &&
         scheduler.PendingOperationCount() == 0 && now - stored_released_at >= seconds{5}) {
         stored_modules_dirty = false;
         stored_released_at = now;
@@ -199,7 +238,7 @@ void PipelineCache::TrimUnusedPipelines() {
         })) {
         ReleasePrewarmModules();
     }
-    if (!under_pressure && retired.empty()) return;
+    if (!under_pressure && tour_step == 0 && retired.empty()) return;
     const auto trim = [&](auto& cache) {
         using Entry = typename std::remove_reference_t<decltype(cache)>::value_type;
         using Key = std::remove_const_t<typename Entry::first_type>;
@@ -210,7 +249,17 @@ void PipelineCache::TrimUnusedPipelines() {
             u32 uses = 0;
             if constexpr (std::is_same_v<Key, GraphicsPipelineKey>) {
                 if (!pipeline->CanRetire()) continue;
-                uses = PipelineUses::Count(std::hash<GraphicsPipelineKey>{}(key));
+                const u64 hash = std::hash<GraphicsPipelineKey>{}(key);
+                // PERF-GT7-810: the race's own stay, unless an allocation is about to fail; one no draw
+                // has used goes after the long time, also when RAM is short.
+                if (!commit_pressure && race_preload.pinned.contains(hash)) {
+                    const auto loaded = pipeline_last_use.find(pipeline.get());
+                    if (loaded == pipeline_last_use.end() || loaded->second >= now - idle ||
+                        !prewarm_unclaimed.contains(key)) {
+                        continue;
+                    }
+                }
+                uses = PipelineUses::Count(hash);
             }
             const auto found = pipeline_last_use.find(pipeline.get());
             if (found != pipeline_last_use.end()) {
@@ -229,12 +278,13 @@ void PipelineCache::TrimUnusedPipelines() {
             if constexpr (std::is_same_v<Key, GraphicsPipelineKey>) {
                 prewarm_unclaimed.erase(key); // FIX-GTS-468
                 NoteReleased(key);            // FIX-GTS-498
+                race_preload.live.erase(std::hash<GraphicsPipelineKey>{}(key)); // PERF-GT7-810: a later batch loads it again
             }
             retired.emplace_back(std::move(it.value()));
             cache.erase(it);
         }
     };
-    if (under_pressure) {
+    if (under_pressure || tour_step != 0) {
         trim(graphics_pipelines);
         // FIX-GTS-521: compute pipelines stay under VRAM pressure. They are few and small, and one
         // retired was built again while its dispatches were skipped (keep going, PERF-GTS-493):
@@ -249,11 +299,21 @@ void PipelineCache::TrimUnusedPipelines() {
     // Includes commands already recorded in the current, not-yet-submitted batch.
     // GPU completion on the scheduler only delivers ownership to a separate worker.
     // Neither recorder nor readback worker executes pipeline destructors.
-    scheduler.DeferOperation([retired = std::move(retired)]() mutable {
+    deferred_retirements.fetch_add(1, std::memory_order_relaxed); // PERF-GT7-812
+    scheduler.DeferOperation([this, retired = std::move(retired)]() mutable {
         for (auto& pipeline : retired) {
             PipelineRetirementWorker().Enqueue([pipeline = std::move(pipeline)] {});
         }
+        deferred_retirements.fetch_sub(1, std::memory_order_release);
     });
+    if (tour_step != 0 && !under_pressure) { // FEAT-SGT-392
+        static u64 tour_retired = 0;
+        tour_retired += count;
+        if (tour_retired % 2048 < count) {
+            LOG_INFO(Render_Vulkan, "FEAT-SGT-392: the tour's steps retired {} pipelines, {} cached",
+                     tour_retired, graphics_pipelines.size() + compute_pipelines.size());
+        }
+    }
     if (!under_pressure) return; // RetireUnclaimedPrewarm logs its own progress
     // FIX-SGT-275: commit left and the destruction backlog (deferred until the GPU is done, then
     // the cleanup worker), so a run shows whether destroying keeps up with retiring.
@@ -275,7 +335,7 @@ void PipelineCache::TrimUnusedPipelines() {
 // it from the store again (PERF-032). Lookup mutex held. The stage-library cache keys libraries by
 // module handle, so the modules are destroyed on the FIFO cleanup worker after the pipelines
 // (and their libraries) already queued there; a reused handle never finds a living library.
-void PipelineCache::ReleasePrewarmModules() {
+void PipelineCache::ReleasePrewarmModules(bool interim) {
     std::unordered_set<const Shader::Info*> in_use;
     const auto add = [&](const auto& pipeline) {
         if (!pipeline) return;
@@ -290,20 +350,25 @@ void PipelineCache::ReleasePrewarmModules() {
         for (const auto* stage : build->canonical) {
             if (stage) in_use.insert(stage);
         }
+        for (const auto* stage : build->infos) { // PERF-GT7-812
+            if (stage) in_use.insert(stage);
+        }
     }
     for (const auto* stage : S().infos) {
         if (stage) in_use.insert(stage);
     }
     in_use.insert(seen_pins.begin(), seen_pins.end()); // FEAT-SGT-080
     std::vector<vk::ShaderModule> doomed;
+    std::vector<std::pair<u64, size_t>> kept_modules; // PERF-GT7-812: in use now, looked at again next time
     for (const auto& [pgm_hash, perm_idx] : prewarm_loaded) {
         const auto it = program_cache.find(pgm_hash);
         if (it == program_cache.end() || !it->second) continue;
         auto& program = *it->second;
         if (perm_idx >= program.modules.size()) continue;
         auto& permutation = program.modules[perm_idx];
-        if (!permutation.module || permutation.stored || !permutation.info ||
-            in_use.contains(permutation.info.get())) {
+        if (!permutation.module || permutation.stored || !permutation.info) continue;
+        if (in_use.contains(permutation.info.get())) {
+            if (interim) kept_modules.emplace_back(pgm_hash, perm_idx);
             continue;
         }
         doomed.push_back(permutation.module);
@@ -314,12 +379,12 @@ void PipelineCache::ReleasePrewarmModules() {
         program.last_match = program.ahead_last_match = ~size_t{0};
     }
     const size_t made = prewarm_loaded.size();
-    prewarm_loaded.clear();
-    prewarm_loaded.shrink_to_fit();
+    prewarm_loaded = std::move(kept_modules); // empty after the last release
     // Programs the precompile listed that no draw has used: no module (above), no metadata in
     // use. Translations find programs by hash, and pipelines destroyed later never read their
     // stage metadata, so a draw that needs one lists it from the store again (GetProgram).
     size_t dropped_programs = 0;
+    std::vector<u64> kept_programs;
     for (const u64 pgm_hash : prewarm_programs) {
         const auto it = program_cache.find(pgm_hash);
         if (it == program_cache.end() || !it->second) continue;
@@ -329,23 +394,32 @@ void PipelineCache::ReleasePrewarmModules() {
         if (unused) {
             program_cache.erase(it);
             ++dropped_programs;
+        } else if (interim) {
+            kept_programs.push_back(pgm_hash);
         }
     }
     const size_t listed = prewarm_programs.size();
-    prewarm_programs.clear();
-    prewarm_programs.shrink_to_fit();
+    prewarm_programs = std::move(kept_programs);
     LOG_INFO(Render_Vulkan, "FIX-GTS-468: released {} of the {} shader modules and {} of the {} "
              "programs the precompile made ({} stages in use)", doomed.size(), made,
              dropped_programs, listed, in_use.size());
     if (doomed.empty()) return;
     const vk::Device device = instance.GetDevice();
-    scheduler.DeferOperation([device, doomed = std::move(doomed)]() mutable {
-        PipelineRetirementWorker().Enqueue([device, doomed = std::move(doomed)] {
-            for (const auto module : doomed) {
-                ForgetModuleCode(device, module);
-                device.destroyShaderModule(module);
-            }
-        });
+    auto destroy = [device, doomed = std::move(doomed)] {
+        for (const auto module : doomed) {
+            ForgetModuleCode(device, module);
+            device.destroyShaderModule(module);
+        }
+    };
+    // The GPU never uses a module; the wait only keeps it behind pipelines that wait themselves. The game
+    // submits nothing while the start screen holds it, so a deferred destroy would stay until the end.
+    // Those AdoptPrewarmed dropped are already on the same FIFO worker.
+    if (interim && deferred_retirements.load(std::memory_order_acquire) == 0) {
+        PipelineRetirementWorker().Enqueue(std::move(destroy));
+        return;
+    }
+    scheduler.DeferOperation([destroy = std::move(destroy)]() mutable {
+        PipelineRetirementWorker().Enqueue(std::move(destroy));
     });
 }
 
@@ -445,7 +519,7 @@ void PipelineCache::RetireUnclaimedPrewarm(std::vector<std::shared_ptr<const voi
         prewarm_settle_dirty = false;
         prewarm_settle_queue.clear();
         for (const auto& [key, unclaimed] : prewarm_unclaimed) {
-            if (unclaimed.order >= keep) prewarm_settle_queue.push_back(key);
+            if (unclaimed.order >= keep && !unclaimed.race) prewarm_settle_queue.push_back(key);
         }
     }
     constexpr size_t batch = 256;
@@ -469,6 +543,7 @@ void PipelineCache::RetireUnclaimedPrewarm(std::vector<std::shared_ptr<const voi
         graphics_pipelines.erase(it);
         prewarm_unclaimed.erase(key);
         NoteReleased(key); // FIX-GTS-498
+        race_preload.live.erase(std::hash<GraphicsPipelineKey>{}(key)); // PERF-GT7-810
         ++taken;
     }
     prewarm_settle_queue.insert(prewarm_settle_queue.begin(), busy.begin(), busy.end());

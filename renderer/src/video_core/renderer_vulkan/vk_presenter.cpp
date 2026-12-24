@@ -66,6 +66,7 @@
 #include "ryty_gpu/ryty_upscale.h"
 #include "ryty_gpu/ryty_diag.h"
 #include "ryty_gpu/ryty_fsr3.h"
+#include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_upscaler_status.h"
 
 namespace Vulkan {
@@ -1480,6 +1481,38 @@ struct PresenterTimes {
 PresenterTimes g_presenter_times;
 } // namespace
 
+vk::CommandBuffer Presenter::BeginMonitorList() {
+    const vk::Device device = instance.GetDevice();
+    if (!monitor_pool) {
+        monitor_pool = Check<"monitor list pool">(device.createCommandPoolUnique({
+            .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+            .queueFamilyIndex = instance.GetGraphicsQueueFamilyIndex(),
+        }));
+    }
+    MonitorList* list = nullptr;
+    for (auto& one : monitor_lists) {
+        if (draw_scheduler.IsFree(one.tick)) {
+            list = &one;
+            break;
+        }
+    }
+    if (!list) {
+        const auto made = Check<"monitor list">(device.allocateCommandBuffers({
+            .commandPool = *monitor_pool,
+            .level = vk::CommandBufferLevel::eSecondary,
+            .commandBufferCount = 1,
+        }));
+        list = &monitor_lists.emplace_back(MonitorList{made[0], 0});
+    }
+    list->tick = draw_scheduler.CurrentTick();
+    const vk::CommandBufferInheritanceInfo inheritance{};
+    Check(list->commands.begin({
+        .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
+        .pInheritanceInfo = &inheritance,
+    }));
+    return list->commands;
+}
+
 Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
                                      const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                      VAddr cpu_address) {
@@ -1503,6 +1536,8 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     if (!display) {
         return PrepareBlankFrame(false, frame);
     }
+    RytyVr::RecordFrame(native, draw_scheduler, display->image, display->width, display->height,
+                        display->picture_format, view_format); // FEAT-GT7-300
     const vk::ImageSubresourceRange single{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
         .baseMipLevel = 0,
@@ -1660,7 +1695,16 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     vk::Extent2D image_size{display->width, display->height};
     expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
     vk::ImageView image_view = display->view;
-    const vk::CommandBuffer pass_cmdbuf = draw_scheduler.DirectCommandBuffer();
+    // PERF-GT7-388: in VR these passes only make the monitor's picture. They go into a list of their own, which
+    // the command thread runs in its place: waiting for that thread here took 4 % of the recorder's time. The
+    // monitor's picture is not scaled up by DLSS or FSR 3 then.
+    // PERF-GT7-321: without a headset too, where the passes below neither scale the picture up with DLSS or FSR 3 nor make
+    // frames: those want the frame's own list.
+    const bool larger = frame->width > image_size.width || frame->height > image_size.height || RytyUpscale::NativeAA();
+    const bool plain = Common::IsGt7() && !RytyVr::Requested() && !EmulatorSettings.IsDlssEnabled() &&
+                       !(EmulatorSettings.IsFsr3Enabled() && larger) && !RytyFrameGen::Requested() && !IsHybridDlssGActive();
+    const bool own_list = (RytyVr::InStereo() || plain) && !UiHires::Enabled();
+    const vk::CommandBuffer pass_cmdbuf = own_list ? BeginMonitorList() : draw_scheduler.DirectCommandBuffer();
     bool scaled = false;
     bool dlss_scaled = false;
     vk::ImageView ui_layer_view{};
@@ -1750,7 +1794,7 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     DlssTiming dlss_timing{instance, draw_scheduler};
     // GT Sport: `scaled` is its in-frame reconstruction (GtsDlssPass), already at the output size.
     if (const auto dlss_view =
-            scaled ? image_view
+            scaled || own_list ? image_view
                    : dlss_pass.Render(pass_cmdbuf, display->image, image_view, view_format,
                                       image_size, upscale_target,
                                       display->temporal ? &*display->temporal : nullptr, &dlss_timing);
@@ -1761,7 +1805,7 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
         upscaler = "DLSS";
     }
     // FEAT-SGT-198: a frame FSR rebuilt in the frame is not upscaled again here.
-    if (!scaled && fsr_settings.enable && !guest_dlss) {
+    if (!scaled && !own_list && fsr_settings.enable && !guest_dlss) {
         const float sharpness =
             fsr_settings.use_rcas ? 1.0f - fsr_settings.rcas_attenuation / 2.0f : -1.0f;
         if (const auto fsr3_view =
@@ -1875,6 +1919,10 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
         .imageMemoryBarrierCount = 1,
         .pImageMemoryBarriers = &back,
     });
+    if (own_list) {
+        Check(pass_cmdbuf.end());
+        draw_scheduler.CommandBuffer().executeCommands(pass_cmdbuf);
+    }
     DebugState.game_resolution = {image_size.width, image_size.height};
     DebugState.output_resolution = {frame->width, frame->height};
     if (pending_screenshot) { // DIAG-164 (release), FIX-228 (debug)
@@ -1889,6 +1937,7 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     frame->ready_scheduler = &draw_scheduler;
     SubmitInfo info{};
     frame->ready_tick = draw_scheduler.Flush(info);
+    RytyVr::FrameSubmitted(draw_scheduler, frame->ready_tick); // FEAT-GT7-300
     native.NoteTemporalRead(*display, frame->ready_tick);
     return frame;
 }
@@ -2057,6 +2106,10 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
     };
 
 #ifdef RYTY_GPU
+    if (!RytyVr::MonitorPictureDue()) {
+        free_frame();
+        return;
+    }
     if (swapchain.FrameGenStartDue()) {
         // FIX-102: frame generation's swapchain takes over the graphics queue, so nothing may be
         // submitted to it or running on it while it is made.
@@ -2265,7 +2318,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{0.0f});
             ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
             ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f)); // PERF-GT7-704: see NewFrame
             ImGui::SetNextWindowDockID(dockId, ImGuiCond_Once);
             if (ImGui::Begin("Display##game_display", nullptr, ImGuiWindowFlags_NoNav)) {
                 auto game_texture = frame->imgui_texture;
@@ -2291,6 +2344,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
                 ImVec2 contentArea = ImGui::GetContentRegionAvail();
                 SetExpectedGameSize((s32)contentArea.x, (s32)contentArea.y);
 
+#ifdef RYTY_GPU
+                // GFX-GT7-433: both eyes side by side, which the game squeezes into its 16:9: in their own shape.
+                if (const float shape = RytyVr::MonitorAspect();
+                    shape > 0.0f && game_texture == frame->imgui_texture) {
+                    game_width = static_cast<decltype(game_width)>(float(game_height) * shape + 0.5f);
+                }
+#endif
                 const bool stretch =
                     StretchToWindow() && game_texture == frame->imgui_texture; // not the splash
                 const auto imgRect =
@@ -2328,7 +2388,11 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
             ImGui::PopStyleVar(3);
             ImGui::PopStyleColor();
         }
-        ImGui::Core::Render(cmdbuf, swapchain_image_view, swapchain.GetExtent());
+        {
+            const CmdBuf marked{cmdbuf};
+            const CommandMark mark{marked, "window frame", std::source_location::current(), {}};
+            ImGui::Core::Render(cmdbuf, swapchain_image_view, swapchain.GetExtent());
+        }
 
         // Not of a minimized window (a 0x0 swapchain: a 0-byte readback buffer stopped the game).
         const bool recorder_frame =

@@ -44,8 +44,9 @@ public:
 
     /// Called once a second with the calls in progress; true when the oldest wait for submitted
     /// work is over the limit. It must be over it in these ticks too, so a debugger's pause, one
-    /// tick, is not 10 s.
-    bool Tick(std::span<const WatchedCall> calls, s64 now) {
+    /// tick, is not 10 s. `patience`: how many times the limit it may take now (FIX-GT7-786).
+    bool Tick(std::span<const WatchedCall> calls, s64 now, s64 patience = 1) {
+        const s64 longest = limit * patience;
         const WatchedCall oldest = OldestCall(calls, true);
         if (oldest.since != wait.since) {
             ticks = 0;
@@ -53,8 +54,8 @@ public:
         ++ticks;
         wait = oldest;
         seconds = wait.since != 0 ? (now - wait.since) / 1'000'000'000 : 0;
-        return limit > 0 && wait.since != 0 && seconds >= limit &&
-               ticks >= static_cast<u32>(limit) - 1;
+        return limit > 0 && wait.since != 0 && seconds >= longest &&
+               ticks >= static_cast<u32>(longest) - 1;
     }
 
     /// The wait the last tick looked at, and how long it had taken.

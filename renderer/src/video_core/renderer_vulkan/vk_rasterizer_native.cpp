@@ -1,3 +1,5 @@
+#include "ryty_gpu/ryty_vr.h"
+#include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
@@ -203,6 +205,8 @@ void NativeRenderer::DrawBindings::Clear() {
     writes_buffers = false;
     failed = false;
     diag_records = 0;
+    num_flats = 0;
+    right_eye = {};
     pixel = {}; // FEAT-SGT-094
 }
 
@@ -512,6 +516,9 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     const VkSemaphore semaphore = r.scheduler.GetWorkSemaphore()->Handle();
     timeline = device->ImportFence(reinterpret_cast<u64>(semaphore));
     device->UseExternalTimeline(timeline.get(), [this] { return r.scheduler.CurrentTick(); });
+    StartAsync(); // FEAT-GT7-300
+    InitSecondQueue(); // PERF-SGT-496
+    InitFrameCopy(); // PERF-GT7-303
     LOG_INFO(Render_Vulkan, "DRAW-PREP: mask {} (1 range union, 2 region dedup, 4 thread-local stats, 8 batched diagnostic polling)", DrawPreparationMask());
     registry = std::make_unique<Native::ImageRegistry>(*device);
     {
@@ -610,6 +617,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
         if (!direct || size == 0) {
             return source;
         }
+        AfterSide(address, address + size, SecondQueue::Picture); // PERF-SGT-496
         // PERF-SGT-284: GT7's occlusion grid from its video-memory copy.
         if (const auto* grid = GridUploadSource(address, size, frame)) {
             list.Barrier(Native::Rhi::ScopeAll,
@@ -629,7 +637,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
             region && address >= region->begin && address + size <= region->end &&
             (address - region->begin) % r.instance.StorageMinAlignment() == 0) {
             trace.Next(1);
-            RefreshRegion(*region, address, size);
+            RefreshRegionAfterSide(*region, address, size);
             // RefreshRegion may record transfer writes after FlushUploads' initial barrier.
             // The upload or untiling dispatch must read those refreshed bytes (FIX-196).
             // SHADGT_NATIVE_UPLOAD_BARRIER=0: no barrier, as before FIX-196 (diagnosis only:
@@ -794,7 +802,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
                     const VAddr begin = std::max(address, region.begin);
                     const VAddr end = std::min(address + size, region.end);
                     if (begin < end) {
-                        RefreshRegion(region, begin, end - begin);
+                        RefreshRegionAfterSide(region, begin, end - begin);
                     }
                 }
                 list.Barrier(Native::Rhi::ScopeDraw | Native::Rhi::ScopeCompute |
@@ -885,7 +893,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
                 .queryCount = OcclusionPredication::Slots,
             });
             made->words = device->CreateBuffer(
-                {.size = OcclusionPredication::Slots * sizeof(u32),
+                {.size = (OcclusionPredication::Slots + 1) * sizeof(u32), // the last one: DIAG-GT7-444
                  .usage = Native::Rhi::BufferUsageConditionalRendering |
                           Native::Rhi::BufferUsageTransferDst,
                  .memory = Native::Rhi::MemoryKind::DeviceLocal,
@@ -987,6 +995,7 @@ NativeRenderer::~NativeRenderer() {
         r.scheduler.Finish();
         r.scheduler.SyncCommandThread();
     }
+    g_frame_copy = nullptr; // PERF-GT7-303
     if (binder) { // FEAT-SGT-022: its placeholders replayed, nothing points at it any more
         binder->WaitReplayed();
         binder.reset();
@@ -1027,6 +1036,7 @@ NativeRenderer::~NativeRenderer() {
         ApplyRingPriority(false);
         r.scheduler.SyncCommandThread();
     }
+    r.scheduler.SetSubmittedCallback({}); // PERF-SGT-496: (the last list went out with what was finished above)
     ClearTemporalPictures();
     retired_pipeline_owners.ClearAfterGpuIdle();
     Ctx().stream.writeback_plan_leases.clear();
@@ -1045,8 +1055,13 @@ NativeRenderer::~NativeRenderer() {
     for (const auto& [tick, pool] : retiring_pools) {
         vk_device.destroyDescriptorPool(pool);
     }
-    for (const auto pool : Ctx().stream.pools) {
+    for (const auto pool : Ctx().stream.bind->pools) {
         vk_device.destroyDescriptorPool(pool);
+    }
+    for (const auto& left : left_bind_parts) {
+        for (const auto pool : left.part->pools) {
+            vk_device.destroyDescriptorPool(pool);
+        }
     }
     for (const auto pool : gpu_timing_pools) { // DIAG-GT7-001
         vk_device.destroyQueryPool(pool);
@@ -1097,7 +1112,10 @@ bool NativeRenderer::HudSplitOn() {
     static constinit Common::ReadOnce<bool> allowed_once;
     const bool allowed = allowed_once([] {
         const char* env = std::getenv("SHADGT_HUD_SPLIT");
-        return Common::IsGt7() && !(env && env[0] == '0');
+        // FEAT-GT7-300: not in VR. Records of the interface into the HUD's pictures lost the GPU device
+        // where stereo goes on and off (Retry: within 6 tries with them, 16 of 16 fine without), and
+        // the headset shows the display itself, without those pictures.
+        return Common::IsGt7() && !(env && env[0] == '0') && !RytyVr::Requested();
     });
     static constinit Common::ReadOnce<bool> split_once;
     const bool split = split_once([&] { return allowed && (RytyDisplayAspect() > 0.0f || Gt7TemporalRequested()); });
@@ -1178,12 +1196,12 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
     if (!s.list) {
         return;
     }
-    DrainBinder(); // FEAT-SGT-022: its jobs use the list's pools and binds
     ReleaseFeedbackHold(s); // PERF-SGT-448
     if (s.rendering) {
         s.cmd.endRendering();
         s.rendering = false;
     }
+    if (frame_copy) frame_copy->Hand(s.cmd.Ring(), true); // PERF-GT7-303
     s.list->End();
     r.scheduler.CommandBuffer().executeCommands(s.cmd);
     device->MarkExecuted(s.list, {timeline.get(), tick});
@@ -1193,13 +1211,10 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
             chunk.retire_tick = tick;
             retiring_chunks.push_back(std::move(chunk));
         }
-        for (const auto pool : s.pools) {
-            retiring_pools.emplace_back(tick, pool);
-        }
     }
     s.chunks.clear();
     s.chunk_used = 0;
-    s.pools.clear();
+    LeaveBindPart(s, tick);
     for (auto& snapshot : s.pooled_snapshots) { // PERF-GT7-007
         if (!snapshot_pool.Retire(snapshot, tick)) s.keep.push_back(std::move(snapshot));
     }

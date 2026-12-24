@@ -68,6 +68,10 @@ namespace Storage {
 class DataBase;
 }
 
+namespace Vulkan::RacePreload {
+class Programs; // race_programs.h
+}
+
 namespace Vulkan {
 /// FIX-GTS-361: counts guest unmaps (Rasterizer::UnmapMemory), so addresses checked as mapped
 /// before one are checked again.
@@ -148,6 +152,9 @@ public:
     }
     void unlock() {
         mutex.unlock();
+    }
+    bool Contended() const { // PERF-GT7-810: a thread waits to write
+        return writers_waiting.load(std::memory_order_acquire) != 0;
     }
     void lock_shared() {
         for (;;) {
@@ -391,6 +398,7 @@ private:
     static std::chrono::microseconds QuickWait();
     /// FIX-SGT-036: the wait for a released pipeline's rebuild in a race (budgeted).
     static std::chrono::microseconds ReleasedRebuildWait();
+    static void NoteRebuildWaited(std::chrono::steady_clock::duration waited); // PERF-GT7-807
     /// FIX-119: whether this draw's old-renderer (D10) pipeline is waited for.
     bool LegacyWaits() const;
     /// PB-1: SHADGT_REPLAY_TEST, see the constructor.
@@ -410,6 +418,33 @@ private:
     struct PrewarmRecord;
     bool InstallPrewarmRecord(PrewarmRecord& record);
     void PrewarmRead(std::stop_token stop);
+    /// PERF-GT7-810: a race's stored pipelines, loaded while the race loads (race_preload.h).
+    static bool RacePreloadOn();
+    void RacePreloadThread(std::stop_token stop);
+    void PreloadRace(std::stop_token stop, u64 session, RacePreload::Programs& programs);
+    void LogRacePreload(size_t programs, size_t passes, double pass_ms, u64 pass_bytes,
+                        std::chrono::steady_clock::time_point since);
+    void LoadRaceSet(std::stop_token stop, u64 session, std::span<const u64> wanted,
+                     std::chrono::steady_clock::time_point since, std::string_view what);
+    void QueueRacePreload(const std::shared_ptr<PipelineBuild>& build);
+    void ReleaseRacePreload();
+    bool WaitForStored(const std::shared_ptr<PipelineBuild>& build);
+    static bool StoredBackstopOn();
+    void NoteStoredWait(std::chrono::steady_clock::duration took, bool built);
+    struct RacePreloadState {
+        std::unordered_set<u64> pinned; ///< key hashes the race's trim leaves alone (lookup mutex)
+        std::unordered_set<u64> live;   ///< in memory when the race's code began (lookup mutex)
+        std::vector<std::pair<u64, size_t>> modules; ///< as prewarm_loaded (lookup mutex)
+        std::vector<u64> programs;                   ///< as prewarm_programs (lookup mutex)
+        size_t loaded{}, in_memory{};                ///< the preload's thread only, as the next two lines
+        double held_ms{}, longest_ms{};
+        std::chrono::steady_clock::time_point last{};
+        std::atomic<u32> in_flight{};
+        std::atomic<bool> commit_short{}; ///< TrimUnusedPipelines: an allocation is about to fail
+        std::atomic<u64> build_us{}, waited{}, waited_us{}, left_out{};
+        std::atomic<u64> lists_waited{}, lists_left_out{}; ///< draws, for a program's stored list
+    } race_preload;
+    std::jthread race_preload_thread;
     /// FIX-SGT-255: what a finished splash precompile built, so a later start with the same
     /// driver, store and switches builds only what is new; a new renderer alone doesn't count
     /// (PERF-SGT-307; see the .cpp).
@@ -791,6 +826,7 @@ private:
     struct PrewarmUnclaimed {
         GraphicsPipeline::SerializationSupport sdata;
         u64 order{};
+        bool race{}; ///< PERF-GT7-810: stays until the race's session ends
     };
     tsl::robin_map<GraphicsPipelineKey, PrewarmUnclaimed> prewarm_unclaimed;
     /// FIX-GTS-498: keys of graphics pipelines this session built and then released (the
@@ -798,6 +834,13 @@ private:
     /// a driver-cache hit, instead of being skipped like a pipeline never built.
     tsl::robin_map<GraphicsPipelineKey, u8> released_graphics;
     void NoteReleased(const GraphicsPipelineKey& key);
+    /// PERF-GT7-806: the hashes of the stored pipelines the driver's cache has had since an earlier
+    /// start and this start's precompile left out (written once, before `stored_known_ready`).
+    /// SHADGT_STORED_LANE=0: none.
+    std::unordered_set<u64> stored_known;
+    std::atomic<bool> stored_known_ready{};
+    /// Whether the driver's cache has this pipeline: its build is a load of a millisecond or two.
+    bool CacheHas(const GraphicsPipelineKey& key) const;
     u64 prewarm_adopted{};
     u64 prewarm_installed{}; ///< FEAT-GTS-470: precompile builds queued, in install order
     bool PrecompileLibrariesOnly() const;
@@ -815,7 +858,9 @@ private:
     /// program; a normal start lists only the ones its draws use). Dropped with the modules when
     /// nothing uses them; a draw lists them from the store again (GetProgram).
     std::vector<u64> prewarm_programs;
-    void ReleasePrewarmModules();
+    void ReleasePrewarmModules(bool interim = false); ///< interim: during the start screen (PERF-GT7-812)
+    /// Batches of retired pipelines that wait for the GPU before they reach the cleanup worker.
+    std::atomic<u32> deferred_retirements{};
     /// FIX-SGT-396: pipelines or builds went since the last release of idle store-read modules.
     bool stored_modules_dirty{};
     void ReleaseIdleStoredModules();

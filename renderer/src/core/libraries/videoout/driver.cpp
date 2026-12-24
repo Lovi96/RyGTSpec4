@@ -18,8 +18,11 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "ryty_gpu/ryty_diag.h"
+#include "ryty_gpu/ryty_vr_times.h"
 #ifdef RYTY_GPU
+#include "ryty_gpu/gt7_race_rate.h"
 #include "ryty_gpu/ryty_pro_mode.h"
+#include "ryty_gpu/ryty_vr.h"
 #endif
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
@@ -292,6 +295,21 @@ u32 FpsLock() {
     return fps_lock;
 }
 
+// The refreshes a second GT7 gets while a race is on the track: the headset's (FEAT-GT7-300) or at most
+// those of SHADGT_RACE_RATE (FEAT-GT7-317). 0: those of the settings.
+u32 RaceRefreshRate() {
+#ifdef RYTY_GPU
+    const u32 headset = Vulkan::RytyVr::RaceRefreshRate();
+    return headset ? headset : Gt7RaceRate::Refreshes();
+#else
+    return 0;
+#endif
+}
+u32 RefreshRate() {
+    const u32 race = RaceRefreshRate();
+    return race ? race : EmulatorSettings.GetVblankFrequency();
+}
+
 // SHADGT_FPS_LOCK_AFTER=<seconds>: the lock starts that long after the first vblank or flip (a
 // test can go through the menus at full rate first).
 bool FpsLockActive() {
@@ -300,7 +318,8 @@ bool FpsLockActive() {
         return std::chrono::steady_clock::now() +
                std::chrono::seconds(env ? std::strtoul(env, nullptr, 10) : 0);
     }();
-    return FpsLock() != 0 && std::chrono::steady_clock::now() >= lock_from;
+    // FEAT-GT7-317: a race that takes more steps a second than the game's 60 is there to pass the lock.
+    return FpsLock() != 0 && RaceRefreshRate() == 0 && std::chrono::steady_clock::now() >= lock_from;
 }
 } // namespace
 
@@ -422,6 +441,7 @@ void VideoOutDriver::Flip(const Request& req) {
         Common::FrameQueueTrace::Complete(trace);
     }
 #endif
+    RYVR_TIME('P', u64(u32(req.index)));
     // Update flip status.
     auto* port = req.port;
     {
@@ -532,6 +552,7 @@ u64 VideoOutDriver::AntiLagInput() {
 
 bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
                                 bool is_eop, u64 anti_lag_frame) {
+    RYVR_TIME('R', u64(u32(index)));
     auto trace = Common::FrameQueueTrace::Start();
     RyDiag::Mark(RyDiag::Zone::GameFlip, u64(index));
     RyDiag::Timeline('R', RyDiag::Seconds(std::chrono::steady_clock::now()), 0.0, 0.0, 0.0,
@@ -618,8 +639,8 @@ static void LimitVblankCatchUp(std::chrono::steady_clock::time_point& deadline,
 }
 
 void VideoOutDriver::PresentThread(std::stop_token token) {
-    const std::chrono::nanoseconds vblank_period(1000000000 /
-                                                 EmulatorSettings.GetVblankFrequency());
+    u32 vblank_rate = RefreshRate();
+    std::chrono::nanoseconds vblank_period(1000000000 / vblank_rate);
     // FAST-FLIP (ryGT): a frame finished between two vblanks is flipped at once instead of at
     // the next vblank, so a 25 ms frame shows after 25 ms rather than 33 ms (GT Sport's races
     // otherwise snap to 30 fps). Enqueue wakes the thread between four scheduled ticks per
@@ -647,15 +668,29 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         }
         return fast ? 4u : 1u;
     }();
-    const auto tick_period = vblank_period / ticks_per_vblank;
+    auto tick_period = vblank_period / ticks_per_vblank;
     u32 tick = 0;
 
     // FIX-GT7-271: FSR can block Present for two refreshes. GT7 still expects a guest
     // vblank every refresh. Keep the 30 fps race lock on the existing pacing path.
-    const bool independent = Common::IsGt7() && EmulatorSettings.IsFrameGenEnabled() &&
-                             !EmulatorSettings.IsDlssgEnabled() &&
-                             EmulatorSettings.GetVblankFrequency() == 60 &&
-                             (FpsLock() == 0 || FpsLock() >= 60);
+    // FIX-GT7-439: in a headset too: a flip waits here for the card (WaitFrameDrawn), and the refreshes that passed meanwhile
+    // came late and two at once. The game counts such two as one, and its race then takes one step for both.
+    // SHADGT_VR_OWN_VBLANK=0: as before.
+    static const bool vr_clock = [] {
+        const char* env = std::getenv("SHADGT_VR_OWN_VBLANK");
+        return Common::IsGt7() && Vulkan::RytyVr::Requested() && !(env && env[0] == '0');
+    }();
+    // FEAT-GT7-317: a race with more steps a second needs its refreshes on time too.
+#ifdef RYTY_GPU
+    const bool race_rate = Gt7RaceRate::Installed();
+#else
+    constexpr bool race_rate = false;
+#endif
+    const bool independent = vr_clock || race_rate ||
+                             (Common::IsGt7() && EmulatorSettings.IsFrameGenEnabled() &&
+                              !EmulatorSettings.IsDlssgEnabled() &&
+                              EmulatorSettings.GetVblankFrequency() == 60 &&
+                              (FpsLock() == 0 || FpsLock() >= 60));
     // Local ownership stops and joins the clock before this thread returns, outside all locks.
     std::jthread guest_clock;
     if (independent) {
@@ -673,9 +708,14 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     auto last_flip_time = Clock::time_point{};
     const auto current_flip_rate = [&] {
         // PERF-075: SHADGT_FPS_LOCK, from SHADGT_FPS_LOCK_AFTER seconds on.
+        if (const u32 limit = Vulkan::RytyVr::RacePictureLimit(); limit != 0) {
+            return LockedFlipRate(main_port.flip_rate.load(std::memory_order_relaxed), limit, vblank_rate);
+        }
         return LockedFlipRate(main_port.flip_rate.load(std::memory_order_relaxed),
-                              FpsLockActive() ? FpsLock() : 0,
-                              EmulatorSettings.GetVblankFrequency());
+                              FpsLockActive() && vblank_rate == EmulatorSettings.GetVblankFrequency()
+                                  ? FpsLock()
+                                  : 0,
+                              vblank_rate);
     };
     const auto early_allowed = [&] {
         return ticks_per_vblank > 1 && !DebugState.IsGuestThreadsPaused() &&
@@ -693,10 +733,20 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         const unsigned long value = env && *env ? std::strtoul(env, nullptr, 10) : 1;
         return static_cast<u32>(std::min<unsigned long>(value, 2));
     }();
+    // PERF-GT7-358: a stereo race at the full rate has its own picture to spare (PERF-GT7-357), and a
+    // game right at the headset's rate never fills this queue: the extra 0.5 ms held it under 90.
+    // SHADGT_FLIP_BUFFER_FRAMES or SHADGT_FLIP_PACE_EXACT being set keeps the rules above.
+    static const bool flip_rules_set =
+        std::getenv("SHADGT_FLIP_BUFFER_FRAMES") || std::getenv("SHADGT_FLIP_PACE_EXACT");
+    const auto vr_plain = [&] {
+        return !flip_rules_set && Vulkan::RytyVr::RaceRefreshRate() != 0 &&
+               Vulkan::RytyVr::RacePictureLimit() == 0;
+    };
     // `depth`: the flips queued, the one to flip next included.
     const auto flip_interval = [&](u32 depth) -> std::chrono::nanoseconds {
         const int rate = current_flip_rate();
-        if (buffer_frames == 0) {
+        // FEAT-GT7-317: a race with a rate of its own seldom has pictures to spare either.
+        if (buffer_frames == 0 || vr_plain() || Gt7RaceRate::Refreshes() != 0) {
             return FastFlipInterval(vblank_period, rate);
         }
         const std::chrono::nanoseconds whole = vblank_period * (rate + 1);
@@ -723,7 +773,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                          flip_interval(request_depth.load(std::memory_order_acquire) + 1);
         const auto began = Clock::now();
         Flip(request);
-        if (!pace_exact && buffer_frames == 0) {
+        if (!pace_exact && buffer_frames == 0 && !vr_plain()) {
             last_flip_time = Clock::now();
         } else if (began >= due && began - due <= std::chrono::milliseconds{2}) {
             last_flip_time = due;
@@ -786,6 +836,11 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         }
         if (token.stop_requested()) {
             break;
+        }
+        if (const u32 rate = RefreshRate(); rate != vblank_rate) {
+            vblank_rate = rate;
+            vblank_period = std::chrono::nanoseconds(1000000000 / rate);
+            tick_period = vblank_period / ticks_per_vblank;
         }
         LimitVblankCatchUp(next_tick, vblank_period);
         const bool overdue = Clock::now() > next_tick;
@@ -904,6 +959,10 @@ void VideoOutDriver::VblankThread(std::stop_token token, std::chrono::nanosecond
         if (token.stop_requested()) {
             break;
         }
+#ifdef RYTY_GPU
+        next = Gt7RaceRate::Refresh(next); // FEAT-GT7-317: a race's refresh waits for the next picture
+#endif
+        period = std::chrono::nanoseconds(1000000000 / RefreshRate());
         // Advance the deadline even when paused. Never replay paused time on resume.
         LimitVblankCatchUp(next, period);
         next += period;

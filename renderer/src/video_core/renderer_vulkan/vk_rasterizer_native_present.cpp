@@ -20,6 +20,12 @@ void NativeRenderer::Splice(std::source_location where) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Splice}; // DIAG-SGT-023
     std::scoped_lock lock{mutex};
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::Splices};
+    if (in_async) { // FEAT-GT7-300: the graphics list is the one that ends
+        SwapAsync(false);
+        Splice(where);
+        SwapAsync(true);
+        return;
+    }
     Stream& s = Ctx().stream;
     if (!s.list) {
         if (!temporal.retired.empty() && !Ctx().hud_stream.list && !Ctx().hud_black_stream.list) {
@@ -28,7 +34,7 @@ void NativeRenderer::Splice(std::source_location where) {
         }
         return;
     }
-    DrainBinder(); // FEAT-SGT-022: its jobs use the list's pools and binds
+    if (s.fb_open) EndRendering(); // PERF-GT7-426
     ReleaseFeedbackHold(s); // PERF-SGT-448: pictures leave the list in GENERAL
     // DIAG-SGT-023: only a splice that ends a list drains (the submit callback after
     // ChunkFlushCheck's own splice finds none open).
@@ -40,6 +46,7 @@ void NativeRenderer::Splice(std::source_location where) {
     if (!writebacks.empty()) {
         GlobalBarrier(); // NAT-112: written back in this submission
     }
+    if (frame_copy) frame_copy->Hand(s.cmd.Ring(), true); // PERF-GT7-303: before the submission that reads it
     const bool wrapped = s.wrapped_list != nullptr; // FIX-188: Intel Arc (#65)
     GpuTimeEnd(s, r.scheduler.CurrentTick()); // DIAG-GT7-001
     if (!wrapped) {
@@ -111,9 +118,6 @@ void NativeRenderer::Splice(std::source_location where) {
     {
         std::scoped_lock chunk_lock{chunk_mutex};
         RetireUploadChunks(s.chunks, retiring_chunks, s.chunk_used, tick, ChunkSize());
-        for (const auto pool : s.pools) {
-            retiring_pools.emplace_back(tick, pool);
-        }
     }
     UploadMemoFor(this).Clear(); // bindings expire before upload chunks can be recycled
     if (Ctx().snapshot_upload_memo) Ctx().snapshot_upload_memo->Clear();
@@ -123,8 +127,7 @@ void NativeRenderer::Splice(std::source_location where) {
     }
     // The last partial standard chunk remains append-only across lists. The
     // immutable binding memo is still cleared above: only unused bytes survive.
-    s.descriptor_reserve.Clear(); // never-written spares retire with their pools
-    s.descriptor_sets.Clear(); // descriptor pools retire with this list
+    LeaveBindPart(s, tick); // PERF-GT7-422: the binder needn't be done with it
     if(auto* sidecar=FindParallelRuntime(this);sidecar && sidecar->ahead_context && sidecar->ahead_live) {
         const auto completed=r.scheduler.GetWorkSemaphore()->KnownGpuTick();
         for(auto& flight:sidecar->ahead_flights)if(flight.release) {
@@ -132,7 +135,6 @@ void NativeRenderer::Splice(std::source_location where) {
             if(flight.tick<=completed) {flight.lease.reset();if(!Native::Rhi::TryEnqueueCompleted(*device,flight.release))continue;flight.tick=0;--sidecar->ahead_live;}
         }
     }
-    s.pools.clear();
     for (auto& snapshot : s.pooled_snapshots) {
         if (!snapshot_pool.Retire(snapshot, std::max(tick, boundary_signal)))
             s.keep.push_back(std::move(snapshot));
@@ -287,11 +289,34 @@ const Native::ImageEntry* NativeRenderer::CropDisplay(const Native::ImageEntry& 
     return crop;
 }
 
+std::optional<NativeRenderer::LayeredPicture> NativeRenderer::FindLayeredPicture(VAddr address) {
+    std::scoped_lock lock{mutex};
+    const Native::ImageEntry* entry = registry->FindExisting(
+        address,
+        [](const Native::ImageEntry& candidate) {
+            return !candidate.from_cpu && !candidate.info.props.is_depth && candidate.image &&
+                   candidate.info.num_samples == 1 && candidate.info.resources.layers >= 2 &&
+                   candidate.write_version.load(std::memory_order_relaxed) != 0;
+        },
+        true);
+    if (!entry) {
+        return std::nullopt;
+    }
+    return LayeredPicture{
+        .image = vk::Image{Handle<VkImage_T>(entry->image->NativeHandle())},
+        .width = entry->info.size.width,
+        .height = entry->info.size.height,
+        .format = entry->info.pixel_format,
+        .version = entry->write_version.load(std::memory_order_relaxed),
+    };
+}
+
 std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCore::ImageInfo& info,
                                                                    vk::Format view_format,
                                                                    vk::Extent2D output_size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::FindDisplay}; // DIAG-SGT-023
     std::scoped_lock lock{mutex};
+    MainJob(0); // PERF-SGT-496
     CollectTemporalPictures(r.scheduler.GetWorkSemaphore()->KnownGpuTick());
     (void)A82CaptureAfterRace(); // Observe race even when target shader does not run.
     if (InPlaceSampled()) {
@@ -348,6 +373,9 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     BufferOrderFrame(); // PERF-SGT-120
     VertexRecordsFrame(); // FEAT-SGT-090
     BufferAreasFrame(); // FEAT-SGT-091
+    AsyncTurnsFrame(); // PERF-GT7-321
+    SecondQueueFrame(); // PERF-SGT-496
+    FrameCopyFrame(); // PERF-GT7-303 (after it: where both mark the card's time, this one's turns count)
     TrimIdleChunks();
     {
         std::scoped_lock watch_lock{fill_watch_mutex};
@@ -547,6 +575,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     Display display{vk::Image{Handle<VkImage_T>(source->image->NativeHandle())}, view,
                     source->info.size.width, source->info.size.height};
     display.center_menu = native_panel ? (narrow_flip || finished_title) : finished_wide_menu;
+    display.picture_format = source->info.pixel_format;
     r.scheduler.EndRendering(); // WIDE-042: TakeFrame may blit
 #ifndef NDEBUG
     // FIX-SGT-315: the bytes as the display's view reads them. An A8R8G8B8 display buffer is
@@ -558,7 +587,8 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     display.capture_transfer_src =
         bool(source->image->Desc().usage & Native::Rhi::ImageUsageTransferSrc);
 #endif
-    if (const auto shown =
+    // PERF-GT7-388: asked first: the command buffer itself is only there once the command thread caught up.
+    if (const auto shown = !UiHires::Enabled() ? decltype(UiHires::TakeFrame(r.instance, {}, 0, {}, {}, {})){} :
             UiHires::TakeFrame(r.instance, r.scheduler.DirectCommandBuffer(), info.guest_address,
                                {display.width, display.height}, output_size, view_format,
                                display.image, vk::ImageLayout::eGeneral)) {

@@ -5,20 +5,32 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include <immintrin.h>
 #include <string>
 #include <fmt/format.h>
+#include "common/light_wait.h"
+#include "common/slow_stage.h"
 #include "common/read_once.h"
 #include "common/logging/log.h"
 #include "common/nvtx.h"
 #include "common/perf_monitor.h"
+#include "common/recorder_mutex.h"
 #include "common/scope_exit.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include "common/thread.h"
 #include "common/native_thread_priority.h"
+#include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/buffer_cache/direct_memory.h"
 #include "video_core/amdgpu/draw_pipe.h"
+#include "ryty_gpu/ryty_vr_times.h"
+#include "ryty_gpu/ryty_vr_ab.h"
+#include "ryty_gpu/ryty_vr.h"
 
 #ifdef RYTY_GPU
 namespace Vulkan {
@@ -154,7 +166,49 @@ void DrawPipe::Push(Work&& work) {
     Push(std::move(work), JobKind::Barrier);
 }
 
+void DrawPipe::HandBack(std::vector<Work>& done) {
+    bool taken = false;
+    {
+        std::scoped_lock lk{returned_mutex};
+        if (returned.size() < MaxReturned) {
+            for (Work& work : done) {
+                returned.push_back(std::move(work));
+            }
+            has_returned.store(true, std::memory_order_relaxed);
+            taken = true;
+        }
+    }
+    if (!taken) {
+        for (Work& work : done) {
+            work();
+        }
+    }
+    done.clear();
+}
+
+void DrawPipe::RunReturned() {
+    static thread_local std::vector<Work> works; // its memory goes round with that of `returned`
+    if (works.empty()) {
+        if (!has_returned.load(std::memory_order_relaxed)) {
+            return;
+        }
+        std::scoped_lock lk{returned_mutex};
+        has_returned.store(false, std::memory_order_relaxed);
+        works.swap(returned);
+    }
+    // A few with each push: after a wait of this thread thousands may lie here, and the recorder has run dry.
+    for (size_t n = 0; n < ReturnedAPush && !works.empty(); ++n) {
+        works.back()();
+        works.pop_back();
+    }
+}
+
 void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) {
+    RunReturned(); // PERF-GT7-722: no lock of the pipe is held here
+    static const unsigned slow_ns = Common::SlowSetting("SHADGT_SLOW_DECODER"); // DIAG-GT7-322
+    if (slow_ns) [[unlikely]] {
+        Common::SpinFor(std::chrono::nanoseconds{slow_ns});
+    }
     if (stage_enabled) {
         {
             std::scoped_lock lk{mutex};
@@ -191,7 +245,11 @@ void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) 
     ++pushed;
     pushed_jobs.store(pushed, std::memory_order_release);
     ++stats.pushed;
+#ifdef RYGT_VR_DEV
+    if (pushed % 128 == 0) RYVR_TIME('s', pushed); // DIAG-GT7-759
+#endif
     if (queue.size() >= max_pending) {
+        RYVR_TIME('o', pushed);
         ++stats.push_waits;
         done_cv.wait(lk, [this] { return queue.size() < max_pending; });
     }
@@ -228,6 +286,9 @@ void DrawPipe::WaitFinished(u64 jobs) {
     }
     std::unique_lock lk{stage_wait_mutex};
     stage_wait_target.store(jobs); // seq_cst: against the recorder's count and load
+#ifdef _WIN32
+    FlushProcessWriteBuffers(); // PERF-GT7-420
+#endif
     stage_wait_cv.wait(lk, [&] { return finished_jobs.load() >= jobs; });
     stage_wait_target.store(0, std::memory_order_release);
 }
@@ -434,7 +495,7 @@ void DrawPipe::RunDispatcher(std::stop_token stop) {
 
 bool DrawPipe::QueueIdle() {
     std::scoped_lock lk{mutex};
-    return finished == pushed && !recorder_callback_running;
+    return finished == pushed && fast_finished == fast_pushed && !recorder_callback_running;
 }
 
 void DrawPipe::Drain() {
@@ -443,7 +504,7 @@ void DrawPipe::Drain() {
     }
     std::unique_lock lk{mutex};
     ++stats.drains;
-    if (finished == pushed && !recorder_callback_running) {
+    if (finished == pushed && fast_finished == fast_pushed && !recorder_callback_running) {
         exclusive = true;
         return;
     }
@@ -452,7 +513,10 @@ void DrawPipe::Drain() {
     const auto start = std::chrono::steady_clock::now(); // PERF-SGT-025: the report's only
 #endif
     const u64 target = pushed;
-    done_cv.wait(lk, [this, target] { return finished >= target && !recorder_callback_running; });
+    const u64 fast_target = fast_pushed;
+    done_cv.wait(lk, [this, target, fast_target] {
+        return finished >= target && fast_finished >= fast_target && !recorder_callback_running;
+    });
     exclusive = true;
 #ifndef NDEBUG
     stats.drain_wait_us += MicrosecondsSince(start);
@@ -464,6 +528,41 @@ void DrawPipe::PushUrgent(Work&& work) {
     urgent.push_back(std::move(work));
     has_urgent.store(true, std::memory_order_release);
     work_cv.notify_all();
+}
+
+void DrawPipe::PushFast(Work&& work, u64 after) {
+    std::scoped_lock lk{mutex};
+    exclusive = false;
+    ++fast_pushed;
+    if (fast.empty()) {
+        fast_after.store(after, std::memory_order_release);
+    }
+    fast.push_back({std::move(work), after});
+    has_work.store(true, std::memory_order_release); // ends the recorder's look for work
+    if (recorder_waiting) {
+        work_cv.notify_one();
+    }
+}
+
+void DrawPipe::RunFast() {
+    while (finished_jobs.load(std::memory_order_relaxed) >= fast_after.load(std::memory_order_acquire)) {
+        Work work;
+        {
+            std::scoped_lock lk{mutex};
+            if (fast.empty() || fast.front().after > finished_jobs.load(std::memory_order_relaxed)) {
+                return;
+            }
+            work = std::move(fast.front().run);
+            fast.pop_front();
+            fast_after.store(fast.empty() ? ~u64{0} : fast.front().after, std::memory_order_release);
+        }
+        ++t_recorder_jobs; // FEAT-SGT-094: no two draws stand side by side with this one between them
+        work();
+        ++fast_ran;
+        std::scoped_lock lk{mutex};
+        ++fast_finished;
+        done_cv.notify_all();
+    }
 }
 
 void DrawPipe::RunUrgent() {
@@ -527,8 +626,17 @@ DrawPipe::Stats DrawPipe::TakeStats() {
     return taken;
 }
 
+#ifdef RYGT_VR_DEV
+struct JobCost {
+    u64 jobs = 0, ticks = 0;
+    void Add(u64 t) { ++jobs, ticks += t; }
+};
+static std::unordered_map<u64, JobCost> job_kinds; // the recorder's thread only
+#endif
+
 void DrawPipe::Run(std::stop_token stop) {
     SCOPE_EXIT { Common::UpdateCoreOwner(1, false); };
+    const Common::RecorderMutex::Owner lock_owner; // PERF-GT7-722
 #ifdef RYTY_GPU
     Common::NativeThreadPriority native_priority;
 #endif
@@ -543,16 +651,30 @@ void DrawPipe::Run(std::stop_token stop) {
     auto core_since = std::chrono::steady_clock::now();
 
     std::deque<Work> batch;
+    std::vector<Work> done_works; // PERF-GT7-722
+    done_works.reserve(ReturnedTogether);
+    [[maybe_unused]] u32 priority_turns = 0;
     while (true) {
 #ifdef RYTY_GPU
-        native_priority.Update(Vulkan::NativeModeRequested() && Common::NativeCpuPriorityRequested());
+        if ((priority_turns++ & 255) == 0) { // PERF-GT7-305: it asks the system each time
+            native_priority.Update(Vulkan::NativeModeRequested() && Common::NativeCpuPriorityRequested());
+        }
 #endif
         {
             RecorderParts::Running running; // DIAG-GT7-005
             RunUrgent();
+            RunFast();
         }
+#ifdef RYTY_GPU
+        // A draw kept back at the end of the last batch stays so only while a job is here: the pipe is not idle then.
+        const bool hand_over_later = Vulkan::CommandRing::ThreadExpectsMore() && has_work.load(std::memory_order_acquire);
+#else
+        const bool hand_over_later = false;
+#endif
+        if (!hand_over_later) Vulkan::CommandRing::PublishThread(); // PERF-GT7-414: before anything below can wait
         {
             std::unique_lock lk{mutex};
+            if (hand_over_later && queue.empty()) Vulkan::CommandRing::PublishThread(); // nothing came after all
             if (idle_hook && queue.empty()) {
                 // The hook can submit to the same scheduler as a caller that drained the pipe.
                 // If the caller got the caches first, it may release them without pushing a job.
@@ -567,6 +689,7 @@ void DrawPipe::Run(std::stop_token stop) {
                     {
                         RecorderParts::Running running; // DIAG-GT7-005
                         idle_hook(); // D5, PERF-GT7-008
+                        Vulkan::CommandRing::PublishThread();
                     }
                     lk.lock();
                     recorder_callback_running = false;
@@ -582,6 +705,8 @@ void DrawPipe::Run(std::stop_token stop) {
                 const char* env = std::getenv("SHADGT_RECORDER_SPIN_US");
                 return env && *env ? std::strtoull(env, nullptr, 10) : u64{100};
             }();
+            [[maybe_unused]] const bool ran_dry = queue.empty();
+            if (ran_dry) RYVR_TIME('q', finished_jobs.load(std::memory_order_relaxed));
             if (queue.empty() && spin_us != 0 && !stop.stop_requested()) {
                 lk.unlock();
                 const auto until =
@@ -589,18 +714,19 @@ void DrawPipe::Run(std::stop_token stop) {
                 u32 turns = 0;
                 while (!has_work.load(std::memory_order_acquire) &&
                        !has_urgent.load(std::memory_order_acquire)) {
-                    _mm_pause();
-                    if ((++turns & 63) == 0 && std::chrono::steady_clock::now() >= until) break;
+                    const u32 worth = Common::LightPause(has_work, false); // PERF-GT7-314
+                    if (((++turns & 63) == 0 || worth > 1) && std::chrono::steady_clock::now() >= until) break;
                 }
                 lk.lock();
             }
             if (queue.empty()) {
+                has_work.store(false, std::memory_order_relaxed);
                 recorder_waiting = true;
 #ifndef NDEBUG
                 const auto idle_from = std::chrono::steady_clock::now(); // DIAG-114
 #endif
                 work_cv.wait(lk, [&] {
-                    return !queue.empty() || (!urgent.empty() && !exclusive) ||
+                    return !queue.empty() || !fast.empty() || (!urgent.empty() && !exclusive) ||
                            stop.stop_requested();
                 });
                 recorder_waiting = false;
@@ -614,11 +740,12 @@ void DrawPipe::Run(std::stop_token stop) {
 #endif
             }
             if (queue.empty()) {
-                if (!urgent.empty() && !stop.stop_requested()) {
-                    continue; // urgent work only
+                if ((!urgent.empty() || !fast.empty()) && !stop.stop_requested()) {
+                    continue; // urgent or fast work only
                 }
                 return; // Stopped with nothing left to do.
             }
+            if (ran_dry) RYVR_TIME('Q', finished_jobs.load(std::memory_order_relaxed));
             // Take what is queued now; new work keeps queueing behind it meanwhile.
             batch.swap(queue);
             has_work.store(false, std::memory_order_release); // PERF-GTS-382 (under the lock)
@@ -627,6 +754,9 @@ void DrawPipe::Run(std::stop_token stop) {
             }
         }
         Common::UpdateCoreOwner(1, true); // PERF-GT7-048
+#ifdef RYGT_VR_DEV
+        const auto batch_from = std::chrono::steady_clock::now(); // DIAG-GT7-390: working time a job, waits left out
+#endif
 #ifndef NDEBUG
         const auto start = std::chrono::steady_clock::now(); // PERF-SGT-025: the report's only
 #endif
@@ -634,6 +764,7 @@ void DrawPipe::Run(std::stop_token stop) {
         Common::Nvtx::Scope nvtx{"recording"}; // DIAG-056
         RecorderParts::Running running;        // DIAG-GT7-005
         while (!batch.empty()) {
+            RunFast(); // PERF-GT7-398: all of it that was pushed before this job
             Work work = std::move(batch.front());
             batch.pop_front();
             // PERF-GT7-124 (SHADGT_JOB_PREFETCH=0 off): the next job's captures were written by the
@@ -649,7 +780,11 @@ void DrawPipe::Run(std::stop_token stop) {
             // PERF-GT7-126: the job after it gets its captures asked for too, so that by the
             // time it is next, its hints (the selection and the register delta, behind
             // pointers since PERF-GT7-125) can be read and asked for in turn.
-            if (prefetch_next && !batch.empty()) {
+            if (prefetch_next && batch.size() > 2) {
+                // PERF-GT7-424: one job earlier than that; a repeat takes a microsecond.
+                batch[2].Prefetch(512);
+                batch[1].PrefetchHints();
+            } else if (prefetch_next && !batch.empty()) {
                 if (batch.size() > 1) {
                     batch[1].Prefetch(512);
                 } else {
@@ -658,7 +793,17 @@ void DrawPipe::Run(std::stop_token stop) {
                 batch.front().PrefetchHints();
             }
             ++t_recorder_jobs; // FEAT-SGT-094
+            static Common::SlowStage slow{Common::SlowSetting("SHADGT_SLOW_RECORDER")}; // DIAG-GT7-322
+            slow.Begin();
+#ifdef RYGT_VR_DEV
+            g_job_kind = 0;
+            const u64 tsc = __rdtsc();
+#endif
             work();
+#ifdef RYGT_VR_DEV
+            job_kinds[g_job_kind == 0 ? 0 : u64{g_job_kind} << 32 | g_job_width << 16 | g_job_height].Add(__rdtsc() - tsc);
+#endif
+            slow.End();
             ++ran;
 #ifndef NDEBUG
             // PERF-088 (PERF-SGT-025: a processor-number call per job, for a report only)
@@ -666,11 +811,30 @@ void DrawPipe::Run(std::stop_token stop) {
                 ++core_jobs[fast];
             }
 #endif
+            // PERF-GT7-420: only this thread writes it, and no fence: who waits has every processor do one
+            // between giving its target and its last look (WaitFinished).
+#ifdef _WIN32
+            const u64 done = finished_jobs.load(std::memory_order_relaxed) + 1;
+#ifdef RYGT_VR_DEV
+            if (done % 64 == 0) RYVR_TIME('J', done); // DIAG-GT7-759
+#endif
+            finished_jobs.store(done, std::memory_order_release);
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+#else
             const u64 done = finished_jobs.fetch_add(1) + 1;
+#endif
             if (const u64 target = stage_wait_target.load();
                 target != 0 && done >= target) {
                 std::scoped_lock lk{stage_wait_mutex};
                 stage_wait_cv.notify_all();
+            }
+            // PERF-GT7-722: freeing a job took four locked lists and its pipeline's count, all on lines the
+            // command thread had written last (4 % of this thread). That thread does it now, 16 at a time.
+            if (work.RunsAgain()) {
+                done_works.push_back(std::move(work));
+                if (done_works.size() >= ReturnedTogether) {
+                    HandBack(done_works);
+                }
             }
             RunUrgent();
         }
@@ -682,6 +846,59 @@ void DrawPipe::Run(std::stop_token stop) {
             core_jobs = {};
             core_since = now;
         }
+#endif
+#ifdef RYGT_VR_DEV
+        {
+            static std::array<std::pair<u64, u64>, 10> seconds{}; // jobs, ns
+            static size_t second = 0;
+            static auto since = batch_from;
+            const auto now = std::chrono::steady_clock::now();
+            Vulkan::RytyVr::Ab::Step(u64(std::chrono::nanoseconds(now.time_since_epoch()).count()), ran,
+                                     u64(std::chrono::nanoseconds(now - batch_from).count()), Vulkan::RytyVr::InStereo());
+            seconds[second].first += ran;
+            seconds[second].second += u64(std::chrono::nanoseconds(now - batch_from).count());
+            if (now - since >= std::chrono::seconds{1}) {
+                since = now;
+                if (++second == seconds.size()) {
+                    std::string text;
+                    for (const auto& [jobs, ns] : seconds) {
+                        text += " " + std::to_string(jobs ? ns / jobs : 0) + "/" + std::to_string(jobs / 1000) + "k/" + std::to_string(ns / 10000000);
+                    }
+                    std::fprintf(stderr, "[vr] recorder, ns a job/jobs/%% busy, in each second:%s\n", text.c_str());
+                    u64 all = 1;
+                    for (const auto& [key, kind] : job_kinds) all += kind.ticks;
+                    std::vector<std::pair<u64, JobCost>> sorted(job_kinds.begin(), job_kinds.end());
+                    std::ranges::sort(sorted, [](const auto& a, const auto& b) { return a.second.ticks > b.second.ticks; });
+                    if (sorted.size() > 24) sorted.resize(24);
+                    text.clear();
+                    for (const auto& [key, kind] : sorted) {
+                        text += fmt::format(" {}{}x{} {:.1f}% {}/s {:.0f};", "odrc"[key >> 32 & 3], key >> 16 & 0xffff, key & 0xffff,
+                                            100.0 * kind.ticks / all, kind.jobs / 10, double(kind.ticks) / kind.jobs / 4.3);
+                    }
+                    std::fprintf(stderr, "[jobs]%s\n", text.c_str());
+                    static u64 locks_before = 0; // DIAG-GT7-722: each costs a fence on every processor
+                    const u64 locks = Common::RecorderMutex::OthersLocks();
+                    std::fprintf(stderr, "[lock] other threads took the renderer's lock %llu times a second\n",
+                                 static_cast<unsigned long long>((locks - std::exchange(locks_before, locks)) / 10));
+                    job_kinds.clear();
+                    seconds = {};
+                    second = 0;
+                }
+            }
+        }
+#endif
+#ifdef RYTY_GPU
+        // PERF-GT7-714: the draw just recorded may be the left eye's, the right one's on its way here: a moment for it.
+        // FIX-GT7-748: before the batch counts as finished. After that a thread that drained the pipe may write to the same
+        // ring, and what this one published then could take the ring's head back.
+        if (Vulkan::CommandRing::ThreadExpectsMore()) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds{5};
+            while (!has_work.load(std::memory_order_acquire) && !has_urgent.load(std::memory_order_acquire) &&
+                   !stop.stop_requested() && std::chrono::steady_clock::now() < until) {
+                _mm_pause();
+            }
+        }
+        if (!(Vulkan::CommandRing::ThreadExpectsMore() && has_work.load(std::memory_order_acquire))) Vulkan::CommandRing::PublishThread();
 #endif
         std::scoped_lock lk{mutex};
         finished += ran;

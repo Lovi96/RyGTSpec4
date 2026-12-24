@@ -22,6 +22,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_binary_store.h" // FIX-SGT-192
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "ryty_gpu/ryty_vr_focus.h"
 
 namespace Vulkan {
 
@@ -132,6 +133,9 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
+#ifdef RYGT_VR_DEV
+    RytyVr::FocusNotePipeline(*pipeline, debug_str);
+#endif
 }
 
 ComputePipeline::~ComputePipeline() = default;
@@ -213,8 +217,10 @@ u64 RecipeSignature(const Instance& instance, const Shader::Profile& p) {
         u64(p.supports_quad_derivatives),u64(p.vertex_order_check),u64(p.has_broken_spirv_clamp),
         u64(p.lower_left_origin_mode),u64(p.needs_manual_interpolation),u64(p.needs_lds_barriers),
         u64(p.intel_arc_workarounds),u64(p.needs_buffer_offsets),u64(p.needs_unorm_fixup),
-        u64(p.needs_clip_distance_emulation),u64(p.supports_shader_stencil_export),u64(p.bindless) * ((Shader::Backend::SPIRV::BindlessWalkBranchEnabled() ? 5 : 4) +
-                           (Shader::BindlessConstantsByAddress() ? 8 : 0)) /* M1d: uniform tables; PERF-SGT-476, 478 */}) add(v);
+        u64(p.needs_clip_distance_emulation),u64(p.supports_shader_stencil_export)}) add(v);
+    // M1d: uniform tables; PERF-SGT-476, 478. Only when on: a zero added changes the number too, and the recipes
+    // made before it are then not found.
+    if (p.bindless) add(u64((Shader::Backend::SPIRV::BindlessWalkBranchEnabled() ? 5 : 4) + (Shader::BindlessConstantsByAddress() ? 8 : 0)));
     const std::array<const char*, 4> policies{std::getenv("SHADGT_DISABLE_PERF"),
         std::getenv("SHADGT_FMASK_KEY"), std::getenv("SHADGT_UNNORMALIZED_MIP"),
         std::getenv("SHADGT_FLOAT_ATOMIC_EXACT")};

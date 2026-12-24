@@ -91,6 +91,11 @@ target_include_directories(shadps4_packed_float_test PRIVATE ${CMAKE_SOURCE_DIR}
 target_compile_features(shadps4_packed_float_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_packed_float_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_packed_float_test)
+add_executable(shadgt_shader_capture_test test_shader_capture.cpp)
+target_include_directories(shadgt_shader_capture_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_shader_capture_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_shader_capture_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_shader_capture_test)
 add_executable(shadps4_readable_binding_test test_readable_binding.cpp)
 target_include_directories(shadps4_readable_binding_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_compile_features(shadps4_readable_binding_test PRIVATE cxx_std_23)
@@ -165,7 +170,7 @@ target_compile_features(shadgt_upload_memory_recovery_test PRIVATE cxx_std_23)
 target_link_libraries(shadgt_upload_memory_recovery_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadgt_upload_memory_recovery_test)
 add_executable(shadgt_native_command_ring_test test_native_command_ring.cpp)
-target_include_directories(shadgt_native_command_ring_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_include_directories(shadgt_native_command_ring_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR})
 target_compile_features(shadgt_native_command_ring_test PRIVATE cxx_std_23)
 target_link_libraries(shadgt_native_command_ring_test PRIVATE GTest::gtest_main fmt::fmt Boost::headers Vulkan::Headers)
 gtest_discover_tests(shadgt_native_command_ring_test)
@@ -291,7 +296,7 @@ add_executable(shadps4_shader_program_test test_shader_program.cpp stubs/perf_mo
 target_include_directories(shadps4_shader_program_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR})
 target_link_libraries(shadps4_shader_program_test PRIVATE
     GTest::gtest_main fmt::fmt Boost::headers Vulkan::Headers tsl::robin_map xxHash::xxhash
-    magic_enum::magic_enum)
+    magic_enum::magic_enum GPUOpen::VulkanMemoryAllocator)
 gtest_discover_tests(shadps4_shader_program_test)
 
 add_executable(shadps4_compute_warm_recipe_test test_compute_warm_recipe.cpp)
@@ -415,7 +420,7 @@ gtest_discover_tests(shadps4_image_mips_test)
 
 add_executable(shadps4_draw_pipe_test test_draw_pipe.cpp stubs/perf_monitor_stub.cpp
     ${CMAKE_SOURCE_DIR}/src/video_core/amdgpu/draw_pipe.cpp)
-target_include_directories(shadps4_draw_pipe_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_include_directories(shadps4_draw_pipe_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR})
 target_compile_features(shadps4_draw_pipe_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_draw_pipe_test PRIVATE GTest::gtest_main fmt::fmt Vulkan::Headers)
 gtest_discover_tests(shadps4_draw_pipe_test)
@@ -601,11 +606,30 @@ if(WIN32)
   gtest_discover_tests(shadps4_geometry_trace_test)
 endif()
 
+add_executable(shadps4_prepare_tour_test test_prepare_tour.cpp)
+target_include_directories(shadps4_prepare_tour_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_compile_features(shadps4_prepare_tour_test PRIVATE cxx_std_23)
+target_link_libraries(shadps4_prepare_tour_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadps4_prepare_tour_test)
+
 add_executable(shadps4_gt7_shape_pump_test gt7_shape_pump_test.cpp)
 target_include_directories(shadps4_gt7_shape_pump_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_compile_features(shadps4_gt7_shape_pump_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_gt7_shape_pump_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_gt7_shape_pump_test)
+
+# FEAT-GT7-317: a GT7 race with more than 60 steps a second keeps its time.
+add_executable(shadgt_gt7_race_clock_test test_gt7_race_clock.cpp)
+target_include_directories(shadgt_gt7_race_clock_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_gt7_race_clock_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_gt7_race_clock_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_gt7_race_clock_test)
+# PERF-GT7-332: which draws of GT7's stars may be left out.
+add_executable(shadgt_gt7_stars_test test_gt7_stars.cpp)
+target_include_directories(shadgt_gt7_stars_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_gt7_stars_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_gt7_stars_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_gt7_stars_test)
 
 add_executable(shadps4_menu_capture_compile_guard_test menu_capture_compile_guard_test.cpp)
 target_include_directories(shadps4_menu_capture_compile_guard_test PRIVATE ${CMAKE_SOURCE_DIR})
@@ -625,6 +649,19 @@ target_include_directories(shadps4_native_fence_batch_test PRIVATE ${CMAKE_SOURC
 target_compile_features(shadps4_native_fence_batch_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_native_fence_batch_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_native_fence_batch_test)
+
+add_executable(shadgt_second_queue_test test_second_queue.cpp)
+target_include_directories(shadgt_second_queue_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_second_queue_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_second_queue_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_second_queue_test)
+
+add_executable(shadgt_frame_pages_test test_frame_pages.cpp)
+target_include_directories(shadgt_frame_pages_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_frame_pages_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_frame_pages_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_frame_pages_test)
+
 
 if(WIN32)
     # FIX-GT7-184: whether a guest range holds any committed page (VirtualQuery).
@@ -1163,6 +1200,13 @@ target_include_directories(shadgt_renderer_cores_test PRIVATE ${CMAKE_SOURCE_DIR
 target_compile_features(shadgt_renderer_cores_test PRIVATE cxx_std_20)
 target_link_libraries(shadgt_renderer_cores_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadgt_renderer_cores_test)
+
+# PERF-GT7-722: the mutex its owner thread takes without a locked instruction.
+add_executable(shadgt_recorder_mutex_test test_recorder_mutex.cpp)
+target_include_directories(shadgt_recorder_mutex_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_recorder_mutex_test PRIVATE cxx_std_20)
+target_link_libraries(shadgt_recorder_mutex_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_recorder_mutex_test)
 
 # PERF-SGT-302: the mutex whose unlock wakes a thread only when one waits.
 add_executable(shadgt_lean_mutex_test test_lean_mutex.cpp)

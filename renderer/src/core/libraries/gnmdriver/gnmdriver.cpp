@@ -28,6 +28,8 @@
 #include "ryty_gpu/gt7_car_sign.h"
 #endif
 #include "ryty_gpu/ryty_diag.h"
+#include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_times.h"
 #include "common/path_util.h"
 #include "video_core/renderdoc.h"
 #include <chrono>
@@ -37,6 +39,12 @@
 extern Frontend::WindowSDL* g_window;
 std::unique_ptr<Vulkan::Presenter> presenter;
 std::unique_ptr<AmdGpu::Liverpool> liverpool;
+
+#ifdef RYTY_GPU
+namespace Vulkan {
+void RytyPrepareFrameTick(); // FEAT-SGT-389, ryty_game_patch.cpp
+}
+#endif
 
 namespace Libraries::GnmDriver {
 
@@ -97,7 +105,11 @@ static void ResetSubmissionLock(Platform::InterruptId irq) {
 static void WaitGpuIdle() {
     HLE_TRACE;
     std::unique_lock lock{m_wait_idle};
-    cv_lock.wait(lock, [] { return submission_lock == 0; });
+    if (submission_lock != 0) {
+        RYVR_TIME('W');
+        cv_lock.wait(lock, [] { return submission_lock == 0; });
+        RYVR_TIME('w');
+    }
 }
 
 // Write a special ending NOP packet with N DWs data block
@@ -2338,6 +2350,9 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
     u32 workload, u32 count, u32* dcb_gpu_addrs[], u32* dcb_sizes_in_bytes, u32* ccb_gpu_addrs[],
     u32* ccb_sizes_in_bytes, u32 vo_handle, u32 buf_idx, u32 flip_mode, s64 flip_arg) {
     LOG_DEBUG(Lib_GnmDriver, "called [buf = {}]", buf_idx);
+#ifdef RYTY_GPU
+    Vulkan::RytyPrepareFrameTick(); // FEAT-SGT-389: the game's own thread, each frame
+#endif
 
     if (count != 0) {
         if (!dcb_gpu_addrs) {
@@ -2444,7 +2459,9 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     LOG_DEBUG(Lib_GnmDriver, "called");
     std::scoped_lock lk{m_submit_lock};
     WaitGpuIdle();
-    if (!liverpool->IsGpuIdle()) {
+    RYVR_TIME('D', liverpool->IsGpuIdle() ? 0 : 1);
+    // PERF-GT7-395: a stereo frame ends when it is decoded; the next one is not held until it is recorded.
+    if (!liverpool->IsGpuIdle() && !Vulkan::RytyVr::EndsAtDecode()) {
         submission_lock = true;
     }
     liverpool->SubmitDone();

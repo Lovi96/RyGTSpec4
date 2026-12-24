@@ -4,6 +4,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <source_location>
 #include <thread>
@@ -13,6 +14,7 @@
 #include "common/unique_function.h"
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_primitive.h"
+#include "video_core/renderer_vulkan/card_time.h"
 #include "video_core/renderer_vulkan/sample_locations.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
@@ -53,6 +55,8 @@ struct RenderState {
     u16 height;
     u16 num_layers;
     u16 num_color_attachments;
+    u16 full_detail{}; ///< GFX-GT7-428: 1: no shading rates for this pass
+    std::array<u16, 3> unused{};
 
     bool operator==(const RenderState& other) const noexcept {
         return std::memcmp(this, &other, sizeof(RenderState)) == 0;
@@ -61,8 +65,8 @@ struct RenderState {
 static_assert(std::has_unique_object_representations_v<RenderState>);
 
 struct SubmitInfo {
-    std::array<vk::Semaphore, 4> wait_semas;
-    std::array<u64, 4> wait_ticks;
+    std::array<vk::Semaphore, 6> wait_semas;
+    std::array<u64, 6> wait_ticks;
     std::array<vk::Semaphore, 4> signal_semas;
     std::array<u64, 4> signal_ticks;
     vk::Fence fence;
@@ -482,6 +486,54 @@ public:
         this->on_submit = std::move(on_submit);
     }
 
+    /// PERF-SGT-496: the card's second queue (compute only). Lists for it hang on submissions of this scheduler, whose ticks
+    /// then count as reached only once their list is done too (Semaphore::AttachSide). With the command thread only.
+    void UseSecondQueue(vk::Queue queue);
+
+    /// PERF-SGT-496: the second queue's timeline (nullptr without one).
+    [[nodiscard]] Semaphore* SideSemaphore() const noexcept {
+        return side_semaphore.get();
+    }
+
+    /// PERF-SGT-496: a list for the second queue begins; it hangs on the submission being recorded. Returns what it signals.
+    u64 BeginSide();
+
+    /// PERF-SGT-496: the submission that the list begun last hangs on.
+    u64 SideTick() const noexcept {
+        return side_tick;
+    }
+
+    /// PERF-SGT-496: the list begun last has ended: it goes to the second queue, where it waits for this scheduler's `tick`.
+    /// Right after the submission it hangs on (SetSubmittedCallback).
+    void SubmitSide(const vk::CommandBuffer* slot, u64 tick, u64 value);
+
+    /// PERF-SGT-496: the submission being recorded waits on the card for the second queue's `value`. False, and nothing
+    /// done, for the list that itself waits for this submission.
+    bool WaitForSide(u64 value);
+
+    /// PERF-SGT-496: how long the thread that sends the game's signals waited for the second queue alone, since the last time.
+    double TakeSideSignalMs() noexcept {
+        return double(side_signal_ns.exchange(0, std::memory_order_relaxed)) / 1e6;
+    }
+
+    /// PERF-SGT-496: from now on the card's time for each submission is taken (CardTime).
+    void MeasureCard();
+
+    /// PERF-SGT-496: what is submitted from now on belongs to this frame, in this arm (CardTime::NotCounted: none). The recorder.
+    void SetCardMark(u64 frame, u32 arm) noexcept {
+        card_mark.store(frame << 8 | arm, std::memory_order_relaxed);
+    }
+
+    /// PERF-SGT-496: ms of the card's work for the main queue a frame in this arm, since the last time.
+    double TakeCardMs(u32 arm) {
+        return card_time ? card_time->Take(arm) : 0.0;
+    }
+
+    /// PERF-SGT-496: called with the tick of each submission right after it was recorded.
+    void SetSubmittedCallback(Common::UniqueFunction<void, u64>&& callback) {
+        on_submitted = std::move(callback);
+    }
+
     /// Returns the current render state.
     const RenderState& GetRenderState() const {
         return render_state;
@@ -534,6 +586,15 @@ public:
         return work_semaphore.IsFree(tick);
     }
 
+    /// PERF-SGT-496: whether the card's main queue is through with the tick, whatever hangs on it: whether it needs work.
+    [[nodiscard]] bool IsOwnDone(u64 tick) noexcept {
+        if (work_semaphore.IsOwnDone(tick)) {
+            return true;
+        }
+        work_semaphore.Refresh();
+        return work_semaphore.IsOwnDone(tick);
+    }
+
     /// Returns the scheduler timeline semaphore.
     [[nodiscard]] Semaphore* GetWorkSemaphore() noexcept {
         return &work_semaphore;
@@ -562,14 +623,22 @@ public:
         DeferPriorityOperationAt(CurrentTick(), std::move(func));
     }
     void DeferPriorityOperationAt(u64 tick, Common::UniqueFunction<void>&& func) {
-        {
-            std::unique_lock lk(priority_pending_ops_mutex);
-            priority_pending_ops.emplace(std::move(func), tick);
-        }
-        priority_pending_ops_cv.notify_one();
+        DeferPriority(std::move(func), tick, TickWithSide);
+    }
+    /// PERF-SGT-496: a signal of the game: once the main queue alone has done the current tick and the second queue has signaled
+    /// `side` (0: nothing). Whatever frees memory uses the two above: those wait for the lists that hang on the tick, too.
+    void DeferSignal(Common::UniqueFunction<void>&& func, u64 side) {
+        DeferPriority(std::move(func), CurrentTick(), side);
     }
 
     static std::mutex submit_mutex;
+
+    /// PERF-GT7-342: at most `depth` graphics lists are with the card; later ones wait here, so that
+    /// SubmitBeforeHeld's goes before them. Call once, from the thread that records.
+    void HoldLists(u64 depth);
+    /// On the command thread: submits to the graphics queue before the lists held back, but after the one
+    /// that signals `wait` (a list waiting for a later one of its own queue would never start).
+    vk::Result SubmitBeforeHeld(const vk::SubmitInfo2& submit, u64 wait);
 
 private:
     friend vk::CommandBuffer ReplayCommandBuffer(Scheduler& scheduler, CmdTarget target);
@@ -581,7 +650,23 @@ private:
     /// The parts that touch command buffers and the queue (the command thread, if any).
     void OpenSession();
     void CloseSession();
-    void SubmitSessions(SubmitInfo& info, u64 signal_value);
+    void SubmitSessions(SubmitInfo& info, u64 signal_value, CardTime* timer = nullptr, CardTime::Mark mark = {});
+    struct Held {
+        SubmitInfo info;
+        u64 value;
+        std::vector<vk::CommandBuffer> buffers;
+    };
+    void HandOver(Held& list);
+    void HandOverDue(bool all); ///< under held_mutex
+    void HoldThread(std::stop_token stoken);
+    void SubmitSideNow(vk::CommandBuffer cmdbuf, u64 tick, u64 value); ///< PERF-SGT-496
+    void DeferPriority(Common::UniqueFunction<void>&& func, u64 tick, u64 side) {
+        {
+            std::unique_lock lk(priority_pending_ops_mutex);
+            priority_pending_ops.emplace(std::move(func), tick, side);
+        }
+        priority_pending_ops_cv.notify_one();
+    }
     vk::CommandBuffer OpenUploadCommandBuffer();
 
     void CommandThread(std::stop_token stoken);
@@ -611,6 +696,13 @@ private:
     // PERF-084
     std::unique_ptr<CommandRing> ring;
     std::jthread command_thread;
+    // PERF-GT7-342; held_mutex is taken before submit_mutex
+    std::atomic<u64> hold_depth{0};
+    std::mutex held_mutex;
+    std::condition_variable_any held_cv;
+    std::deque<Held> held;
+    u64 handed = 0; ///< the last value given to the card
+    std::jthread hold_thread;
     std::atomic<u64> submitted_tick{};
     std::atomic<u64> replayed_commands{};
     std::atomic<u64> replay_busy_ns{};
@@ -619,9 +711,21 @@ private:
     std::atomic<u64> sync_wait_ns{};
 #endif
     std::condition_variable_any event_cv;
+    // PERF-SGT-496
+    vk::Queue side_queue;
+    std::unique_ptr<Semaphore> side_semaphore;
+    Common::UniqueFunction<void, u64> on_submitted{};
+    u64 side_value{}; ///< what the last list begun signals
+    u64 side_tick{};  ///< the submission it hangs on
+    u64 side_wait{};  ///< what the submission being recorded waits for
+    std::atomic<u64> side_signal_ns{};
+    std::unique_ptr<CardTime> card_time;
+    std::atomic<u64> card_mark{CardTime::NotCounted}; ///< frame << 8 | arm
+    static constexpr u64 TickWithSide = ~u64{0}; ///< the tick as it counts, with the lists that hang on it
     struct PendingOp {
         Common::UniqueFunction<void> callback;
         u64 gpu_tick;
+        u64 side = TickWithSide; ///< PERF-SGT-496: else the main queue's part of the tick, then this of the second queue
     };
     std::queue<PendingOp> pending_ops;
     // PERF-SGT-469

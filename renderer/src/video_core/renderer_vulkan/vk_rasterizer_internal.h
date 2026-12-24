@@ -381,6 +381,11 @@ inline bool Gt7SpunLabel(VAddr address) {
 inline s64 NativeFenceBatchInterval() {
     static const s64 interval = [] {
         const char* value = std::getenv("SHADGT_NATIVE_FENCE_BATCH_MS");
+        if (!value || !*value) {
+            // PERF-GT7-308: GT7 in a headset waits on its compute answers one after the other.
+            const char* vr = std::getenv("SHADGT_VR");
+            if (vr && vr[0] == '1' && Common::IsGt7()) value = "0.25";
+        }
         return NativeFenceBatchNs(value ? value : "");
     }();
     return interval;

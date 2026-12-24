@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "common/game_title.h"
 #include "common/object_pool.h"
 #include "shader_recompiler/frontend/control_flow_graph.h"
 #include "shader_recompiler/frontend/decode.h"
@@ -30,6 +31,12 @@
 namespace Shader::Optimization {
 extern std::string* g_wave64_trace;
 }
+
+namespace Common { // the recompiler asks (FIX-GT7-460); this program looks at a shader of any game
+GameTitle CurrentGameTitle() {
+    return GameTitle::GtSport;
+}
+} // namespace Common
 
 namespace Shader {
 IR::BlockList GenerateBlocks(const IR::AbstractSyntaxList& syntax_list);

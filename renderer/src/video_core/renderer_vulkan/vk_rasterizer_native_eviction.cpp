@@ -361,6 +361,7 @@ void NativeRenderer::ProbeWatchedPictures() {
 
 void NativeRenderer::EvictImages() {
     DrainBinder(); // FEAT-SGT-022: no set the binder keeps names a view dropped here
+    if (Ctx().stream.fb_open) EndRendering(); // PERF-GT7-426
     ReleaseFeedbackHold(Ctx().stream); // PERF-SGT-448: no held picture is dropped
     Native::SlowCallTrace<4> trace{true, "frame-retirement",
         {"completed-views", "cold-mirrors", "kept-textures", "cold-images"}};
@@ -630,8 +631,8 @@ void NativeRenderer::EvictImages() {
     // that goes idle in between is kept when eviction meets it, while the budget allows.
     // Entries are keys only, never read through: one may be gone by the end of a walk.
     auto& kept_textures = kept_texture_cache;
-    // PERF-SGT-474: one a frame (a full walk: 64 frames); 3 before (SHADGT_LEAN=0).
-    const u32 kept_shards = Common::LeanOn() ? 1 : 3;
+    // PERF-SGT-474, PERF-GT7-767: one a frame (a full walk: 64 frames); 3 was 0.4 % of the recorder.
+    constexpr u32 kept_shards = 1;
     // VRAM-PRESSURE-001: a device allocation failed (a heavy track's 257 MB buffer on an 8 GB
     // card, 17 failures and then an abort, while up to 805 MB of idle textures were kept).
     // This pass keeps none of them, so the next attempt finds the room.
@@ -728,6 +729,7 @@ void NativeRenderer::EvictImages() {
     };
     trace.Next(3);
     const auto on_evict = [&](Native::ImageEntry& entry) {
+        std::erase_if(kept_texture_scan, [&](const auto& candidate) { return candidate.entry == &entry; });
         if (kept_textures.erase(&entry) != 0) {
             kept_texture_bytes -= std::min<u64>(kept_texture_bytes,
                                                 std::max<u64>(entry.info.guest_size, 1));
@@ -787,7 +789,7 @@ void NativeRenderer::EvictImages() {
                     RecycledImage free{std::move(entry.image), std::move(waiting),
                                        entry.backend_usage, entry.backend_features};
                     if (const auto it = views.find(&entry); it != views.end()) {
-                        if (!it->second.empty()) free.records = std::move(it->second);
+                        if (!it->second.empty()) free.records = std::move(it.value());
                         views.erase(it);
                     }
                     recycle_pool[key->second].push_back(std::move(free));
@@ -802,7 +804,7 @@ void NativeRenderer::EvictImages() {
                 }
             }
             if (const auto it = views.find(&entry); !pooled && it != views.end()) {
-                for (auto& record : it->second) {
+                for (auto& record : it.value()) {
                     retired_views.emplace_back(tick, std::move(record.view));
                 }
                 views.erase(it);
@@ -814,7 +816,7 @@ void NativeRenderer::EvictImages() {
         std::erase_if(kept_texture_scan, [&](const auto& kept) { return kept.entry == &entry; });
         // PERF-SGT-466
         auto& ctx = Ctx();
-        for (Stream* list : {&ctx.stream, &ctx.hud_stream, &ctx.hud_black_stream}) {
+        for (Stream* list : {&ctx.stream, &ctx.hud_stream, &ctx.hud_black_stream, &ctx.async_stream}) {
             std::erase(list->written.entries, &entry);
             std::erase(list->read.entries, &entry);
             std::erase(list->attach_dirty.entries, &entry);
@@ -824,6 +826,9 @@ void NativeRenderer::EvictImages() {
         pending_linear_downloads.erase(&entry);
         std::erase(frame_writebacks, &entry);
         std::erase(dump_entries, &entry);
+        for (auto& tiles : shadow_tiles) { // PERF-GT7-734
+            if (tiles.color == &entry || tiles.depth == &entry) tiles = {};
+        }
         std::erase_if(dump_textures, [&](const auto& sampled) { return sampled.second == &entry; });
         for (auto it = stencil_owners.begin(); it != stencil_owners.end();) {
             auto& owners = it->second;
@@ -849,6 +854,11 @@ void NativeRenderer::EvictImages() {
         [&](Native::ImageEntry& entry) {
             if (pressure && !entry.from_cpu && // FIX-SGT-140: drawn pictures keep KeepFrames
                 entry.last_use.load(std::memory_order_relaxed) >= frame - KeepFrames) {
+                return true;
+            }
+            // PERF-GT7-755: 50 MB were made and filled from game memory each time the map went on: 4 ms in that picture.
+            if (!pressure && !entry.from_cpu && entry.image && !entry.reused.load(std::memory_order_relaxed) &&
+                Native::ImageRegistry::MapTwin(entry.info) && entry.last_use.load(std::memory_order_relaxed) + 1800 >= frame) {
                 return true;
             }
             return kept_textures.contains(&entry) || keep(entry) || keep_new_texture(entry);

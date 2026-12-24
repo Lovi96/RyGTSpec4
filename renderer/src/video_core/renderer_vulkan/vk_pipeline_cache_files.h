@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include "video_core/renderer_vulkan/shader_work.h"
 #include "video_core/blob_pack.h"
 #include "video_core/pack_dictionary.h"
 #include <array>
@@ -48,6 +49,7 @@
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/renderer_vulkan/shader_capture.h" // FEAT-SGT-324
 
 namespace Vulkan::PipelineCacheFiles {
 
@@ -627,6 +629,36 @@ inline bool ReadFile(Storage::BlobPack* pack, const std::filesystem::path& folde
     return data.size() == size && XXH3_64bits(data.data(), data.size()) == hash;
 }
 
+// FEAT-SGT-324: the tour's read-back: whether the index and its chunks as stored (not the memo's)
+// put together `size` bytes whose XXH3 is `hash`.
+inline bool ReadBackFile(Storage::BlobPack* pack, const std::filesystem::path& folder, u64 key, u64 size,
+                         u64 hash) {
+    std::vector<u8> index;
+    if (!ReadBlob(pack, folder, IndexName(key), index) || index.size() < 24) return false;
+    u32 magic, count;
+    u64 file_size, file_hash;
+    std::memcpy(&magic, index.data(), 4);
+    std::memcpy(&file_size, index.data() + 4, 8);
+    std::memcpy(&file_hash, index.data() + 12, 8);
+    std::memcpy(&count, index.data() + 20, 4);
+    if (magic != chunk::Magic || file_size != size || file_hash != hash ||
+        index.size() != 24 + std::size_t{count} * 12) {
+        return false;
+    }
+    std::vector<u8> data, piece;
+    data.reserve(size);
+    for (u32 i = 0; i < count; ++i) {
+        chunk::Ref ref;
+        std::memcpy(&ref.hash, index.data() + 24 + i * 12, 8);
+        std::memcpy(&ref.size, index.data() + 32 + i * 12, 4);
+        if (!ReadBlob(pack, folder, chunk::NameOf(ref), piece)) return false;
+        if (const auto* dicts = ChunkDictionaries()) dicts->Decode(piece, ref.size);
+        if (piece.size() != ref.size) return false;
+        data.insert(data.end(), piece.begin(), piece.end());
+    }
+    return data.size() == size && XXH3_64bits(data.data(), data.size()) == hash;
+}
+
 inline bool WriteFile(Storage::BlobPack* pack, const std::filesystem::path& folder, u64 key,
                       const std::vector<u8>& data) {
     // Without a pack of ours (another process writes it): files, as before.
@@ -830,8 +862,10 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
 #ifdef SHADGT_DIAGNOSTICS
     t_create = TraceClock::now();
 #endif
+    ShaderWork::building.fetch_add(1, std::memory_order_relaxed);
     const VkResult result =
         Make(device, cache, with_feedback, pipeline);
+    ShaderWork::building.fetch_sub(1, std::memory_order_relaxed);
 #ifdef SHADGT_DIAGNOSTICS
     t_write = TraceClock::now();
     traced_feedback = feedback;
@@ -842,7 +876,9 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
                                    VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
         if (hit) {
             ++GetStats().hits;
+            ShaderWork::loaded.fetch_add(1, std::memory_order_relaxed);
         } else {
+            ShaderWork::built.fetch_add(1, std::memory_order_relaxed);
             // A miss, or a driver that doesn't say: write the file unless it has all of it.
             std::size_t size = 0;
             if (d.vkGetPipelineCacheData(device, cache, &size, nullptr) == VK_SUCCESS &&
@@ -852,6 +888,16 @@ VkResult Create(const Instance& instance, vk::Device device, vk::PipelineCache s
                     out.resize(size);
                     const bool wrote = WriteFile(pack, folder, key, out);
                     ++(wrote ? GetStats().written : GetStats().write_failed);
+                    // FEAT-SGT-324: for the tour step that drew it: failed, or read back at the end.
+                    if (!wrote) {
+                        ShaderCapture::NoteTourFailure();
+                    } else {
+                        ShaderCapture::NoteTourWrite(
+                            folder / IndexName(key), [pack, folder, key, size = u64{out.size()},
+                                   hash = ShaderCapture::TourWriting() ? XXH3_64bits(out.data(), out.size()) : 0] {
+                                return ReadBackFile(pack, folder, key, size, hash);
+                            });
+                    }
                     // A file that was there and still missed: the key named another pipeline,
                     // or the driver gave no feedback.
                     if (wrote && had_file) ++GetStats().rewritten;

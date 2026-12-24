@@ -557,7 +557,8 @@ public:
     /// (Vulkan: a Vulkan::CommandRing) and are made by the thread that replays it, which also
     /// makes and resets the list's command buffer; one thread acquires and records these lists.
     /// nullptr when unsupported.
-    virtual CommandList* AcquireDeferredCommandList(void* command_ring) {
+    /// `compute`: a primary list for the compute queue (FEAT-GT7-300).
+    virtual CommandList* AcquireDeferredCommandList(void* command_ring, bool compute = false) {
         return nullptr;
     }
     /// Wraps an externally managed command buffer (e.g. from the scheduler's primary session).
@@ -574,7 +575,9 @@ public:
     /// For lists another renderer submits (secondary lists run in its command buffers): GPU
     /// progress is read from `fence`, and `current` gives the value the work recorded now will
     /// signal. Deferred destruction then follows that timeline instead of Queue::Submit's.
-    virtual void UseExternalTimeline(Fence* fence, std::function<u64()> current) = 0;
+    /// PERF-SGT-496: `completed`, when given, says how far it counts as reached (work on a second queue may hang on it).
+    virtual void UseExternalTimeline(Fence* fence, std::function<u64()> current,
+                                     std::function<u64()> completed = {}) = 0;
     /// Records the first layout change of the images created since the last call (Queue::Submit
     /// does it on its own); for lists another renderer runs, before any list using the images.
     virtual void RecordPendingImageInit(CommandList& list) = 0;

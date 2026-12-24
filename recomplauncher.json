@@ -1356,10 +1356,14 @@
       "label": "GT7 Race Frame Rate",
       "group": "GT7: Graphics",
       "in": "gt7",
-      "help": "An even 30 by default. 60 when your PC keeps up: busy race sections can drop below 60, and mixed frame times judder more than a steady 30.",
+      "help": "An even 30 by default. 60 when your PC keeps up: busy race sections can drop below 60, and mixed frame times judder more than a steady 30. Above 60 is experimental, for offline races in GT7 1.71, and needs a fast processor; menus, replays and online races stay at 60.",
       "choices": [
         {"label": "30 fps (steady)", "set": {"GPU/race_fps_lock": "30"}},
-        {"label": "60 fps", "set": {"GPU/race_fps_lock": "60"}}
+        {"label": "60 fps", "set": {"GPU/race_fps_lock": "60"}},
+        {"label": "90 fps", "set": {"GPU/race_fps_lock": "90"}},
+        {"label": "120 fps", "set": {"GPU/race_fps_lock": "120"}},
+        {"label": "144 fps", "set": {"GPU/race_fps_lock": "144"}},
+        {"label": "240 fps", "set": {"GPU/race_fps_lock": "240"}}
       ],
       "defaults": {"GPU/race_fps_lock": "30"}
     },

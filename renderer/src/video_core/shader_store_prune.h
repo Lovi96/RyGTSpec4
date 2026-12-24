@@ -29,6 +29,14 @@ namespace fs = std::filesystem;
     return keep;
 }
 
+/// Shader stores alone: a headset's runs and a monitor's have one each (FEAT-SGT-082 is off in VR), and a
+/// headset's holds 187,000 pipelines: two more runs with another switch must not delete it. They are far smaller
+/// than a driver cache.
+[[nodiscard]] inline std::size_t KeepStores() {
+    const char* env = std::getenv("SHADGT_STORE_KEEP");
+    return env && *env ? KeepCount() : std::size_t{4};
+}
+
 /// A name of this game: the serial, then the end or a separator (CUSA2476 is not CUSA24769's).
 [[nodiscard]] inline bool OfGame(std::string_view name, std::string_view serial) {
     return name.starts_with(serial) &&

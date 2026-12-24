@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <cwchar>
 #include <fmt/format.h>
 #include "common/arch.h"
 #include "common/assert.h"
@@ -25,6 +26,36 @@ static constexpr DWORD MS_VC_EXCEPTION = 0x406D1388;
 #ifdef ARCH_X86_64
 #include <Zydis/Formatter.h>
 #endif
+#endif
+
+#if defined(_WIN32) && defined(RYTY_GPU)
+namespace Vulkan {
+void RytyPrepareGpuCrash(const char* what); // FEAT-SGT-332, ryty_game_patch.cpp
+}
+
+// FEAT-SGT-332: whether `address` is in a GPU driver's Vulkan code (AMD, NVIDIA, Intel).
+static bool InGpuDriver(const void* address) {
+    HMODULE module = nullptr;
+    if (!address || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                        static_cast<LPCWSTR>(address), &module)) {
+        return false;
+    }
+    wchar_t path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) {
+        return false;
+    }
+    const wchar_t* slash = std::wcsrchr(path, L'\\');
+    const wchar_t* name = slash ? slash + 1 : path;
+    for (const wchar_t* driver : {L"amdvlk64.dll", L"amdxc64.dll", L"nvoglv64.dll", L"nvgpucomp64.dll",
+                                  L"igvk64.dll", L"igc64.dll"}) {
+        if (_wcsicmp(name, driver) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
 #endif
 
 namespace Core {
@@ -232,6 +263,11 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
                              memory->DescribeBackingWrites(value, 0x100));
             }
         }
+#ifdef RYTY_GPU
+        if (InGpuDriver(address)) {
+            Vulkan::RytyPrepareGpuCrash("a fault in the GPU driver"); // FEAT-SGT-332
+        }
+#endif
         Common::Log::Flush();
         Common::Singleton<Core::Emulator>::Instance()->Shutdown();
     }

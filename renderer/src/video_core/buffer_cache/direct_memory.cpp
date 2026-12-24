@@ -3,6 +3,7 @@
 
 #include "common/read_once.h"
 #include "ryty_gpu/native/ordered_timing.h"
+#include "ryty_gpu/ryty_vr_in_place.h"
 #include <stop_token>
 #include "ryty_gpu/native/buffer_sizes.h"
 #include "ryty_gpu/native/descriptor_dead_handles.h"
@@ -29,6 +30,7 @@
 
 #include "common/thread.h"
 #include "common/game_title.h" // FIX-SGT-261
+#include "common/learned_inplace.h" // FIX-SGT-329
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "core/memory.h"
@@ -39,6 +41,7 @@
 #include "video_core/buffer_cache/import_cleanup_worker.h"
 #include "video_core/buffer_cache/imported_view_lease.h"
 #include "video_core/buffer_cache/imported_part_plan.h"
+#include "video_core/renderer_vulkan/buffer_families.h"
 #include "ryty_gpu/native/slow_call_trace.h"
 #include "ryty_gpu/native/direct_coherence_registry.h"
 #include "ryty_gpu/native/parallel_direct_capability.h"
@@ -269,6 +272,7 @@ std::optional<DmabufImport> ImportDmabuf(const Vulkan::Instance& instance, VAddr
                                    VK_BUFFER_CREATE_SPARSE_BINDING_BIT};
     buffer_info.size = size;
     buffer_info.usage = DmabufBufferUsage;
+    Vulkan::ShareBuffer(buffer_info); // PERF-SGT-496
     VkBuffer buffer{};
     if (const VkResult r = d.vkCreateBuffer(device, &buffer_info, nullptr, &buffer);
         r != VK_SUCCESS) {
@@ -842,6 +846,7 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                         VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    Vulkan::ShareBuffer(buffer_info); // PERF-SGT-496
     VkBuffer buffer{};
     if (premade) {
         buffer = premade;
@@ -930,7 +935,8 @@ const std::vector<std::pair<VAddr, VAddr>>& ListedInPlaceRanges() {
         }
         return out;
     }();
-    return ranges;
+    static Common::LearnedInplaceCache learned; // FIX-SGT-329: and the learned ones
+    return Common::WithLearnedInplace(ranges, learned);
 }
 
 // PERF-GT7-022 (Will Scarlett): import a bounded piece when first used rather
@@ -1154,6 +1160,7 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT; // NAT-100: dispatch arguments
+    Vulkan::ShareBuffer(buffer_info); // PERF-SGT-496
     VkBuffer buffer{};
     trace.Next(4);
     if (premade) {
@@ -1436,6 +1443,7 @@ bool DirectMemory::EnsureImported(VAddr address, u64 size) {
         {"pending-lock", "completion-query", "destroy-wrapper", "free-memory", "unmap-alias",
          "recent-cache", "view-mutex", "mapping-generation", "lookup-import"}};
     trace.Next(0, address, size);
+    Vulkan::RytyVr::InPlaceWatch::Note(address, size, 1); // DIAG-GT7-762
     // Imported-view destruction is queued at OnUnmap to the scheduler's
     // GPU-gated background runner. Never drain old imports on a draw's bind path.
     // PERF-GT7-129 (port): this already keeps view releases off the recorder, always, so

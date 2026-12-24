@@ -26,9 +26,11 @@
 #include "common/logging/log.h"
 #include "common/path_util.h"
 #include "common/singleton.h"
+#include "video_core/renderer_vulkan/shader_work.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_files.h" // FIX-SGT-192
+#include "video_core/renderer_vulkan/shader_capture.h" // FEAT-SGT-324
 
 namespace Vulkan::PipelineBinaryStore {
 
@@ -314,6 +316,7 @@ vk::Pipeline TryLoad(vk::Device device, const RawInfo& raw, const std::filesyste
             }
             if (result == VK_SUCCESS) {
                 ++GetStats().loaded;
+                ShaderWork::loaded.fetch_add(1, std::memory_order_relaxed);
                 if (library) ++GetStats().libraries_loaded;
                 Report();
                 return vk::Pipeline{pipeline};
@@ -356,6 +359,7 @@ vk::ResultValue<vk::Pipeline> Create(const Instance& instance, vk::Device device
     }
 
     // A new pipeline: build it with its data captured, then store its binaries.
+    const ShaderWork::Compiling compiling;
     const VkPipelineCreateFlags2CreateInfoKHR flags2{
         VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR, raw.pNext,
         static_cast<VkPipelineCreateFlags2KHR>(raw.flags) |
@@ -407,6 +411,23 @@ vk::ResultValue<vk::Pipeline> Create(const Instance& instance, vk::Device device
             if (!complete) Note(GetStats().capture_failed, "reading binaries out failed", VK_SUCCESS);
             stored = complete && Write(path, entries);
             if (complete && !stored) Note(GetStats().write_failed, "writing binaries failed", VK_SUCCESS);
+            // FEAT-SGT-324: for the tour step that drew it: failed, or read back at the end.
+            if (complete && !stored) {
+                ShaderCapture::NoteTourFailure();
+            } else if (stored) {
+                const auto digest = [](const std::vector<Entry>& all) {
+                    u64 hash = all.size();
+                    for (const auto& entry : all) {
+                        hash = XXH3_64bits_withSeed(entry.data.data(), entry.data.size(), hash);
+                    }
+                    return hash;
+                };
+                ShaderCapture::NoteTourWrite(path, [path, count = entries.size(),
+                                                    hash = ShaderCapture::TourWriting() ? digest(entries) : 0, digest] {
+                    std::vector<Entry> back;
+                    return Read(path, back) && back.size() == count && digest(back) == hash;
+                });
+            }
         }
     }
     Destroy(device, binaries);

@@ -183,11 +183,23 @@ Native::MadeImage NativeRenderer::MakeImage(const VideoCore::ImageInfo& info, bo
         }
         return made;
     }
-    const vk::ImageCreateInfo image_ci{
+    // GFX-GT7-454: GT7's shadow map of the surroundings, larger than the game asks for.
+    const u32 far_shadow = render_target && Common::IsGt7() && info.pixel_format == vk::Format::eD16Unorm &&
+                                   IsKeptShadowMapShape(true, info.pitch, info.size.height, info.resources.layers, info.num_samples)
+                               ? g_far_shadow.Scale(info.size.width, frame)
+                               : 1u;
+    if (far_shadow > 1) {
+        static std::atomic<u32> told{};
+        if (told.fetch_add(1) < 8) {
+            std::fprintf(stderr, "[gt7] far shadow map %ux%u held at %ux%u\n", info.size.width, info.size.height,
+                         info.size.width * far_shadow, info.size.height * far_shadow);
+        }
+    }
+    vk::ImageCreateInfo image_ci{
         .flags = flags,
         .imageType = type,
         .format = format,
-        .extent{info.size.width, info.size.height, std::max(info.size.depth, 1u)},
+        .extent{info.size.width * far_shadow, info.size.height * far_shadow, std::max(info.size.depth, 1u)},
         .mipLevels = std::max<u32>(info.resources.levels, 1),
         .arrayLayers = type == vk::ImageType::e3D ? 1u : std::max<u32>(info.resources.layers, 1),
         .samples = LiverpoolToVK::NumSamples(
@@ -239,6 +251,11 @@ Native::MadeImage NativeRenderer::MakeImage(const VideoCore::ImageInfo& info, bo
     desc.usage = RhiUsage(usage);
     made.image = Native::Rhi::CreateVulkanImage(
         *device, static_cast<const VkImageCreateInfo&>(image_ci), desc);
+    if (!made.image && far_shadow > 1) { // no room for the larger one
+        desc.width = image_ci.extent.width = info.size.width;
+        desc.height = image_ci.extent.height = info.size.height;
+        made.image = Native::Rhi::CreateVulkanImage(*device, static_cast<const VkImageCreateInfo&>(image_ci), desc);
+    }
     made.usage = static_cast<u32>(static_cast<VkImageUsageFlags>(usage));
     made.features = static_cast<u64>(static_cast<VkFormatFeatureFlags2>(features));
     if (recycle_key != 0 && made.image) {
@@ -266,8 +283,22 @@ static void DiagNameView(Stats& stats, const Native::ImageEntry& entry, vk::Imag
         entry.info.resources.layers, at >> 24);
 }
 
+bool NativeRenderer::OneDepthView() {
+    // PERF-GT7-702: a depth target's view was looked up with the draw's depth write switch, so draws that only
+    // test depth got a view of their own of the same picture, and with it a render pass of their own.
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_ONE_DEPTH_VIEW");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
 vk::ImageView NativeRenderer::View(const Native::ImageEntry& entry,
-                                   const VideoCore::ImageViewInfo& requested, ViewUse use) {
+                                   const VideoCore::ImageViewInfo& asked, ViewUse use) {
+    VideoCore::ImageViewInfo requested = asked;
+    if (use == ViewUse::Attachment && OneDepthView()) {
+        requested.is_storage = false; // the flag changes nothing in an attachment's view
+    }
     std::scoped_lock lock{views_mutex};
     auto trace_view=[&](vk::ImageView handle,bool cached){
         if(!SceneTrace::Id())return;
@@ -410,21 +441,34 @@ vk::ImageView NativeRenderer::View(const Native::ImageEntry& entry,
 // sampler's mipLodBias to explicit levels too ("LOD Operation"), and a level the shader computed
 // (GT7's roughness-to-mip reflection lookups) is not the screen-space footprint the bias
 // corrects: biased, dry roads looked wet. SHADGT_DLSS_BIAS_EXPLICIT_LOD=1 biases those too.
+static float GT7TextureLodBias() {
+    const char* env = std::getenv("SHADGT_TEXTURE_LOD_BIAS");
+    const float bias = env && *env ? std::strtof(env, nullptr) : 0.0f;
+    return std::isfinite(bias) ? std::clamp(bias, -8.0f, 8.0f) : 0.0f;
+}
 static float TemporalSamplerBias(const AmdGpu::Sampler& sampler, bool is_depth,
                                  bool explicit_lod) {
     if (!Common::IsGt7()) {
         return 0.0f; // Merge (shadGT): GT7's temporal path only
     }
+    // GFX-GT7-709: so for the launcher's texture sharpness: not on a level the shader computed. It went on every
+    // sampler, and dry roads, paint and plastic mirrored half a level too sharply.
+    static const float texture_bias = GT7TextureLodBias();
+    static const bool texture_explicit = [] {
+        const char* env = std::getenv("SHADGT_TEXTURE_LOD_BIAS_EXPLICIT");
+        return env && env[0] == '1';
+    }();
+    const float sharper = is_depth || (explicit_lod && !texture_explicit) ? 0.0f : texture_bias;
     const float bias = RytyUpscale::TemporalMipBias().load(std::memory_order_relaxed);
     if (bias == 0.0f || is_depth) {
-        return 0.0f;
+        return sharper;
     }
     static const bool bias_explicit = [] {
         const char* env = std::getenv("SHADGT_DLSS_BIAS_EXPLICIT_LOD");
         return env && env[0] == '1';
     }();
     if (explicit_lod && !bias_explicit) {
-        return 0.0f;
+        return sharper;
     }
     const auto linear = [](AmdGpu::Filter f) {
         return f == AmdGpu::Filter::Bilinear || f == AmdGpu::Filter::AnisoLinear;
@@ -433,7 +477,7 @@ static float TemporalSamplerBias(const AmdGpu::Sampler& sampler, bool is_depth,
                           sampler.MaxLod() > sampler.MinLod() && linear(sampler.xy_min_filter) &&
                           linear(sampler.xy_mag_filter) &&
                           sampler.filter_mode == AmdGpu::FilterMode::Blend;
-    return material ? bias : 0.0f;
+    return sharper + (material ? bias : 0.0f);
 }
 
 // FIX-GTS-503: SHADGT_SAMPLER_JUNK_FILTER=0: an S# with reserved bits set gets a sampler of its
@@ -752,8 +796,8 @@ vk::Sampler NativeRenderer::MakeSampler(const AmdGpu::Sampler& sharp,
     static const float texture_lod_bias = [this] {
         const char* env = std::getenv("SHADGT_TEXTURE_LOD_BIAS");
         const float bias = env && *env ? std::strtof(env, nullptr) : 0.0f;
-        if (!std::isfinite(bias) || bias == 0.0f) {
-            return 0.0f;
+        if (!std::isfinite(bias) || bias == 0.0f || Common::IsGt7()) {
+            return 0.0f; // GT7's goes with the caller's resolution_bias (GFX-GT7-709)
         }
         LOG_INFO(Render_Vulkan, "GFX-GT7-001: LOD bias {} on every sampler, device limit +-{}",
                  bias, r.instance.MaxSamplerLodBias());
@@ -765,12 +809,35 @@ vk::Sampler NativeRenderer::MakeSampler(const AmdGpu::Sampler& sharp,
         const float bias = std::clamp(state.LodBias() + texture_lod_bias, -max_bias, max_bias);
         state.lod_bias.Assign(u64(s64(std::round(bias * 256.0f))) & 0x3fff);
     }
+    // GFX-GT7-360 (SHADGT_ANISOTROPY=2..16): samplers the game filters anisotropically get this ratio at
+    // least; the others (interface, effects, lookups) stay as they are.
+    static const u32 least_aniso = [] {
+        const char* env = std::getenv("SHADGT_ANISOTROPY");
+        const u32 ratio = env && *env ? u32(std::strtoul(env, nullptr, 10)) : 0;
+        return ratio >= 16 ? 4u : ratio >= 8 ? 3u : ratio >= 4 ? 2u : ratio >= 2 ? 1u : 0u;
+    }();
+    if (least_aniso && !is_depth && u32(state.max_aniso.Value()) < least_aniso &&
+        (AmdGpu::IsAnisoFilter(state.xy_mag_filter) || AmdGpu::IsAnisoFilter(state.xy_min_filter))) {
+#ifdef RYGT_VR_DEV
+        static std::atomic<u32> raised{};
+        if (raised.fetch_add(1) < 8) std::fprintf(stderr, "[vr] filtering raised from %g\n", state.MaxAniso());
+#endif
+        state.max_aniso.Assign(static_cast<AmdGpu::AnisoRatio>(least_aniso));
+    }
     if (resolution_bias != 0.0f) {
         // DLSS-GT7-002: the sampler's own state carries the bias, so the pool keys on it.
         const float max_bias = r.instance.MaxSamplerLodBias();
         const float bias = std::clamp(state.LodBias() + resolution_bias, -max_bias, max_bias);
         state.lod_bias.Assign(u64(s64(std::round(bias * 256.0f))) & 0x3fff);
     }
+#ifdef RYGT_VR_DEV
+    if (std::getenv("SHADGT_VR_DEV_TELL_SAMPLERS")) {
+        static std::unordered_map<u64, u32> told;
+        if (told.size() < 200 && told.emplace(XXH3_64bits(&state, sizeof(state)), 0).second)
+            std::fprintf(stderr, "[sampler] bias %.2f aniso %g mag %u min %u mip %u lod %.1f-%.1f compare %u\n", state.LodBias(), state.MaxAniso(),
+                         u32(state.xy_mag_filter.Value()), u32(state.xy_min_filter.Value()), u32(state.mip_filter.Value()), state.MinLod(), state.MaxLod(), u32(is_depth));
+    }
+#endif
     struct Key {
         AmdGpu::Sampler state;
         std::array<float, 4> color;

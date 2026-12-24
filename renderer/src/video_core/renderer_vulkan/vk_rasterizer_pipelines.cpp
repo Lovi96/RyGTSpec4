@@ -146,7 +146,8 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipeline(const DrawIndirectPa
         }
         if (PipelineOwnerMatches(pipeline, selected_owner) && InstallDrawStages(pipeline,
                               tess ? selected_pipeline->quad_tess_stages : selected_pipeline->stages,
-                              true, tess ? SelectedPipeline::AllStages : selected_pipeline->present)) {
+                              true, tess ? SelectedPipeline::AllStages : selected_pipeline->present,
+                              !Common::BindlessOn())) { // PERF-GT7-721: the lists a descriptor set is made from
             if (selected_pipeline->has_vertices && !tess) { // PERF-SGT-491
                 static constinit Common::ReadOnce<bool> trust_selection_once; // (as InstallDrawStages)
                 if (trust_selection_once([] { return Common::PerfFeatureEnabled(69); })) {

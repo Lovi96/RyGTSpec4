@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdlib>
 #include "common/read_once.h"
+#include "common/vr_switch.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "common/bindless_switch.h"
 #include "common/buffer_parts.h"
@@ -36,6 +37,10 @@ vk::Buffer AsBuffer(u64 handle) {
     return vk::Buffer{Handle<VkBuffer_T>(handle)};
 }
 } // namespace
+
+inline bool NativeRenderer::InFrameCopy(VAddr base, VAddr to) const {
+    return copying.on && base >= frame_copy->Begin() && to <= std::min(frame_copy->End(), PerFrameEnd());
+}
 
 NativeRenderer::BufferArea& NativeRenderer::BufferAreas::Take(u32 place) {
     const u32 at = next;
@@ -114,7 +119,7 @@ NativeRenderer::BufferPlan& NativeRenderer::BufferPlanOf(BufferAreas& areas, con
 
 u64 NativeRenderer::AreaStamp(bool open) const {
     // As the bind memos' (binding_cut), and the regions' and mirrors' generation with it.
-    return (open ? Core::RytyMemory::MappingGeneration() * 0x165667B19E3779F9ull : 0) + PerFrameEnd() +
+    return (copying.on ? 0xD6E8FEB86659FD93ull : 0) + (open ? Core::RytyMemory::MappingGeneration() * 0x165667B19E3779F9ull : 0) + PerFrameEnd() +
            buffer_generation * 0xC2B2AE3D27D4EB4Full +
            (1 + unmap_generation.load(std::memory_order_acquire) +
             VideoCore::DirectMemory::ImportedViewEpoch() + (buffer_hard_generation << 32)) *
@@ -171,7 +176,13 @@ NativeRenderer::BufferArea* NativeRenderer::MakeArea(BufferAreas& areas, u32 kin
                 }
             }
         }
-        if (kind == BufferArea::Sized) {
+        if (InFrameCopy(base, to)) { // PERF-GT7-303 (no mirror is made there: the memory is listed)
+            made.begin = std::max(made.begin, frame_copy->Begin());
+            made.end = std::min(made.end, frame_copy->End());
+            made.start = made.begin - frame_copy->Begin();
+            made.handle = frame_copy->Handle();
+            made.way = BufferArea::InCopy;
+        } else if (kind == BufferArea::Sized) {
             const size_t mirror = over(mirror_begins);
             if (mirror != 0 && base < mirror_ends[mirror - 1]) {
                 if (!inside(*mirror_ptrs[mirror - 1], BufferArea::InMirror)) return nullptr;
@@ -282,6 +293,13 @@ void NativeRenderer::LearnOpenArea(BufferAreas& areas, u32 kind, VAddr base, con
         return;
     }
     areas.Count(Native::MemoAreaLearnt);
+    if (kind != BufferArea::OpenDirect && InFrameCopy(base, base + FrameCopy::Reach)) { // PERF-GT7-303
+        end = std::min(end, frame_copy->End());
+        last = std::min(last, end - FrameCopy::Reach);
+        made.start = base - frame_copy->Begin();
+        made.handle = frame_copy->Handle();
+        made.way = BufferArea::InCopy;
+    }
     made.end = end;
     made.last = last;
     made.stamp = stamp;
@@ -337,6 +355,9 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
     static constinit Common::ReadOnce<bool> allowed_once;
     const bool allowed = allowed_once([] {
         if (Common::DiagnosticsBuilt || BindSplitDiagOn() || GridVramMode() != 0) return false;
+        // PERF-GT7-303: the plans read the game's per-frame memory where it lies, not the frame's copy; and in VR
+        // the full bind also gives the right eye's words (PERF-GT7-714) and the camera's jitter (GFX-GT7-366).
+        if (Common::VrAsked() || PerFrameShadow::Mode() != 0) return false;
         for (const char* name : {"SHADGT_BUFFER_BIND_MEMO", "SHADGT_NATIVE_MIRROR_STORAGE",
                                  "SHADGT_DIAG_INPLACE_BYTES", "SHADGT_NATIVE_READABLE_CUT"}) {
             if (std::getenv(name)) return false;
@@ -371,6 +392,7 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
     const u64 small_bytes = SmallBufferCopyBytes();
     const bool has_direct = plan.direct && r.buffer_cache.GetDirectMemory();
     const u32 table_set = Shader::Backend::StageSet(u32(stage.sw_stage));
+    const u32 upload_epoch = VideoCore::g_upload_epoch.load(std::memory_order_acquire); // PERF-GT7-303
 
     const auto sharp_at = [&](u32 at) {
         AmdGpu::Buffer sharp;
@@ -386,6 +408,7 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
         const u64 size = sharp.GetSize();
         const VAddr base = sharp.base_address;
         if (!sharp.Valid() || size - 1 >= small_bytes || base < ArenaBegin) continue;
+        if (InFrameCopy(base, base + size)) continue; // (the command thread copies it)
         const VAddr to = base + std::min<u64>(size, 512);
         for (VAddr at = Common::AlignDown(base, 64); at < to; at += 64) {
             _mm_prefetch(reinterpret_cast<const char*>(at), _MM_HINT_T0);
@@ -545,7 +568,7 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
                     if (mirror.used_frame != frame) mirror.used_frame = frame;
                     areas.Count(Native::MemoAreaMirror);
                 } else {
-                    if (!area->region->dirty_pages.empty()) {
+                    if (!area->region->dirty_pages.empty() || area->region->HeldOver(base, size)) { // PERF-GT7-720
                         areas.Count(Native::MemoAreaOldPending);
                         return false;
                     }
@@ -573,6 +596,14 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
                 }
                 areas.Count(Native::MemoAreaView);
                 break;
+            case BufferArea::InCopy: { // PERF-GT7-303
+                const u64 reads = open ? std::min<u64>(FrameCopy::Reach, area->end - base) : size;
+                if (reads > FrameCopy::Largest || !frame_copy->Read(base, reads, upload_epoch)) {
+                    kind = BufferArea::NoKind; // read in place this time: nothing to learn from that
+                    return false;
+                }
+                break;
+            }
             }
             const u64 into = base - area->begin;
             out.handle = area->handle;
@@ -692,6 +723,9 @@ void NativeRenderer::CheckPlannedBuffer(BufferAreas& areas, DrawBindings& b, con
                                         u32 at, const PlannedBuffer& planned, const PlannedBuffer& bound,
                                         VAddr base, bool same_row, bool moved) {
     areas.Count(Native::MemoAreaVerified);
+    if (frame_copy && planned.handle == frame_copy->Handle()) {
+        return; // PERF-GT7-303: the full bind reads the per-frame memory where it is
+    }
     // The slot or address written is the planned buffer's own, whatever the full bind took.
     const auto placed = [&](const PlannedBuffer& buffer) {
         return buffer.mode == 3 ? b.heap->Owns(BindlessHeap::Buffer, buffer.slot, buffer.handle)
@@ -895,6 +929,73 @@ void NativeRenderer::BufferAreasFrame() {
     }
     p.last = now;
     p.taken = sums;
+}
+
+// PERF-GT7-303 (SHADGT_GT7_FRAME_COPY; off): 1 or 2 on, 3 by turns of 16 frames to measure it.
+void NativeRenderer::InitFrameCopy() {
+    const char* const env = std::getenv("SHADGT_GT7_FRAME_COPY");
+    const char asked = env ? env[0] : '0';
+    if (asked < '1' || asked > '3' || !Common::BindlessOn()) {
+        return; // (with descriptor sets it is PerFrameShadow's)
+    }
+    const VAddr begin = PerFrameListed().first;
+    if (begin == 0 || !Common::IsGt7()) {
+        LOG_WARNING(Render_Vulkan, "PERF-GT7-303: SHADGT_GT7_FRAME_COPY not used: it is for GT7's per-frame memory");
+        return;
+    }
+    frame_copy_buffer = device->CreateBuffer({.size = FrameCopy::Capacity,
+                                              .usage = Native::Rhi::BufferUsageStorage | Native::Rhi::BufferUsageUniform |
+                                                       Native::Rhi::BufferUsageDeviceAddress,
+                                              .memory = Native::Rhi::MemoryKind::Upload,
+                                              .name = "GT7 per-frame memory"});
+    if (!frame_copy_buffer || !frame_copy_buffer->Mapped()) {
+        LOG_WARNING(Render_Vulkan, "PERF-GT7-303: no memory for a copy of GT7's per-frame memory");
+        frame_copy_buffer.reset();
+        return;
+    }
+    frame_copy = std::make_unique<FrameCopy>(begin, frame_copy_buffer->Mapped(), frame_copy_buffer->NativeHandle());
+    frame_copy->BeginFrame(frame);
+    g_frame_copy = frame_copy.get();
+    copying.on = true;
+    copying.turns = asked == '3' && second.mode != 2 && r.scheduler.CommandThreadRing();
+    if (copying.turns) {
+        r.scheduler.MeasureCard();
+    }
+    LOG_WARNING(Render_Vulkan, "PERF-GT7-303: GT7's per-frame memory from {:#x} on is read from a copy in video memory{}", begin,
+                copying.turns  ? ", by turns of 16 frames"
+                : asked == '3' ? " (no turns: PERF-SGT-496 takes them already, or there is no command thread)"
+                               : "");
+}
+
+void NativeRenderer::FrameCopyFrame() {
+    if (!frame_copy) {
+        return;
+    }
+    auto& c = copying;
+    frame_copy->BeginFrame(frame);
+    const u64 pages = frame_copy->TakePages();
+    c.counts[c.arm].pages += c.counted ? pages : 0;
+    if (!c.turns) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    c.arm = c.taken.Begin(frame, now);
+    c.counted = frame % FrameCopying::TurnFrames >= AmdGpu::FrameTurns::Settle;
+    c.on = c.arm != 0;
+    r.scheduler.SetCardMark(frame, c.counted ? c.arm : CardTime::NotCounted);
+    const auto arms = c.taken.Take(now, std::chrono::seconds{10});
+    if (!arms) {
+        return;
+    }
+    const auto counts = std::exchange(c.counts, {});
+    const auto& place = (*arms)[0];
+    const auto& copy = (*arms)[1];
+    const double frames = double(std::max<u64>(copy.frames, 1));
+    LOG_WARNING(Render_Vulkan,
+                "PERF-GT7-303 in 10 s: ms a frame (frames; ms of the card's work for the main queue): read in place {:.3f} ({}; {:.3f}), "
+                "from the copy {:.3f} ({}; {:.3f}); {:.2f} MB copied a frame",
+                place.Mean(), place.frames, r.scheduler.TakeCardMs(0), copy.Mean(), copy.frames, r.scheduler.TakeCardMs(1),
+                double(counts[1].pages * FramePages::PageBytes) / (1024.0 * 1024.0) / frames);
 }
 
 } // namespace Vulkan

@@ -18,6 +18,21 @@ struct GuestDispatch {
 
 inline thread_local GuestDispatch t_guest_dispatch;
 
+/// FEAT-GT7-300: the guest compute queue (vqid + 1) whose job the recorder runs, 0 for graphics.
+inline thread_local u32 t_guest_queue = 0;
+
+class GuestQueueScope {
+public:
+    explicit GuestQueueScope(u32 queue) {
+        t_guest_queue = queue;
+    }
+    ~GuestQueueScope() {
+        t_guest_queue = 0;
+    }
+    GuestQueueScope(const GuestQueueScope&) = delete;
+    GuestQueueScope& operator=(const GuestQueueScope&) = delete;
+};
+
 /// Sets t_guest_dispatch for the scope of one dispatch call.
 class GuestDispatchScope {
 public:

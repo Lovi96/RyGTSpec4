@@ -1,6 +1,8 @@
 // REFACTOR-SGT-308: PipelineCache's precompiled pipelines, prewarm and skip reasons, moved from vk_pipeline_cache.cpp.
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 #include "video_core/renderer_vulkan/precompile_record.h"
+#include "ryty_gpu/ryty_vr_focus.h"
+#include "ryty_gpu/ryty_vr_probe.h"
 
 namespace Vulkan {
 
@@ -136,8 +138,14 @@ static u64 SwitchesHash() {
         "NEO_SDWA_CMP", "NULL_UNKNOWN_BUFFER_FORMAT", "ORDER_COMPACT", "QUAD_CONTROL",
         "RELAXED_FLOAT", "TESSELLATION", "TESS_ATTR_PAD", "TESS_IN_PLACE", "TESS_LDS_EMULATION",
         "TESS_LDS_SPREAD",
+        "TESS_OPTIMIZE", // PERF-GT7-750
         "UNNORMALIZED_MIP",
         "VERTEX_IN_PLACE", "VERTEX_ORDER",
+        "VR_FOCUS", "VR_PLACES", // GFX-GT7-371 patches the pixel shaders
+        "VR_INTERFACE_AA", // FEAT-GT7-730
+        "VR_MIRROR_AA", // GFX-GT7-799
+        "VR_RAIN_CULL", "VR_RAIN_FINE", // PERF-GT7-803
+        "VR_EYE_PIXELS", "VR_GLASS", "VR_NOISE", "VR_SHARP_PIXELS", // GFX-GT7-452: the lamp covers' have the sizes in them
         // The shader store and which stored translations are used.
         "GAME", "KEEP_DIRECT_TRANSLATIONS", "RETRANSLATE", "SHADER_STORE", "SHADER_STORE_TAG",
         // Pipeline creation: layouts, libraries or whole pipelines, shader objects, features.
@@ -180,6 +188,11 @@ std::string PipelineCache::PrecompiledFingerprint() {
         version = store.ReadStoreText("store-version.txt"); // PERF-SGT-443: in its pack
     }
     const auto props = instance.GetPhysicalDevice().getProperties();
+    // GFX-GT7-371: count this up when RytyVr::FocusPatch, GlassPatch, EyesPatch, InterfacePatch or TaaPatch (vr_taa.frag) changes what it writes.
+    if (RytyVr::FocusWanted()) version += "|vr-places-28";
+#ifdef RYGT_VR_DEV
+    if (const u64 probe = RytyVr::Probe::Init(instance)) version += fmt::format("|probe2-{:x}", probe); // DIAG-GT7-782
+#endif
     const std::string mode = PipelineBinaryStore::StoresEverything(instance)
                                  ? (PipelineCacheFiles::On(instance)
                                         ? fmt::format("files{}", PipelineCacheFiles::KeyVersion)
@@ -436,6 +449,18 @@ void PipelineCache::PrewarmRead(std::stop_token stop) {
         }
         const size_t listed = keys.size();
         const u64 keep = PrecompileKeep();
+        // PERF-GT7-806
+        static const bool stored_lane = [] {
+            const char* env = std::getenv("SHADGT_STORED_LANE");
+            return !(env && env[0] == '0');
+        }();
+        if (stored_lane) {
+            stored_known.reserve(known.size());
+            for (const auto& name : known) { // "g_0x<hash>"
+                if (name.size() > 4) stored_known.insert(std::strtoull(name.c_str() + 4, nullptr, 16));
+            }
+            stored_known_ready.store(true, std::memory_order_release);
+        }
         std::vector<std::string> still_known;
         size_t index = 0;
         std::erase_if(keys, [&](const auto& key) {
@@ -675,6 +700,20 @@ void PipelineCache::IdlePrewarm(bool splash) {
     }
     std::scoped_lock lk{lookup_mutex};
     InstallPrewarmed(splash);
+    // PERF-GT7-812: a whole pass made the modules and metadata of every stored pipeline and gave them back
+    // only after the splash: 23 GB for 150,000 pipelines (GT7). Now every few seconds
+    // those no pipeline and no queued build uses go; one that is needed again is read again.
+    static const bool free_during = [] {
+        const char* env = std::getenv("SHADGT_PRECOMPILE_FREE");
+        return !(env && env[0] == '0');
+    }();
+    if (free_during && splash && PrecompileHoldsGame() && prewarm_loaded.size() >= 6000) {
+        static std::chrono::steady_clock::time_point freed_at{};
+        if (const auto now = std::chrono::steady_clock::now(); now - freed_at >= std::chrono::seconds{3}) {
+            freed_at = now;
+            ReleasePrewarmModules(true);
+        }
+    }
 }
 
 // FEAT-GTS-470 (opt-in, SHADGT_PRECOMPILE_LIBRARIES_ONLY=1): past the pipelines the precompile
@@ -740,6 +779,16 @@ void PipelineCache::AdoptPrewarmed() {
         // FIX-SGT-440: built, so its driver cache entry is written; a partial record names it.
         if (!build->libraries_only && !build->stored_name.empty()) {
             built_names.push_back(std::move(build->stored_name));
+        }
+        if (build->race) { // PERF-GT7-810: kept for the race, whatever PrecompileKeep says
+            const auto [at, added] = graphics_pipelines.try_emplace(build->key);
+            if (added || !at->second) {
+                at.value() = std::move(build->pipeline);
+                pipeline_last_use[at->second.get()] = now;
+                prewarm_unclaimed.insert_or_assign(build->key, PrewarmUnclaimed{build->sdata, 0, true});
+            }
+            pending_builds.erase(pending);
+            continue;
         }
         if (build->libraries_only ||
             (prewarm_adopted >= PrecompileKeep() && !graphics_pipelines.contains(build->key))) {
@@ -847,7 +896,7 @@ bool PipelineCache::InstallPrewarmRecord(PrewarmRecord& record) {
         auto [it, is_new] = program_cache.try_emplace(listing->pgm_hash);
         if (is_new) {
             it.value() = std::make_unique<Program>();
-            prewarm_programs.push_back(listing->pgm_hash); // FIX-GTS-468
+            (record.race ? race_preload.programs : prewarm_programs).push_back(listing->pgm_hash); // FIX-GTS-468
             // Installation consumes metadata; make one private copy per program,
             // rather than mutating bytes still shared with reader threads.
             ApplyStoredListing(StoredListing{*listing}, *it.value());
@@ -897,7 +946,7 @@ bool PipelineCache::InstallPrewarmRecord(PrewarmRecord& record) {
             }
             permutation.module = CompileSPV(*record.spv[stage], instance.GetDevice(), instance.IsShaderObjectEnabled());
             permutation.stored = false;
-            prewarm_loaded.emplace_back(record.pgm[stage], record.perm[stage]); // FIX-GTS-468
+            (record.race ? race_preload.modules : prewarm_loaded).emplace_back(record.pgm[stage], record.perm[stage]); // FIX-GTS-468
         }
         if (!permutation.module) {
             return false;
@@ -925,6 +974,13 @@ bool PipelineCache::InstallPrewarmRecord(PrewarmRecord& record) {
     S().graphics_key = record.key;
     auto build = MakePipelineBuild();
     build->preloading = true;
+    build->race = record.race;
+    if (record.race) { // PERF-GT7-810: its own workers; not in the splash's counts or record
+        build->sdata = record.sdata;
+        pending_builds.emplace(record.key, build);
+        QueueRacePreload(build);
+        return true;
+    }
     // FEAT-GTS-470: past the pipelines the precompile keeps, only the stage libraries (AMD).
     build->libraries_only = PrecompileLibrariesOnly() && ++prewarm_installed > PrecompileKeep();
     build->sdata = record.sdata;
@@ -999,6 +1055,12 @@ void PipelineCache::NoteReleased(const GraphicsPipelineKey& key) {
     if (RebuildWaitOn()) {
         released_graphics.try_emplace(key, u8{1});
     }
+}
+
+bool PipelineCache::CacheHas(const GraphicsPipelineKey& key) const {
+    return released_graphics.contains(key) ||
+           (stored_known_ready.load(std::memory_order_acquire) &&
+            stored_known.contains(std::hash<GraphicsPipelineKey>{}(key)));
 }
 
 bool PipelineCache::NeverSkipped(const std::array<const Shader::Info*, MaxShaderStages>& infos) {

@@ -1,6 +1,7 @@
 // REFACTOR-SGT-308: NativeRenderer's vertex and index buffers, moved from vk_rasterizer_native.cpp.
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "ryty_gpu/ryty_vr_probe.h"
 
 namespace Vulkan {
 
@@ -111,6 +112,12 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
             near = found ? Ctx().last_mirror : nullptr;
             near_generation = buffer_generation;
         }
+#ifdef RYGT_VR_DEV
+        if (const u64 vs = pipeline.GetStage(Shader::SwStage::Vertex).pgm_hash; RytyVr::Probe::Follows(vs)) { // DIAG-GT7-784
+            const Region* const over = base && size ? RegionOver(base, size) : nullptr;
+            RytyVr::Probe::NoteRead(vs, 'v', index, base, sharp_size, guest.GetStride(), over ? over->begin : FrameShadow(base) ? 1 : 0);
+        }
+#endif
         v.buffers.push_back(found ? found->first : vk::Buffer{});
         v.offsets.push_back(found ? found->second : 0);
         v.sizes.push_back(found ? size : 0);

@@ -1,6 +1,7 @@
 #include "ryty_gpu/native/parallel_pass_recording.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
+#include "ryty_gpu/ryty_vr.h"
 #include "video_core/renderer_vulkan/vertex_input_equal.h"
 #include <bit>
 #if !defined(NDEBUG)
@@ -169,8 +170,9 @@ static bool RecordPassImpl(const Vulkan::CmdBuf& commands,const Vulkan::Instance
                Vulkan::VertexInputBytesEqual(a.vertex_sizes, b.vertex_sizes) &&
                Vulkan::VertexInputBytesEqual(a.vertex_strides, b.vertex_strides);
     };
+    const auto rates=Vulkan::RytyVr::PassRates(target.width,target.height,target.num_layers,db.has_depth && !target.full_detail); // FEAT-GT7-300
     EmitWholePass(traversal,
-        [&](const auto&) {commands.beginRendering(vk::RenderingInfo{.renderArea{.offset={0,0},.extent={target.width,target.height}},
+        [&](const auto&) {commands.beginRendering(vk::RenderingInfo{.pNext=rates?&*rates:nullptr,.renderArea{.offset={0,0},.extent={target.width,target.height}},
             .layerCount=target.num_layers,.colorAttachmentCount=target.num_color_attachments,.pColorAttachments=colors.data(),
             .pDepthAttachment=db.has_depth?&depth:nullptr,.pStencilAttachment=db.has_stencil?&stencil:nullptr});},
         [&](const Draw& draw) {

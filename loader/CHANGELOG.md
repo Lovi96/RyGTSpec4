@@ -9,6 +9,19 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FEAT-GT7-317: GT7's Race frame rate (Graphics page and RecompLauncher) also offers 90, 120, 144 and 240 fps.
+  Above 60 the race is worked out anew for every picture (`SHADGT_RACE_RATE`), so it needs a fast processor.
+  Experimental, for offline races in GT7 1.71; a line under the setting says so.
+* FEAT-GT7-793: GT7 has a Rig page. It sends the car's data to SimHub (wind, bass shakers, dashboards) and to Simucube
+  Tuner (the ActivePedal's own effects), registers GT7 with SimHub, and switches Qubic Manager (belt tensioners, motion)
+  and Sensit Cockpit (haptic seats) to GT7 when the game starts. Every switch is off at first.
+* FEAT-GT7-850: the Rig page can leave the engine's rumble out of the ActivePedal in GT7.
+* FIX-GT7-851: SimHub's fans work from the first drive: GT7 is registered as soon as its switch is on, not only when the
+  game starts, which was too late for SimHub to see it. Sensit Cockpit gets this PC's address for GT7 when it has none.
+* FIX-RT-169: a Simucube 3 (Simucube Link Hub) is recognised as a wheel, with its force feedback, without setting
+  anything by hand.
+* GFX-GT7-452 to 456: GT7 in VR: signs seen through other cars' windows no longer smear while the cars turn, clear lamp covers show the lamp behind them in the sharp view (the Prius's rear lights were scrambled), opponents' turning rims blur instead of flickering, what a quick glance uncovers no longer starts as streaks, and trees on distant hills throw shadows in their own shape instead of squares (`SHADGT_GT7_FAR_SHADOW`, about 128 MB of video memory a map).
+* FEAT-GT7-450: GT7's wheel page has Smoothing, for the force the renderer now plays without steps.
 * FEAT-GT7-312: GT7 1.73 Set up and Play work through linked folders. An
   unrecognized gt7save.bin on its own triggers a warning. Migrations still
   reject links inside the save tree or the backup destination.

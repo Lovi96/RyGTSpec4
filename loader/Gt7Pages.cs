@@ -400,14 +400,23 @@ namespace RyGT
             };
             // Race frame rate (GPU.race_fps_lock, the game gets it as SHADGT_FPS_LOCK): an even 30
             // by default; 60 when the PC keeps up. Busy race sections can stay under 60, and frames of
-            // 16.7, 33 and 50 ms mixed judder more than an even 30.
+            // 16.7, 33 and 50 ms mixed judder more than an even 30. FEAT-GT7-317: above 60 the race
+            // is worked out anew for every picture (SHADGT_RACE_RATE), and an accent line says what that
+            // needs.
             var fpsRow = new FlowLayoutPanel { AutoSize = true, BackColor = Color.Transparent, Margin = new Padding(0, 4, 0, 2), WrapContents = false };
-            var fpsLock = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 210, FlatStyle = FlatStyle.Flat };
-            fpsLock.Items.AddRange(new object[] { "30 fps (steady)", "60 fps" });
+            var fpsLock = new DarkComboBox { Name = "RaceFrameRate", DropDownStyle = ComboBoxStyle.DropDownList, Width = 210, FlatStyle = FlatStyle.Flat };
+            fpsLock.Items.AddRange(RaceFrameRates.Select(rate => (object)(rate == 30 ? "30 fps (steady)" : rate + " fps")).ToArray());
             fpsRow.Controls.Add(new Label { Text = "Race frame rate", AutoSize = false, Width = 196, Height = 20, BackColor = Color.Transparent, Margin = new Padding(0, 6, 8, 0) });
             fpsRow.Controls.Add(fpsLock);
             graphics.Controls.Add(fpsRow);
-            fpsLock.SelectedIndex = ReadIntSetting("GPU", "race_fps_lock", 30) == 60 ? 1 : 0;
+            var fpsNote = noteLabel();
+            fpsNote.ForeColor = Dark.AccentText;
+            fpsNote.Text = "Above 60 fps is experimental and works in offline races. The race is then worked out anew for every " +
+                           "picture, which needs a fast processor; with one that is too slow it goes on at 60. Menus, replays " +
+                           "and online races stay at 60. The headset has a race rate of its own.";
+            graphics.Controls.Add(fpsNote);
+            fpsLock.SelectedIndex = Array.IndexOf(RaceFrameRates, OfferedRaceFrameRate(ReadIntSetting("GPU", "race_fps_lock", 30)));
+            fpsNote.Visible = RaceFrameRates[fpsLock.SelectedIndex] > 60;
             // Texture sharpness (GPU.texture_lod_bias, the game gets it as RYGT_TEXTURE_LOD_BIAS):
             // textures are read at finer detail levels than GT7 asks for. Two levels were far too
             // strong in testing, so the list stops at one.
@@ -523,7 +532,8 @@ namespace RyGT
             // (FEAT-GTS-290: the shader pre-translation and compile pack boxes are on the Shaders page.)
             fpsLock.SelectedIndexChanged += delegate
             {
-                try { WriteSetting("GPU", "race_fps_lock", fpsLock.SelectedIndex == 1 ? 60 : 30); }
+                fpsNote.Visible = RaceFrameRates[fpsLock.SelectedIndex] > 60;
+                try { WriteSetting("GPU", "race_fps_lock", RaceFrameRates[fpsLock.SelectedIndex]); }
                 catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
             };
 
@@ -744,21 +754,23 @@ namespace RyGT
         }
 
 
-        /// GPU.race_fps_lock from the game's settings: the race frame rate, 30 unless 60 was chosen.
-        static int RaceFpsLock(string root)
+        /// The race frame rates offered (GPU.race_fps_lock). Keep in step with recomplauncher.json and
+        /// core/libs/prx/libc/src/LaunchDefaults.cpp.
+        internal static readonly int[] RaceFrameRates = { 30, 60, 90, 120, 144, 240 };
+
+        /// A saved race frame rate, 30 unless it is one of those offered.
+        internal static int OfferedRaceFrameRate(object saved)
         {
-            try
-            {
-                string path = GameInfo.GT7.ConfigPath(root);
-                var config = new System.Web.Script.Serialization.JavaScriptSerializer()
-                    .DeserializeObject(File.ReadAllText(path)) as Dictionary<string, object>;
-                object found, value;
-                var gpu = config != null && config.TryGetValue("GPU", out found) ? found as Dictionary<string, object> : null;
-                if (gpu != null && gpu.TryGetValue("race_fps_lock", out value) && value is int && (int)value == 60)
-                    return 60;
-            }
-            catch { }
-            return 30;
+            return saved is int && Array.IndexOf(RaceFrameRates, (int)saved) >= 0 ? (int)saved : 30;
+        }
+
+        /// What the renderer gets for a race frame rate. Up to 60 the game's own race is locked to it. Above,
+        /// the race shows up to that many pictures a second (FEAT-GT7-317; 60 is the game's own), and the lock
+        /// is for what stays at 60 then.
+        internal static void SetRaceFrameRate(System.Collections.Specialized.StringDictionary environment, int rate)
+        {
+            environment["SHADGT_FPS_LOCK"] = Math.Min(rate, 60).ToString();
+            environment["SHADGT_RACE_RATE"] = Math.Max(rate, 60).ToString();
         }
 
 
@@ -1664,6 +1676,7 @@ namespace RyGT
                     var start = new ProcessStartInfo(exe)
                     { WorkingDirectory = root, UseShellExecute = false };
                     start.EnvironmentVariables["RYGT_LOG_DIRECTORY"] = logDirectory;
+                    Wheel.NameSimucube(start); // FIX-RT-169
                     // GAME-004: the renderer and the runtime take the game from the launcher.
                     start.EnvironmentVariables["SHADGT_GAME"] = "gt7";
                     // FIX-RT-012: patches\scripts holds GT Sport's replacement scripts (GTS-005: GALLERY.ADC,
@@ -1681,7 +1694,7 @@ namespace RyGT
                     // up (GT Sport's are above 0xf000000000, the renderer's default); kept in a
                     // renderer region, the CPU saw stale data and culled the whole rear-view mirror.
                     start.EnvironmentVariables["RYGT_NATIVE_INPLACE_FROM"] = "e000000000";
-                    start.EnvironmentVariables["SHADGT_FPS_LOCK"] = RaceFpsLock(root).ToString();
+                    SetRaceFrameRate(start.EnvironmentVariables, OfferedRaceFrameRate(GpuSetting(root, "race_fps_lock")));
                     // Shader cache size from the Graphics page. (FIX-RT-037: the AMD graphics fix is no
                     // longer set from the old setting; the switch stays on the Advanced page for tests.)
                     start.EnvironmentVariables["RYGT_DRIVER_CACHE_MAX_MB"] = DriverCacheMaxMb(root).ToString();
@@ -1701,6 +1714,12 @@ namespace RyGT
                         start.EnvironmentVariables["SHADGT_DLSSG_FRAMES"] = DlssgFrames(root).ToString();
                     if (!start.EnvironmentVariables.ContainsKey("SHADGT_UPSCALE_QUALITY"))
                         start.EnvironmentVariables["SHADGT_UPSCALE_QUALITY"] = GpuSetting(root, "upscale_quality") as string ?? "auto";
+                    // FEAT-SGT-400 from the Shaders page: the preparation tour. On, the renderer runs it with a
+                    // new shader store only (FEAT-SGT-322); off sets nothing, which is off, so the Advanced page
+                    // can still force it on.
+                    if (GpuSetting(root, "prepare_shaders") is bool && (bool)GpuSetting(root, "prepare_shaders") &&
+                        !start.EnvironmentVariables.ContainsKey("SHADGT_PREPARE_SHADERS"))
+                        start.EnvironmentVariables["SHADGT_PREPARE_SHADERS"] = "auto";
                     // Texture sharpness from the Graphics page (detail levels added to every sampler's bias).
                     start.EnvironmentVariables["RYGT_TEXTURE_LOD_BIAS"] = GpuSetting(root, "texture_lod_bias") as string ?? "0";
                     // FEAT-SGT-476: shadow distance from the Graphics page; the game default sets nothing.
@@ -1732,6 +1751,7 @@ namespace RyGT
                     // FIX-RT-063: each one by name and value, so a bug report's setup.log shows them.
                     string customLine = CustomEnvironment.Describe(customEnv);
                     if (customLine != null) AppendSetupLog(root, GameInfo.GT7.TitleId, customLine);
+                    RigPrograms.Starting(root, customEnv, line => AppendSetupLog(root, GameInfo.GT7.TitleId, line)); // FEAT-GT7-793
                     // FIX-RT-084: not as the launcher's child, so Discord finds the game.
                     started = DetachedStart.Start(start, line => AppendSetupLog(root, GameInfo.GT7.TitleId, line));
                 }
@@ -1739,13 +1759,15 @@ namespace RyGT
                 {
                     AppendSetupLog(root, GameInfo.GT7.TitleId, "Could not start GT7: " + e.Message);
                     failed(e.Message);
+                    RigPrograms.Ended(line => AppendSetupLog(root, GameInfo.GT7.TitleId, line)); // FEAT-GT7-793
                     return;
                 }
-                if (started == null) return;
+                if (started == null) { RigPrograms.Ended(line => AppendSetupLog(root, GameInfo.GT7.TitleId, line)); return; }
                 GameStarted(); // FIX-RT-075: GameEnded below ends the count
                 int exitCode = -1; // FIX-RT-075: GameEnded always runs, so the count never stays up
                 try { using (Process game = started) { game.WaitForExit(); exitCode = game.ExitCode; } }
                 catch (Exception e) { AppendSetupLog(root, GameInfo.GT7.TitleId, "Could not wait for GT7: " + e.Message); }
+                RigPrograms.Ended(line => AppendSetupLog(root, GameInfo.GT7.TitleId, line)); // FEAT-GT7-793
 
                 // FIX-GTS-491: after a GPU device loss the game is not started again. The interrupted
                 // session could not be resumed anyway, and the restart hid the crash from the player

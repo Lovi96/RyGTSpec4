@@ -32,6 +32,7 @@
 #include "ryty_gpu/native/entry_hook.h"
 #include "ryty_gpu/native/gts_hooks.h"
 #include "ryty_gpu/native/shadow.h"
+#include "ryty_gpu/ryty_vr_places.h"
 
 namespace Native {
 namespace {
@@ -245,16 +246,23 @@ u64 PS4_SYSV_ABI ForkHook(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
 // PGL context slot (tp - 0x18): begin saves the previous context at +0xa30 and sets the new one,
 // end puts it back, fork marks the parent (+0x636 = 0x3f, GT Sport +0x63e). The context's Gnm
 // DrawCommandBuffer is at +0x778 (end writes its link through +0x788, the write pointer).
-constexpr u64 kGt7JobBegin = 0x26b6260;
-constexpr u64 kGt7JobEnd = 0x26b77a0;
-constexpr u64 kGt7Fork = 0x26b4150;
+// FEAT-GT7-821: 1.73 has the same three functions, with the same offsets, elsewhere.
+struct Gt7Jobs {
+    u64 begin, end, fork;
+};
+constexpr Gt7Jobs kGt7Jobs171{0x26b6260, 0x26b77a0, 0x26b4150};
+constexpr Gt7Jobs kGt7Jobs173{0x240ed60, 0x2410280, 0x240cc90};
+const Gt7Jobs& Gt7JobPlaces() {
+    using namespace Vulkan::RytyVr;
+    return Places::Running() == Places::Update::V173 ? kGt7Jobs173 : kGt7Jobs171;
+}
 // The first bytes of GT7's job begin: hooks go in only for this executable.
 constexpr std::array<u8, 24> kGt7JobBeginBytes = {
     0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
     0x53, 0x48, 0x83, 0xec, 0x18, 0x4c, 0x8b, 0x3f, 0x48, 0x89, 0xfb, 0x4d};
 
 bool IsGt7(u8* exe_base) {
-    u8* const function = exe_base + 0x10000 + kGt7JobBegin;
+    u8* const function = exe_base + 0x10000 + Gt7JobPlaces().begin;
     MEMORY_BASIC_INFORMATION info;
     return VirtualQuery(function, &info, sizeof(info)) && info.State == MEM_COMMIT &&
            reinterpret_cast<u8*>(info.BaseAddress) + info.RegionSize >=
@@ -411,18 +419,19 @@ void InstallGtsHooks(u8* exe_base) {
         g_context_slot = 0x18;
         g_context_dcb = 0x778;
         SetPglContextDcb(0x778);
+        const Gt7Jobs& jobs = Gt7JobPlaces();
         int hooked = 0;
-        g_job_begin = reinterpret_cast<JobFn>(HookEntry(code, exe_base, kGt7JobBegin, kPushR15,
+        g_job_begin = reinterpret_cast<JobFn>(HookEntry(code, exe_base, jobs.begin, kPushR15,
                                                         reinterpret_cast<void*>(&Gt7JobBeginHook),
                                                         "GT7 PGL job begin"));
-        g_job_end = reinterpret_cast<JobFn>(HookEntry(code, exe_base, kGt7JobEnd, kPushR15,
+        g_job_end = reinterpret_cast<JobFn>(HookEntry(code, exe_base, jobs.end, kPushR15,
                                                       reinterpret_cast<void*>(&JobEndHook),
                                                       "GT7 PGL job end"));
         hooked += (g_job_begin != nullptr) + (g_job_end != nullptr);
         g_exe_base = reinterpret_cast<u64>(exe_base);
         g_tls = FindGuestTls(exe_base);
         if (g_tls.index != nullptr) {
-            g_fork = reinterpret_cast<JobFn>(HookEntry(code, exe_base, kGt7Fork, kPushR15,
+            g_fork = reinterpret_cast<JobFn>(HookEntry(code, exe_base, jobs.fork, kPushR15,
                                                        reinterpret_cast<void*>(&Gt7ForkHook),
                                                        "GT7 PGL fork (job creation)"));
             g_tls_ok = g_fork != nullptr;

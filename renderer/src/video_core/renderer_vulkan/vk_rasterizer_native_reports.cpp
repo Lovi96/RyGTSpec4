@@ -1073,7 +1073,7 @@ void NativeRenderer::Report() {
                  "VRAM-OWNERS: native descriptor_pools active={} free={} retiring={} "
                  "upload_chunks active={} free={} retiring={} images_live={} images_evicted={} "
                  "views_retiring={} upload_free_bytes={}",
-                 Ctx().stream.pools.size(), free_pools.size(), retiring_pools.size(),
+                 Ctx().stream.bind->pools.size(), free_pools.size(), retiring_pools.size(),
                  Ctx().stream.chunks.size(), free_chunks.size(), retiring_chunks.size(),
                  registry->Count(), registry_stats.evicted.load(), retired_views.size(), upload_free_bytes);
     }
@@ -1245,7 +1245,7 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
     }
     LOG_INFO(Render_Vulkan, "NAT: descriptor allocation calls={} reserve hits={} unused={}; "
              "update calls left to the command thread {} (PERF-GTS-371)",
-             stats.descriptor_allocate_calls, stats.descriptor_reserve_hits, Ctx().stream.descriptor_reserve.SpareCount(),
+             stats.descriptor_allocate_calls, stats.descriptor_reserve_hits, Ctx().stream.bind->descriptor_reserve.SpareCount(),
              stats.descriptor_async_updates);
     if (DescriptorAllocDiagEnabled() && descriptor_alloc_owner == this) {
         const auto& m=descriptor_alloc_metrics;
@@ -1257,7 +1257,7 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
             LOG_INFO(Render_Vulkan,"DESC-ALLOC-DIAG batch={} attempt={} success={} capacity={} other={} samples={} wall_ns_sum={} wall_ns_max={} cpu_samples={} cpu_100ns_sum={} cpu_100ns_max={}",
                 batch,attempt,m.results[batch][attempt][0],m.results[batch][attempt][1],m.results[batch][attempt][2],t.samples,t.wall_ns,t.wall_max_ns,t.cpu_samples,t.cpu_100ns,t.cpu_max_100ns);
         }
-        LOG_INFO(Render_Vulkan,"DESC-ALLOC-DIAG pool_initial={} pool_rotation={} spare={}",m.pool_initial,m.pool_rotate,Ctx().stream.descriptor_reserve.SpareCount());
+        LOG_INFO(Render_Vulkan,"DESC-ALLOC-DIAG pool_initial={} pool_rotation={} spare={}",m.pool_initial,m.pool_rotate,Ctx().stream.bind->descriptor_reserve.SpareCount());
         for (u32 kind=0;kind<2;++kind) LOG_INFO(Render_Vulkan,
             "DESC-BIND-DIAG kind={} sets={} runs={} multi_runs={}",
             kind,descriptor_bind_sets[kind],descriptor_bind_runs[kind],descriptor_bind_multi[kind]);

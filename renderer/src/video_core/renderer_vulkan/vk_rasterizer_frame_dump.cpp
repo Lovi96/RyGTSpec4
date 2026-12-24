@@ -695,6 +695,32 @@ std::optional<u32> Rasterizer::PendingFenceDword(VAddr address) {
     }
     return std::nullopt;
 }
+
+void Rasterizer::TookPendingFence(VAddr address, u32 guest_queue) {
+#ifdef RYTY_GPU
+    if (!native) {
+        return;
+    }
+    FenceSide side{};
+    {
+        std::scoped_lock lk{deferred_fences_mutex};
+        if (pending_fence_side.empty()) {
+            return;
+        }
+        for (const auto& [fence_address, at] : pending_fence_side) {
+            if (address >= fence_address && address < fence_address + sizeof(u64)) {
+                side = at;
+                break;
+            }
+        }
+    }
+    // The queue that signaled goes on where its jobs are: in order there, and in the main list after them (MainJob).
+    if (side.value != 0 && side.guest_queue != guest_queue) {
+        native->MainAfterSide(side.value);
+    }
+#endif
+}
+
 std::atomic<u64> g_defer_readbacks{};
 
 std::atomic<u64> g_defer_address{};

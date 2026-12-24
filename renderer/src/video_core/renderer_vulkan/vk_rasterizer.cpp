@@ -31,6 +31,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     const auto end_session = [this] {
 #ifdef RYTY_GPU
         if (native) {
+            native->SubmitAsync(); // FEAT-GT7-300: before the graphics work that comes after it
             native->Splice(); // NAT-100: native work recorded so far runs in this submission
         }
 #endif
@@ -44,6 +45,11 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             end_session();
         }
         buffer_cache.SubmitPendingArenaBinds(info);
+#ifdef RYTY_GPU
+        if (native) {
+            native->WaitForAsync(info);
+        }
+#endif
     });
 
     // PERF-084: Vulkan calls on a command thread. -DisablePerf 97 makes them here as before.

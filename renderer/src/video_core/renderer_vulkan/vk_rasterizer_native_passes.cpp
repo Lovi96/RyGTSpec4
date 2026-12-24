@@ -1,6 +1,9 @@
 // REFACTOR-SGT-308: NativeRenderer's command lists, rendering passes, barriers and GPU timing, moved from vk_rasterizer_native.cpp.
+#include <unordered_map>
 #include <atomic>
 
+#include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/ryty_vr_ab.h"
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
@@ -133,12 +136,16 @@ CmdBuf NativeRenderer::CmdOf(Native::Rhi::CommandList& list) const {
     if (Ctx().stream.list == &list) return Ctx().stream.cmd;
     if (Ctx().hud_stream.list == &list) return Ctx().hud_stream.cmd; // GT7-UW
     if (Ctx().hud_black_stream.list == &list) return Ctx().hud_black_stream.cmd; // DLSS-GT7-001
+    if (Ctx().async_stream.list == &list) return Ctx().async_stream.cmd; // FEAT-GT7-300
     ASSERT_MSG(list.NativeHandleSlot() == nullptr, "Deferred list is not the active stream");
     return CmdBuf{vk::CommandBuffer{Handle<VkCommandBuffer_T>(list.NativeHandle())}};
 }
 
 NativeRenderer::Stream& NativeRenderer::Begin() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Begin}; // DIAG-SGT-023
+    if (in_async) {
+        return BeginAsync(); // FEAT-GT7-300
+    }
     // DLSS-GT7-001: work other than a HUD draw of the open batch runs after the batch.
     if (temporal.hud_batch_open && !temporal.display_draw_now) {
         CloseHudBatch();
@@ -194,6 +201,21 @@ constexpr u64 GridBlockSize = 0xd5c00;
 constexpr u64 GridPrograms[] = {0x5ddb85fd, 0x1efca59c, 0x02fd4648, 0x1efe03c4,
                                 0x929a4548, 0x580bb020, 0x496e23e1, 0xebdbf166};
 } // namespace
+
+bool NativeRenderer::LearnInplaceRange(VAddr address, u64 size, const char* what) {
+    // With `mutex` held (the recorder: GridScratch, BindBuffers).
+    if (!CullingRangeToLearn(address, size)) return false;
+    if (!Common::LearnInplace(address, address + size)) return false;
+    const u32 dropped = DropRegionsOver(address, size);
+    ++buffer_generation;      // OPT-003: memos bound through a dropped region look again
+    ++buffer_hard_generation; // PERF-GT7-047
+    static std::atomic<u32> logged{};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+        LOG_INFO(Render_Vulkan, "FIX-SGT-329: {} {:#x}+{:#x} kept in guest memory ({} regions over "
+                 "it dropped)", what, address, size, dropped);
+    }
+    return true;
+}
 
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shader::Info* stage,
                                                                       VAddr base, u64 size) {
@@ -287,6 +309,9 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shad
             break;
         }
     }
+    // FIX-SGT-329: a known place is learned again too: an unmap forgets it, and GT7 opens the
+    // block at the same place after mapping that memory again.
+    if (place) LearnInplaceRange(place, GridBlockSize, "GT7 occlusion block");
     if (place && (base - place) % r.instance.StorageMinAlignment() != 0) {
         static std::atomic<u32> logged{};
         if (Sample(logged)) {
@@ -302,7 +327,15 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shad
         // dispatch).
         const bool opens = size == GridBlockSize ||
                            (size == 0x80000 && stage->pgm_hash == GridPrograms[0]);
-        if (!opens || (base & 0xff) != 0 || RegionOver(base, GridBlockSize)) {
+        if (!opens || (base & 0xff) != 0) {
+            return std::nullopt;
+        }
+        // FIX-SGT-329: a block outside the listed ranges (GT7 moved it into course memory) is kept
+        // in guest memory as the listed one is, before the region check: a region over it was
+        // made from guest memory once, and the culling's readers (0xaca0d43e, 0xc959ee53) kept
+        // reading that copy while this pass wrote its blocks back to guest memory.
+        LearnInplaceRange(base, GridBlockSize, "GT7 occlusion block");
+        if (RegionOver(base, GridBlockSize)) {
             return std::nullopt;
         }
         place = base;
@@ -413,7 +446,7 @@ void NativeRenderer::GpuTimeBegin(Stream& s) {
     s.gpu_timing = std::move(timing);
 }
 
-void NativeRenderer::GpuTimeMark(Stream& s) {
+void NativeRenderer::GpuTimeMark(Stream& s, u32 line) {
     GpuTiming* t = s.gpu_timing.get();
     if (!t || t->used + 1 >= GpuTimeQueries) {
         return; // (past the pool's size the rest of the list goes in its last segment)
@@ -426,8 +459,13 @@ void NativeRenderer::GpuTimeMark(Stream& s) {
     seg.upload_bytes += upload_bytes - t->upload_bytes_at;
     t->uploads_at = uploads;
     t->upload_bytes_at = upload_bytes;
+    seg.width = s.render.width;
+    seg.height = s.render.height;
+    seg.layers = s.render.num_layers;
+    seg.closed = line;
     s.cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, t->pool, t->used++);
     t->segments.emplace_back();
+    t->segments.back().opened = line;
 }
 
 void NativeRenderer::GpuTimeEnd(Stream& s, u64 tick) {
@@ -478,11 +516,59 @@ void NativeRenderer::GpuTimeCollect() {
             const double cpu_gap_ms =
                 gpu_timing_prev_cpu_end != 0.0 ? (t.cpu_s - gpu_timing_prev_cpu_end) * 1000.0 : 0.0;
             gpu_timing_prev_cpu_end = t.cpu_end_s;
+            // FEAT-GT7-300: after each report, every list of a few frames in order.
+            if (gpu_time_trace != 0) {
+                --gpu_time_trace;
+                u32 draws = 0, dispatches = 0, width = 0;
+                for (const GpuSegment& g : t.segments) {
+                    draws += g.draws;
+                    dispatches += g.dispatches;
+                    width = std::max(width, g.draws ? g.width : 0);
+                }
+                LOG_WARNING(Render_Vulkan,
+                            "GPU-LIST f{} gpu {:.2f}..{:.2f} cpu {:.2f}..{:.2f} idle {:.2f} cpu-idle {:.2f}: "
+                            "{} draws {} dispatches w{}",
+                            t.frame, double(stamps[0]) * period_ms, double(stamps[t.used - 1]) * period_ms,
+                            t.cpu_s * 1000.0, t.cpu_end_s * 1000.0, gap_ms, cpu_gap_ms, draws, dispatches, width);
+            }
+            if (t.frame >= gpu_time_first_frame + 3 && t.frame < gpu_time_first_frame + 5) { // DIAG-GT7-749
+                static const bool on = std::getenv("SHADGT_DIAG_GPU_FRAME") != nullptr;
+                for (u32 i = 0; on && i + 1 < t.used && i < t.segments.size(); ++i) {
+                    const GpuSegment& g = t.segments[i];
+                    std::fprintf(stderr, "[gf] f%llu %.3f %.3f | %u>%u | %u draws %ux%ux%u ps %llx | %u cs %llx | %u up %llu KB |%s\n",
+                                 (unsigned long long)t.frame, double(stamps[i] % 1000000000000ull) * period_ms,
+                                 double(stamps[i + 1] - stamps[i]) * period_ms, g.opened, g.closed, g.draws, g.width, g.height, g.layers,
+                                 (unsigned long long)g.max_prims_ps, g.dispatches, (unsigned long long)g.max_groups_cs, g.uploads,
+                                 (unsigned long long)(g.upload_bytes >> 10), g.note.c_str());
+                }
+            }
+            if (static const bool on = std::getenv("SHADGT_DIAG_GPU_FRAME") != nullptr; on) { // DIAG-GT7-754: long steps of every picture
+                for (u32 i = 0; i + 1 < t.used && i < t.segments.size(); ++i) {
+                    const GpuSegment& g = t.segments[i];
+                    const double ms = double(stamps[i + 1] - stamps[i]) * period_ms;
+                    if (ms < (g.draws ? 2.0 : 0.6)) continue;
+                    std::fprintf(stderr, "[gl] f%llu %.3f %.3f | %u>%u | %u draws %ux%ux%u ps %llx | %u cs %llx |%s\n", (unsigned long long)t.frame,
+                                 double(stamps[i] % 1000000000000ull) * period_ms, ms, g.opened, g.closed, g.draws, g.width, g.height, g.layers,
+                                 (unsigned long long)g.max_prims_ps, g.dispatches, (unsigned long long)g.max_groups_cs, g.note.c_str());
+                }
+            }
             auto& st = gpu_time_stats;
             ++st.lists;
             st.busy_ms += list_ms;
             st.max_list_ms = std::max(st.max_list_ms, list_ms);
             st.max_gap_ms = std::max(st.max_gap_ms, gap_ms);
+            for (u32 i = 0; i + 1 < t.used && i < t.segments.size(); ++i) {
+                const GpuSegment& g = t.segments[i];
+                const u64 target = g.draws ? u64{g.width} << 32 | u64{g.height} << 8 | g.layers : 0;
+                const u64 program = g.draws        ? g.max_prims_ps
+                                    : g.dispatches ? g.max_groups_cs
+                                                   : u64{g.opened & 0xffff} << 16 | (g.closed & 0xffff);
+                auto& kind = gpu_time_kinds[{target, program, g.draws ? 1u : g.dispatches ? 2u : 0u}];
+                kind.ms += double(stamps[i + 1] - stamps[i]) * period_ms;
+                ++kind.count;
+                kind.draws += g.draws;
+                kind.dispatches += g.dispatches;
+            }
             // The slowest segments of a slow list (or after a long gap), with what they held.
             std::vector<std::pair<double, u32>> segs;
             for (u32 i = 0; i + 1 < t.used && i < t.segments.size(); ++i) {
@@ -529,6 +615,30 @@ void NativeRenderer::GpuTimeCollect() {
                     "{:.2f} ms, longest gap between lists {:.2f} ms, {} slow lists logged",
                     st.lists, st.busy_ms, st.max_list_ms, st.max_gap_ms, st.slow);
         st = {};
+        const double frames = double(std::max<u64>(1, frame - gpu_time_first_frame));
+        gpu_time_first_frame = frame;
+        std::vector<std::pair<std::array<u64, 3>, GpuKind>> kinds(gpu_time_kinds.begin(),
+                                                                  gpu_time_kinds.end());
+        std::ranges::sort(kinds, [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+        double all = 0.0;
+        u64 segments = 0;
+        for (const auto& [key, kind] : kinds) {
+            all += kind.ms;
+            segments += kind.count;
+        }
+        LOG_WARNING(Render_Vulkan, "GPU-KINDS {:.0f} frames: {:.2f} ms a frame in {:.0f} segments, {} kinds",
+                    frames, all / frames, segments / frames, kinds.size());
+        for (size_t i = 0; i < std::min<size_t>(kinds.size(), 70); ++i) {
+            const auto& [key, kind] = kinds[i];
+            LOG_WARNING(Render_Vulkan,
+                        "GPU-KIND {:.3f} ms, {:.1f} times: {} {}x{}x{} {:#x}, {:.1f} draws, {:.1f} dispatches",
+                        kind.ms / frames, kind.count / frames,
+                        key[2] == 1 ? "draw" : key[2] == 2 ? "compute" : "none", key[0] >> 32,
+                        key[0] >> 8 & 0xffffff, key[0] & 0xff, key[1], kind.draws / frames,
+                        kind.dispatches / frames);
+        }
+        gpu_time_kinds.clear();
+        gpu_time_trace = 200;
         gpu_timing_report = now;
     }
 }
@@ -641,7 +751,7 @@ void NativeRenderer::BindGraphics(Stream& s, const GraphicsPipeline& pipeline,
             if (binder) {
                 s.binding_commands_stale = true; // FEAT-SGT-022: the binder may be using them
             } else {
-                s.binding_commands.Invalidate();
+                s.bind->binding_commands.Invalidate();
             }
         }
         s.so_epoch = s.pipelines.InvalidationEpoch();
@@ -822,10 +932,19 @@ void NativeRenderer::EndRendering(u32 reason, [[maybe_unused]] std::source_locat
         Ctx().stream.cmd.endRendering();
         Ctx().stream.rendering = false;
     }
-    if (occlusion && occlusion->book.HasPending()) {
+    HoldOpenFeedback(Ctx().stream); // PERF-GT7-426
+    // FIX-GT7-447: not into the compute queue's list (PERF-GT7-318): the graphics list, which counted, would never copy
+    // them, and its glares read an old answer.
+    if (occlusion && !in_async && occlusion->book.HasPending()) {
         FlushOcclusion(); // FIX-SGT-314
     }
 }
+
+#ifdef RYGT_VR_DEV
+namespace RytyVr {
+bool DevWord(const char* word);
+}
+#endif
 
 namespace {
 /// FIX-SGT-357: set by the renderer before its first OcclusionPredicationOn: false on AMD GPUs.
@@ -863,6 +982,15 @@ void NativeRenderer::SetPredication(const GuestPredication& predication) {
     }
     auto& o = *occlusion;
     o.predicate = OcclusionQueryBook::NoSlot;
+#ifdef RYGT_VR_DEV
+    // DIAG-GT7-444: every tested glare drawn (word "glareall") or none (word "glarenone").
+    if (RytyVr::DevWord("glareall")) return;
+    if (predication.op == 1 && RytyVr::DevWord("glarenone")) {
+        o.predicate = OcclusionPredication::Slots;
+        o.inverted = false;
+        return;
+    }
+#endif
     // Only a ZPASS count is followed; a continued predication (several queries combined) or
     // another operation draws as before.
     if (predication.op != 1 || predication.continued) {
@@ -887,12 +1015,15 @@ void NativeRenderer::SetPredication(const GuestPredication& predication) {
 void NativeRenderer::FlushOcclusion() {
     auto& o = *occlusion;
     const Stream& s = Ctx().stream;
-    if (!s.list || s.rendering || s.hud) {
+    if (!s.list || s.rendering || s.hud || in_async) {
         return;
     }
     o.book.TakePending(o.flushes);
     const CmdBuf cmd{s.cmd};
     const vk::Buffer words{Handle<VkBuffer_T>(o.words->NativeHandle())};
+#ifdef RYGT_VR_DEV
+    cmd.fillBuffer(words, u64{OcclusionPredication::Slots} * sizeof(u32), sizeof(u32), 0); // DIAG-GT7-444
+#endif
     const auto barrier = [&](vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
                              vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access) {
         const vk::MemoryBarrier2 memory{.srcStageMask = src_stage,
@@ -922,16 +1053,82 @@ void NativeRenderer::FlushOcclusion() {
         }
     };
     using Fill = OcclusionQueryBook::Fill;
-    runs([](const auto& f) { return f.fill == Fill::Query; },
-         [&](u32 first, u32 count) {
-             cmd.copyQueryPoolResults(o.pool, first, count, words, u64(first) * sizeof(u32),
-                                      sizeof(u32), vk::QueryResultFlagBits::eWait);
-         });
+    const int mode = OcclusionMode(); // PERF-GT7-351
+    if (mode == 3) {
+        runs([](const auto&) { return true; }, [&](u32 first, u32 count) {
+            cmd.fillBuffer(words, u64(first) * sizeof(u32), u64(count) * sizeof(u32), 1);
+        });
+    } else if (mode == 1) {
+        const auto counted = [](const auto& f) { return f.fill == Fill::Query; };
+        runs(counted, [&](u32 first, u32 count) { // a count that is not there is left at 1: drawn
+            cmd.fillBuffer(words, u64(first) * sizeof(u32), u64(count) * sizeof(u32), 1);
+        });
+        // Before every command, not only before copies: else the copy reads the counts too early
+        // (24,864 of 25,000 were not there; with this 36 of 25,000).
+        barrier(vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eMemoryWrite,
+                vk::PipelineStageFlagBits2::eAllCommands,
+                vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
+        runs(counted, [&](u32 first, u32 count) {
+            cmd.copyQueryPoolResults(o.pool, first, count, words, u64(first) * sizeof(u32),
+                                     sizeof(u32), vk::QueryResultFlags{});
+        });
+#ifdef RYGT_VR_DEV
+        // SHADGT_OCCLUSION_CHECK=1: are the counts there without the wait, right away and one flush later?
+        static const bool check = std::getenv("SHADGT_OCCLUSION_CHECK") != nullptr;
+        if (check) {
+            constexpr u32 Slots = OcclusionPredication::Slots;
+            static const auto told = device->CreateBuffer({.size = Slots * 4 * sizeof(u32),
+                                                           .usage = Native::Rhi::BufferUsageTransferDst,
+                                                           .memory = Native::Rhi::MemoryKind::Readback,
+                                                           .name = "occlusion check"});
+            static std::array<std::array<bool, Slots>, 2> asked{};
+            static std::array<std::array<u64, 3>, 2> sums{}; // not there, hidden, visible
+            const auto* const seen = static_cast<const volatile u32*>(static_cast<const void*>(told->Mapped()));
+            const auto ask = [&](u32 round, u32 first, u32 count) {
+                for (u32 slot = first; slot < first + count; ++slot) { // its answer of a turn of the slots ago
+                    const u32 at = (round * Slots + slot) * 2;
+                    if (asked[round][slot]) ++sums[round][seen[at + 1] == 0 ? 0 : seen[at] == 0 ? 1 : 2];
+                    asked[round][slot] = true;
+                    const auto& n = sums[round];
+                    if (const u64 all = n[0] + n[1] + n[2]; all != 0 && all % 5000 == 0) {
+                        LOG_WARNING(Render_Vulkan, "PERF-GT7-351: {}: {} counts: {} hidden, {} visible, {} not there",
+                                    round ? "a flush later" : "right away", all, n[1], n[2], n[0]);
+                    }
+                }
+                cmd.copyQueryPoolResults(o.pool, first, count,
+                                         vk::Buffer{Handle<VkBuffer_T>(told->NativeHandle())},
+                                         u64(round * Slots + first) * 2 * sizeof(u32), 2 * sizeof(u32),
+                                         vk::QueryResultFlagBits::eWithAvailability);
+            };
+            runs(counted, [&](u32 first, u32 count) { ask(0, first, count); });
+            for (const u32 slot : o.resets) ask(1, slot, 1);
+        }
+#endif
+    } else {
+        runs([](const auto& f) { return f.fill == Fill::Query; },
+             [&](u32 first, u32 count) {
+                 cmd.copyQueryPoolResults(o.pool, first, count, words, u64(first) * sizeof(u32),
+                                          sizeof(u32), vk::QueryResultFlagBits::eWait);
+             });
+    }
     runs([](const auto& f) { return f.fill == Fill::Visible; }, [&](u32 first, u32 count) {
         cmd.fillBuffer(words, u64(first) * sizeof(u32), u64(count) * sizeof(u32), 1);
     });
-    runs([](const auto& f) { return f.reset; },
-         [&](u32 first, u32 count) { cmd.resetQueryPool(o.pool, first, count); });
+    if (mode == 1) { // the ones of the flush before: without the wait a reset may overtake the copy
+        for (size_t i = 0; i < o.resets.size();) {
+            size_t end = i + 1;
+            while (end < o.resets.size() && o.resets[end] == o.resets[end - 1] + 1) ++end;
+            cmd.resetQueryPool(o.pool, o.resets[i], u32(end - i));
+            i = end;
+        }
+        o.resets.clear();
+        for (const auto& f : o.flushes) {
+            if (f.reset) o.resets.push_back(f.slot);
+        }
+    } else if (mode != 3) {
+        runs([](const auto& f) { return f.reset; },
+             [&](u32 first, u32 count) { cmd.resetQueryPool(o.pool, first, count); });
+    }
     barrier(vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
             vk::PipelineStageFlagBits2::eConditionalRenderingEXT,
             vk::AccessFlagBits2::eConditionalRenderingReadEXT);
@@ -1010,7 +1207,9 @@ void NativeRenderer::BeginRendering(const RenderState& state) {
         .clearValue = vk::ClearValue{.depthStencil =
                                          vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
     };
+    const auto rates = RytyVr::PassRates(state.width, state.height, state.num_layers, db.has_depth && !state.full_detail); // FEAT-GT7-300
     s.cmd.beginRendering(vk::RenderingInfo{
+        .pNext = rates ? &*rates : nullptr,
         .renderArea{.offset = {0, 0}, .extent = {state.width, state.height}},
         .layerCount = state.num_layers,
         .colorAttachmentCount = state.num_color_attachments,
@@ -1057,7 +1256,23 @@ void NativeRenderer::FlushFeedbackHold(void* stream) {
     });
 }
 
+/// PERF-GT7-426: the pass that read its own depth is over: the layout change back waits for the next command.
+void NativeRenderer::HoldOpenFeedback(Stream& s) {
+    if (!s.fb_open) return;
+    s.fb_open = false;
+    s.fb_held = true;
+    s.buffers_written = true; // as after each such draw before
+    if (CommandRing* ring = s.cmd.Ring()) ring->SetPreRecord(&FlushFeedbackHold, &s);
+}
+
 void NativeRenderer::ReleaseFeedbackHold(Stream& s) {
+    if (s.fb_open) {
+        if (s.rendering) {
+            s.cmd.endRendering();
+            s.rendering = false;
+        }
+        HoldOpenFeedback(s);
+    }
     if (!s.fb_held) return;
     if (CommandRing* ring = s.cmd.Ring()) ring->SetPreRecord(nullptr, nullptr);
     FlushFeedbackHold(&s);
@@ -1102,8 +1317,13 @@ void NativeRenderer::GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> 
     const bool repeat = skip_repeats && images.empty() && ring && s.full_barrier_ring == ring &&
                         s.full_barrier_mark == ring->Recorded();
     if (!repeat) {
+        // PERF-GT7-342: the ring's list between graphics lists does not wait for what they draw. What it
+        // needs of them it waits for by semaphore (async_wait), as on a queue of its own.
+        const bool beside = in_async && async_same_queue;
         const vk::MemoryBarrier2 barrier{
-            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcStageMask = beside ? vk::PipelineStageFlagBits2::eComputeShader |
+                                         vk::PipelineStageFlagBits2::eAllTransfer
+                                   : vk::PipelineStageFlags2{vk::PipelineStageFlagBits2::eAllCommands},
             .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
             .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
             .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
@@ -1115,7 +1335,7 @@ void NativeRenderer::GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> 
             .pImageMemoryBarriers = images.data(),
         }, where);
     }
-    GpuTimeMark(s); // DIAG-GT7-001
+    GpuTimeMark(s, where.line()); // DIAG-GT7-001
     s.full_barrier_ring = ring; // PERF-SGT-447
     if (ring) s.full_barrier_mark = ring->Recorded();
     // PERF-SGT-466
@@ -1128,9 +1348,51 @@ void NativeRenderer::GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> 
     FlushWritebacks();
 }
 
+// PERF-GT7-319 (SHADGT_COMPUTE_BARRIERS=1): the barrier between two dispatches when only dispatches were
+// recorded since the last full one: compute and copies wait for compute and copies. What was noted as written
+// stays noted, so the next draw asks for a full barrier, whose first scope takes in all of them.
+bool NativeRenderer::ComputeBarrier(Stream& s, bool recorded) {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_COMPUTE_BARRIERS");
+        return env && env[0] == '1';
+    }();
+    if (!on || recorded || s.commands == 0 || s.run_commands != s.commands ||
+        s.run_serial != s.resource_recording_serial || s.rendering || s.fb_held || !writebacks.empty() ||
+        !s.attach_dirty.entries.empty()) {
+        return false;
+    }
+    EndRendering();
+    ++s.resource_recording_serial;
+    constexpr auto stages =
+        vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eAllTransfer;
+    const vk::MemoryBarrier2 barrier{
+        .srcStageMask = stages,
+        .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+        .dstStageMask = stages,
+        .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+    };
+    s.cmd.pipelineBarrier2(vk::DependencyInfo{
+        .memoryBarrierCount = 1,
+        .pMemoryBarriers = &barrier,
+    });
+    GpuTimeMark(s, __LINE__);
+    s.run_texels.Clear();
+    return true;
+}
+
 void NativeRenderer::PassBarrier(std::source_location where) {
     Stream& s = Ctx().stream;
     EndRendering(0, where);
+    // PERF-GT7-734 (SHADGT_TARGET_ORDER): NVIDIA's cards draw into a picture in the order of the commands, across passes too.
+    // The pictures stay marked as drawn, so whatever reads them still waits. Vulkan itself asks for the barrier.
+    static const bool order_only = [this] {
+        const char* env = std::getenv("SHADGT_TARGET_ORDER");
+        return !(env && env[0] == '0') && r.instance.GetVendorID() == 0x10DE;
+    }();
+    if (order_only && RytyVr::SceneRuns() && RytyVr::Ab::Side('o')) {
+        NATIVE_DIAGNOSTIC(++stats.passes_unblocked);
+        return;
+    }
     constexpr auto stages = vk::PipelineStageFlagBits2::eColorAttachmentOutput |
                             vk::PipelineStageFlagBits2::eEarlyFragmentTests |
                             vk::PipelineStageFlagBits2::eLateFragmentTests;

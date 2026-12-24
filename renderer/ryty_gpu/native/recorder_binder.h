@@ -25,10 +25,17 @@
 #include <stop_token>
 #include <thread>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
 
+#include "common/light_wait.h"
+#include "common/slow_stage.h"
+#include "common/sampling_profiler.h"
 #include "common/thread.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
 
@@ -38,7 +45,7 @@ template <typename Job>
 class RecorderBinder {
 public:
     using RunFn = void (*)(void* owner, Job& job, Vulkan::CommandRing& ring);
-    static constexpr std::uint64_t Slots = 64;          ///< jobs made and not yet run
+    static constexpr std::uint64_t Slots = 128;         ///< jobs made and not yet run
     static constexpr std::uint64_t EndSlots = 1u << 14; ///< jobs run and not yet replayed
 
     RecorderBinder(void* owner_, RunFn run_) : owner{owner_}, run{run_} {
@@ -58,17 +65,32 @@ public:
     /// behind for its slots).
     Job& Next() {
         const std::uint64_t seq = made.load(std::memory_order_relaxed) + 1;
-        while (seq - done.load(std::memory_order_acquire) > Slots ||
-               seq - replayed.load(std::memory_order_acquire) > EndSlots) {
-            Pause();
+        // PERF-GT7-420: the other threads write these two with every job, so each look is a miss: only when
+        // what was seen last doesn't do.
+        while (seq - done_seen > Slots || seq - replayed_seen > EndSlots) {
+            done_seen = done.load(std::memory_order_acquire);
+            replayed_seen = replayed.load(std::memory_order_acquire);
+            if (seq - done_seen > Slots || seq - replayed_seen > EndSlots) {
+                Pause();
+            }
         }
         return jobs[seq % Slots];
     }
 
     /// Recorder: hands over the job Next() returned; its number.
     std::uint64_t Push() {
-        const std::uint64_t seq = made.fetch_add(1, std::memory_order_relaxed) + 1;
+        const std::uint64_t seq = made.load(std::memory_order_relaxed) + 1; // only this thread writes it
+        made.store(seq, std::memory_order_relaxed);
+#ifdef _WIN32
+        {
+            // PERF-GT7-420: no fence here; the binder, which hardly ever sleeps, has every processor do one
+            // before its last look (FlushProcessWriteBuffers in Loop).
+            published.store(seq, std::memory_order_release);
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+        }
+#else
         published.store(seq, std::memory_order_seq_cst);
+#endif
         if (sleeping.load(std::memory_order_seq_cst)) {
             wake.fetch_add(1, std::memory_order_release);
             wake.notify_one();
@@ -111,6 +133,14 @@ public:
         }
     }
 
+    /// Recorder: the same, without a look at what the binder writes when that was far enough before.
+    void WaitDoneSeen(std::uint64_t seq) {
+        if (done_seen < seq) {
+            WaitDone(seq);
+            done_seen = done.load(std::memory_order_relaxed);
+        }
+    }
+
     /// Command thread, after WaitDone(seq): where job seq's commands end in Ring().
     std::uint64_t End(std::uint64_t seq) const noexcept {
         return ends[seq % EndSlots];
@@ -136,18 +166,22 @@ private:
 
     void Loop(std::stop_token stop) {
         Common::SetCurrentThreadName("shadGT:Binder");
+        Common::SamplingProfiler::RegisterCurrentThread("Binder"); // DIAG-048
         Common::ClaimRendererCore(Common::RendererCore::Binder); // PERF-SGT-301
         std::uint64_t next = 1;
         while (!stop.stop_requested()) {
             if (published.load(std::memory_order_acquire) < next) {
                 // The recorder hands jobs over steadily while it works: spin before sleeping.
                 std::uint32_t turns = 0;
-                while (published.load(std::memory_order_acquire) < next && ++turns < 8192) {
-                    Pause();
+                while (published.load(std::memory_order_acquire) < next && turns < 8192) {
+                    turns += Common::LightPause(published, next - 1); // PERF-GT7-314
                 }
                 if (published.load(std::memory_order_acquire) < next) {
                     const std::uint32_t seen = wake.load(std::memory_order_acquire);
                     sleeping.store(true, std::memory_order_seq_cst);
+#ifdef _WIN32
+                    FlushProcessWriteBuffers(); // PERF-GT7-420
+#endif
                     if (published.load(std::memory_order_seq_cst) < next &&
                         !stop.stop_requested()) {
                         wake.wait(seen, std::memory_order_acquire);
@@ -156,7 +190,10 @@ private:
                 }
                 continue;
             }
+            static Common::SlowStage slow{Common::SlowSetting("SHADGT_SLOW_BINDER")}; // DIAG-GT7-322
+            slow.Begin();
             run(owner, jobs[next % Slots], ring);
+            slow.End();
             ends[next % EndSlots] = ring.FinishJob();
             done.store(next, std::memory_order_release);
             ++next;
@@ -175,6 +212,7 @@ private:
                    : Publication::PerCommand;
     }()};
     std::atomic<std::uint64_t> made{0}; ///< written by the recorder only
+    std::uint64_t done_seen{0}, replayed_seen{0}; ///< the recorder's own (PERF-GT7-420)
     alignas(64) std::atomic<std::uint64_t> published{0};
     alignas(64) std::atomic<std::uint64_t> done{0};
     alignas(64) std::atomic<std::uint64_t> replayed{0};

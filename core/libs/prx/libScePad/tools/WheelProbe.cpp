@@ -35,6 +35,7 @@ bool IsWheel(int index) {
     const Uint16 product = SDL_JoystickGetDeviceProduct(index);
     if (vendor == 0x346E || vendor == 0x0EB7) return true;
     if (vendor == 0x36E6 && product == 0x400D) return true;  // FIX-RT-167
+    if (vendor == 0x16D0 && product == 0x0D66) return true;  // FIX-RT-169: Simucube Link Hub
     if (vendor == 0x3670 && product >= 0x0500 && product <= 0x0502) return true; // Simagic Alpha EVO
     if (vendor == 0x044F) { // Thrustmaster, but not its gamepads, flight sticks and throttles
         const SDL_JoystickType type = SDL_JoystickGetDeviceType(index);

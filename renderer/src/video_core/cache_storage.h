@@ -23,6 +23,10 @@ namespace Storage {
 /// FIX-018/020's marks: up to which stored permutation each program was translated before a fix.
 [[nodiscard]] std::filesystem::path RetranslationMarksPath();
 
+/// FEAT-SGT-324: blobs of the directory store that couldn't be written in this session (a full disk
+/// or a locked file), so the preparation tour can tell whether what it recorded was stored.
+[[nodiscard]] u64 BlobWriteFailures();
+
 /// SHD-010 leaves another build's translations in the store (SHADGT_KEEP_SHADER_CACHE=1, or a build
 /// that knows neither its commit nor its description).
 [[nodiscard]] bool StoreMayHoldOtherBuilds();
