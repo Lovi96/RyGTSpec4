@@ -56,7 +56,7 @@ which the RyGT launcher sets from GT7's options (and its Advanced page, per game
   `SHADGT_FAST_FLIPS=0` restores presentation on vblank ticks. The explicit `=1` override is still
   available; other rendering modes and frame generation keep their previous default.
 - Race rate (FEAT-GT7-317, `SHADGT_RACE_RATE`, the launcher's Race frame rate above 60;
-  experimental, GT7 1.71 only): GT7 takes one step of its race per vblank, always 1/59.94 s long, so
+  experimental, GT7 1.71 and 1.73): GT7 takes one step of its race per vblank, always 1/59.94 s long, so
   60 Hz was the most it could show and a faster vblank only sped it up. With `30` to `240` (`60` is
   the game's own) an offline race shows up to that many pictures a second at its normal speed, each
   with a race step of its own that is as long as the pictures are, or with two or more where that

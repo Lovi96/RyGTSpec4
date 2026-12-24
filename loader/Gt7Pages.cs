@@ -411,10 +411,9 @@ namespace RyGT
             graphics.Controls.Add(fpsRow);
             var fpsNote = noteLabel();
             fpsNote.ForeColor = Dark.AccentText;
-            fpsNote.Text = "Above 60 fps is experimental and works in offline races in GT7 1.71. The race is then worked out " +
-                           "anew for every picture, which needs a fast processor; with one that is too slow it goes on at 60. " +
-                           "Menus, replays and online races stay at 60, and so does GT7 1.73 for now. The headset has a race " +
-                           "rate of its own.";
+            fpsNote.Text = "Above 60 fps is experimental and works in offline races. The race is then worked out anew for every " +
+                           "picture, which needs a fast processor; with one that is too slow it goes on at 60. Menus, replays " +
+                           "and online races stay at 60. The headset has a race rate of its own.";
             graphics.Controls.Add(fpsNote);
             fpsLock.SelectedIndex = Array.IndexOf(RaceFrameRates, OfferedRaceFrameRate(ReadIntSetting("GPU", "race_fps_lock", 30)));
             fpsNote.Visible = RaceFrameRates[fpsLock.SelectedIndex] > 60;

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// FEAT-GT7-317 (SHADGT_RACE_RATE): GT7 1.71's races show 30 to 240 pictures a second at their normal
-// speed, each with a race step of its own. What the game's refresh clock (VideoOut) has to know of it; the
-// hooks are in gt7_race_rate.inl.
+// FEAT-GT7-317 (SHADGT_RACE_RATE): GT7's races (updates 1.71 and 1.73) show 30 to 240 pictures a second at
+// their normal speed, each with a race step of its own. What the game's refresh clock (VideoOut) has to know
+// of it; the hooks are in gt7_race_rate.inl.
 
 #pragma once
 
