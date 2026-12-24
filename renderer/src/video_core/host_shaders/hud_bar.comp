@@ -205,9 +205,14 @@ void main() {
         // FIX-GT7-863: the instructor can displace Retry/Exit. Require
         // strokes on both sides of centre and the dimmer across the race.
         // A countdown or the pit controls leave the sides uncovered.
-        if (s.z == 0.0 && result.z > 0.30 && bitCount(finish_strokes) >= 3 &&
+        // FIX-GT7-865: Retry/Exit fades out before the instructor appears.
+        // The place is already visible. Require the same faint dimmer
+        // above it and on both sides, not the opaque challenge banner.
+        const float finish_dimmer = 0.03;
+        if (s.z == 0.0 && result.z > finish_dimmer && bitCount(finish_strokes) >= 3 &&
             (finish_strokes & 0xffu) != 0u && (finish_strokes & 0xff00u) != 0u &&
-            Coverage(vec2(0.20, 0.50)) > 0.03 && Coverage(vec2(0.80, 0.50)) > 0.03) {
+            Coverage(vec2(0.20, 0.50)) > finish_dimmer &&
+            Coverage(vec2(0.80, 0.50)) > finish_dimmer) {
             s.z = -1.0;
         }
         state = s;
