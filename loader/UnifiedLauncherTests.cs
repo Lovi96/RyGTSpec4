@@ -1513,6 +1513,20 @@ namespace RyGT
             return names;
         }
 
+        static void SophyTrackChecks() // FEAT-GT7-333
+        {
+            const string name = "SHADGT_GT7_SOPHY_OFFICIAL_TRACKS";
+            var env = new List<EnvVar> { new EnvVar { Enabled = true, Name = "RYGT_KEPT", Value = "1" } };
+            Check(LoaderForm.SophyOfficialOnly(env), "Sophy only on official layouts: on by default");
+            LoaderForm.SetSophyOfficialOnly(env, false);
+            Check(env.Count == 2 && env[1].Name == name && env[1].Enabled && env[1].Value == "0" && !LoaderForm.SophyOfficialOnly(env),
+                  "Sophy only on official layouts: off is the renderer's 0");
+            env[1].Enabled = false;
+            Check(LoaderForm.SophyOfficialOnly(env), "Sophy only on official layouts: a variable that is off does not count");
+            LoaderForm.SetSophyOfficialOnly(env, true);
+            Check(env.Count == 1 && env[0].Name == "RYGT_KEPT", "Sophy only on official layouts: on leaves no variable, others stay");
+        }
+
         static void VrDetailChecks() // FEAT-GT7-899
         {
             var env = new List<EnvVar> { new EnvVar { Enabled = true, Name = "RYGT_A", Value = "1" }, new EnvVar { Enabled = false, Name = VrDetail.Cars, Value = "2" },
@@ -1832,6 +1846,7 @@ namespace RyGT
                 PowerPackChecks(root);
                 RigChecks(root);
                 VrDetailChecks();
+                SophyTrackChecks();
                 AccentChecks();
                 FontChecks();
                 FormChecks(root);

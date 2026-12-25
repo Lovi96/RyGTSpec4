@@ -84,6 +84,7 @@ u8* g_base = nullptr;
 FrameFn g_frame_original = nullptr;
 std::string g_ps5;
 bool g_all_tracks = false;
+bool g_official_only = true; // FEAT-GT7-333
 bool g_sign = true; // FEAT-GT7-467
 std::atomic<int> g_driven_count{0}; // FEAT-GT7-468: for the sign in the headset
 std::FILE* g_log = nullptr;
@@ -175,6 +176,26 @@ CourseNumbers ReadCourseNumbers(u64 race) {
     if (n.a <= 0 || n.a > 100000) n.a = -1;
     if (n.b <= 0 || n.b > 100000) n.b = -1;
     return n;
+}
+
+// FEAT-GT7-333: layouts of Sophy's training that Polyphony never lets her race on, neither in GT7's custom and
+// world races nor in the Power Pack. On High Speed Ring reversed her cars weave and spin.
+bool TrainedButNotOffered(int course) {
+    switch (course) {
+    case 451:  // Tokyo Expressway, East Counterclockwise
+    case 601:  // Dragon Trail, Seaside reversed
+    case 747:  // Deep Forest reversed
+    case 837:  // Fuji, Short Course
+    case 853:  // Dragon Trail, Gardens reversed
+    case 898:  // Autopolis, Shortcut Course
+    case 1034: // Trial Mountain reversed
+    case 1069: // High Speed Ring reversed
+    case 1328: // Eiger Nordwand reversed
+    case 1339: // Nuerburgring Endurance reversed
+        return true;
+    default:
+        return false;
+    }
 }
 
 // The race's track: a centre line and two edges, each point with its distance along the track.
@@ -299,6 +320,14 @@ DWORD WINAPI Thread(void*) {
                     std::fprintf(stderr, "[sophy] FEAT-GT7-464: Sophy was not trained on this track (number %d or %d): the game's own drivers\n",
                                  track.course, track.course_other);
                 }
+                std::lock_guard lock(g.mutex);
+                g.race_failed = true;
+                continue;
+            }
+            if (!g_all_tracks && g_official_only &&
+                (TrainedButNotOffered(track.course) || TrainedButNotOffered(track.course_other))) {
+                std::fprintf(stderr, "[sophy] FEAT-GT7-333: GT7 does not offer Sophy on this track (number %d or %d): the game's own drivers\n",
+                             track.course, track.course_other);
                 std::lock_guard lock(g.mutex);
                 g.race_failed = true;
                 continue;
@@ -626,6 +655,7 @@ void Install(u8* exe_base) {
     g_base = exe_base;
     g_ps5 = ps5;
     if (const char* all = std::getenv("SHADGT_GT7_SOPHY_ALL_TRACKS")) g_all_tracks = all[0] == '1' && !all[1];
+    if (const char* official = std::getenv("SHADGT_GT7_SOPHY_OFFICIAL_TRACKS")) g_official_only = !(official[0] == '0' && !official[1]);
     if (const char* sign = std::getenv("SHADGT_GT7_SOPHY_SIGN")) g_sign = !(sign[0] == '0' && !sign[1]);
     const auto matches = [&](u64 va, const auto& bytes) {
         return Readable(Game(va), sizeof(bytes)) && std::memcmp(reinterpret_cast<const void*>(Game(va)), bytes, sizeof(bytes)) == 0;
