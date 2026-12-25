@@ -198,6 +198,23 @@ bool TrainedButNotOffered(int course) {
     }
 }
 
+// FIX-GT7-338: layouts of the Power Pack's Sophy races that are not in the list of her training. She drives them on the PS5.
+bool InPowerPackOnly(int course) {
+    switch (course) {
+    case 4:    // Daytona, Tri-Oval
+    case 122:  // Willow Springs, Big Willow
+    case 351:  // Tokyo Expressway, Central Clockwise
+    case 453:  // Sardegna, Windmills
+    case 599:  // Sardegna, Windmills reversed
+    case 1292: // Grand Valley, Highway 1
+    case 1299: // Grand Valley, South
+    case 1309: // Lake Louise, Long Track
+        return true;
+    default:
+        return false;
+    }
+}
+
 // The race's track: a centre line and two edges, each point with its distance along the track.
 bool ReadTrack(u64 course, Track& track) {
     if (!Readable(course, 0x70)) return false;
@@ -313,7 +330,9 @@ DWORD WINAPI Thread(void*) {
                 }
                 std::fprintf(stderr, "[sophy] FEAT-GT7-464: the PS5 program and the network are loaded (%.2f s)\n", Seconds() - t);
             }
-            if (!g_all_tracks && !core.Knows(track.course) && !core.Knows(track.course_other)) {
+            // The second number can be another one (15 on Tokyo's 351), so it only counts here when the first is missing.
+            const bool power_pack = InPowerPackOnly(track.course >= 0 ? track.course : track.course_other);
+            if (!g_all_tracks && !power_pack && !core.Knows(track.course) && !core.Knows(track.course_other)) {
                 if (track.course < 0 && track.course_other < 0) {
                     std::fprintf(stderr, "[sophy] FIX-GT7-466: this race's track number could not be read: the game's own drivers\n");
                 } else {

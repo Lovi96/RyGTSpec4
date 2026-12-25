@@ -2985,7 +2985,7 @@ namespace RyGT
                 try { there = File.Exists(Path.Combine(folder, file)); } catch { }
                 if (!there) return "Not found in this folder: " + file + ". Sophy stays off.";
             }
-            return "All three files are there: Sophy drives the computer cars on the tracks it knows.";
+            return "All three files are there: Sophy drives the computer cars on the tracks she knows and those of the Power Pack.";
         }
 
         void AddSophyFolder(TableLayoutPanel files, bool ready)
