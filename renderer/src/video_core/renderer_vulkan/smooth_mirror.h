@@ -41,13 +41,16 @@ constexpr Choice ChoiceOf(u32 asked) {
     }
 }
 
-/// The steps GT7 was made to plan its picture larger by. Set once, before the game starts (Gt7WetMirrorSize).
+/// The width the game itself plans: GT7 512, GT Sport 1024 (FEAT-GTS-537, SHADGT_GTS_WET_MIRROR_SMOOTH; its picture is
+/// drawn and made smaller as GT7's is). Set once, before the game starts.
+inline u32 g_width = 512;
+/// The steps the game was made to plan its picture larger by. Set once, before the game starts (Gt7WetMirrorSize).
 inline u32 g_steps = 0;
 inline u32 Width() noexcept {
-    return 512u << g_steps;
+    return g_width << g_steps;
 }
 inline u32 Height() noexcept {
-    return 256u << g_steps;
+    return Width() / 2;
 }
 
 /// The samples a pixel, 1: off (also where the device cannot draw the two formats with that many).

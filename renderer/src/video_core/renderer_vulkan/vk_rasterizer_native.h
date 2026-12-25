@@ -878,6 +878,7 @@ private:
         vk::UniquePipeline seed; ///< copies the game's picture into every sample; made last
         VAddr color_address = 0, depth_address = 0; ///< whose contents they hold
         u64 color_frame = ~u64{0};
+        u64 depth_fill = 0; ///< the write clock of the last fill of the game's depth they have followed
     } smooth_mirror;
     bool MakeSmoothMirror(u32 samples);
     void SeedSmoothMirror(vk::ImageView game);
