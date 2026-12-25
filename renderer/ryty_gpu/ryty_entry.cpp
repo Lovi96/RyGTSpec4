@@ -967,8 +967,11 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
             // which Steam sets). The game now ends with TerminateProcess, without a Vulkan teardown.
             // A loader without the allow filter ignores it and leaves the layer out, as before.
             // DISABLE_VK_LAYER_VALVE_steam_overlay_1=1 keeps it out.
+            // FIX-SGT-498: the same for RivaTuner Statistics Server's layer (RTSS in its name), which was
+            // kept out too, so its overlay did not show at a native render resolution.
+            // DISABLE_RTSS_LAYER=1 keeps it out, as the DLSS plugin does (ryty_dlss.cpp).
             if (GetEnvironmentVariableW(L"VK_LOADER_LAYERS_ALLOW", nullptr, 0) == 0) {
-                SetEnvironmentVariableW(L"VK_LOADER_LAYERS_ALLOW", L"VK_LAYER_VALVE_steam_overlay");
+                SetEnvironmentVariableW(L"VK_LOADER_LAYERS_ALLOW", L"VK_LAYER_VALVE_steam_overlay,*RTSS*");
             }
         }
         if (HostIsConvertedGame()) {
