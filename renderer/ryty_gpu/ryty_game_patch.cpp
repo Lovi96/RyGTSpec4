@@ -460,7 +460,7 @@ void PS4_SYSV_ABI MiscCtorHook(void* self) {
 }
 
 // Memory for jump stubs within +-2 GB of the game's code, so its rel32 calls can reach them.
-u8* AllocNear(u8* base) {
+u8* AllocNear(u8* base, size_t size = 0x1000) {
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
     const u64 granularity = system.dwAllocationGranularity;
@@ -468,7 +468,7 @@ u8* AllocNear(u8* base) {
         for (const s64 sign : {-1, 1}) {
             const u64 address =
                 (reinterpret_cast<u64>(base) + sign * static_cast<s64>(distance)) & ~(granularity - 1);
-            if (void* memory = VirtualAlloc(reinterpret_cast<void*>(address), 0x1000,
+            if (void* memory = VirtualAlloc(reinterpret_cast<void*>(address), size,
                                             MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)) {
                 return static_cast<u8*>(memory);
             }
@@ -6519,7 +6519,8 @@ void InstallGt7RaceSignal(u8* base) {
     if (RaceStartSignalOn()) StartRaceSignal(); // GAME-006
 }
 
-#include "ryty_gpu/gt7_race_rate.inl" // FEAT-GT7-317
+#include "ryty_gpu/race_rate_frames.inl" // FEAT-GT7-317, FEAT-GTS-536
+#include "ryty_gpu/gt7_race_rate.inl"
 
 // FIX-GTS-531: a GT Sport replay never requests a start, so GAME-006 never counted it as running
 // and the renderer kept it out of play (FIX-GTS-516): each draw waited for its new pipeline
@@ -6565,6 +6566,11 @@ constexpr u8 kGtsOrgRaceBodyStart[] = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48,
                                        0xfb, 0x48, 0x8d, 0x0d, 0x10, 0x14, 0x44, 0x00};
 using GtsOrgRaceBodyFn = u64(PS4_SYSV_ABI*)(void*);
 GtsOrgRaceBodyFn g_gts_org_race_body = nullptr;
+bool g_gts_race_hook_installed = false;
+// FEAT-GTS-536: the module's frames, and whether an offline race is on the track, from its countdown to its finish, its
+// pause menu included.
+std::atomic<u64> g_gts_org_race_calls{0};
+std::atomic<bool> g_gts_offline_race{false};
 
 u64 PS4_SYSV_ABI GtsOrgRaceHook(void* self) {
     u8* const impl = *reinterpret_cast<u8* const*>(static_cast<u8*>(self) + 8);
@@ -6577,7 +6583,7 @@ u64 PS4_SYSV_ABI GtsOrgRaceHook(void* self) {
     // the trace). Read in the code (Ghidra), seen in play.
     static ReadCheck context_check, param_check;
     RaceTrace t;
-    bool running = false;
+    bool running = false, offline = false;
     if (const u8* p = Readable(context, 0x7f0, context_check)) {
         t.gate = p[0x68] != 0 && p[0x6b] == 0;
         t.requested = p[0xae];
@@ -6593,7 +6599,16 @@ u64 PS4_SYSV_ABI GtsOrgRaceHook(void* self) {
         running = t.gate && (t.requested != 0 || t.started != 0) && t.type != 3 && t.paused == 0;
         static ReadCheck frozen_check;
         if (const u8* f = Readable(impl + 0x7438, 1, frozen_check)) t.frozen = f[0];
+        // FEAT-GTS-536: R+0x730 the online race, null offline. With Impl+0x8d530 set the race takes as many steps
+        // as the time asks for, in a loop of its own (0x6311d0 in the eboot).
+        static ReadCheck online_check, steps_check;
+        const u8* const online = Readable(race + 0x730, 8, online_check);
+        const u8* const own_steps = Readable(impl + 0x8d530, 8, steps_check);
+        offline = t.gate && (t.requested != 0 || t.started != 0) && t.type != 3 && online && own_steps &&
+                  *reinterpret_cast<const u64*>(online) == 0 && *reinterpret_cast<const u64*>(own_steps) == 0;
     }
+    g_gts_offline_race.store(offline, std::memory_order_relaxed);
+    g_gts_org_race_calls.fetch_add(1, std::memory_order_relaxed);
     NoteRaceTrace("GT Sport", t, running);
     NoteRaceRunning(running, "GT Sport");
     NoteReplayPlaying(t);
@@ -6643,8 +6658,11 @@ void InstallGtsRaceStartSignal(u8* base) {
     VirtualProtect(lambda, sizeof(kGtsOrgRaceLambdaBytes), old_protect, &ignored);
     FlushInstructionCache(GetCurrentProcess(), lambda, sizeof(kGtsOrgRaceLambdaBytes));
     StartRaceSignal();
+    g_gts_race_hook_installed = true;
     std::fprintf(stderr, "[patch] GAME-006 GT Sport race start signal applied (org_race)\n");
 }
+
+#include "ryty_gpu/gts_race_rate.inl" // FEAT-GTS-536
 
 // GAME-003: GT7 culls its scenery with the code GT Sport uses. GT7 has two implementations of
 // PDIEXT::OcclusionCulling: OcclusionCullingCS, compute shaders whose answers (each object's
@@ -10699,15 +10717,15 @@ static void InstallGt7RetryWaits(u8* module) {
                  done, std::size(kWaits));
 }
 
-// FEAT-GT7-317
+// FEAT-GT7-317, FEAT-GTS-536
 bool Gt7RaceRate::Installed() {
-    return Gt7RaceRateHooks::g_installed;
+    return RaceRateFrames::g_installed;
 }
 u32 Gt7RaceRate::Refreshes() {
-    return Gt7RaceRateHooks::g_refresh_rate.load(std::memory_order_acquire);
+    return RaceRateFrames::g_refresh_rate.load(std::memory_order_acquire);
 }
 std::chrono::steady_clock::time_point Gt7RaceRate::Refresh(std::chrono::steady_clock::time_point due) {
-    return Installed() ? Gt7RaceRateHooks::Refresh(due) : due;
+    return Installed() ? RaceRateFrames::Refresh(due) : due;
 }
 // FIX-GT7-895
 bool Gt7RaceRate::HeadsetInstalled() {
@@ -10771,6 +10789,7 @@ void RytyApplyGamePatches() {
     Gt7RaceRateHooks::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-GT7-317
     Vulkan::Gt7LateFrames::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // PERF-SGT-501, after it
     InstallGtsRaceStartSignal(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-006
+    GtsRaceRateHooks::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-GTS-536
     InstallGt7CpuOcclusion(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-003
     InstallGt7JobIdle(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));      // GAME-008
     InstallGt7InvitationTicketFix(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FIX-GT7-320

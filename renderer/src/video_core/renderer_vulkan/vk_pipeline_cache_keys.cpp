@@ -245,7 +245,7 @@ bool PipelineCache::RefreshGraphicsKey() {
         key.num_color_attachments == 1 && key.num_samples == 1 && !db_enabled &&
         key.logic_op == AmdGpu::ColorControl::LogicOp::Copy &&
         !key.blend_controls[0].enable &&
-        regs.color_buffers[0].Height() == Gt7PauseBackdrop::CaptureHeight && Common::IsGt7() &&
+        Gt7PauseBackdrop::IsCaptureHeight(regs.color_buffers[0].Height()) && Common::IsGt7() &&
         Gt7MenuLayout::Is16By10(RytyDisplayAspect())) {
         const auto& color = key.color_buffers[0];
         const auto format = LiverpoolToVK::TrySurfaceFormat(color.data_format, color.num_format);
