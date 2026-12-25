@@ -1536,6 +1536,62 @@ namespace RyGT
             Check(VrDetail.SceneryValues.Length == VrDetail.SceneryNames.Length && VrDetail.SceneryValues[1] == VrDetail.SceneryDefault, "VR scenery detail: names and values go together");
         }
 
+        /// FEAT-GT7-334: the Game page's Power Pack switch: off at first, for GT7 only, one value with the Advanced page's
+        /// entry, and what the game is started with.
+        static void PowerPackChecks(string root)
+        {
+            const string name = "SHADGT_GT7_POWER_PACK";
+            var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+            string folder = Folder(root, "power-pack"), ini = GameInfo.GT7.IniPath(folder);
+            Put(Path.Combine(folder, "GT7.exe"), "MZ");
+            Put(Path.Combine(folder, "GTSport.exe"), "MZ");
+            Func<LoaderForm, Dictionary<string, System.Windows.Forms.Panel>> pagesOf = form =>
+                (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm).GetField("pages", flags).GetValue(form);
+            Func<LoaderForm, System.Windows.Forms.CheckBox> find = form =>
+                (System.Windows.Forms.CheckBox)pagesOf(form)["Game"].Controls.Find(name, true).SingleOrDefault();
+            // What StartGameGt7 gives the game from the saved settings.
+            Func<string> started = delegate
+            {
+                var start = new System.Diagnostics.ProcessStartInfo();
+                start.EnvironmentVariables.Remove(name);
+                typeof(LoaderForm).GetMethod("ConfigureDisplayLaunch", BindingFlags.NonPublic | BindingFlags.Static)
+                    .Invoke(null, new object[] { start, folder, GameInfo.GT7, new Settings(ini).Env });
+                return start.EnvironmentVariables[name];
+            };
+            using (var form = new LoaderForm(GameKind.GTSport, folder))
+                Check(find(form) == null, "GT Sport's Game page has no Power Pack switch");
+            using (var form = new LoaderForm(GameKind.GT7, folder))
+            {
+                var row = find(form);
+                Check(row != null && row.Enabled && !row.Checked && started() == null, "The Power Pack is off until switched on");
+                row.Checked = true;
+                Check(File.ReadAllLines(ini).Count(line => line == "env=1|" + name + "=1") == 1 && started() == "1", "Switched on: saved, and the game gets 1");
+            }
+            using (var form = new LoaderForm(GameKind.GT7, folder))
+            {
+                var row = find(form);
+                Check(row.Checked, "The saved Power Pack switch is shown on");
+                row.Checked = false;
+                Check(!File.ReadAllText(ini).Contains(name) && started() == null, "Switched off: its entry is gone, the game gets nothing");
+
+                // The Advanced page changed the same entry while the launcher was open.
+                var settings = (Settings)typeof(LoaderForm).GetMethod("SettingsOf", flags).Invoke(form, new object[] { GameKind.GT7 });
+                settings.Env.Add(new EnvVar { Enabled = true, Name = "RYGT_KEPT", Value = "2" });
+                settings.Env.Add(new EnvVar { Enabled = true, Name = name, Value = "1" });
+                form.ShowSettings("Display", false);
+                form.ShowSettings("Game", false);
+                typeof(System.Windows.Forms.Control).GetMethod("OnVisibleChanged", flags).Invoke(pagesOf(form)["Game"], new object[] { EventArgs.Empty });
+                Check(row.Checked, "Switched on in Advanced: the Game page shows it");
+                row.Checked = false;
+                Check(settings.Env.Count == 1 && settings.Env[0].Name == "RYGT_KEPT" && File.ReadAllText(ini).Contains("RYGT_KEPT=2"), "The other variables stay");
+            }
+            Func<string, bool, EnvVar> entry = (value, enabled) => new EnvVar { Enabled = enabled, Name = name, Value = value };
+            Check(!LoaderForm.PowerPackOn(new[] { entry("1", false) }, name) && !LoaderForm.PowerPackOn(new[] { entry("0", true) }, name) &&
+                  !LoaderForm.PowerPackOn(new[] { entry("", true) }, name) && !LoaderForm.PowerPackOn(new[] { entry("1", true), entry("0", true) }, name) &&
+                  LoaderForm.PowerPackOn(new[] { entry("0", true), entry("1", true), entry("0", false) }, name),
+                  "Power Pack: on as the game would take the entries");
+        }
+
         static void RigChecks(string root) // FEAT-GT7-793
         {
             string data = Folder(root, "rig-appdata"), game = Folder(root, "rig game");
@@ -1773,6 +1829,7 @@ namespace RyGT
                 WheelSettingsChecks(root);
                 WheelBindingChecks(root);
                 SimucubeChecks(root);
+                PowerPackChecks(root);
                 RigChecks(root);
                 VrDetailChecks();
                 AccentChecks();
