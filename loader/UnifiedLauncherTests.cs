@@ -1364,6 +1364,57 @@ namespace RyGT
             Check(CustomEnvironment.Describe(new List<EnvVar>()) == null, "No line without custom variables");
         }
 
+        /// FEAT-SGT-511: GT7's Wet road reflections: what the Graphics page saves, and what the game is started with.
+        static void WetRoadChecks(string root)
+        {
+            foreach (object saved in new object[] { null, "1", "2", "128", "8x", 8, true })
+                Check(LoaderForm.WetRoadVariable(saved) == null, "Wet road reflections stay the game's own for: " + saved);
+            string folder = Folder(root, "wet-road"), config = GameInfo.GT7.ConfigPath(folder);
+            Put(Path.Combine(folder, "GT7.exe"), "MZ");
+            Put(config, "{\"GPU\":{\"wet_mirror_smooth\":\"4\"}}");
+            using (var form = new LoaderForm(GameKind.GT7, folder))
+            {
+                var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
+                    .GetField("pages", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(form);
+                var list = (System.Windows.Forms.ComboBox)pages["Graphics"].Controls.Find("WetRoadReflections", true).Single();
+                Check((string)list.SelectedItem == "Smooth (4x)", "The saved wet road reflections are selected");
+                Check(list.Items.Count == 6, "The wet road reflections offered");
+                foreach (int i in new[] { 2, 0, 1, 3, 4, 5 })
+                {
+                    list.SelectedIndex = i;
+                    string samples = new[] { "1", "4", "8", "16", "32", "64" }[i];
+                    Check(File.ReadAllText(config).Contains("\"wet_mirror_smooth\":\"" + samples + "\""), list.SelectedItem + " is saved as " + samples);
+                    Check(LoaderForm.WetRoadVariable(samples) == (i == 0 ? null : samples), list.SelectedItem + ": what the game is started with");
+                }
+            }
+            // FEAT-SGT-513: Car reflections, on the same page.
+            foreach (object saved in new object[] { null, "256", "2048", 512, true })
+                Check(LoaderForm.CarReflectionVariable(saved) == null, "Car reflections stay the game's own for: " + saved);
+            using (var form = new LoaderForm(GameKind.GT7, folder))
+            {
+                var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
+                    .GetField("pages", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(form);
+                var list = (System.Windows.Forms.ComboBox)pages["Graphics"].Controls.Find("CarReflections", true).Single();
+                Check(list.SelectedIndex == 0 && list.Items.Count == 3, "Car reflections are the game's own unless chosen");
+                foreach (int i in new[] { 1, 2, 0 })
+                {
+                    list.SelectedIndex = i;
+                    string pixels = new[] { "256", "512", "1024" }[i];
+                    Check(File.ReadAllText(config).Contains("\"cube_pixels\":\"" + pixels + "\""), list.SelectedItem + " is saved as " + pixels);
+                    Check(LoaderForm.CarReflectionVariable(pixels) == (i == 0 ? null : pixels), list.SelectedItem + ": what the game is started with");
+                }
+            }
+            folder = Folder(root, "wet-road-unset");
+            Put(Path.Combine(folder, "GT7.exe"), "MZ");
+            using (var form = new LoaderForm(GameKind.GT7, folder))
+            {
+                var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
+                    .GetField("pages", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(form);
+                Check(((System.Windows.Forms.ComboBox)pages["Graphics"].Controls.Find("WetRoadReflections", true).Single()).SelectedIndex == 0,
+                      "Wet road reflections are the game's own unless chosen");
+            }
+        }
+
         /// FEAT-GT7-317, FEAT-GTS-536: both games' race frame rates: the Graphics page's list and what it saves, what
         /// the renderer gets for each, and RecompLauncher's list (recomplauncher.json), which has to offer the same.
         static void RaceFrameRateChecks(string root, string recompLauncher)
@@ -1844,6 +1895,7 @@ namespace RyGT
                 DumpChecks(root);
                 CustomEnvironmentLogChecks();
                 RaceFrameRateChecks(root, args.Length > 0 ? args[0] : null);
+                WetRoadChecks(root);
                 PlayerProfileChecks(root);
             }
             catch (Exception e) { Console.Error.WriteLine("FAIL: " + e); return 1; }

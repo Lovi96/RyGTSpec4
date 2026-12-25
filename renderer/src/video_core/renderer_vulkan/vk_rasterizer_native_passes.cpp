@@ -1211,7 +1211,7 @@ void NativeRenderer::BeginRendering(const RenderState& state) {
     const auto& db = state.depth_stencil_attachment;
     const bool read_only_depth = db.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
                                  db.image_layout == vk::ImageLayout::eDepthReadOnlyOptimal;
-    const vk::RenderingAttachmentInfo depth{
+    vk::RenderingAttachmentInfo depth{
         .imageView = db.image_view,
         .imageLayout = db.image_layout,
         .loadOp = db.depth_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
@@ -1219,7 +1219,7 @@ void NativeRenderer::BeginRendering(const RenderState& state) {
         .clearValue = vk::ClearValue{.depthStencil = vk::ClearDepthStencilValue{
                                          .depth = std::bit_cast<float>(db.clear_value[0])}},
     };
-    const vk::RenderingAttachmentInfo stencil{
+    vk::RenderingAttachmentInfo stencil{
         .imageView = db.image_view,
         .imageLayout = db.image_layout,
         .loadOp = db.stencil_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
@@ -1227,6 +1227,7 @@ void NativeRenderer::BeginRendering(const RenderState& state) {
         .clearValue = vk::ClearValue{.depthStencil =
                                          vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
     };
+    AttachSmoothMirror(state, colors[0], depth, stencil); // FEAT-SGT-511
     const auto rates = RytyVr::PassRates(state.width, state.height, state.num_layers, db.has_depth && !state.full_detail, state.full_detail == 2); // FEAT-GT7-300
     s.cmd.beginRendering(vk::RenderingInfo{
         .pNext = rates ? &*rates : nullptr,

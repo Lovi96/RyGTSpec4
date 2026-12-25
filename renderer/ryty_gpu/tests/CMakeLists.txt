@@ -30,6 +30,7 @@ set(NATIVE_RASTERIZER_SOURCES
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_second_queue.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_draw.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_temporal.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_smooth_mirror.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_prepared.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_dispatch.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_memory.cpp"

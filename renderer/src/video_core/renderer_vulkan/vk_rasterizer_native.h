@@ -865,6 +865,28 @@ private:
                       std::source_location where = std::source_location::current());
     bool ContinueSmallParallelPass(const RenderState& target, u32 reason, bool safe);
     void BeginRendering(const RenderState& state);
+    /// FEAT-SGT-511: our pictures for a pass into the wet road's mirror, and what the passes left in them.
+    struct SmoothMirrorPictures {
+        std::unique_ptr<Native::Rhi::Image> color, depth;
+        vk::UniqueImageView color_view, depth_view;
+        vk::UniqueDescriptorSetLayout set_layout;
+        vk::UniquePipelineLayout layout;
+        vk::UniqueSampler sampler;
+        vk::UniqueDescriptorSetLayout copy_set_layout;
+        vk::UniquePipelineLayout copy_layout;
+        vk::UniquePipeline copy; ///< a level from the one above it, softer than the game's
+        vk::UniquePipeline seed; ///< copies the game's picture into every sample; made last
+        VAddr color_address = 0, depth_address = 0; ///< whose contents they hold
+        u64 color_frame = ~u64{0};
+    } smooth_mirror;
+    bool MakeSmoothMirror(u32 samples);
+    void SeedSmoothMirror(vk::ImageView game);
+    /// After a draw of the game's that made a level of the mirror: made anew, softer.
+    void SoftenMirrorLevel(const Targets& targets, const DrawBindings& b, const GraphicsPipeline& pipeline) noexcept;
+    /// The samples the draw's pass is to have, 0: the game's own.
+    u16 PrepareSmoothMirror(Targets& targets, const GraphicsPipeline& pipeline) noexcept;
+    void AttachSmoothMirror(const RenderState& state, vk::RenderingAttachmentInfo& color, vk::RenderingAttachmentInfo& depth,
+                            vk::RenderingAttachmentInfo& stencil) noexcept;
     /// DIAG-GTS-451: Diagnostics builds count full barriers by the line that asked for them.
     /// PERF-GT7-860: the barrier before a clear of `to` or a copy of whole pictures into it, left out where the same list has
     /// recorded nothing but such work on other pictures since the last. FillRecorded() straight after the commands. True: there was one.
