@@ -1,4 +1,4 @@
-﻿// FEAT-GTS-290: what only Gran Turismo Sport has in the unified launcher: its Display, Graphics and
+// FEAT-GTS-290: what only Gran Turismo Sport has in the unified launcher: its Display, Graphics and
 // Controls pages, its Set up (offline livery scripts, shader packs), its updates (GitHub RyGT-Team/RyGT)
 // and how it starts GTSport.exe, all as RyGTS's own launcher had them.
 // SPDX-License-Identifier: GPL-2.0-only
@@ -377,10 +377,6 @@ namespace RyGT
             graphics.Controls.SetChildIndex(nvidiaDownload, graphics.Controls.GetChildIndex(addDlss) + 1);
             framegen.CheckedChanged += delegate { if (framegen.Checked && dlssg.Checked) dlssg.Checked = false; };
             dlssg.CheckedChanged += delegate { if (dlssg.Checked && framegen.Checked) framegen.Checked = false; };
-            // GTS-007: in the rain the game renders the scene a second time for the wet track's
-            // reflection (about a quarter of a rainy frame's draws). Off: about +30% fps in rain.
-            var wet = AddOption(graphics, "Wet-road reflections in the rain (off: much faster in rain)", "GPU",
-                                "wet_reflections", true);
             // GTS-008: the rear-view mirror is redrawn every second frame (its picture is kept).
             var mirror = AddOption(graphics, "Rear-view mirror at half rate (a little faster)", "GPU",
                                    "mirror_half_rate", false);
@@ -558,6 +554,7 @@ namespace RyGT
             frames.SelectedIndexChanged += delegate { updateAntiLag(); };
             updateAntiLag();
 
+            AddPictureSettings(graphicsPage, GameKind.GTSport); // FEAT-RT-173: as in GT7
             var sharpenCard = Section(graphicsPage, "Sharpening");
             // FSR's attenuation is 0 (sharpest) to 2 in thousandths; 0% turns the pass off.
             int attenuation = ReadIntSetting("GPU", "rcas_attenuation", 250);
@@ -580,11 +577,8 @@ namespace RyGT
             librariesCard.Controls.Add(Hint("RyGT does not include these libraries; the buttons fetch each vendor's own files from its GitHub page."));
 
             var performanceCard = Section(graphicsPage, "Performance");
-            foreach (var box in new[] { wet, mirror })
-            {
-                box.Margin = new Padding(0);
-                performanceCard.Controls.Add(box);
-            }
+            mirror.Margin = new Padding(0);
+            performanceCard.Controls.Add(mirror);
             // Race frame rate (GPU.race_frame_rate, the game gets it as SHADGT_RACE_RATE): 60 is the game's own.
             // FEAT-GTS-536: above it an offline race is worked out anew for every picture, and an accent line
             // says what that needs.
@@ -1259,6 +1253,9 @@ namespace RyGT
                     start.EnvironmentVariables["RYGT_HDD_STREAMING"] = hddStreaming ? "1" : "0";
                     start.EnvironmentVariables["SHADGT_ANTI_LAG"] = antiLag ? "1" : "0"; // PERF-210
                     start.EnvironmentVariables["SHADGT_RACE_RATE"] = raceFrameRate.ToString(); // FEAT-GTS-536
+                    // FEAT-RT-173: the Graphics page's Picture card; the game's own way sets nothing.
+                    var picture = ReadGpuSettings(root, GameInfo.GTSport);
+                    PictureSettings.Apply(GameKind.GTSport, key => picture.ContainsKey(key) ? picture[key] : null, start.EnvironmentVariables);
                     // FIX-RT-028: shader objects are always off (the launcher's option is gone); the Advanced
                     // page, applied below, can still turn them on for a test.
                     start.EnvironmentVariables["SHADGT_SHADER_OBJECT"] = "0";
