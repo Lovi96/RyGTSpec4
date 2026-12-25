@@ -297,12 +297,18 @@ namespace RyGT
         /// variables: each page reads them again when it is shown.
         ToggleRow RigSwitch(string name, string text)
         {
-            var row = new ToggleRow { Text = text, Checked = RigPrograms.On(SettingsOf(GameKind.GT7).Env, name) };
+            return Gt7Switch("Rig", name, text, RigPrograms.On, delegate { RigPrograms.Announce(root, SettingsOf(GameKind.GT7).Env, delegate { }); }); // FIX-GT7-851
+        }
+
+        /// RigSwitch on any page (FEAT-GT7-334). on: whether the game would take the variable as on; saved: after a change.
+        ToggleRow Gt7Switch(string page, string name, string text, Func<IEnumerable<EnvVar>, string, bool> on, Action saved)
+        {
+            var row = new ToggleRow { Text = text, Name = name, Checked = on(SettingsOf(GameKind.GT7).Env, name) };
             bool reading = false;
-            pages["Rig"].VisibleChanged += delegate
+            pages[page].VisibleChanged += delegate
             {
                 reading = true;
-                try { row.Checked = RigPrograms.On(SettingsOf(GameKind.GT7).Env, name); }
+                try { row.Checked = on(SettingsOf(GameKind.GT7).Env, name); }
                 finally { reading = false; }
             };
             row.CheckedChanged += delegate
@@ -313,7 +319,7 @@ namespace RyGT
                 if (row.Checked) s.Env.Add(new EnvVar { Enabled = true, Name = name, Value = "1" });
                 try { s.Save(); }
                 catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
-                RigPrograms.Announce(root, s.Env, delegate { }); // FIX-GT7-851
+                if (saved != null) saved();
             };
             return row;
         }

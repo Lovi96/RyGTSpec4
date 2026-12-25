@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: PipelineCache's runtime info and output maps, moved from vk_pipeline_cache.cpp.
 #include "common/read_once.h"
+#include "video_core/renderer_vulkan/smooth_mirror.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 
 namespace Vulkan {
@@ -464,6 +465,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
                 }
             }
         }
+        SmoothMirror::ShaderRate(instance, regs, info.hw.fs); // FEAT-SGT-511
         const auto& cb0_blend = regs.blend_control[0];
         if (cb0_blend.enable) {
             info.hw.fs.dual_source_blending =

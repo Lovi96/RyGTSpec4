@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: PipelineCache's graphics and compute keys, moved from vk_pipeline_cache.cpp.
+#include "video_core/renderer_vulkan/smooth_mirror.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 
 #ifdef RYTY_GPU
@@ -256,6 +257,7 @@ bool PipelineCache::RefreshGraphicsKey() {
     }
 #endif
 
+    SmoothMirror::Key(instance, regs, key); // FEAT-SGT-511 (here the function keeps its profile)
     // Force all color samples to match depth samples to avoid unsupported MSAA configuration
     if (color_samples != 0) {
         const bool depth_mismatch = db_enabled && color_samples != key.depth_samples;

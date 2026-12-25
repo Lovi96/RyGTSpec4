@@ -550,7 +550,8 @@ std::optional<NativeRenderer::CubePart> NativeRenderer::CubePartOf(Native::Image
 void NativeRenderer::DrawLevelInPlace(Targets& targets, const DrawBindings& b, u64 program) {
     auto* const part = const_cast<Native::ImageEntry*>(targets.colors[0]);
     const auto& info = part->info;
-    if (part->from_cpu || info.resources.levels != 1) return;
+    // (FEAT-SGT-511: a smooth pass draws into its own picture. As one number with the levels, so the function keeps its profile.)
+    if (part->from_cpu || info.resources.levels + (u32(targets.state.smooth) << 8) != 1) return;
     // The pictures made of this target, and among them the one it is a level of.
     boost::container::small_vector<std::pair<Native::ImageEntry*, Native::SourcePlace>, 8> made;
     {
@@ -736,8 +737,9 @@ bool NativeRenderer::DrawCornerInPlace(Targets& targets, const DrawBindings& b, 
     const u32 width = targets.state.width, height = targets.state.height;
     // Only the glow's pictures: of this format nothing goes back to guest memory (QueueWriteback). Larger targets of the two programs
     // are looked at too, as smaller pictures drawn later may lie in their corner.
+    // (FEAT-SGT-511: a smooth pass counts as an address too high, so the function keeps its profile.)
     if (part->from_cpu || info.pixel_format != vk::Format::eB10G11R11UfloatPack32 || targets.color_formats[0] != info.pixel_format ||
-        info.guest_address >= 0xe000000000ULL || width == 0 || height == 0) {
+        (info.guest_address | u64(targets.state.smooth) << 40) >= 0xe000000000ULL || width == 0 || height == 0) {
         return false;
     }
     const bool all = width == info.size.width && height == info.size.height;
