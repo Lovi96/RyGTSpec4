@@ -565,11 +565,32 @@ void NativeRenderer::EvictImages() {
             }
             return true;
         }
-        if ((!volume && entry.last_use.load(std::memory_order_relaxed) < entry.made_frame + 60) ||
+        // FIX-GT7-337 (SHADGT_KEPT_LIGHT_PROBES=0: as before): so does the array of a circuit's light
+        // probes. GT7 fills both of Autopolis's while the track loads, all in one frame (2227), and the
+        // race first read them at frame 2516; dropped in between, they came back from guest memory,
+        // which holds zeros, and every car lit by them (beyond 30 m) was black in the shade.
+        static const bool keep_probes = [] {
+            const char* env = std::getenv("SHADGT_KEPT_LIGHT_PROBES");
+            return !(env && env[0] == '0');
+        }();
+        const auto& info = entry.info;
+        const bool probe_array =
+            keep_probes && IsBakedProbeArrayShape(info.props.is_depth, info.size.width, info.size.height,
+                                                  info.resources.layers, info.num_samples);
+        if ((!volume && !probe_array &&
+             entry.last_use.load(std::memory_order_relaxed) < entry.made_frame + 60) ||
             kept_bytes + size > KeptBudget || !registry->MemoryUnchanged(entry)) {
             return false;
         }
         entry.kept.store(true, std::memory_order_relaxed);
+        static std::atomic<u32> probes_logged{};
+        if (probe_array && probes_logged++ < 20) {
+            LOG_WARNING(Render_Vulkan,
+                        "FIX-GT7-337: the light probes at {:#x} ({}x{}, {} layers) stay past their idle "
+                        "time (drawn at frame {}, frame {})",
+                        address, info.size.width, info.size.height, info.resources.layers,
+                        entry.made_frame, frame);
+        }
         }
         kept_bytes += size;
         WatchPages(address, size);

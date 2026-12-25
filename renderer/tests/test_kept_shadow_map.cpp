@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 #include "video_core/renderer_vulkan/kept_shadow_map.h"
 
+using Vulkan::IsBakedProbeArrayShape;
 using Vulkan::IsKeptShadowMapShape;
 
 TEST(KeptShadowMap, WholeCircuitMapsMatch) {
@@ -20,4 +21,17 @@ TEST(KeptShadowMap, OtherDepthPicturesDoNotMatch) {
     EXPECT_FALSE(IsKeptShadowMapShape(true, 2048, 1024, 1, 1));  // not square
     EXPECT_FALSE(IsKeptShadowMapShape(true, 4096, 4096, 2, 1));  // an array
     EXPECT_FALSE(IsKeptShadowMapShape(true, 4096, 4096, 1, 2));  // multisampled
+}
+
+TEST(KeptProbeArray, CircuitProbesMatch) { // FIX-GT7-337, Autopolis
+    EXPECT_TRUE(IsBakedProbeArrayShape(false, 128, 128, 1024, 1));
+    EXPECT_TRUE(IsBakedProbeArrayShape(false, 32, 32, 858, 1));
+}
+
+TEST(KeptProbeArray, RedrawnPicturesDoNotMatch) {
+    EXPECT_FALSE(IsBakedProbeArrayShape(false, 256, 256, 6, 1));     // the live surroundings
+    EXPECT_FALSE(IsBakedProbeArrayShape(false, 32, 32, 64, 1));      // the menus' sets
+    EXPECT_FALSE(IsBakedProbeArrayShape(true, 128, 128, 1024, 1));   // depth
+    EXPECT_FALSE(IsBakedProbeArrayShape(false, 1920, 1080, 128, 1)); // not faces
+    EXPECT_FALSE(IsBakedProbeArrayShape(false, 128, 128, 1024, 4));  // multisampled
 }
