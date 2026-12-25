@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include "video_core/renderer_vulkan/build_queue.h"
+#include "video_core/renderer_vulkan/compile_play_policy.h"
 
 using Vulkan::BuildQueue;
 using namespace std::chrono_literals;
@@ -563,4 +564,28 @@ TEST(BuildQueue, StoredJobsHaveWorkersOfTheirOwn) {
     EXPECT_FALSE(queue.ForegroundIdle());
     queue.FinishedForeground();
     EXPECT_TRUE(queue.ForegroundIdle());
+}
+
+// PERF-SGT-505: slow frames out of a race don't hold the builds back where the race is known.
+TEST(CompilePlayPolicy, OnlyARaceNarrowsWhereItIsKnown) {
+    using Vulkan::CompilePlay::NarrowsBuilds;
+    // A cold start's slow opening and menus: "in play" by frame time, no race session.
+    EXPECT_FALSE(NarrowsBuilds(true, false, true, true));
+    // A race that runs.
+    EXPECT_TRUE(NarrowsBuilds(true, true, true, true));
+    // A race's loading and pre-race screen, a pause.
+    EXPECT_FALSE(NarrowsBuilds(false, true, true, true));
+    // Without the race signal the frame-time measure is all there is.
+    EXPECT_TRUE(NarrowsBuilds(true, false, false, true));
+    EXPECT_FALSE(NarrowsBuilds(false, false, false, true));
+}
+
+TEST(CompilePlayPolicy, SwitchedOffPlayNarrowsAsBefore) {
+    using Vulkan::CompilePlay::NarrowsBuilds;
+    for (const bool session : {false, true}) {
+        for (const bool known : {false, true}) {
+            EXPECT_TRUE(NarrowsBuilds(true, session, known, false));
+            EXPECT_FALSE(NarrowsBuilds(false, session, known, false));
+        }
+    }
 }

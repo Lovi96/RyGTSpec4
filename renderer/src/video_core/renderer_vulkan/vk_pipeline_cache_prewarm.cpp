@@ -144,7 +144,7 @@ static u64 SwitchesHash() {
         "VR_FOCUS", "VR_PLACES", // GFX-GT7-371 patches the pixel shaders
         "VR_INTERFACE_AA", // FEAT-GT7-730
         "VR_MIRROR_AA", // GFX-GT7-799
-        "VR_RAIN_CULL", "VR_RAIN_FINE", // PERF-GT7-803
+        "VR_RAIN_CULL", "VR_RAIN_FINE", "VR_RAIN_FAINT", // PERF-GT7-803
         "VR_EYE_PIXELS", "VR_GLASS", "VR_NOISE", "VR_SHARP_PIXELS", // GFX-GT7-452: the lamp covers' have the sizes in them
         // The shader store and which stored translations are used.
         "GAME", "KEEP_DIRECT_TRANSLATIONS", "RETRANSLATE", "SHADER_STORE", "SHADER_STORE_TAG",
@@ -188,8 +188,8 @@ std::string PipelineCache::PrecompiledFingerprint() {
         version = store.ReadStoreText("store-version.txt"); // PERF-SGT-443: in its pack
     }
     const auto props = instance.GetPhysicalDevice().getProperties();
-    // GFX-GT7-371: count this up when RytyVr::FocusPatch, GlassPatch, EyesPatch, InterfacePatch or TaaPatch (vr_taa.frag) changes what it writes.
-    if (RytyVr::FocusWanted()) version += "|vr-places-28";
+    // GFX-GT7-371: count this up when RytyVr::FocusPatch, GlassPatch, EyesPatch, InterfacePatch, RainPatch or TaaPatch (vr_taa.frag) changes what it writes.
+    if (RytyVr::FocusWanted()) version += "|vr-places-29";
 #ifdef RYGT_VR_DEV
     if (const u64 probe = RytyVr::Probe::Init(instance)) version += fmt::format("|probe2-{:x}", probe); // DIAG-GT7-782
 #endif
@@ -198,9 +198,13 @@ std::string PipelineCache::PrecompiledFingerprint() {
                                         ? fmt::format("files{}", PipelineCacheFiles::KeyVersion)
                                         : "binaries")
                                  : "single";
+    // FIX-GT7-897: a new generation of files is built whole, and an earlier one has its own record
+    // still. Nothing is added for generation 0, so the records of earlier builds stay valid.
+    const u32 generation = PipelineCacheFiles::detail::Generation().load(std::memory_order_relaxed);
     return fmt::format("{:04x}-{:04x}-{:08x}|{:016x}|{:016x}|{}", props.vendorID, props.deviceID,
                        props.driverVersion, XXH3_64bits(version.data(), version.size()),
-                       SwitchesHash(), mode);
+                       SwitchesHash(), mode) +
+           (generation ? fmt::format("-g{}", generation) : std::string{});
 }
 
 // How much of the driver's cache is there: per-pipeline files, or the bytes of the one file.
@@ -258,6 +262,7 @@ void PipelineCache::LoadPrecompiled() {
         if (!in) {
             LOG_WARNING(Render_Vulkan, "FIX-SGT-255: no precompile record yet ({}): every stored "
                                        "pipeline is built", path.filename().string());
+            SetPrecompileReason("First start with this version, graphics driver or these settings: all shaders are checked or built once");
             return;
         }
         LOG_WARNING(Render_Vulkan, "FIX-SGT-440: no record of this store's own yet; the one before "
@@ -268,6 +273,7 @@ void PipelineCache::LoadPrecompiled() {
     if (!record) {
         LOG_WARNING(Render_Vulkan, "FIX-SGT-255: precompile record unreadable; every stored "
                                    "pipeline is built");
+        SetPrecompileReason("The list of the shaders already built is damaged: all are built once more");
         return;
     }
     const u64 now_holding = DriverCacheHolding(instance, instance.GetDevice(), *pipeline_cache);
@@ -275,8 +281,12 @@ void PipelineCache::LoadPrecompiled() {
                                                       precompiled_fingerprint, now_holding)) {
         LOG_WARNING(Render_Vulkan, "FIX-SGT-255: precompile record not used ({}; cache {} of {}); "
                                    "every stored pipeline is built", why, now_holding, record->holding);
+        SetPrecompileReason(record->fingerprint == precompiled_fingerprint
+                                ? "Stored shaders were lost: all are built once more"
+                                : "The graphics driver or the settings changed: all shaders are built once");
         return;
     }
+    SetPrecompileReason("Shaders that are new or not built yet are built once");
     std::scoped_lock lk{precompiled_mutex};
     precompiled.reserve(record->names.size());
     precompiled.insert(record->names.begin(), record->names.end());
@@ -944,7 +954,12 @@ bool PipelineCache::InstallPrewarmRecord(PrewarmRecord& record) {
             if (!record.spv[stage] || !IsCompleteSpirv(*record.spv[stage])) {
                 return false;
             }
-            permutation.module = CompileSPV(*record.spv[stage], instance.GetDevice(), instance.IsShaderObjectEnabled());
+            // PERF-GT7-902: a race's are made by its readers already.
+            permutation.module = record.race ? TakePrefetchedModule(record.pgm[stage], record.perm[stage]) : vk::ShaderModule{};
+            if (!permutation.module) {
+                permutation.module = CompileSPV(*record.spv[stage], instance.GetDevice(), instance.IsShaderObjectEnabled());
+                race_preload.modules_late += record.race;
+            }
             permutation.stored = false;
             (record.race ? race_preload.modules : prewarm_loaded).emplace_back(record.pgm[stage], record.perm[stage]); // FIX-GTS-468
         }

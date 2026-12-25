@@ -322,12 +322,16 @@ void NativeRenderer::ReleaseTemporalPicture(std::shared_ptr<TemporalScratchImage
     picture.reset();
 }
 
-void NativeRenderer::CollectTemporalPictures(u64 completed) {
+bool NativeRenderer::TemporalRetirementEnabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("SHADGT_DLSS_TEMPORAL_RETIRE");
         return !(env && env[0] == '0');
     }();
-    if (!enabled || temporal.retired.empty()) return;
+    return enabled;
+}
+
+void NativeRenderer::CollectTemporalPictures(u64 completed) {
+    if (!TemporalRetirementEnabled() || temporal.retired.empty()) return;
     // While an unpublished Display exists it owns a reference. After its last reference drops
     // this lock makes its submitted tick visible without relying on use_count for ordering.
     std::scoped_lock read_lock{temporal_read_mutex};
@@ -346,6 +350,9 @@ void NativeRenderer::ClearTemporalPictures() {
     for (auto& [address, layer] : hud_layers) {
         ReleaseTemporalPicture(layer.black);
         ReleaseTemporalPicture(layer.white);
+        for (auto& image : layer.dialog) {
+            ReleaseTemporalPicture(image);
+        }
         for (auto& coefficients : layer.map_coefficients) {
             ReleaseTemporalPicture(coefficients);
         }

@@ -12,10 +12,13 @@ layout (local_size_x = 16) in;
 layout (binding = 0) uniform sampler2D hudBlack;
 layout (binding = 1) uniform sampler2D hudWhite;
 // result: x = 1 while the bar is moved, y = 1 while both black mattes are present,
-// z = strongest coverage shared across both sides of the Lap time widget,
+// z = shared Lap time coverage, or Music Rally's player (-1) or grid (-2),
 // w = opacity of a uniform black fade in the race picture.
 // state: x = the last frames' answer, y = how many frames in a row gave it,
-// z = the Retry/Exit pair on a license or mission result.
+// z = finish text (-1), Retry/Exit (1), replay opening (2), one lost
+//     opening (3), or the closing replay fade (4),
+// w = FIX-GT7-852 pause layout: -2 for a footer, -1 for a window, 0 for buttons,
+// or the bottom of the Settings list in HUD coordinates.
 layout (std430, binding = 2) buffer HudBar {
     vec4 result;
     vec4 state;
@@ -23,6 +26,7 @@ layout (std430, binding = 2) buffer HudBar {
 
 shared uint covered;
 shared uint matte_columns; // FIX-GT7-277
+shared uint finish_strokes; // FIX-GT7-863
 
 const float Row = 1.0 / 1080.0;
 
@@ -67,11 +71,68 @@ bool ResultButton(float x) {
     return c.r > 0.05 && c.r > ratio * max(c.g, c.b);
 }
 
+// FIX-GT7-858: Try Again cuts a half-width, half-height opening in the
+// dimmer. Check both horizontal edges away from the stamp and the caption.
+bool ReplayOpening(float x) {
+    return Coverage(vec2(x, 0.24)) - Coverage(vec2(x, 0.26)) > 0.1 &&
+           Coverage(vec2(x, 0.76)) - Coverage(vec2(x, 0.74)) > 0.1;
+}
+
+// FIX-GT7-852: image and camera adjustments cover the full width from row
+// 880 down. Check both margins across that edge, away from the gauges.
+bool AdjustmentEdge(float x) {
+    return Coverage(vec2(x, 900.0 * Row)) - Coverage(vec2(x, 850.0 * Row)) > 0.25;
+}
+
+// The Settings list extends below the pause buttons, above the
+// gauges. A nested window covers the left probe too, or replaces the screen.
+float PauseLayout(bool full) {
+    if (full) {
+        return -1.0;
+    }
+    // FIX-GT7-857: during the fade the list already covers both probes
+    // more than the dimmer on either side, well before it becomes opaque.
+    float inside = min(Coverage(vec2(0.51, 0.61)), Coverage(vec2(0.64, 0.61)));
+    float left = Coverage(vec2(0.40, 0.61));
+    if (inside < 0.9) {
+        if (AdjustmentEdge(0.05) && AdjustmentEdge(0.95)) {
+            return -2.0;
+        }
+        float outside = max(left, Coverage(vec2(0.68, 0.61)));
+        if (inside <= outside + 0.01) {
+            return 0.0;
+        }
+        // Keep the sixth row attached while it fades in with the other five.
+        float ghost = min(Coverage(vec2(0.60, 0.77)), Coverage(vec2(0.64, 0.77)));
+        return (ghost > outside + 0.01 ? 872.0 : 808.0) * Row;
+    }
+    if (left >= 0.9) {
+        return -1.0;
+    }
+    // Include the shadow below the last row in both layouts.
+    return (Coverage(vec2(0.64, 0.77)) >= 0.9 ? 872.0 : 808.0) * Row;
+}
+
+// FIX-GT7-856: Music Rally has a wide player in place of the usual timers.
+// Compare both ends with the surrounding dimmer, also present during pause.
+bool MusicPlayer() {
+    float outside = max(Coverage(vec2(0.235, 0.05)), Coverage(vec2(0.765, 0.05)));
+    return outside < 0.9 && min(LapTimeCoverage(0.05), LapTimeCoverage(0.11)) >
+           mix(outside, 1.0, 0.5) && Coverage(vec2(0.5, 0.006)) < outside + 0.1;
+}
+
+// The song cover on the grid spans columns 80..260 of the 1920-wide HUD.
+bool MusicGrid() {
+    return min(Coverage(vec2(0.05, 0.21)), Coverage(vec2(0.125, 0.33))) > 0.9 &&
+           max(Coverage(vec2(0.03, 0.21)), Coverage(vec2(0.15, 0.33))) < 0.3;
+}
+
 void main() {
     const uint id = gl_LocalInvocationID.x;
     if (id == 0u) {
         covered = 0u;
         matte_columns = 0u;
+        finish_strokes = 0u;
     }
     barrier();
     const float x = (float(id) + 0.5) / 16.0;
@@ -80,6 +141,15 @@ void main() {
     }
     if (Matte(vec2(x, 0.03)) && Matte(vec2(x, 0.97))) {
         atomicAdd(matte_columns, 1u);
+    }
+    // FIX-GT7-863: a mission place and a license time share a baseline.
+    // Compare the white strokes with their outline just below the digits.
+    // The narrow centre span also catches short places such as "4th".
+    const float sx = 0.455 + 0.09 * x;
+    const vec3 ink = textureLod(hudBlack, vec2(sx, 566.5 * Row), 0.0).rgb;
+    if (min(ink.r, min(ink.g, ink.b)) >
+        textureLod(hudBlack, vec2(sx, 574.5 * Row), 0.0).g + 0.15) {
+        atomicOr(finish_strokes, 1u << id);
     }
     barrier();
     if (id == 0u) {
@@ -93,15 +163,59 @@ void main() {
         s.z = (ResultButton(0.40) || ResultButton(0.60)) &&
               Coverage(vec2(0.50, 0.03)) > 0.1 &&
               Coverage(vec2(0.75, 0.95)) > 0.1 ? 1.0 : 0.0;
-        state = s;
-        result.y = matte_columns >= 14u ? 1.0 : 0.0;
+        if (s.z != 0.0 && ReplayOpening(0.32) && ReplayOpening(0.68)) {
+            s.z = 2.0;
+        }
+        s.w = PauseLayout(found != 0.0);
+        // FIX-GT7-856: the song toast covers the upper right of the black
+        // intro. Keep the cover and its reflection on a single canvas.
+        const bool song_intro = covered == 16u && matte_columns >= 10u &&
+            Matte(vec2(0.15, 0.50)) && Matte(vec2(0.85, 0.50)) &&
+            Matte(vec2(0.50, 0.15)) && Matte(vec2(0.50, 0.85));
+        result.y = (matte_columns >= 14u || song_intro) ? 1.0 : 0.0;
+        const float previous_fade = result.w;
         float fade = FadeOpacity(vec2(0.32, 0.33));
         result.w = fade > 0.01 && abs(FadeOpacity(vec2(0.68, 0.33)) - fade) < 0.01 &&
                    abs(FadeOpacity(vec2(0.32, 0.67)) - fade) < 0.01 &&
                    abs(FadeOpacity(vec2(0.68, 0.67)) - fade) < 0.01 ? fade : 0.0;
+        // FIX-GT7-862: on a dropped cutout the inset suddenly has exactly
+        // the surrounding dimmer. Bridge one frame only, while Retry/Exit
+        // is still present. A real fade also darkens the surrounding matte.
+        if (state.z == 2.0 && s.z == 1.0 && result.w > 0.0 && result.w < 0.9 &&
+            abs(FadeOpacity(vec2(0.20, 0.33)) - result.w) < 0.01 &&
+            abs(FadeOpacity(vec2(0.80, 0.67)) - result.w) < 0.01) {
+            s.z = 3.0;
+        }
+        // FIX-GT7-864: the opening and red button lose contrast before
+        // Retry or Exit has finished fading. Follow only an established
+        // replay into black and release it as the next scene brightens.
+        if (state.z >= 2.0 && s.z < 2.0 && result.w > 0.0 &&
+            (result.w > previous_fade || (state.z == 4.0 && result.w == previous_fade)) &&
+            FadeOpacity(vec2(0.50, 0.03)) > 0.1 && FadeOpacity(vec2(0.75, 0.95)) > 0.1) {
+            s.z = 4.0;
+        }
         // FIX-GT7-289: the presenter knows whether the pause dimmer is active.
         result.z = max(LapTimeCoverage(0.20),
                        max(LapTimeCoverage(0.225), LapTimeCoverage(0.25)));
+        if (MusicPlayer()) {
+            result.z = -1.0;
+        } else if (result.z <= 0.30 && MusicGrid()) {
+            result.z = -2.0;
+        }
+        // FIX-GT7-863: the instructor can displace Retry/Exit. Require
+        // strokes on both sides of centre and the dimmer across the race.
+        // A countdown or the pit controls leave the sides uncovered.
+        // FIX-GT7-865: Retry/Exit fades out before the instructor appears.
+        // The place is already visible. Require the same faint dimmer
+        // above it and on both sides, not the opaque challenge banner.
+        const float finish_dimmer = 0.03;
+        if (s.z == 0.0 && result.z > finish_dimmer && bitCount(finish_strokes) >= 3 &&
+            (finish_strokes & 0xffu) != 0u && (finish_strokes & 0xff00u) != 0u &&
+            Coverage(vec2(0.20, 0.50)) > finish_dimmer &&
+            Coverage(vec2(0.80, 0.50)) > finish_dimmer) {
+            s.z = -1.0;
+        }
+        state = s;
         if (s.y >= 8.0) {
             result.x = s.x;
         }

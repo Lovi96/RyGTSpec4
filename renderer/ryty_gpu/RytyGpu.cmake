@@ -186,6 +186,8 @@ ryty_add_library(ryty_gpu libSceVideoOut
         ryty_gpu/ryty_vr_focus.cpp
         # PERF-GT7-321: and what of it serves a monitor as well.
         ryty_gpu/gt7_scene.cpp
+        # PERF-SGT-501: a race's next picture is handed over while the card draws the last one.
+        ryty_gpu/gt7_late_frames.cpp
         ryty_gpu/ryty_wheel.cpp
         # FEAT-GT7-464: Gran Turismo Sophy for the PS4 game's computer cars (ryty_sophy.h).
         ryty_gpu/ryty_sophy.cpp
@@ -276,13 +278,14 @@ if (RYGT_OPENXR_SDK)
     target_compile_definitions(ryty_gpu PRIVATE RYGT_OPENXR)
     option(RYGT_VR_DEV "Test switches and picture dumps for GT7 in a headset" OFF)
     if (RYGT_VR_DEV)
-        set_property(SOURCE ryty_gpu/ryty_vr.cpp ryty_gpu/ryty_vr_focus.cpp ryty_gpu/ryty_vr_watch.cpp
+        set_property(SOURCE ryty_gpu/ryty_vr.cpp ryty_gpu/ryty_vr_focus.cpp ryty_gpu/ryty_vr_watch.cpp ryty_gpu/ryty_entry.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_native_vertices.cpp src/video_core/renderer_vulkan/vk_shader_util.cpp src/video_core/renderer_vulkan/vk_pipeline_cache_prewarm.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_fences.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_native_dispatch.cpp
             src/video_core/amdgpu/draw_pipe.cpp src/video_core/amdgpu/liverpool.cpp src/core/libraries/gnmdriver/gnmdriver.cpp
             src/core/libraries/videoout/driver.cpp src/core/libraries/videoout/video_out.cpp
             ryty_gpu/native/rhi/rhi_vulkan.cpp
+            src/shader_recompiler/recompiler.cpp
             src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
             src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
             src/video_core/renderer_vulkan/vk_rasterizer_native_passes.cpp

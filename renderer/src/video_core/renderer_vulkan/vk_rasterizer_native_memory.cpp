@@ -44,6 +44,7 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
     }
     Stream& s = Begin();
     if (is_gds) {
+        gds_ticks[size_t(in_async)] = r.scheduler.CurrentTick(); // PERF-SGT-500
         GlobalBarrier();
         CmdBuf{s.cmd}.fillBuffer(vk::Buffer{Handle<VkBuffer_T>(gds->NativeHandle())}, address,
                                  std::min<u64>(num_bytes, gds->Size() - address), value);
@@ -130,14 +131,33 @@ void NativeRenderer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gd
     }
     YieldToMappingChanges(); // PERF-GTS-368
     std::scoped_lock lock{mutex};
-    MainJob(AmdGpu::t_guest_dispatch.queue); // PERF-SGT-496
+    // PERF-SGT-500: the depth grid begins with a copy into the global counters: that goes along into its lane.
+    std::optional<AsyncScope> async_scope;
+    if (AsyncQueueNow() == AsyncCompute::GridLane) {
+        bool picture = false;
+        if (!dst_gds) {
+            registry->ForEachOverlapping(dst, dst + num_bytes, [&](Native::ImageEntry&) { picture = true; });
+        }
+        if (!picture) {
+            const AsyncCopy copy{dst, src, num_bytes, dst_gds, src_gds};
+            async_scope.emplace(*this, nullptr, 0, 0, &copy);
+        }
+    }
+    if (!in_async) {
+        MainJob(AmdGpu::t_guest_dispatch.queue); // PERF-SGT-496
+    }
     if (!src_gds) {
         SyncUiRange(src, num_bytes, true);
     }
     if (!dst_gds) {
         SyncUiRange(dst, num_bytes, false);
     }
-    AsyncWaitsFor(r.scheduler.CurrentTick()); // FEAT-GT7-300: copies stay with the graphics work
+    if (!in_async) {
+        AsyncWaitsFor(r.scheduler.CurrentTick()); // FEAT-GT7-300: copies stay with the graphics work
+    }
+    if (dst_gds || src_gds) {
+        gds_ticks[size_t(in_async)] = r.scheduler.CurrentTick();
+    }
     Stream& s = Begin();
     NATIVE_DIAGNOSTIC(++stats.copies);
     if (r.FrameDumpActive()) {
@@ -249,6 +269,10 @@ bool NativeRenderer::InlineWrite(VAddr address, std::span<const u8> data) {
     if (!found) {
         return false;
     }
+    NoteGpuWrite(frame, address, data.size()); // PERF-GT7-885: a page is no longer taken as a whole, so what follows would copy the old bytes
+    DropGathers(address, data.size());
+    NoteGraphicsUse(address, data.size()); // PERF-GT7-888
+    AsyncWaitsFor(r.scheduler.CurrentTick());
     Stream& s = Begin();
     WriteAfterSide(address, data.size()); // PERF-SGT-496
     WritebacksBefore(address, data.size()); // PERF-GT7-044
@@ -383,6 +407,9 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
     const size_t mirrors_before = mirrors.size();
     DropMirrors(address, size, mirror_reason); // NAT-150
     dropped += u32(mirrors_before - mirrors.size());
+    if (!narrow_granules.empty()) { // PERF-GT7-880: something else may be mapped there next
+        std::erase_if(narrow_granules, [&](const auto& one) { return one.first << 16 < address + size && (one.first + 1) << 16 > address; });
+    }
     {
         std::scoped_lock pending_lock{region_dirty_mutex}; // FIX-173
         // PERF-SGT-334: these tables are keyed by page (or 64 KB chunk) addresses, so the keys

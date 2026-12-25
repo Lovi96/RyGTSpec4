@@ -22,6 +22,9 @@
 #include "common/sampling_profiler.h"
 #include "common/thread.h"
 #include "imgui/renderer/texture_manager.h"
+#include "ryty_gpu/ryty_vr_ab.h"
+#include "ryty_gpu/ryty_vr_times.h"
+#include "video_core/renderer_vulkan/vk_async_compute.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "common/nvtx.h"
 #include "video_core/amdgpu/draw_pipe.h"
@@ -133,6 +136,10 @@ void Scheduler::EnableCommandThread() {
         return;
     }
     ring = std::make_unique<CommandRing>();
+    // Off until it has been reviewed and measured: SHADGT_VR_LANE_RING=1.
+    if (const char* const env = std::getenv("SHADGT_VR_LANE_RING"); env && env[0] == '1') {
+        lane = std::make_unique<CommandRing>(CommandRing::Publication::AtJobEnd); // PERF-GT7-832: seen from PushLane on
+    }
     command_thread = std::jthread(std::bind_front(&Scheduler::CommandThread, this));
     LOG_WARNING(Render_Vulkan, "PERF-084: Vulkan commands are made on a command thread");
 }
@@ -183,6 +190,32 @@ void Scheduler::ReplayChunk(CommandRing& worker_ring, u64 start, u64 end) {
         position += header->size;
     }
     worker_ring.SetReplayed(end);
+}
+
+void Scheduler::PushLane(u64 needs, u64 after) {
+    const u64 number = lane_pushed.load(std::memory_order_relaxed) + 1;
+    if (number - lane_ran.load(std::memory_order_acquire) > lane_parts.size()) {
+        ring->PublishHeld();
+        while (number - lane_ran.load(std::memory_order_acquire) > lane_parts.size()) {
+            std::this_thread::yield();
+        }
+    }
+    const u64 to = lane->FinishJob();
+    lane_parts[number % lane_parts.size()] = {std::exchange(lane_from, to), to, needs, after};
+    lane_pushed.store(number, std::memory_order_release);
+    ring->RecordControl([number](Scheduler& scheduler) { scheduler.RunLane(number, false, 0); });
+}
+
+void Scheduler::RunLane(u64 until, bool early, u64 position) {
+    u64 number = lane_ran.load(std::memory_order_relaxed);
+    while (number < until) {
+        const LanePart part = lane_parts[(number + 1) % lane_parts.size()];
+        if (early && (part.needs > position || submitted_tick.load(std::memory_order_acquire) < part.after)) {
+            return;
+        }
+        ReplayChunk(*lane, part.from, part.to);
+        lane_ran.store(++number, std::memory_order_release);
+    }
 }
 
 void CommandRing::WaitForSpace(size_t needed) {
@@ -311,6 +344,11 @@ void Scheduler::CommandThread(std::stop_token stoken) {
         static Common::SlowStage slow{Common::SlowSetting("SHADGT_SLOW_COMMANDS")}; // DIAG-GT7-322
         slow.Begin();
         while (position != end) {
+            // PERF-GT7-832: GT7's jobs wait for these lists one after the other; each waited for all draws recorded before it.
+            if (const u64 pushed = lane_pushed.load(std::memory_order_acquire);
+                pushed != lane_ran.load(std::memory_order_relaxed) && RytyVr::Ab::Side('v')) {
+                RunLane(pushed, true, position);
+            }
             auto* header = commands.At(position);
             if (header->exec != nullptr) {
                 header->exec(*this, reinterpret_cast<u8*>(header) + header->fn_offset);
@@ -772,6 +810,21 @@ void Scheduler::HandOver(Held& list) {
     auto& info = list.info;
     const auto& cmd_buffers = list.buffers;
     const u64 signal_value = list.value;
+    // PERF-GT7-852: as for the compute lists, one of theirs that is done by now is not waited for.
+    if (Semaphore* const lanes = lanes_timeline.load(std::memory_order_acquire); lanes && AsyncCompute::DropsWaits()) {
+        for (u32 i = 0; i < info.num_wait_semas; ++i) {
+            if (info.wait_semas[i] != lanes->Handle()) continue;
+            if (!lanes->IsFree(info.wait_ticks[i])) lanes->Refresh();
+            const bool done = lanes->IsFree(info.wait_ticks[i]);
+            RYVR_TIME('g', done ? 0 : 1);
+            if (done && RytyVr::Ab::Side('d')) {
+                --info.num_wait_semas;
+                info.wait_semas[i] = info.wait_semas[info.num_wait_semas];
+                info.wait_ticks[i] = info.wait_ticks[info.num_wait_semas];
+            }
+            break;
+        }
+    }
 
     // A ready frame is sampled by the fragment shader, before color attachment output.
     // Include every supported wait semaphore and protect uploads and other shader accesses too.

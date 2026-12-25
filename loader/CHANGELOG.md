@@ -9,6 +9,9 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FEAT-GT7-899: GT7's Graphics page has a VR headset section: car detail (3.4 by default) and scenery detail.
+* FIX-GT7-330: Play keeps a GT7 1.73 executable that a mod has edited. It ran Set up again and replaced the mod
+  every time. A changed dump, update or offline profile still runs Set up again, which removes such a mod.
 * FEAT-GT7-317: GT7's Race frame rate (Graphics page and RecompLauncher) also offers 90, 120, 144 and 240 fps.
   Above 60 the race is worked out anew for every picture (`SHADGT_RACE_RATE`), so it needs a fast processor.
   Experimental, for offline races in GT7 1.71; a line under the setting says so.

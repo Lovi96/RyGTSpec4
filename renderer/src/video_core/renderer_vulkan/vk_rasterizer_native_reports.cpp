@@ -852,7 +852,7 @@ void NativeRenderer::Report() {
     static std::chrono::steady_clock::time_point users_last{};
     if (std::chrono::steady_clock::now() - users_last >= std::chrono::seconds{10}) {
         // FIX-SGT-044: the kept sets' handle lists, when a list was thinned (every build). Not
-        // under sampler_mutex: StoreLongSet takes that one inside long_sets_mutex.
+        // under sampler_mutex: one lock at a time.
         users_last = std::chrono::steady_clock::now();
         std::scoped_lock long_lock{long_sets_mutex};
         const auto thinned = long_sets.users.TakeStats();
@@ -1066,7 +1066,7 @@ void NativeRenderer::Report() {
     LOG_INFO(Render_Vulkan, "OPT-DESCRIPTORS: {} identical sets reused, {} sets allocated in 10 s",
              stats.descriptor_reuses, stats.descriptor_allocations);
     {
-        std::scoped_lock lock{chunk_mutex};
+        std::scoped_lock lock{chunk_mutex, pool_mutex};
         u64 upload_free_bytes = 0;
         for (const auto& chunk : free_chunks) upload_free_bytes += chunk.buffer->Size();
         LOG_INFO(Render_Vulkan,

@@ -1364,8 +1364,8 @@ namespace RyGT
             Check(CustomEnvironment.Describe(new List<EnvVar>()) == null, "No line without custom variables");
         }
 
-        /// FEAT-GT7-317: GT7's race frame rates: the Graphics page's list and what it saves, what the renderer gets
-        /// for each, and RecompLauncher's list (recomplauncher.json), which has to offer the same.
+        /// FEAT-GT7-317, FEAT-GTS-536: both games' race frame rates: the Graphics page's list and what it saves, what
+        /// the renderer gets for each, and RecompLauncher's list (recomplauncher.json), which has to offer the same.
         static void RaceFrameRateChecks(string root, string recompLauncher)
         {
             foreach (object saved in new object[] { null, "120", true, 0, 45, 100, 1000, 120.0 })
@@ -1393,12 +1393,38 @@ namespace RyGT
                           rate + " fps: the lock and the race's steps");
                 }
             }
+            foreach (int saved in new[] { 0, 30, 45, 100, 1000 })
+                Check(LoaderForm.OfferedGtsRaceFrameRate(saved) == 60, "GT Sport's race frame rate is 60 unless another is offered: " + saved);
+            folder = Folder(root, "race-frame-rate-gts");
+            config = GameInfo.GTSport.ConfigPath(folder);
+            Put(Path.Combine(folder, "GTSport.exe"), "MZ");
+            Put(config, "{\"GPU\":{\"race_frame_rate\":120}}");
+            using (var form = new LoaderForm(GameKind.GTSport, folder))
+            {
+                var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
+                    .GetField("pages", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(form);
+                var list = (System.Windows.Forms.ComboBox)pages["Graphics"].Controls.Find("RaceFrameRate", true).Single();
+                Check(list.Items.Cast<string>().SequenceEqual(new[] { "60 fps", "90 fps", "120 fps", "144 fps", "240 fps" }),
+                      "GT Sport's race frame rates offered");
+                Check((string)list.SelectedItem == "120 fps", "GT Sport's saved race frame rate is selected");
+                for (int i = 0; i < list.Items.Count; ++i)
+                {
+                    int rate = LoaderForm.GtsRaceFrameRates[i];
+                    list.SelectedIndex = i;
+                    Check(File.ReadAllText(config).Contains("\"race_frame_rate\":" + rate), list.SelectedItem + " is saved as " + rate + " for GT Sport");
+                    Check(LoaderForm.OfferedGtsRaceFrameRate(rate) == rate, "GT Sport's saved " + rate + " is kept");
+                }
+            }
             if (recompLauncher == null) return;
             var settings = (object[])((Dictionary<string, object>)new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = int.MaxValue }
                 .DeserializeObject(File.ReadAllText(recompLauncher)))["settings"];
-            var choices = (object[])settings.Cast<Dictionary<string, object>>().Single(setting => (string)setting["id"] == "gt7_race_fps")["choices"];
-            Check(choices.Select(choice => (string)((Dictionary<string, object>)((Dictionary<string, object>)choice)["set"])["GPU/race_fps_lock"])
-                  .SequenceEqual(LoaderForm.RaceFrameRates.Select(rate => rate.ToString())), "RecompLauncher offers the same race frame rates");
+            Func<string, string, IEnumerable<string>> offered = (id, key) =>
+                ((object[])settings.Cast<Dictionary<string, object>>().Single(setting => (string)setting["id"] == id)["choices"])
+                .Select(choice => (string)((Dictionary<string, object>)((Dictionary<string, object>)choice)["set"])[key]);
+            Check(offered("gt7_race_fps", "GPU/race_fps_lock").SequenceEqual(LoaderForm.RaceFrameRates.Select(rate => rate.ToString())),
+                  "RecompLauncher offers the same race frame rates");
+            Check(offered("gts_race_fps", "GPU/race_frame_rate").SequenceEqual(LoaderForm.GtsRaceFrameRates.Select(rate => rate.ToString())),
+                  "RecompLauncher offers the same race frame rates for GT Sport");
         }
 
         /// The Controls page's feel sliders (FEAT-RT-062), by key.
@@ -1485,6 +1511,29 @@ namespace RyGT
                     foreach (System.Windows.Forms.DataGridViewCell cell in row.Cells) names.Add(Convert.ToString(cell.Value));
             foreach (System.Windows.Forms.Control child in of.Controls) names.AddRange(GridNames(child));
             return names;
+        }
+
+        static void VrDetailChecks() // FEAT-GT7-899
+        {
+            var env = new List<EnvVar> { new EnvVar { Enabled = true, Name = "RYGT_A", Value = "1" }, new EnvVar { Enabled = false, Name = VrDetail.Cars, Value = "2" },
+                                         new EnvVar { Enabled = true, Name = "RYGT_B", Value = "1" } };
+            Check(VrDetail.Read(env, VrDetail.Cars, VrDetail.CarsDefault) == 3.4, "VR car detail: 3.4 while its variable is off");
+            var before = System.Threading.Thread.CurrentThread.CurrentCulture;
+            try
+            {
+                System.Threading.Thread.CurrentThread.CurrentCulture = new System.Globalization.CultureInfo("de-DE");
+                VrDetail.Write(env, VrDetail.Cars, 22 / 10.0);
+                Check(env.Count == 3 && env[1].Name == VrDetail.Cars && env[1].Enabled && env[1].Value == "2.2", "VR car detail: written with a point, in its old place");
+                Check(VrDetail.Read(env, VrDetail.Cars, VrDetail.CarsDefault) == 2.2, "VR car detail: read again");
+                VrDetail.Write(env, VrDetail.Cars, 34 / 10.0);
+                Check(env[1].Value == "3.4", "VR car detail: the default is written out");
+            }
+            finally { System.Threading.Thread.CurrentThread.CurrentCulture = before; }
+            env[1].Value = "abc";
+            Check(VrDetail.Read(env, VrDetail.Cars, VrDetail.CarsDefault) == 3.4, "VR car detail: no number is the default");
+            VrDetail.Write(env, VrDetail.Scenery, 0);
+            Check(env.Count == 4 && env[3].Value == "0.0" && VrDetail.Read(env, VrDetail.Scenery, VrDetail.SceneryDefault) == 0, "VR scenery detail: the game's own");
+            Check(VrDetail.SceneryValues.Length == VrDetail.SceneryNames.Length && VrDetail.SceneryValues[1] == VrDetail.SceneryDefault, "VR scenery detail: names and values go together");
         }
 
         static void RigChecks(string root) // FEAT-GT7-793
@@ -1725,6 +1774,7 @@ namespace RyGT
                 WheelBindingChecks(root);
                 SimucubeChecks(root);
                 RigChecks(root);
+                VrDetailChecks();
                 AccentChecks();
                 FontChecks();
                 FormChecks(root);

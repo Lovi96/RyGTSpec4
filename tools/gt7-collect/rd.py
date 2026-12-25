@@ -1,7 +1,7 @@
 """rd.py: read the running tour copy's memory; R(addr elf, n), P(pointer abs)"""
 import ctypes as C, ctypes.wintypes as W, json, struct
 k=C.windll.kernel32; k.OpenProcess.restype=W.HANDLE
-pid=json.load(open(r'D:\RyGT-dev\tour\drive.json'))['pid']; h=k.OpenProcess(0x10|0x400,False,pid)
+pid=json.load(open(r'C:\gt7-collect\tour\drive.json'))['pid']; h=k.OpenProcess(0x10|0x400,False,pid)
 k.ReadProcessMemory.argtypes=[W.HANDLE,C.c_void_p,C.c_void_p,C.c_size_t,C.c_void_p]
 B=0x140010000
 def A(a,n):

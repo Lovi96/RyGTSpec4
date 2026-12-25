@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // FEAT-GT7-317 (SHADGT_RACE_RATE): the arithmetic of a GT7 race with 30 to 240 pictures a second instead of
-// the game's own 60, each of which shows a race step of its own. The hooks that need it are in
-// gt7_race_rate.inl; nothing here knows the game, so tests/test_gt7_race_clock.cpp runs all of it.
+// the game's own 60, each of which shows a race step of its own, and of GT Sport's (FEAT-GTS-536). The hooks that
+// need it are in race_rate_frames.inl and the games' own files beside it; nothing here knows a game, so
+// tests/test_gt7_race_clock.cpp runs all of it.
 
 #pragma once
 
@@ -354,5 +355,20 @@ private:
     u64 last_packet = ~u64{0};
     double last_raced = 0;
 };
+
+/// FIX-GT7-906: how much of a frame a player goes on by with an update of a headset's race, and by what it multiplies the
+/// length the game gives it for a whole frame's way. A ghost's length is the game's own 1.001/60 s (update +0x54), the
+/// headset leaves it alone; a ghost has one update a step. A replay has 60 updates a second. Its length (+0x50) is the
+/// step's, which can still be that of a race left before its finish: only the race's own steps set it back.
+struct PlayerShares {
+    float ticks = 1, steps = 1;
+};
+inline PlayerShares HeadsetPlayer(u32 rate, bool ghost) {
+    if (rate == NormalRate) {
+        return {};
+    }
+    const float steps = static_cast<float>(rate) / NormalRate;
+    return ghost ? PlayerShares{.ticks = 1 / steps} : PlayerShares{.steps = steps};
+}
 
 } // namespace Gt7RaceRate

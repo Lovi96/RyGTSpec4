@@ -1,6 +1,8 @@
 // REFACTOR-SGT-308: PipelineCache's pipeline builds, skipped builds and catch-up, moved from vk_pipeline_cache.cpp.
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
+#include "video_core/renderer_vulkan/vk_pipeline_cache_files.h"
+#include "video_core/renderer_vulkan/compile_play_policy.h"
 #include "video_core/renderer_vulkan/shader_work.h"
 
 namespace Vulkan {
@@ -108,10 +110,17 @@ void PipelineCache::FinishBuild(PipelineBuild& build) {
       g_pipeline_libraries_only = build.libraries_only; // FEAT-GTS-470
       SCOPE_EXIT { g_pipeline_libraries_only = false; };
       try {
+        const u32 dropped_before = PipelineCacheFiles::detail::DroppedHere();
         build.pipeline = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, build.key, *pipeline_cache, build.infos,
             build.runtime_infos, build.fetch ? &*build.fetch : nullptr, build.modules, build.sdata,
             build.preloading, build.try_whole_binary);
+        // FIX-GT7-911: built, but its refused file went and none was written: not in the record, so the next start builds and writes it.
+        if (PipelineCacheFiles::detail::DroppedHere() != dropped_before && !build.stored_name.empty()) {
+            std::scoped_lock lk{precompiled_mutex};
+            precompiled.erase(build.stored_name);
+            build.stored_name.clear();
+        }
         // The copies were only needed while building; draws use the cached infos.
         build.pipeline->SetStageInfos(build.canonical);
         build.info_copies = {};
@@ -270,6 +279,31 @@ static std::optional<bool> RacePlayState() {
     return std::nullopt; // FIX-SGT-070: No applicable game signal: use the measured frame time.
 }
 
+// PERF-SGT-505 (SHADGT_RACE_ONLY_NARROW, on unless 0): out of a race slow frames alone don't hold
+// the builds to a race's two at a time, see compile_play_policy.h.
+static bool NarrowsBuilds(bool in_play, bool race_session) {
+#ifdef RYTY_GPU
+    static const bool races_only = [] {
+        const char* env = std::getenv("SHADGT_RACE_ONLY_NARROW");
+        return !(env && env[0] == '0');
+    }();
+    return CompilePlay::NarrowsBuilds(in_play, race_session, RytyRaceStartSignal(), races_only);
+#else
+    return CompilePlay::NarrowsBuilds(in_play, race_session, false, false);
+#endif
+}
+
+// Once per poll, after the play state is known. A race session that begins or ends while the game
+// counts as in play changes the answer too, so it is not asked only when that state changes.
+void PipelineCache::NarrowBuildsInRace(bool race_session) {
+    const bool narrow = NarrowsBuilds(catch_up.in_play, race_session);
+    if (narrow == catch_up.narrow) return;
+    catch_up.narrow = narrow;
+    build_workers->SetInPlay(narrow); // FIX-GT7-109 (port)
+    LOG_INFO(Render_Vulkan, "PERF-SGT-505: pipeline builds {}",
+             narrow ? "held to a race's few at a time" : "no longer held back");
+}
+
 void PipelineCache::UpdateCatchUp(std::chrono::steady_clock::time_point now) {
     static const bool enabled = [] { const char* v = std::getenv("SHADGT_COMPILE_CATCH_UP"); return !(v && v[0] == '0'); }();
     static const bool paced = [] { const char* v = std::getenv("SHADGT_CATCH_UP_PACE"); return !(v && v[0] == '0'); }();
@@ -335,7 +369,6 @@ void PipelineCache::UpdateCatchUp(std::chrono::steady_clock::time_point now) {
             g_game_in_play.store(play, std::memory_order_relaxed);
             if (play != state.in_play) {
                 state.in_play = play;
-                build_workers->SetInPlay(play); // FIX-GT7-109 (port)
                 LOG_INFO(Render_Vulkan,
                          "FIX-GT7-109: the game at {:.1f} ms a frame, {:.0f} draws a frame: {}",
                          ms, draws_a_frame, play ? "in play" : "not in play");
@@ -350,11 +383,11 @@ void PipelineCache::UpdateCatchUp(std::chrono::steady_clock::time_point now) {
             g_game_in_play.store(play, std::memory_order_relaxed);
             if (play != state.in_play) {
                 state.in_play = play;
-                build_workers->SetInPlay(play);
                 LOG_INFO(Render_Vulkan, "PERF-GTS-494: the race {}: {}",
                          play ? "starts" : "is not running", play ? "in play" : "not in play");
             }
         }
+        NarrowBuildsInRace(race_play.has_value()); // PERF-SGT-505
     }
     ReportRaceMissing(now); // PERF-GTS-493
     // FIX-GT7-106 (port): while many draws on screen wait for their pipelines (a first GT7 race:
@@ -378,7 +411,7 @@ void PipelineCache::UpdateCatchUp(std::chrono::steady_clock::time_point now) {
         }
         const bool want = (waiting >= backlog_enter ||
                            (state.backlog && waiting > backlog_enter / 4)) &&
-                          !state.in_play;
+                          !state.narrow; // PERF-SGT-505 (was: in play)
         if (want != state.backlog && build_workers->SetBacklog(want)) {
             state.backlog = want;
             LOG_WARNING(Render_Vulkan,

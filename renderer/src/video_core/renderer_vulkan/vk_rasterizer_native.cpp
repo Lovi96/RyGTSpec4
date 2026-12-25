@@ -198,6 +198,7 @@ void NativeRenderer::DrawBindings::Clear() {
     image_entries.clear(); // FIX-GT7-080
     gpu_writes.clear();
     region_writeback.reset();
+    joins_writeback = false;
     fill_pattern.reset();
     fill_arguments_snapshot.reset();
     fill_address = 0;
@@ -207,6 +208,8 @@ void NativeRenderer::DrawBindings::Clear() {
     diag_records = 0;
     num_flats = 0;
     right_eye = {};
+    cube_parts.clear(); // PERF-GT7-867
+    noted_job = 0; // PERF-SGT-503
     pixel = {}; // FEAT-SGT-094
 }
 
@@ -979,6 +982,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
 }
 
 NativeRenderer::~NativeRenderer() {
+    r.scheduler.lanes_timeline.store(nullptr, std::memory_order_release); // PERF-GT7-852
     if (binder) { // FEAT-SGT-022: every job made before anything its jobs use goes
         binder->Drain();
     }

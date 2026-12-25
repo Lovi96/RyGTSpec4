@@ -136,15 +136,19 @@ void Rasterizer::NoteAsyncWait(VAddr address) {
     if (!native || native->AsyncQueueNow() == 0) {
         return;
     }
-    std::scoped_lock lk{deferred_fences_mutex};
-    for (const VAddr start : {address, address - sizeof(u32)}) {
-        if (const auto it = graphics_fence_ticks.find(start); it != graphics_fence_ticks.end()) {
-            native->AsyncWaitsFor(it->second.second);
-        }
-        if (const auto it = pending_fence_side.find(start); it != pending_fence_side.end()) { // PERF-SGT-496
-            native->AsyncAfterSide(it->second.value);
+    u64 side = 0;
+    {
+        std::scoped_lock lk{deferred_fences_mutex};
+        for (const VAddr start : {address, address - sizeof(u32)}) {
+            if (const auto it = graphics_fence_ticks.find(start); it != graphics_fence_ticks.end()) {
+                native->AsyncWaitsFor(it->second.second);
+            }
+            if (const auto it = pending_fence_side.find(start); it != pending_fence_side.end()) { // PERF-SGT-496
+                side = std::max(side, it->second.value);
+            }
         }
     }
+    if (side != 0) native->AsyncAfterSide(side); // not under that lock: it may send a list out (FIX-GT7-891)
 #endif
 }
 
@@ -161,6 +165,44 @@ void Rasterizer::OnRecorderIdle() {
     }
 #endif
 }
+
+#ifdef RYTY_GPU
+/// PERF-SGT-500: a guest queue's signals are told in the order the game gave them, though two threads tell them, the graphics' and
+/// the compute queue's. "This call is done", told before an older one, gives memory away that the older one is still to be
+/// written to. A signal on the compute queue waits for its queue's last one with the graphics (PERF-GT7-400); this is the other
+/// direction. Each waits for older ones only, and a graphics list for all compute lists begun before it is submitted, so the two
+/// threads never wait for each other. Notes a new signal with the graphics; returns the number of the compute queue's signal
+/// that has to be told before it. (Out of line: DeferFenceSignal keeps its PGO profile.)
+[[gnu::noinline]] u64 Rasterizer::AfterLaneFences(bool compute_queue, u64 same_label) noexcept {
+    const u32 queue = compute_queue ? native->AsyncOrderQueue() : 0;
+    last_graphics_fence[queue] = graphics_fences_made;
+    u64 before = std::max(same_label, last_lane_fence[queue]);
+    if (queue != 0 && queue == AsyncCompute::cull_queue.load(std::memory_order_relaxed)) { // as PERF-GT7-756
+        before = std::max(before, last_lane_fence[AsyncCompute::RainLane]);
+    }
+    return before;
+}
+
+/// SHADGT_GRID_LANE=2: every signal of the depth grid's queue is numbered when it is recorded and compared when it is told.
+[[gnu::noinline]] void Rasterizer::WatchGridOrder(bool compute_queue, Common::UniqueFunction<void>& signal) noexcept {
+    if (!AsyncCompute::GridLaneChecked() || !compute_queue || native->AsyncOrderQueue() != AsyncCompute::GridLane) {
+        return;
+    }
+    static u64 recorded = 0; // (recorder thread)
+    static std::atomic<u64> told{0}, wrong{0};
+    signal = [number = ++recorded, tell = std::move(signal)]() mutable {
+        if (const u64 last = told.exchange(number); last + 1 != number && ++wrong <= 20) {
+            LOG_ERROR(Render_Vulkan, "PERF-SGT-500: signal {} of the depth grid's queue was told after {} (must not happen)",
+                      number, last);
+        }
+        if (number % 5000 == 0) {
+            LOG_WARNING(Render_Vulkan, "PERF-SGT-500: {} signals of the depth grid's queue told, {} out of order (must be 0)",
+                        number, wrong.load());
+        }
+        tell();
+    };
+}
+#endif
 
 bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& signal,
                                   bool compute_queue, std::span<const u8> value,
@@ -233,7 +275,8 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
                 pending_fence_bytes[address].assign(value.begin(), value.end());
             }
             ++deferred_fences;
-            async_fence_numbers[address] = native->Async()->Defer(
+            WatchGridOrder(compute_queue, signal);
+            last_lane_fence[async_queue] = async_fence_numbers[address] = native->Async()->Defer(
                 after, [this, address, behind, mapping_token = std::move(token),
                         signal = std::move(signal)]() mutable {
                     while (graphics_fences_ran.load(std::memory_order_acquire) < behind) {
@@ -372,7 +415,8 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
             }
             ++async_graphics_fences[async_queue];
             ++graphics_fences_made;
-            last_graphics_fence[async_queue] = graphics_fences_made;
+            async_before = AfterLaneFences(compute_queue, async_before); // PERF-SGT-500
+            WatchGridOrder(compute_queue, signal);
             if (last_label_fence.size() > 4096) {
                 for (auto it = last_label_fence.begin(); it != last_label_fence.end();) {
                     if (it->second <= graphics_fences_ran.load(std::memory_order_acquire)) {

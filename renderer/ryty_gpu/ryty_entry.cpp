@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <iterator>
 #include <fstream>
@@ -47,11 +48,13 @@
 #include "core/loader/symbols_resolver.h"
 #include "input/controller.h"
 #include "ryty_gpu/ryty_framegen.h"
+#include "video_core/buffer_cache/import_hold.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "ryty_gpu/ryty_input_bridge.h"
 #include "ryty_gpu/ryty_camera.h"
 #include "ryty_gpu/ryty_library.h"
 #include "ryty_gpu/ryty_upscaler_status.h"
+#include "ryty_gpu/ryty_vr_cards.h"
 #include "ryty_gpu/native/gts_hooks.h"
 #include "ryty_gpu/native/image_registry.h"
 #include "ryty_gpu/native/job_walker.h"
@@ -259,8 +262,10 @@ struct ProgressBarState {
     bool shown = false;
 };
 
+// `detail`: a second line, under the bar (FIX-GT7-897).
 static void DrawProgressBar(const Vulkan::PrecompileProgress& progress, ProgressBarState& state,
-                            const char* doing, const char* done_text, float height_fraction) {
+                            const char* doing, const char* done_text, float height_fraction,
+                            const char* detail = nullptr) {
     using Clock = std::chrono::steady_clock;
     if (progress.total == 0) {
         return;
@@ -308,13 +313,63 @@ static void DrawProgressBar(const Vulkan::PrecompileProgress& progress, Progress
         draw->AddRectFilled(bar_min, {bar_min.x + width * fraction, bar_max.y},
                             IM_COL32(70, 150, 255, a(175)), bar_height * 0.5f);
     }
-    const ImVec2 size = ImGui::CalcTextSize(text);
-    const ImVec2 at{bar_min.x + (width - size.x) * 0.5f, bar_min.y - size.y - 6.0f};
-    for (const ImVec2 offset : {ImVec2{-1, 0}, ImVec2{1, 0}, ImVec2{0, -1}, ImVec2{0, 1},
-                                ImVec2{1, 1}, ImVec2{2, 2}}) {
-        draw->AddText({at.x + offset.x, at.y + offset.y}, IM_COL32(0, 0, 0, a(150)), text);
+    const auto line = [&](const char* words, bool under) {
+        const ImVec2 size = ImGui::CalcTextSize(words);
+        const ImVec2 at{bar_min.x + (width - size.x) * 0.5f,
+                        under ? bar_max.y + 6.0f : bar_min.y - size.y - 6.0f};
+        for (const ImVec2 offset : {ImVec2{-1, 0}, ImVec2{1, 0}, ImVec2{0, -1}, ImVec2{0, 1},
+                                    ImVec2{1, 1}, ImVec2{2, 2}}) {
+            draw->AddText({at.x + offset.x, at.y + offset.y}, IM_COL32(0, 0, 0, a(150)), words);
+        }
+        draw->AddText(at, IM_COL32(255, 255, 255, a(235)), words);
+    };
+    line(text, false);
+    if (detail && *detail) line(detail, true);
+}
+
+// FIX-GT7-897: a build of more than 5,000 pipelines can hold the splash screen for half an hour
+// (GT7's 216,787: about 38 minutes): why it is made, and how long it still takes at the pace of the
+// last 30 s. Null for a shorter one, and with SHADGT_SPLASH_BUILD_TIME=0.
+static const char* LongBuildText(const Vulkan::PrecompileProgress& progress) {
+    using Clock = std::chrono::steady_clock;
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_SPLASH_BUILD_TIME");
+        return !(env && env[0] == '0');
+    }();
+    if (!on || !progress.active || progress.total <= 5000) {
+        return nullptr;
     }
-    draw->AddText(at, IM_COL32(255, 255, 255, a(235)), text);
+    struct Sample {
+        Clock::time_point at;
+        u64 done;
+    };
+    static std::deque<Sample> samples; // one a second
+    static char text[192];
+    const auto now = Clock::now();
+    if (!samples.empty() && now - samples.back().at < std::chrono::seconds{1}) {
+        return text;
+    }
+    samples.push_back({now, progress.done});
+    while (samples.size() > 31) {
+        samples.pop_front();
+    }
+    const char* reason = Vulkan::GetPrecompileReason();
+    const double seconds = std::chrono::duration<double>(now - samples.front().at).count();
+    const u64 built = progress.done - std::min(progress.done, samples.front().done);
+    if (seconds < 10.0 || built == 0) { // no pace to go by yet
+        std::snprintf(text, sizeof(text), "%s", reason);
+        return text;
+    }
+    const double left = double(progress.total - progress.done) * seconds / double(built);
+    const int minutes = static_cast<int>(std::min(left / 60.0, 9999.0) + 0.5);
+    const char* between = *reason ? "  -  " : "";
+    if (minutes < 1) {
+        std::snprintf(text, sizeof(text), "%s%sless than a minute left", reason, between);
+    } else {
+        std::snprintf(text, sizeof(text), "%s%sabout %d minute%s left", reason, between, minutes,
+                      minutes == 1 ? "" : "s");
+    }
+    return text;
 }
 
 void DrawPrecompileProgress() {
@@ -333,6 +388,7 @@ void DrawPrecompileProgress() {
     static bool translated = false; // a translation step ran: the compile step is step 2 of 2
     static ProgressBarState state;
     const char* doing = "Compiling shaders";
+    const char* detail = nullptr; // FIX-GT7-897
     Vulkan::PrecompileProgress shown{1, 1, false};
     if (compute.active) {
         translated = translated || held;
@@ -345,6 +401,7 @@ void DrawPrecompileProgress() {
                      : "Compiling shaders  -  translating";
     } else if (compile.active) {
         shown = compile;
+        detail = held ? LongBuildText(compile) : nullptr;
         doing = translated ? "Compiling shaders  -  step 2 of 2: building pipelines"
                            : "Compiling shaders";
     } else if (held) {
@@ -352,7 +409,7 @@ void DrawPrecompileProgress() {
         doing = translated ? "Compiling shaders  -  step 2 of 2: preparing pipelines"
                            : "Compiling shaders  -  preparing";
     }
-    DrawProgressBar(shown, state, doing, "Shaders ready", 0.90f);
+    DrawProgressBar(shown, state, doing, "Shaders ready", 0.90f, detail);
 }
 
 // FEAT-SGT-315: a preparation run's tour, its progress. FEAT-SGT-327: bottom left, one line
@@ -481,8 +538,31 @@ void DrawWatermark() {
     draw->AddText(font, font_size, at, IM_COL32(235, 235, 235, 80), g_watermark.c_str());
 }
 
-// The FPS counter (shadGT's Show FPS Counter setting): the game's frames per second, in small
-// type in the window's top left corner, over the game and the splash screen.
+#ifdef RYGT_VR_DEV
+/// FEAT-GT7-881: what this start is about, on the monitor as in the headset; test builds only. Its top is given.
+void DrawTestTitle(float top) {
+    const auto& run = Vulkan::RytyVr::Cards::Test();
+    if (run.title.empty()) {
+        return;
+    }
+    auto* draw = ImGui::GetForegroundDrawList();
+    const auto* viewport = ImGui::GetMainViewport();
+    ImFont* font = ImGui::GetFont();
+    const float unit = std::max(viewport->Size.y / 1080.0f, 0.6f), title_size = 24.0f * unit, about_size = 18.0f * unit, wrap = 560.0f * unit;
+    const ImVec2 title = font->CalcTextSizeA(title_size, FLT_MAX, wrap, run.title.c_str());
+    const ImVec2 about = font->CalcTextSizeA(about_size, FLT_MAX, wrap, run.about.c_str());
+    const ImVec2 at{viewport->Pos.x + 12.0f * unit, viewport->Pos.y + top};
+    const ImVec2 end{at.x + std::max(title.x, about.x) + 38.0f * unit, at.y + title.y + (run.about.empty() ? 0.0f : about.y + 4.0f * unit) + 20.0f * unit};
+    draw->AddRectFilled(at, end, IM_COL32(14, 17, 22, 189), 8.0f * unit);
+    draw->AddRectFilled({at.x + 10.0f * unit, at.y + 10.0f * unit}, {at.x + 14.0f * unit, end.y - 10.0f * unit}, IM_COL32(92, 168, 255, 255), 2.0f * unit);
+    const ImVec2 text{at.x + 24.0f * unit, at.y + 10.0f * unit};
+    draw->AddText(font, title_size, text, IM_COL32(244, 246, 248, 255), run.title.c_str(), nullptr, wrap);
+    draw->AddText(font, about_size, {text.x, text.y + title.y + 4.0f * unit}, IM_COL32(206, 212, 220, 255), run.about.c_str(), nullptr, wrap);
+}
+#endif
+
+// The FPS counter (shadGT's Show FPS Counter setting): the game's frames per second, on a small card
+// in the window's top left corner, over the game and the splash screen.
 void DrawFpsCounter() {
     DrawWatermark();
     Ryty::DrawControllerOverlay();
@@ -490,6 +570,9 @@ void DrawFpsCounter() {
     DrawPrecompileProgress(); // FIX-SGT-411: PERF-100's "Compiling new shaders..." notice is gone
     DrawPrepareProgress();    // FEAT-SGT-315
     if (!EmulatorSettings.IsShowFpsCounter()) {
+#ifdef RYGT_VR_DEV
+        DrawTestTitle(12.0f * std::max(ImGui::GetMainViewport()->Size.y / 1080.0f, 0.6f));
+#endif
         return;
     }
     using Clock = std::chrono::steady_clock;
@@ -535,12 +618,18 @@ void DrawFpsCounter() {
                 : "the scene's motion");
     }
     auto* draw = ImGui::GetForegroundDrawList();
-    const ImVec2 origin = ImGui::GetMainViewport()->Pos;
-    const ImVec2 size = ImGui::CalcTextSize(text);
-    const ImVec2 at{origin.x + 8.0f, origin.y + 6.0f};
-    draw->AddRectFilled({at.x - 4.0f, at.y - 2.0f}, {at.x + size.x + 4.0f, at.y + size.y + 2.0f},
-                        IM_COL32(0, 0, 0, 140), 3.0f);
-    draw->AddText(at, IM_COL32(235, 235, 235, 255), text);
+    // FEAT-GT7-881: sized by the window, as the watermark: the plain 13 pixels were hard to read in a large one.
+    const auto* viewport = ImGui::GetMainViewport();
+    ImFont* font = ImGui::GetFont();
+    const float unit = std::max(viewport->Size.y / 1080.0f, 0.6f), text_size = 22.0f * unit;
+    const ImVec2 size = font->CalcTextSizeA(text_size, FLT_MAX, 0.0f, text);
+    const ImVec2 at{viewport->Pos.x + 12.0f * unit, viewport->Pos.y + 12.0f * unit};
+    const ImVec2 end{at.x + size.x + 24.0f * unit, at.y + size.y + 12.0f * unit};
+    draw->AddRectFilled(at, end, IM_COL32(14, 17, 22, 189), 8.0f * unit);
+    draw->AddText(font, text_size, {at.x + 12.0f * unit, at.y + 6.0f * unit}, IM_COL32(244, 246, 248, 255), text);
+#ifdef RYGT_VR_DEV
+    DrawTestTitle(end.y - viewport->Pos.y + 6.0f * unit);
+#endif
 }
 
 #ifndef NDEBUG
@@ -650,7 +739,64 @@ void StartHeapReport() {
 
 static bool SerializedMapProtocolAvailable();
 
+#ifdef RYGT_VR_DEV
+namespace {
+/// DIAG-GT7-903 (test builds): GT7 now and then crashes in its own script engine while a race loads (thread ADTsk, 8 of some 2,300 starts), each time
+/// with other damage. The crash report has that thread only; this writes crash.dmp beside the log: all threads, and the memory their stacks point to.
+EXCEPTION_POINTERS* g_script_crash{};
+DWORD g_script_thread{};
+HANDLE g_script_crashed{}, g_script_dumped{};
+
+LONG CALLBACK OnScriptCrash(EXCEPTION_POINTERS* info) {
+    const auto* const record = info->ExceptionRecord;
+    if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    MEMORY_BASIC_INFORMATION at{};
+    if (VirtualQuery(reinterpret_cast<const void*>(record->ExceptionInformation[1]), &at, sizeof(at)) && at.State == MEM_COMMIT) return EXCEPTION_CONTINUE_SEARCH;
+    PWSTR name = nullptr;
+    const bool script = SUCCEEDED(GetThreadDescription(GetCurrentThread(), &name)) && name && std::wcscmp(name, L"ADTsk") == 0;
+    if (name) LocalFree(name);
+    static std::atomic<bool> once{false};
+    if (!script || once.exchange(true)) return EXCEPTION_CONTINUE_SEARCH;
+    g_script_crash = info, g_script_thread = GetCurrentThreadId();
+    SetEvent(g_script_crashed);
+    WaitForSingleObject(g_script_dumped, 30000);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void WatchScriptCrash() {
+    const char* const folder = std::getenv("RYGT_LOG_DIRECTORY");
+    if (!folder || !*folder) return;
+    g_script_crashed = CreateEventW(nullptr, FALSE, FALSE, nullptr), g_script_dumped = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    std::thread([path = std::string(folder) + "\\crash.dmp"] {
+        // Ahead of the crash reporter, which ends the process; the runtime's handlers are all in by now.
+        AddVectoredExceptionHandler(1, OnScriptCrash);
+        WaitForSingleObject(g_script_crashed, INFINITE);
+        struct Exception { // MINIDUMP_EXCEPTION_INFORMATION (packed)
+#pragma pack(push, 4)
+            struct Info { DWORD thread; EXCEPTION_POINTERS* at; BOOL client; };
+#pragma pack(pop)
+        };
+        using Write = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
+        const HMODULE help = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const auto write = help ? reinterpret_cast<Write>(GetProcAddress(help, "MiniDumpWriteDump")) : nullptr;
+        const HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (write && file != INVALID_HANDLE_VALUE) {
+            Exception::Info info{g_script_thread, g_script_crash, FALSE};
+            // WithDataSegs, WithIndirectlyReferencedMemory, WithProcessThreadData, WithThreadInfo
+            const BOOL done = write(GetCurrentProcess(), GetCurrentProcessId(), file, 0x1 | 0x40 | 0x100 | 0x1000, &info, nullptr, nullptr);
+            std::fprintf(stderr, "[crash] DIAG-GT7-903: %s %s\n", path.c_str(), done ? "written" : "could not be written");
+            CloseHandle(file);
+        }
+        SetEvent(g_script_dumped);
+    }).detach();
+}
+} // namespace
+#endif
+
 void Ryty::RytyLibraryInitialize() {
+#ifdef RYGT_VR_DEV
+    WatchScriptCrash();
+#endif
     Common::GuestMappingWritebackGate().FreezeProtocol(SerializedMapProtocolAvailable());
     InitializeCommon("shadgt_ryty.log");
     // Camera file I/O, executable validation and hook setup belong to library startup,
@@ -967,8 +1113,11 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
             // which Steam sets). The game now ends with TerminateProcess, without a Vulkan teardown.
             // A loader without the allow filter ignores it and leaves the layer out, as before.
             // DISABLE_VK_LAYER_VALVE_steam_overlay_1=1 keeps it out.
+            // FIX-SGT-504: the same for RivaTuner Statistics Server's layer (RTSS in its name), which was
+            // kept out too, so its overlay did not show at a native render resolution.
+            // DISABLE_RTSS_LAYER=1 keeps it out, as DLSS does (ryty_dlss.cpp, ryty_dlssg.cpp).
             if (GetEnvironmentVariableW(L"VK_LOADER_LAYERS_ALLOW", nullptr, 0) == 0) {
-                SetEnvironmentVariableW(L"VK_LOADER_LAYERS_ALLOW", L"VK_LAYER_VALVE_steam_overlay");
+                SetEnvironmentVariableW(L"VK_LOADER_LAYERS_ALLOW", L"VK_LAYER_VALVE_steam_overlay,*RTSS*");
             }
         }
         if (HostIsConvertedGame()) {
@@ -992,6 +1141,7 @@ extern "C" int RytyGpuHandleWriteFaultBody(void* exception_pointers) {
         return 0;
     }
     const auto address = reinterpret_cast<void*>(pointers->ExceptionRecord->ExceptionInformation[1]);
+    if (pointers->ExceptionRecord->ExceptionInformation[0] == 1 && VideoCore::ImportHold::Awaited(reinterpret_cast<VAddr>(address))) return 1; // FIX-GT7-905
     if (Core::Memory::Instance()->GetRasterizer() == nullptr) {
         return Core::RytyMemory::InGuardedRead() ? 2 : 0;
     }

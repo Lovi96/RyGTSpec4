@@ -49,6 +49,8 @@
 #undef far
 #endif
 
+#include "ryty_gpu/native/debug_memory.h"
+
 namespace Native::Rhi {
 #ifdef RYGT_VR_DEV
 namespace {
@@ -1206,6 +1208,9 @@ std::unique_ptr<Buffer> VulkanDevice::CreateBuffer(const BufferDesc& asked) {
     auto made = std::make_unique<VulkanBuffer>(*this, buffer, allocation, vk::DeviceMemory{},
                                                desc.size, address,
                                                static_cast<u8*>(info.pMappedData));
+#ifdef RYGT_VR_DEV
+    DebugMemory::Note(allocator, buffer, info);
+#endif
     if (recycle_bytes) {
         made->recycle_bytes = recycle_bytes;
         made->recycle_usage = desc.usage;
@@ -1472,7 +1477,7 @@ std::unique_ptr<Image> VulkanDevice::CreateImage(const ImageDesc& desc) {
     const bool shared = ctx.lanes && ctx.compute_family != ~0u && ctx.compute_family != ctx.queue_family && desc.samples <= 1 &&
                         ((desc.width <= 256 && desc.height <= 256) ||
                          // PERF-GT7-399: and the four-layer map one of the particles' programs reads.
-                         (desc.width == ::Native::cascade_side && desc.height == ::Native::cascade_side && desc.layers == 4 && desc.mips == 1));
+                         ::Native::IsSunMap(desc.width, desc.height, desc.layers, desc.mips));
     const VkImageCreateInfo image_ci = static_cast<VkImageCreateInfo>(vk::ImageCreateInfo{
         .flags = flags,
         .imageType = desc.dim == ImageDim::D1   ? vk::ImageType::e1D

@@ -201,6 +201,9 @@ PrecompileProgress GetComputeAheadProgress() {
     const u64 done = std::min(total, g_compute_ahead_done.load(std::memory_order_relaxed));
     return {total, done, g_compute_ahead_active.load(std::memory_order_relaxed)};
 }
+const char* GetPrecompileReason() {
+    return g_precompile_reason.load(std::memory_order_relaxed);
+}
 PrecompileProgress GetPrecompileProgress() {
     const u64 total = g_precompile_total.load(std::memory_order_relaxed);
     const u64 done = std::min(total, g_precompile_done.load(std::memory_order_relaxed));

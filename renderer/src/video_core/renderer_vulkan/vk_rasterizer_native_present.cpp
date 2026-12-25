@@ -638,6 +638,24 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
                 }
             }
             display.hud_race = it->second.race_frame + 1 == frame;
+            display.pause_backdrop = it->second.pause_backdrop_frame + 1 == frame;
+            // FIX-GT7-861: the recorder reserves the final pair only after the
+            // last race map. Keep its views alive through NoteTemporalRead.
+            if (display.pause_backdrop && it->second.dialog_frame + 1 == frame) {
+                // A blur can precede the first visible dialog by a frame.
+                // The underlying pause HUD is already complete in that case.
+                display.pause_backdrop = false;
+            }
+            if (it->second.dialog_frame + 1 == frame && !it->second.dialog_clear_pending) {
+                constexpr size_t first = Shader::Gt7Map::MaxPlanes - 2;
+                for (size_t i = 0; i < 2; ++i) {
+                    const auto& image = it->second.dialog[i];
+                    display.hud_map_coefficients[first + i] = View(*image, hud_view, ViewUse::Sampled);
+                    display.temporal_images[4 + first + i] = image;
+                }
+                display.pause_overlay = display.hud_map_coefficients[first] &&
+                                        display.hud_map_coefficients[first + 1];
+            }
         }
     }
     // DLSS-GT7-001: a result no draw came to replace stays the game's.
@@ -674,6 +692,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
         display.hud_black = vk::ImageView{};
         display.hud_white = vk::ImageView{};
         display.hud_map_coefficients = {};
+        display.pause_overlay = false;
     }
     // DLSS-GT7-001: a pass whose result is not the shown picture's size (a picture scaled before
     // it is shown; the PS4 Pro's crop is compared as shown, FIX-SGT-186) cannot give DLSS its

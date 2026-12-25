@@ -114,6 +114,8 @@ struct PrecompileProgress {
     bool active; ///< still going
 };
 PrecompileProgress GetPrecompileProgress();
+/// FIX-GT7-897: why this start builds stored pipelines, for the splash screen; "" when not known.
+const char* GetPrecompileReason();
 /// FEAT-GTS-469: progress of the manifest pre-translation (PERF-GT7-117), which runs in the
 /// background while the game does (records looked at of the manifest's records).
 PrecompileProgress GetPretranslateProgress();
@@ -285,6 +287,8 @@ public:
     /// and returns without waiting for it; TakeComputeDeferred then says the recorder must look
     /// it up again at the dispatch.
     const ComputePipeline* GetComputePipeline(bool select_ahead = false);
+    /// PERF-SGT-507: the recorder's, with the lookup lock held. A new pipeline is waited for without the lock.
+    const ComputePipeline* GetComputePipelineUnlocked();
     bool TakeComputeDeferred() {
         return std::exchange(compute_deferred, false);
     }
@@ -382,6 +386,7 @@ private:
                              const Shader::Backend::Bindings& binding); // FIX-SGT-048
     void BuildOnScreen();
     void UpdateCatchUp(std::chrono::steady_clock::time_point now);
+    void NarrowBuildsInRace(bool race_session); ///< PERF-SGT-505; catch_up_mutex held
     /// PERF-019: starts builds for the new pipelines of the draws after the current one.
     void ReadAhead(const DrawIndirectParams params, bool restore = true);
     /// PERF-020: while new pipelines keep appearing, reads each command buffer ahead as soon as
@@ -438,6 +443,7 @@ private:
         std::vector<u64> programs;                   ///< as prewarm_programs (lookup mutex)
         size_t loaded{}, in_memory{};                ///< the preload's thread only, as the next two lines
         double held_ms{}, longest_ms{};
+        std::atomic<size_t> modules_late{}; ///< PERF-GT7-902: shader modules made under the lookup lock all the same
         std::chrono::steady_clock::time_point last{};
         std::atomic<u32> in_flight{};
         std::atomic<bool> commit_short{}; ///< TrimUnusedPipelines: an allocation is about to fail
@@ -697,6 +703,9 @@ private:
     std::filesystem::path driver_cache_path;
     static std::filesystem::path WarmComputeDir();
     void WarmComputePipelines(std::stop_token stop);
+    /// FIX-GT7-897: whether the driver still takes the stored pipelines, and which generation of
+    /// their files this start uses (vk_driver_base_guard.h).
+    void CheckDriverBase();
     std::jthread warm_compute_thread;
     u32 pipelines_at_driver_save{};
     std::chrono::steady_clock::time_point driver_cache_saved_at{};
@@ -779,6 +788,7 @@ private:
         std::chrono::steady_clock::time_point play_window{};
         u64 play_frames{}, play_us{}, play_draws{};
         bool in_play{};
+        bool narrow{}; ///< PERF-SGT-505: builds held to a race's few at a time
         std::chrono::steady_clock::time_point stall_since{}; ///< FIX-GTS-519
         bool backlog{}; ///< FIX-GT7-106 (port)
         std::chrono::steady_clock::time_point backlog_checked{};
@@ -1028,6 +1038,8 @@ private:
     /// PERF-GT7-118: a stored permutation's module, made by a store reader from the SPIR-V it
     /// read ahead (SHADGT_PREFETCH_MODULES=0: not made); LoadStoredModule takes it.
     void PrefetchStoredModule(u64 pgm_hash, size_t perm_idx, const std::vector<u32>& words);
+    /// The module a store reader made of it, no longer the readers' (null: none).
+    vk::ShaderModule TakePrefetchedModule(u64 pgm_hash, size_t perm_idx);
     std::mutex prefetched_mutex;
     std::unordered_map<u64, vk::ShaderModule> prefetched_modules; ///< by HashCombine(program, permutation)
     /// The keys in the order they were made: past MaxPrefetchedModules waiting, the oldest is

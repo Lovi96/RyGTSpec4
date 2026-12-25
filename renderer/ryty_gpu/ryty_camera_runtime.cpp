@@ -3,6 +3,7 @@
 #include "ryty_gpu/ryty_scene_camera.h"
 #include "ryty_gpu/ryty_camera_validation.h"
 #include "ryty_gpu/ryty_taller_view.h"
+#include "ryty_gpu/ryty_vr.h"
 #include <windows.h>
 #include <array>
 #include <atomic>
@@ -586,6 +587,52 @@ float NativeFov(View view) { return hooks[static_cast<unsigned>(view)].native_fo
 bool RaceFovMode() { return Common::IsGt7(); }
 namespace {
 std::atomic<RaceFovStatus> race_fov_status{RaceFovStatus::Waiting};
+// FIX-GT7-900: the race view's field of view by the renderer, for a libScePad from before 1.73: it knows 1.71's place only and
+// answers Unavailable. The same patch as its InstallRaceViewScale (WideCamera.cpp, FIX-GT7-314) without the taller view. Not with a
+// headset asked for: its picture comes from the headset's own angles.
+bool OwnRaceFov(float percent) {
+    static const auto slot = []() -> volatile LONG* {
+        const char* const env = std::getenv("RYGT_GT7_FOV");
+        if ((env && env[0] == '0') || !Common::IsGt7() || Vulkan::RytyVr::Requested()) return nullptr;
+        static constexpr std::array<u8, 16> stores{0xc5, 0xfa, 0x11, 0x85, 0x30, 0xf0, 0xff, 0xff,  // vmovss [rbp-0xfd0], xmm0
+                                                   0xc5, 0xfa, 0x11, 0x95, 0x34, 0xf0, 0xff, 0xff}; // vmovss [rbp-0xfcc], xmm2
+        u8* const code = reinterpret_cast<u8*>(GetModuleHandleW(nullptr)) + 0x10000 + 0x1cfb592; // GT7 1.73
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(code, &info, sizeof(info)) || info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
+            static_cast<u8*>(info.BaseAddress) + info.RegionSize < code + stores.size() || std::memcmp(code, stores.data(), stores.size()) != 0) {
+            return nullptr;
+        }
+        u8* const stub = static_cast<u8*>(VirtualAlloc(nullptr, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!stub) return nullptr;
+        std::memcpy(stub, stores.data(), stores.size());
+        static constexpr std::array<u8, 22> scale{0xc5, 0xea, 0x59, 0x15, 0xe8, 0x0f, 0x00, 0x00,  // 10 vmulss xmm2, xmm2, [0x1000]
+                                                  0xc5, 0xfa, 0x11, 0x95, 0x34, 0xf0, 0xff, 0xff,  // 18 vmovss [rbp-0xfcc], xmm2
+                                                  0xff, 0x25, 0x00, 0x00, 0x00, 0x00};             // 20 jmp [rip]: back after the stores
+        std::memcpy(stub + 0x10, scale.data(), scale.size());
+        const u64 back = reinterpret_cast<u64>(code + stores.size());
+        std::memcpy(stub + 0x26, &back, sizeof(back));
+        const float one = 1.0f;
+        std::memcpy(stub + 0x1000, &one, sizeof(one));
+        DWORD old = 0;
+        if (!VirtualProtect(stub, 0x1000, PAGE_EXECUTE_READ, &old)) return nullptr;
+        FlushInstructionCache(GetCurrentProcess(), stub, 0x1000);
+        std::array<u8, 16> jump{0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x90, 0x90};
+        const u64 target = reinterpret_cast<u64>(stub);
+        std::memcpy(jump.data() + 6, &target, sizeof(target));
+        if (!VirtualProtect(code, jump.size(), PAGE_EXECUTE_READWRITE, &old)) return nullptr;
+        std::memcpy(code, jump.data(), jump.size());
+        VirtualProtect(code, jump.size(), old, &old);
+        FlushInstructionCache(GetCurrentProcess(), code, jump.size());
+        std::fprintf(stderr, "[patch] FIX-GT7-900 applied (GT7 1.73): the race view's field of view by the renderer\n");
+        return reinterpret_cast<volatile LONG*>(stub + 0x1000);
+    }();
+    if (!slot) return false;
+    const float factor = 100.0f / std::clamp(percent, 50.0f, 150.0f);
+    LONG bits = 0;
+    std::memcpy(&bits, &factor, sizeof(bits));
+    InterlockedExchange(slot, bits);
+    return true;
+}
 // libScePad's PadSetRaceViewFov (FEAT-GT7-258), found by its export name as the input bridge finds
 // the pad exports: it keeps the value until the game has set up its pad.
 RaceFovStatus HandRaceFov(float percent) {
@@ -600,7 +647,8 @@ RaceFovStatus HandRaceFov(float percent) {
         set.store(function, std::memory_order_relaxed);
     }
     const int answer = function(percent);
-    return answer == 0 ? RaceFovStatus::Waiting : answer == 1 ? RaceFovStatus::Active : RaceFovStatus::Unavailable;
+    if (answer == 0) return RaceFovStatus::Waiting;
+    return answer == 1 || OwnRaceFov(percent) ? RaceFovStatus::Active : RaceFovStatus::Unavailable;
 }
 void PushRaceFov() { race_fov_status.store(HandRaceFov(Presets().ReadRaceFov())); }
 }
