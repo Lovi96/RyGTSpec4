@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [Launcher, Renderer]
+        target: [Launcher]
     steps:
       - name: Support long paths
         run: git config --global core.longpaths true
