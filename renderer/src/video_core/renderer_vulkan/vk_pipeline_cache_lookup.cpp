@@ -741,6 +741,43 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
     return it->second.get();
 }
 
+// PERF-SGT-507 (SHADGT_COMPUTE_WAIT_UNLOCKED=0: off): out of a race the recorder waits for a new compute pipeline, for later draws
+// may read what it writes. It held the lookup lock all the while, which the command thread needs to start any other build: a new
+// scene stood still with one to three shaders being compiled, and the few hundred of its draws were only started after that.
+const ComputePipeline* PipelineCache::GetComputePipelineUnlocked() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADGT_COMPUTE_WAIT_UNLOCKED");
+        return !(env && env[0] == '0');
+    }();
+    if (!enabled) {
+        return GetComputePipeline();
+    }
+    // As the command thread's selection (PERF-GTS-501): a build is started, not waited for. While a capture runs it
+    // is waited for in there, as before.
+    const ComputePipeline* const pipeline = GetComputePipeline(true);
+    if (pipeline || !TakeComputeDeferred()) {
+        return pipeline;
+    }
+    const ComputePipelineKey key = compute_key; // the command thread's look-ups change it meanwhile
+    std::unique_lock lock{lookup_mutex, std::adopt_lock};
+    SCOPE_EXIT {
+        lock.release(); // the caller's
+    };
+    {
+        const Common::GuestClock::CompilePause pause{Common::GuestClock::HoldSite::Compute};
+        // Looked up anew each time: the command thread may have taken it, or moved the table.
+        const auto building = [&] {
+            const auto it = pending_computes.find(key);
+            return it != pending_computes.end() &&
+                   it->second.done.wait_for(std::chrono::seconds{0}) != std::future_status::ready;
+        };
+        while (building()) {
+            WaitOutsideLookup(lock, unlocked_required_waits, [] { std::this_thread::sleep_for(std::chrono::milliseconds{1}); });
+        }
+    }
+    return GetComputePipeline();
+}
+
 const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
     fallback_miss = false;
     compute_deferred = false;
