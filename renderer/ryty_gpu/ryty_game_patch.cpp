@@ -8496,6 +8496,50 @@ void InstallGt7NoSpectators(u8* base) {
     std::fprintf(stderr, "[patch] GT7 no spectators: unsupported executable, not applied\n");
 }
 
+// FIX-GT7-334: GT7 1.73's rivals keep their light further away. A car within 30 m mirrors the live
+// surroundings; one beyond takes a light picture made for that part of the track (eboot 0x22c0f1d,
+// for each car). On some tracks those pictures are black in RyGT, and every such car was black
+// wherever the sun did not reach it (Autopolis). Until they are right, the limit is 300 m: the two
+// places that load it read our number instead (the game's own is a global a constructor sets later).
+// SHADGT_GT7_CAR_LIGHT_RANGE=<metres>: 30 (the game's) to 1000.
+void InstallGt7CarLightRange(u8* base) {
+    if (!Common::IsGt7()) return;
+    float metres = 300.0f;
+    if (const char* env = std::getenv("SHADGT_GT7_CAR_LIGHT_RANGE"); env && *env) {
+        metres = std::strtof(env, nullptr);
+    }
+    if (!(metres > 30.0f)) return;
+    metres = std::min(metres, 1000.0f);
+    // vmovss xmm0, [limit]; vmovss xmm1, [rbp - 0x218]; vmulss xmm0, xmm0, xmm0
+    const std::vector<u8> test{0xc5, 0xfa, 0x10, 0x05, 0x13, 0xb9, 0x5b, 0x04, 0xc5, 0xfa,
+                               0x10, 0x8d, 0xe8, 0xfd, 0xff, 0xff, 0xc5, 0xfa, 0x59, 0xc0};
+    // vmovss xmm0, [limit]; vmovss [r15 + 0x4ef8], xmm0
+    const std::vector<u8> store{0xc5, 0xfa, 0x10, 0x05, 0x32, 0xb8, 0x5b, 0x04, 0xc4,
+                                0xc1, 0x7a, 0x11, 0x87, 0xf8, 0x4e, 0x00, 0x00};
+    constexpr u32 kTest = 0x22d0f1d, kStore = 0x22d0ffe; // 1.73 only
+    const auto matches = [base](u32 rva, const std::vector<u8>& bytes) {
+        return ReadableRange(base + rva, bytes.size()) &&
+               std::memcmp(base + rva, bytes.data(), bytes.size()) == 0;
+    };
+    if (!matches(kTest, test) || !matches(kStore, store)) {
+        std::fprintf(stderr, "[patch] FIX-GT7-334 car light range: unsupported executable, not applied\n");
+        return;
+    }
+    Native::NearCode near_code{base};
+    u8* const value = near_code.Alloc(16);
+    if (!value || std::abs(value - (base + kTest)) > INT32_MAX - 4096) return;
+    std::memcpy(value, &metres, sizeof(metres));
+    const auto reading_ours = [&](u32 rva, std::vector<u8> bytes) {
+        const s32 distance = static_cast<s32>(value - (base + rva + 8)); // from the load's end
+        std::memcpy(bytes.data() + 4, &distance, sizeof(distance));
+        return bytes;
+    };
+    if (Apply(base, Patch{kTest, test, reading_ours(kTest, test), "FIX-GT7-334 car light range"}) &&
+        Apply(base, Patch{kStore, store, reading_ours(kStore, store), "FIX-GT7-334 car light range (kept)"})) {
+        std::fprintf(stderr, "[patch] FIX-GT7-334: cars use the live surroundings up to %g m\n", metres);
+    }
+}
+
 // PERF-GT7-113: GT7's file cipher. The game decrypts what it reads (ChaCha20: 20 rounds, a 32-bit
 // block counter in state word 12, 16 state words at +8 of the cipher object) one 64-byte block at
 // a time and XORs the keystream one byte at a time: while a race loads its file thread (FexpR)
@@ -10726,6 +10770,7 @@ void RytyApplyGamePatches() {
     InstallDebugSettingsTab(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallGt7SkipIntro(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallGt7NoSpectators(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
+    InstallGt7CarLightRange(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallExperimentalSceneViewport(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMenuSnapshotSessionGuard(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallIdleKeyboardClose(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
