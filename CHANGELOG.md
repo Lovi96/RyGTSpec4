@@ -5,6 +5,7 @@ log and the existing documentation.
 
 ## Unreleased
 
+* FIX-SGT-512: the light of far lamps on GT7's wet roads is made of all of the reflection. The game makes smaller and smaller copies of the picture a wet road mirrors, for its soft glow; the first copy took one pixel of each four instead of their average, because Vulkan chooses the filter for enlarging where the shader names level 0. `SHADGT_LEVEL0_SHRINKS=0` is as before.
 * FIX-SGT-509: compute shaders whose groups have fewer than 64 threads get the barriers between writing and reading their shared memory that groups of 64 had already, where the graphics card needs them (NVIDIA, RX 7000 and 9000). On the console such a group runs in one go and needs none. One shader of GT7 that makes lists is concerned; its stored translation is made again once.
 * FIX-SGT-506: the compute shaders kept from earlier sessions are built at the start again (PERF-GT7-037) with bindless on, the default in both games. None of them was, so after an update of the graphics driver each was built when the game first asked for it, the game waiting. `SHADGT_WARM_COMPUTE=0` builds none ahead.
 * PERF-SGT-507: outside of races, a compute shader seen for the first time no longer holds back the shaders of all draws behind it. The renderer still waits for it, but others are compiled meanwhile; before, none of them was started until it was done. Only with shaders the PC has not compiled yet. `SHADGT_COMPUTE_WAIT_UNLOCKED=0` turns it off.

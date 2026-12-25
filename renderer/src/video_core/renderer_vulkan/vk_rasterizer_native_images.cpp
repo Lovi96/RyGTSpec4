@@ -490,6 +490,20 @@ static bool SamplerJunkFilterOn() {
     return on;
 }
 
+// FIX-SGT-512 (SHADGT_LEVEL0_SHRINKS=0: as before): the shader names the level it reads (IMAGE_SAMPLE_L), and the S#
+// takes the nearest texel when enlarging but the average when shrinking. At level 0 exactly Vulkan enlarges. GT7 makes
+// the smaller levels of its reflections with such an S#, each from the level above: every step averaged four texels but
+// the first, which kept one of them. In the mirror of a wet road three quarters of the far lamps' light were lost, and
+// which quarter stayed changed with every movement. Its enlarging filter becomes the shrinking one.
+[[gnu::noinline]] static u64 EnlargesAsItShrinks(const AmdGpu::Sampler& sharp, bool is_depth, bool explicit_lod) noexcept {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_LEVEL0_SHRINKS");
+        return !(env && env[0] == '0');
+    }();
+    return on && explicit_lod && !is_depth && sharp.xy_mag_filter.Value() == AmdGpu::Filter::Point &&
+           sharp.xy_min_filter.Value() == AmdGpu::Filter::Bilinear;
+}
+
 vk::Sampler NativeRenderer::SamplerFor(const AmdGpu::Sampler& original,
                                        AmdGpu::BorderColorBuffer border, bool is_depth,
                                        bool explicit_lod) {
@@ -509,6 +523,8 @@ vk::Sampler NativeRenderer::SamplerFor(const AmdGpu::Sampler& original,
     if (is_depth && (DiagnosticPassOptions(frame).first & 1)) {
         sharp.depth_compare_func.Assign(AmdGpu::DepthCompare::Always);
     }
+    static_assert(u32(AmdGpu::Filter::Point) == 0 && u32(AmdGpu::Filter::Bilinear) == 1);
+    sharp.raw1 |= EnlargesAsItShrinks(sharp, is_depth, explicit_lod) << 20; // FIX-SGT-512: xy_mag_filter
     // PERF-GT7-015 (C): the samplers this thread looked up last, by raw S#, without the lock and
     // the hash map (a draw binds ~4). FIX-GTS-503: for the sampler epoch they were looked up in
     // only: the first use in a new epoch goes through MakeSampler, which marks the sampler used.
