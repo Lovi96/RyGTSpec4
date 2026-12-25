@@ -16,6 +16,7 @@
 #include "common/scope_exit.h"
 #include "ryty_gpu/gt7_car_sign.h"
 #include "video_core/amdgpu/draw_identity.h" // FEAT-SGT-079 (free80)
+#include "video_core/renderer_vulkan/smooth_mirror.h" // FEAT-SGT-511
 #include "ryty_gpu/draw_identity_stub.h"     // FEAT-SGT-079 (free80)
 #include <cstdio>
 #include <array>
@@ -10449,6 +10450,156 @@ void Install(u8* base) {
     std::fprintf(stderr, "[patch] GT7 shadow map size: unsupported executable, not applied\n");
 }
 } // namespace Gt7ShadowMapSize
+
+// FEAT-SGT-511: from SHADGT_GT7_WET_MIRROR_SMOOTH=16 on, the picture GT7 mirrors in a wet road is larger. The game
+// takes its width and height as powers of two from the track's reflection settings, 2^9 on a wet road, each time it
+// plans a picture's targets. Where it reads the 9, a stub near its code adds the steps; another size (a dealership's
+// floor) stays. The pools the pictures lie in (as for FEAT-SGT-477) grow by the room of the larger picture, its depth
+// and its smaller copies: some 11 and 44 MB in all, 2.7 before.
+namespace Gt7WetMirrorSize {
+struct Sites {
+    u32 load;               // mov ecx, [the settings' size]
+    std::vector<u8> before; // that instruction
+    u32 pool;               // mov eax, imm32
+    u32 pro;                // mov ecx, imm32
+};
+
+void Install(u8* base) {
+    if (!Common::IsGt7()) return;
+    const char* const env = std::getenv("SHADGT_GT7_WET_MIRROR_SMOOTH");
+    const auto choice = Vulkan::SmoothMirror::ChoiceOf(env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0);
+    if (choice.steps == 0) return;
+    const Sites sites[] = {
+        {0x23b6620, {0x41, 0x8b, 0x8c, 0x24, 0xec, 0x18, 0x00, 0x00}, 0x27caa03, 0x27ca9f2}, // 1.71
+        {0x20dfdec, {0x41, 0x8b, 0x8f, 0xec, 0x18, 0x00, 0x00}, 0x25289d3, 0x25289c2},       // 1.73
+    };
+    for (const Sites& site : sites) {
+        if (!ReadableRange(base + site.load, site.before.size()) ||
+            std::memcmp(base + site.load, site.before.data(), site.before.size()) != 0 ||
+            !ReadableRange(base + site.pool, 5) || base[site.pool] != 0xb8 ||
+            !ReadableRange(base + site.pro, 5) || base[site.pro] != 0xb9) {
+            continue;
+        }
+        u8* const stub = AllocNear(base);
+        if (!stub) {
+            std::fprintf(stderr, "[patch] GT7 wet road mirror: no memory near the game's code, its size stays 512x256\n");
+            return;
+        }
+        const auto jump = [](const u8* from, const u8* to) {
+            std::vector<u8> code{0xe9, 0, 0, 0, 0};
+            const s32 distance = static_cast<s32>(to - (from + 5));
+            std::memcpy(code.data() + 1, &distance, 4);
+            return code;
+        };
+        std::vector<u8> code = site.before;
+        code.insert(code.end(), {0x83, 0xf9, 0x09,                               // cmp ecx, 9
+                                 0x75, 0x03,                                     // jne over the next
+                                 0x83, 0xc1, static_cast<u8>(choice.steps)});    // add ecx, steps
+        const auto back = jump(stub + code.size(), base + site.load + site.before.size());
+        code.insert(code.end(), back.begin(), back.end());
+        std::memcpy(stub, code.data(), code.size());
+        FlushInstructionCache(GetCurrentProcess(), stub, code.size());
+
+        const u64 extra = u64{choice.steps == 1 ? 16u : 64u} << 20;
+        const auto grow = [&](u32 rva, const char* name) {
+            u32 value;
+            std::memcpy(&value, base + rva + 1, 4);
+            if (u64{value} + extra > 0xffffffffull) return false;
+            const std::vector<u8> before{base + rva, base + rva + 5};
+            std::vector<u8> after = before;
+            const u32 grown = static_cast<u32>(value + extra);
+            std::memcpy(after.data() + 1, &grown, 4);
+            return Apply(base, Patch{rva, before, after, name});
+        };
+        std::vector<u8> replacement = jump(base + site.load, stub);
+        replacement.resize(site.before.size(), 0x90);
+        if (grow(site.pool, "FEAT-SGT-511 GT7 render target pool") &&
+            grow(site.pro, "FEAT-SGT-511 GT7 render target pool (Pro)") &&
+            Apply(base, Patch{site.load, site.before, replacement, "FEAT-SGT-511 GT7 wet road mirror"})) {
+            Vulkan::SmoothMirror::g_steps = choice.steps;
+            std::fprintf(stderr, "[patch] GT7 wet road mirror: %ux%u, pools +%llu MB\n", Vulkan::SmoothMirror::Width(),
+                         Vulkan::SmoothMirror::Height(), static_cast<unsigned long long>(extra >> 20));
+        }
+        return;
+    }
+    std::fprintf(stderr, "[patch] GT7 wet road mirror: unsupported executable, its size stays 512x256\n");
+}
+} // namespace Gt7WetMirrorSize
+
+// FEAT-SGT-513: the picture around the cars that paint, chrome and glass mirror (SHADGT_GT7_CUBE_PIXELS=512, the Graphics
+// page's "Car reflections", or 1024; unset: 256 pixels a side). GT7 knows sides of 256 to 2048 pixels and asks for 256 in a race.
+// Where it makes the picture, the least size is raised; when it asks for more itself, it gets that.
+// The picture, its depth, the wet road's mirror and other pictures of one step lie in the memory of a picture nobody
+// sees, 4096x2160 with 8 bytes a pixel, 68 MB (half as wide without the PS4 Pro mode, so these sizes need it). At 1024
+// that was full: the picture's colours got no place, and the job that filters them read whatever was there. That picture
+// is made taller. The place of the size: GFX-GT7-797 (the headset's 512), by flyingkangooroo. The pools grow as for
+// FEAT-SGT-477, by what the taller picture and the filtered cubes take.
+namespace Gt7CubeSize {
+struct Sites {
+    u32 size;   // test r14d, r14d; mov eax, 256; lea rsi, [rbp-76]; cmovg eax, r14d
+    u32 height; // mov dword [rsi+4], 2160: of the picture the others lie in
+    u32 pool;   // mov eax, imm32
+    u32 pro;    // mov ecx, imm32
+};
+constexpr Sites kSites[] = {{0x27cab16, 0x27cac03, 0x27caa03, 0x27ca9f2} /* 1.71 */,
+                            {0x2528ae6, 0x2528bd3, 0x25289d3, 0x25289c2} /* 1.73 */};
+
+void Install(u8* base) {
+    if (!Common::IsGt7()) return;
+    const char* const env = std::getenv("SHADGT_GT7_CUBE_PIXELS");
+    const u32 size = env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0;
+    if (size == 0 || size == 256) return;
+    if (size != 512 && size != 1024) {
+        std::fprintf(stderr, "[patch] GT7 car reflections: '%s' is not 512 or 1024, not applied\n", env);
+        return;
+    }
+    if (const char* const neo = std::getenv("SHADGT_NEO"); !neo || neo[0] != '1') {
+        std::fprintf(stderr, "[patch] GT7 car reflections: larger ones need the PS4 Pro mode, they stay at 256 pixels\n");
+        return;
+    }
+    const std::vector<u8> original{0x45, 0x85, 0xf6, 0xb8, 0x00, 0x01, 0x00, 0x00,
+                                   0x48, 0x8d, 0x75, 0xb4, 0x41, 0x0f, 0x4f, 0xc6};
+    const std::vector<u8> height{0xc7, 0x46, 0x04, 0x70, 0x08, 0x00, 0x00};
+    for (const Sites& site : kSites) {
+        if (!ReadableRange(base + site.size, original.size()) ||
+            std::memcmp(base + site.size, original.data(), original.size()) != 0 ||
+            !ReadableRange(base + site.height, height.size()) ||
+            std::memcmp(base + site.height, height.data(), height.size()) != 0 ||
+            !ReadableRange(base + site.pool, 5) || base[site.pool] != 0xb8 ||
+            !ReadableRange(base + site.pro, 5) || base[site.pro] != 0xb9) {
+            continue;
+        }
+        // 32 rows of 4096 pixels are 1 MB; the filtered cubes take some 35 and 170 MB more.
+        const u32 rows = size == 512 ? 1024 : 4096;
+        const u64 extra = u64{rows / 32 + (size == 512 ? 48u : 192u)} << 20;
+        std::vector<u8> taller = height;
+        const u32 new_height = 2160 + rows;
+        std::memcpy(taller.data() + 3, &new_height, 4);
+        const auto grow = [&](u32 rva, const char* name) {
+            u32 value;
+            std::memcpy(&value, base + rva + 1, 4);
+            if (u64{value} + extra > 0xffffffffull) return false;
+            const std::vector<u8> before{base + rva, base + rva + 5};
+            std::vector<u8> after = before;
+            const u32 grown = static_cast<u32>(value + extra);
+            std::memcpy(after.data() + 1, &grown, 4);
+            return Apply(base, Patch{rva, before, after, name});
+        };
+        // mov eax, size; cmp r14d, eax; lea rsi, [rbp-76]; cmovg eax, r14d
+        const std::vector<u8> replacement{0xb8, 0x00, static_cast<u8>(size >> 8), 0x00, 0x00, 0x41, 0x39, 0xc6,
+                                          0x48, 0x8d, 0x75, 0xb4, 0x41, 0x0f, 0x4f, 0xc6};
+        if (grow(site.pool, "FEAT-SGT-513 GT7 render target pool") &&
+            grow(site.pro, "FEAT-SGT-513 GT7 render target pool (Pro)") &&
+            Apply(base, Patch{site.height, height, taller, "FEAT-SGT-513 GT7 room for a step's pictures"}) &&
+            Apply(base, Patch{site.size, original, replacement, "FEAT-SGT-513 GT7 car reflections"})) {
+            std::fprintf(stderr, "[patch] GT7 car reflections: at least %u pixels a side, pools +%llu MB\n", size,
+                         static_cast<unsigned long long>(extra >> 20));
+        }
+        return;
+    }
+    std::fprintf(stderr, "[patch] GT7 car reflections: unsupported executable, or the headset's own size: not applied\n");
+}
+} // namespace Gt7CubeSize
 namespace Gt7DrawIdentity {
 // FEAT-SGT-079 (free80, SHADGT_DRAW_TAG_SEND=4, the default since PERF-GT7-318): the engine's identity of a draw, for the draw
 // replay's tag (see video_core/amdgpu/draw_identity.h). Two of GT7's draw call sites (eboot addresses; runtime =
@@ -10813,6 +10964,8 @@ void RytyApplyGamePatches() {
     Gt7NativeMenu::Install(base);
     InstallWideSceneAllocation(base); // WIDE-001: after the launcher's scene size
     Gt7ShadowMapSize::Install(base);  // FEAT-SGT-477: after the launcher's pool sizes
+    Gt7WetMirrorSize::Install(base);  // FEAT-SGT-511: likewise
+    Gt7CubeSize::Install(base);       // FEAT-SGT-513: likewise
 }
 
 namespace Vulkan {

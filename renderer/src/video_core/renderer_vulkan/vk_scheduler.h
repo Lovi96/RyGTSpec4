@@ -56,7 +56,8 @@ struct RenderState {
     u16 num_layers;
     u16 num_color_attachments;
     u16 full_detail{}; ///< GFX-GT7-428: 1: no shading rates for this pass; 2: those of soft things (PERF-GT7-845)
-    std::array<u16, 3> unused{};
+    u16 smooth{}; ///< FEAT-SGT-511: drawn with that many samples into SmoothMirrorPictures, averaged into these at the end
+    std::array<u16, 2> unused{};
 
     bool operator==(const RenderState& other) const noexcept {
         return std::memcmp(this, &other, sizeof(RenderState)) == 0;

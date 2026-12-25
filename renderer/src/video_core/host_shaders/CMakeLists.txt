@@ -60,6 +60,7 @@ add_host_shader(vr_focus.comp vr_focus_aa_comp VR_AA=1) # GFX-GT7-362
 add_host_shader(vr_aa.comp vr_aa_comp) # GFX-GT7-362
 add_host_shader(vr_taa.frag vr_taa_frag) # GFX-GT7-430
 add_host_shader(vr_spray.frag vr_spray_frag) # GFX-GT7-787
+add_host_shader(smooth_mirror_copy.frag smooth_mirror_copy_frag) # FEAT-SGT-511
 add_host_shader(vr_panel.comp vr_panel_comp) # FEAT-GT7-318
 
 foreach(BPP IN ITEMS 8 16 32 64 96 128)
