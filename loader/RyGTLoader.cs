@@ -2883,6 +2883,7 @@ namespace RyGT
             status.TextChanged += follow;
             gameStatus.Disposed += delegate { status.TextChanged -= follow; };
             AddPlayerSettings(gamePage); // FEAT-RT-154
+            if (target == GameKind.GT7) AddPowerPack(gamePage); // FEAT-GT7-334
             var logSection = Section(gamePage, "Set up log");
             var logBox = new Card(Dark.Field) { Dock = DockStyle.Fill, Height = 190, Radius = 3, Edge = Color.Empty, Padding = new Padding(10, 8, 4, 8), Margin = new Padding(0, 6, 0, 0) };
             logBox.RowStyles.Add(new RowStyle(SizeType.Percent, 100));

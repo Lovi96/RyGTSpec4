@@ -9,6 +9,8 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FEAT-GT7-334: GT7's Game page has a Power Pack switch, for players who own the pack: its ship is on the world map from
+  the start. Off by default. It is the Advanced page's `SHADGT_GT7_POWER_PACK`, so one switched on there shows as on.
 * FEAT-GT7-899: GT7's Graphics page has a VR headset section: car detail (3.4 by default) and scenery detail.
 * FIX-GT7-330: Play keeps a GT7 1.73 executable that a mod has edited. It ran Set up again and replaced the mod
   every time. A changed dump, update or offline profile still runs Set up again, which removes such a mod.

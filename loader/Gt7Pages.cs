@@ -1402,6 +1402,29 @@ namespace RyGT
         }
 
 
+        /// FEAT-GT7-334: the Game page's Power Pack switch: the renderer's FEAT-GT7-462, off unless switched on. It is
+        /// the Advanced page's entry (one value, shown in both places), so it is not one of SwitchWalker.LauncherManaged.
+        internal const string PowerPackName = "SHADGT_GT7_POWER_PACK";
+
+        /// As the game gets it: the last entry that is on counts, and the renderer takes a value that starts with 1.
+        internal static bool PowerPackOn(IEnumerable<EnvVar> env, string name)
+        {
+            var entry = env.LastOrDefault(e => e.Enabled && e.Name == name);
+            return entry != null && entry.Value.StartsWith("1", StringComparison.Ordinal);
+        }
+
+        void AddPowerPack(TableLayoutPanel page)
+        {
+            var section = Section(page, "Power Pack");
+            var row = Gt7Switch("Game", PowerPackName, "Open the Power Pack (if you own it)", PowerPackOn, null);
+            row.Enabled = RootReady(GameKind.GT7);
+            section.Controls.Add(row);
+            section.Controls.Add(Hint("Shows the Power Pack's ship on the world map from the start; without this GT7 waits for Menu Book 9. " +
+                                      "The game can't ask the PlayStation Store here whether you own the pack, so switch this on only if you do. " +
+                                      "Game updates 1.71 and 1.73. Applies at the next game start."));
+        }
+
+
         /// Whether the installed renderer (libs\libSceVideoOut.prx) names this switch, so reads it (FEAT-GT7-181):
         /// an option for a switch an older renderer does not have would do nothing.
         bool RendererReads(string name)
