@@ -1005,6 +1005,8 @@ namespace RyGT
         public int TickFrequency = 10, SmallChange = 1, LargeChange = 10;
         /// Shown after the value ("%").
         public string Suffix = "";
+        /// Shown instead of the number, when set.
+        public Func<int, string> Format;
         public event EventHandler ValueChanged;
 
         public Slider()
@@ -1076,7 +1078,7 @@ namespace RyGT
                 g.FillRectangle(done, track.X, track.Y, x - track.X, track.Height);
             float knob = Focused ? 14 : 12;
             using (var fill = new SolidBrush(Enabled ? Color.White : Dark.Disabled)) g.FillEllipse(fill, x - knob / 2, track.Y + 1 - knob / 2, knob, knob);
-            TextRenderer.DrawText(g, value + Suffix, Dark.Caps(9f), new Rectangle(track.Right + 8, 0, Width - track.Right - 8, Height),
+            TextRenderer.DrawText(g, Format != null ? Format(value) : value + Suffix, Dark.Caps(9f), new Rectangle(track.Right + 8, 0, Width - track.Right - 8, Height),
                                   Enabled ? Dark.Text : Dark.Disabled, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
     }
@@ -2924,6 +2926,7 @@ namespace RyGT
                 boxes[i].Enabled = ready;
                 boxes[i].Leave += delegate { CommitPaths(game); };
             }
+            if (game == GameKind.GT7) AddSophyFolder(files, ready);
             if (game == GameKind.GT7 && ready)
             {
                 // FEAT-GT7-315: which edition and update the selected folders hold, and what can be selected.
@@ -2942,7 +2945,6 @@ namespace RyGT
                                         "1.73 is recommended if you have it. The launcher recognizes your version from the folders: base game and update " +
                                         "must be the same edition. Leave the update empty when your dump already includes it. Use a separate RyGT folder for each version, and run Set up after a change."));
             }
-            if (game == GameKind.GT7) AddSophyFolder(files, ready);
             string former = game == GameKind.GT7 ? state.FormerGt7Root() : null;
             if (!ready)
                 files.Controls.Add(Hint(game == GameKind.GT7

@@ -448,6 +448,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         instance.GetVendorID(), profile.supports_fragment_shader_barycentric, 1,
         SingleSampleBarycentricRequested())); // FIX-419-GTS (FIX-GT7-061)
     CreateDriverCache();
+    // FIX-GT7-897: before anything asks for a stored pipeline.
+    try { CheckDriverBase(); }
+    catch (const std::exception& e) { LOG_WARNING(Render_Vulkan, "FIX-GT7-897: check of the stored pipelines stopped: {}", e.what()); }
     if (WarmComputeOn()) {
         try {
             warm_compute_thread = std::jthread([this](std::stop_token stop) {

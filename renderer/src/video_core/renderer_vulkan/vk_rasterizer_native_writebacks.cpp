@@ -60,7 +60,7 @@ bool NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
         const char* env = std::getenv("SHADGT_GT7_WRITEBACK_HDR");
         return env && env[0] == '1';
     }();
-    const u64 kept_to = !light_goes_back && entry->info.pixel_format == vk::Format::eB10G11R11UfloatPack32 && RytyVr::Ab::Side('w')
+    const u64 kept_to = !light_goes_back && entry->info.pixel_format == vk::Format::eB10G11R11UfloatPack32
                             ? 512_KB : 256_KB;
     if (gt7_cpu_formats_only && entry->info.guest_size <= kept_to &&
         entry->info.guest_address < 0xe000000000ULL &&
@@ -68,6 +68,17 @@ bool NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
         entry->info.pixel_format != vk::Format::eR32Sfloat) {
         return false;
     }
+    // PERF-GT7-889 (SHADGT_GT7_WRITEBACK_SPRAY=0: not written back; off, no gain at rainy SUGO: -1.0 % +-0.9): the larger tiled RGBA16F ones are steps of the exposure (246x16) and the spray; only their
+    // 16x16 end is read by the CPU. A copy, a tiling job and their barriers each, up to two a picture in the rain.
+    static const bool spray_goes_back = [] {
+        const char* env = std::getenv("SHADGT_GT7_WRITEBACK_SPRAY");
+        return !(env && env[0] == '0');
+    }();
+    if (gt7_cpu_formats_only && !spray_goes_back && entry->info.pixel_format == vk::Format::eR16G16B16A16Sfloat && entry->info.props.is_tiled &&
+        entry->info.guest_size > 64_KB && entry->info.guest_size <= 512_KB && entry->info.guest_address < 0xe000000000ULL && RytyVr::Ab::Side('w')) {
+        return false;
+    }
+    NoteGpuWrite(frame, entry->info.guest_address, entry->info.guest_size); // PERF-GT7-885: from now on, not only once it goes back
     if (each || entry->info.guest_size > 64_KB || GtsCpuWritebackNow(entry)) {
         if (std::ranges::find(writebacks, entry) == writebacks.end()) {
             writebacks.push_back(const_cast<Native::ImageEntry*>(entry));
@@ -134,6 +145,12 @@ void NativeRenderer::WritebacksBefore(DrawBindings& b) {
                 needs_region_writeback = true;
                 break;
             }
+#ifdef RYGT_VR_DEV
+            if (all_pages_recent) {
+                needs_region_writeback = true;
+                break;
+            }
+#endif
             const VAddr first_page = Common::AlignDown(from, 4096);
             if ((to - first_page) / 4096 > region.cpu_pages->size()) {
                 needs_region_writeback = std::ranges::any_of(*region.cpu_pages, [&](const auto& entry) {
@@ -151,7 +168,11 @@ void NativeRenderer::WritebacksBefore(DrawBindings& b) {
         }
         if (needs_region_writeback) break;
     }
-    if (needs_region_writeback) {
+    if (needs_region_writeback && in_async && hold_round) { // PERF-GT7-833: no plan for a further job of the round
+        const auto& open = Ctx().stream.open_writeback;
+        b.joins_writeback = open && std::ranges::equal(open->writes, b.gpu_writes) && RegionPlanValid(*open);
+    }
+    if (needs_region_writeback && !b.joins_writeback) {
       b.region_writeback = std::make_shared<WritebackPlan>();
       if (!PrepareRegionWriteback(*b.region_writeback,
             std::span<const std::pair<VAddr, u64>>{b.gpu_writes.data(), b.gpu_writes.size()}, true)) {
@@ -1120,7 +1141,7 @@ vk::DescriptorPool NativeRenderer::TakeDescriptorPool() {
     bool reset = false;
     // DIAG-171 (port): SHADGT_NATIVE_NO_REUSE=1 or 2: a new pool each time (diagnosis).
     if (const char no_reuse = NativeNoReuse(); no_reuse != '1' && no_reuse != '2') {
-        std::scoped_lock lock{chunk_mutex};
+        std::scoped_lock lock{pool_mutex};
         std::tie(ready, reset) = Native::TakeReadyDescriptorPool(free_pools, retiring_pools,
             r.scheduler.GetWorkSemaphore()->KnownGpuTick());
     }

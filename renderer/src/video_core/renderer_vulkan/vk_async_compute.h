@@ -63,6 +63,8 @@ public:
     /// PERF-GT7-321: this turn's frames keep the work with the graphics.
     static inline std::atomic<bool> resting{false};
 
+    /// PERF-GT7-852 (SHADGT_VR_DROP_WAITS=0: off): a submission leaves out a wait for work that is done.
+    static bool DropsWaits();
     Semaphore& Timeline() {
         return timeline;
     }

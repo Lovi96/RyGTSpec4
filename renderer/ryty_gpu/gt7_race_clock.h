@@ -355,4 +355,19 @@ private:
     double last_raced = 0;
 };
 
+/// FIX-GT7-906: how much of a frame a player goes on by with an update of a headset's race, and by what it multiplies the
+/// length the game gives it for a whole frame's way. A ghost's length is the game's own 1.001/60 s (update +0x54), the
+/// headset leaves it alone; a ghost has one update a step. A replay has 60 updates a second. Its length (+0x50) is the
+/// step's, which can still be that of a race left before its finish: only the race's own steps set it back.
+struct PlayerShares {
+    float ticks = 1, steps = 1;
+};
+inline PlayerShares HeadsetPlayer(u32 rate, bool ghost) {
+    if (rate == NormalRate) {
+        return {};
+    }
+    const float steps = static_cast<float>(rate) / NormalRate;
+    return ghost ? PlayerShares{.ticks = 1 / steps} : PlayerShares{.steps = steps};
+}
+
 } // namespace Gt7RaceRate

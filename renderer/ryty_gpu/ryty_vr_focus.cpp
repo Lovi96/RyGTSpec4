@@ -37,6 +37,7 @@
 #include <chrono>
 #include <vector>
 
+#include "ryty_vr_ab.h"
 #include "ryty_vr_rain_patch.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_focus.h"
@@ -189,12 +190,19 @@ struct StepDraw {
     std::vector<VkViewport> viewports;
     std::vector<VkRect2D> scissors;
     Vertices vertices;
+    struct Told { ///< PERF-GT7-871: what lies in its first buffer, if that is known
+        VkBuffer buffer{};
+        VkDeviceSize offset = 0;
+        u64 flip = 0;
+        std::vector<u8> bytes;
+    } told;
     std::shared_ptr<Kept> sharp; ///< null: not ready, drawn as any other
     VkDeviceSize triangle = 0;   ///< where its own three vertices are, if it has some
 };
 
 struct Pass {
     VkRenderingInfo info{};
+    VkRenderingFragmentShadingRateAttachmentInfoKHR rates{};
     std::vector<VkRenderingAttachmentInfo> colors;
     VkRenderingAttachmentInfo depth{}, stencil{};
     std::vector<Command> commands;
@@ -298,9 +306,12 @@ bool PlacesMoved() {
     return true;
 }
 thread_local std::pair<VkImageView, VkImageLayout> t_next_glass; ///< of the next draw this thread replays
+thread_local StepDraw::Told t_next_step; ///< PERF-GT7-871: the same for its constants
+thread_local bool t_step_told = false;
 template <typename F>
 void Draw(VkCommandBuffer cmd, u32 base, u32 instances, u32 first_instance, F&& function) {
     const auto [seen, seen_layout] = std::exchange(t_next_glass, {});
+    const bool told = std::exchange(t_step_told, false);
     List& list = ListOf(cmd);
     if (!list.pass.active) return;
     Command command = list.room.Keep(std::forward<F>(function));
@@ -323,6 +334,7 @@ void Draw(VkCommandBuffer cmd, u32 base, u32 instances, u32 first_instance, F&& 
         draw->vertices.base = base;
         draw->vertices.instances = instances;
         draw->vertices.first_instance = first_instance;
+        if (told) draw->told = std::move(t_next_step);
         list.pass.steps.push_back(draw);
         command = StepCommand(list.room, std::move(draw), command);
     }
@@ -391,6 +403,8 @@ struct Known {
     VkFormat format;
 };
 std::mutex g_trace_mutex;
+/// "twinlog" tells what each pass reads only with this in the environment (RYGT_VR_TWINLOG=1): every binding was noted, under a lock.
+const bool g_trace_reads = std::getenv("RYGT_VR_TWINLOG") != nullptr;
 std::unordered_map<VkImage, Known> g_known;
 std::unordered_map<VkImageView, std::pair<VkImage, VkImageViewType>> g_known_views;
 std::unordered_map<VkPipeline, std::string> g_names;
@@ -771,7 +785,7 @@ void VKAPI_CALL BindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkP
     Real.vkCmdBindPipeline(cmd, point, pipeline);
     if (Tracked(cmd)) {
 #ifdef RYGT_VR_DEV
-        {
+        if (g_trace_reads) {
             std::scoped_lock lock{g_trace_mutex};
             const auto name = g_names.find(pipeline);
             g_traces[cmd].bound[point == VK_PIPELINE_BIND_POINT_COMPUTE].pipeline =
@@ -796,7 +810,7 @@ void VKAPI_CALL BindSets(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipel
                          u32 count, const VkDescriptorSet* sets, u32 offsets, const u32* offset) {
     Real.vkCmdBindDescriptorSets(cmd, point, layout, first, count, sets, offsets, offset);
 #ifdef RYGT_VR_DEV
-    if (Tracked(cmd)) {
+    if (g_trace_reads && Tracked(cmd)) {
         std::scoped_lock lock{g_trace_mutex};
         for (u32 i = 0; i < count; ++i) {
             g_traces[cmd].bound[point == VK_PIPELINE_BIND_POINT_COMPUTE].sets[first + i] = sets[i];
@@ -847,7 +861,7 @@ void PointToOwn(Kept& kept) {
 // Each draw's constants are copied twice into a slot: as they are, for the processor to read some frames
 // later, and to draw with, after the few that tell where in the view it is were changed. Then its first
 // vertices, read later too, and three of its own (Triangle).
-constexpr u32 kConstantBytes = 1024, kSlotBytes = 4 * kConstantBytes, kSlots = 64, kSlotsLater = 24;
+constexpr u32 kConstantBytes = kStepBytes, kSlotBytes = 4 * kConstantBytes, kSlots = 64, kSlotsLater = 24;
 struct Constants {
     VkBuffer buffer{};
     VmaAllocation memory{};
@@ -856,6 +870,14 @@ struct Constants {
     std::array<std::pair<Step, u32>, kSlots> held{}; ///< whose, and where they begin
     std::array<std::vector<float>, 5> seen;          ///< by step
     std::array<std::vector<float>, 5> vertices;      ///< by step: both bindings' first bytes
+    // PERF-GT7-871
+    std::array<bool, kSlots> copied{};                ///< the card copied into it, the vertices too
+    std::array<std::array<u32, 2>, kSlots> strides{}; ///< of those vertices
+    std::array<std::array<u32, 2>, 5> seen_strides{}; ///< by step: of those in `vertices`
+    std::array<u32, 5> made{};                        ///< by step: draws since the last one copied
+#ifdef RYGT_VR_DEV
+    std::array<std::vector<u8>, kSlots> check; ///< RYGT_TEST_STEP_CHECK
+#endif
 };
 std::mutex g_constants_mutex;
 Constants g_constants;
@@ -1009,6 +1031,23 @@ std::shared_ptr<Kept> WithTwins(VkCommandBuffer cmd, const Kept& wide) {
     return sharp;
 }
 
+/// PERF-GT7-871: why a step's constants are not made here but copied and changed by the card; null: they are.
+/// What the draw before it left in the slots is needed too: the vertices, which Triangle reads, change with the race at most.
+const char* WhyCopied(const Constants& k, const StepDraw& draw, const VkDescriptorBufferInfo& from, u64 size) {
+    const auto step = static_cast<size_t>(draw.step);
+    if (draw.told.bytes.empty()) return "not told";
+    if (draw.told.buffer != from.buffer || draw.told.offset != from.offset || draw.told.flip != g_flips) return "told of another";
+    const u32 reads = draw.step == Step::Final ? 76 : draw.step == Step::Fog ? 36 : draw.step == Step::Smooth ? 26 : 8; // Changes
+    if (draw.told.bytes.size() < size || draw.constants_at % 4 != 0 || draw.constants_at + u64{reads} * 4 > size) return "too short";
+    if (k.seen[step].empty() || k.vertices[step].empty() || g_flips - g_since < 48) return "new";
+    if (draw.step == Step::Fog || draw.step == Step::Sky) return nullptr;
+    if (k.made[step] >= 128) return "vertices due";
+    for (u32 i = 0; i < 2; ++i) {
+        if (draw.vertices.bindings[i].stride != k.seen_strides[step][i]) return "other vertices";
+    }
+    return nullptr;
+}
+
 /// Before the second run begins: the twins to read and the changed constants.
 void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
     if (draw.step == Step::Depth) {
@@ -1044,6 +1083,20 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
         const u32 old = (k.used - 1 - kSlotsLater) % kSlots;
         const auto [step, at] = k.held[old];
         vmaInvalidateAllocation(g_allocator, k.memory, u64{old} * kSlotBytes, kSlotBytes);
+#ifdef RYGT_VR_DEV
+        if (auto& check = k.check[old]; !check.empty()) { // PERF-GT7-871: against what the card read there
+            static u64 same = 0, differ = 0;
+            const u8* const card = k.data + u64{old} * kSlotBytes + kConstantBytes;
+            const auto first = std::mismatch(check.begin(), check.end(), card).first;
+            ++(first == check.end() ? same : differ);
+            if (first != check.end() && (differ <= 40 || differ % 1000 == 0)) {
+                std::fprintf(stderr, "[stepconst] DIFFERS: step %u, float %lld of %zu\n", static_cast<u32>(step),
+                             static_cast<long long>((first - check.begin()) / 4), check.size() / 4);
+            }
+            if ((same + differ) % 600 == 0) std::fprintf(stderr, "[stepconst] check: %llu the same, %llu not\n", static_cast<unsigned long long>(same), static_cast<unsigned long long>(differ));
+            check.clear();
+        }
+#endif
         std::vector<float> values(96);
         std::memcpy(values.data(), k.data + u64{old} * kSlotBytes + kConstantBytes + at, values.size() * 4);
         auto& seen = k.seen[static_cast<size_t>(step)];
@@ -1070,7 +1123,7 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
 #endif
 #ifdef RYGT_VR_DEV
         if (g_word && g_word("constlog")) { // what the game gives the full-screen steps, picture by picture
-            static std::FILE* const out = std::fopen("D:/RyGT-dev/vrtest/constlog.bin", "wb");
+            static std::FILE* const out = std::fopen("constlog.bin", "wb");
             std::array<float, 256> f{};
             std::copy_n(values.begin(), std::min<size_t>(values.size(), f.size()), f.begin());
             const u32 head[2]{static_cast<u32>(step), static_cast<u32>(g_flips)};
@@ -1082,8 +1135,11 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
 #ifdef RYGT_VR_DEV
         const bool first = vertices.empty();
 #endif
-        vertices.resize(kConstantBytes / 4);
-        std::memcpy(vertices.data(), k.data + u64{old} * kSlotBytes + 2 * kConstantBytes, kConstantBytes);
+        if (k.copied[old]) {
+            vertices.resize(kConstantBytes / 4);
+            std::memcpy(vertices.data(), k.data + u64{old} * kSlotBytes + 2 * kConstantBytes, kConstantBytes);
+            k.seen_strides[static_cast<size_t>(step)] = k.strides[old];
+        }
 #ifdef RYGT_VR_DEV
         if (first) {
             std::string text;
@@ -1106,18 +1162,62 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
     const u64 to_draw = u64{slot} * kSlotBytes;
     const std::array<VkBufferCopy, 2> copies{{{from->offset, to_draw, size},
                                               {from->offset, to_draw + kConstantBytes, size}}};
-    Barrier(cmd, nullptr);
-    Real.vkCmdCopyBuffer(cmd, from->buffer, k.buffer, 2, copies.data());
-    for (u32 i = 0; i < 2; ++i) {
+    // PERF-GT7-871 (SHADGT_VR_STEP_CONSTANTS=1): made here where the bytes are known, without copies and the three full stops.
+    // What a step reads of the sharp view was drawn before the wide view's own barrier, as for Step::Depth.
+    const char* const why = WhyCopied(k, draw, *from, size);
+    const bool made = why == nullptr;
+    k.copied[slot] = !made;
+    k.strides[slot] = {draw.vertices.bindings[0].stride, draw.vertices.bindings[1].stride};
+    k.made[static_cast<size_t>(draw.step)] = made ? k.made[static_cast<size_t>(draw.step)] + 1 : 0;
+    std::vector<float> now;
+    if (made) {
+        now.resize(96);
+        std::memcpy(now.data(), draw.told.bytes.data() + draw.constants_at, std::min<u64>(now.size() * 4, size - draw.constants_at));
+        std::memcpy(k.data + to_draw, draw.told.bytes.data(), size);
+        std::memcpy(k.data + to_draw + kConstantBytes, draw.told.bytes.data(), size);
+    }
+#ifdef RYGT_VR_DEV
+    static const bool step_constants = [] {
+        const char* const env = std::getenv("SHADGT_VR_STEP_CONSTANTS");
+        return env && env[0] == '1';
+    }();
+    if (step_constants) {
+        static std::map<std::pair<u32, std::string_view>, u64> counts;
+        static u64 all = 0;
+        ++counts[{static_cast<u32>(draw.step), made ? "made here" : why}];
+        if (++all % 3000 == 0) {
+            std::string text;
+            for (const auto& [what, count] : counts) text += " | step " + std::to_string(what.first) + " " + std::string{what.second} + " " + std::to_string(count);
+            std::fprintf(stderr, "[stepconst]%s\n", text.c_str());
+        }
+        // RYGT_TEST_STEP_CHECK=1: the card copies them too, compared when the slot is looked at again.
+        static const bool checked = [] {
+            const char* const env = std::getenv("RYGT_TEST_STEP_CHECK");
+            return env && env[0] == '1';
+        }();
+        if (checked && made) {
+            k.check[slot].assign(draw.told.bytes.begin(), draw.told.bytes.begin() + size);
+            std::memset(k.data + to_draw + kConstantBytes, 0xff, kConstantBytes);
+            Barrier(cmd, nullptr);
+            Real.vkCmdCopyBuffer(cmd, from->buffer, k.buffer, 1, &copies[1]);
+            Barrier(cmd, nullptr);
+        }
+    }
+#endif
+    if (!made) {
+        Barrier(cmd, nullptr);
+        Real.vkCmdCopyBuffer(cmd, from->buffer, k.buffer, 2, copies.data());
+    }
+    for (u32 i = 0; i < 2 && !made; ++i) {
         const VertexBinding& binding = draw.vertices.bindings[i];
         if (!binding.buffer || draw.step == Step::Fog || draw.step == Step::Sky) continue;
         const VkBufferCopy copy{binding.offset + u64{draw.vertices.base} * binding.stride,
                                 to_draw + 2 * kConstantBytes + i * kConstantBytes / 2, 8 * u64{binding.stride}};
         if (copy.size <= kConstantBytes / 2) Real.vkCmdCopyBuffer(cmd, binding.buffer, k.buffer, 1, &copy);
     }
-    const auto& seen = k.seen[static_cast<size_t>(draw.step)];
+    const auto& seen = made ? now : k.seen[static_cast<size_t>(draw.step)];
     if (seen.empty()) return;
-    Barrier(cmd, nullptr);
+    if (!made) Barrier(cmd, nullptr);
     Aim before = g_aim;
     // GFX-GT7-370: the picture before is the step's last one: binding 4 of 5ab75ff4, 5 of the full TAA. Taken for
     // 4 there, the history was looked up as if the sharp view had not moved, whenever the eyes had.
@@ -1135,8 +1235,10 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
         }
     }
     for (const auto& [index, value] : Changes(draw.step, seen, before)) {
-        Real.vkCmdUpdateBuffer(cmd, k.buffer, to_draw + draw.constants_at + u64{index} * 4, 4, &value);
+        if (made) std::memcpy(k.data + to_draw + draw.constants_at + u64{index} * 4, &value, 4);
+        else Real.vkCmdUpdateBuffer(cmd, k.buffer, to_draw + draw.constants_at + u64{index} * 4, 4, &value);
     }
+    if (made) vmaFlushAllocation(g_allocator, k.memory, to_draw, 2 * kConstantBytes);
     auto sharp = WithTwins(cmd, *draw.wide);
     for (auto& write : sharp->writes) {
         if (write.dstBinding == 0 && write.pBufferInfo) {
@@ -1150,7 +1252,7 @@ void Prepare(VkCommandBuffer cmd, StepDraw& draw) {
         vmaFlushAllocation(g_allocator, k.memory, to_draw + 3 * kConstantBytes, kConstantBytes);
         draw.triangle = to_draw + 3 * kConstantBytes;
     }
-    Barrier(cmd, nullptr);
+    if (!made) Barrier(cmd, nullptr);
 #ifdef RYGT_VR_DEV
     if (std::scoped_lock shots{g_shots_mutex}; g_shot_left > 0 && draw.step == Step::Smooth) { // word "twinshot"
         std::scoped_lock images{g_images_mutex};
@@ -1470,7 +1572,7 @@ void VKAPI_CALL PushSet(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeli
                         u32 count, const VkWriteDescriptorSet* writes) {
     Real.vkCmdPushDescriptorSetKHR(cmd, point, layout, set, count, writes);
 #ifdef RYGT_VR_DEV
-    if (Tracked(cmd)) {
+    if (g_trace_reads && Tracked(cmd)) {
         std::scoped_lock lock{g_trace_mutex};
         auto& reads = g_traces[cmd].bound[point == VK_PIPELINE_BIND_POINT_COMPUTE];
         if (count && writes[0].dstBinding == 0) reads.push.clear();
@@ -1768,6 +1870,9 @@ std::string ShaderOfLast(VkCommandBuffer cmd) {
     return at == std::string::npos ? (name.empty() ? "?" : name.substr(0, 40)) : name.substr(at + 13, 8);
 }
 #endif
+#ifdef RYGT_VR_DEV
+thread_local bool t_pass_hidden = false; ///< DIAG-GT7-847
+#endif
 template <auto Member>
 struct DrawHook;
 template <typename... Args, void(VKAPI_PTR* Table::*Member)(VkCommandBuffer, Args...)>
@@ -1794,6 +1899,9 @@ struct DrawHook<Member> {
                                      list.pass.active ? static_cast<u32>(list.pass.commands.size()) : 0, ends);
             if (!ends) trail = 0;
         }
+#ifdef RYGT_VR_DEV
+        if (t_pass_hidden) wide = false; // DIAG-GT7-847
+#endif
         if (wide) (Real.*Member)(cmd, args...);
         CardTrail::End(cmd, trail);
 #ifdef RYGT_VR_DEV
@@ -1822,7 +1930,12 @@ struct DrawHook<Member> {
             });
             return;
         }
-        Draw(cmd, base, instances, first_instance, [=](VkCommandBuffer to) { (Real.*Member)(to, args...); });
+        Draw(cmd, base, instances, first_instance, [=](VkCommandBuffer to) {
+#ifdef RYGT_VR_DEV
+            if (Ab::HiddenNow() == Ab::SharpBit) return; // DIAG-GT7-847
+#endif
+            (Real.*Member)(to, args...);
+        });
     }
 };
 template <auto Member>
@@ -1833,6 +1946,7 @@ void Drawing() {
 
 void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info) {
 #ifdef RYGT_VR_DEV
+    t_pass_hidden = Ab::PassHidden(info->renderArea.extent.width, info->renderArea.extent.height);
     if (g_measure.load(std::memory_order_relaxed)) {
         List& list = ListOf(cmd);
         list.measured_draws = 0;
@@ -1891,6 +2005,8 @@ void VKAPI_CALL BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info)
                   info->renderArea.extent.height == g_side;
     if (!pass.active) return;
     pass.info = *info;
+    pass.rates = IsSoftRates(info->pNext) ? *static_cast<const VkRenderingFragmentShadingRateAttachmentInfoKHR*>(info->pNext)
+                                          : VkRenderingFragmentShadingRateAttachmentInfoKHR{}; // PERF-GT7-845
     pass.colors = Copy(info->pColorAttachments, info->colorAttachmentCount);
     pass.depth = info->pDepthAttachment ? *info->pDepthAttachment : VkRenderingAttachmentInfo{};
     pass.stencil = info->pStencilAttachment ? *info->pStencilAttachment : VkRenderingAttachmentInfo{};
@@ -1965,7 +2081,10 @@ void VKAPI_CALL EndRendering(VkCommandBuffer cmd) {
     for (const auto& step : pass.steps) Prepare(cmd, *step);
     for (const auto& [seen, layout] : pass.glass) PrepareGlass(cmd, seen, layout);
     VkRenderingInfo info = pass.info;
-    info.pNext = nullptr; // full detail
+    info.pNext = pass.rates.imageView ? &pass.rates : nullptr; // full detail, soft things aside
+#ifdef RYGT_VR_DEV
+    if (static std::atomic<u32> told{}; pass.rates.imageView && told++ < 3) std::fprintf(stderr, "[vr] a soft pass of %u draws in the sharp view\n", pass.draws);
+#endif
     info.renderArea = {{0, 0}, {g_sharp, g_sharp}};
     info.pColorAttachments = pass.colors.data();
     info.pDepthAttachment = pass.info.pDepthAttachment ? &pass.depth : nullptr;
@@ -2118,6 +2237,7 @@ void VKAPI_CALL BufferToImage(VkCommandBuffer cmd, VkBuffer from, VkImage to, Vk
 void VKAPI_CALL UpdateSets(VkDevice device, u32 count, const VkWriteDescriptorSet* writes, u32 copies,
                            const VkCopyDescriptorSet* copy) {
     Real.vkUpdateDescriptorSets(device, count, writes, copies, copy);
+    if (!g_trace_reads) return;
     std::scoped_lock lock{g_trace_mutex};
     for (u32 i = 0; i < count; ++i) {
         if (!ImageType(writes[i].descriptorType)) continue;
@@ -2230,6 +2350,18 @@ u32 GlassBindingOf(VkShaderModule module) {
 void GlassNext(VkImageView seen, VkImageLayout layout) {
     t_next_glass = {seen, layout};
 }
+bool StepReads(u32 program) {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_VR_STEP_CONSTANTS");
+        return env && env[0] == '1' && FocusWanted();
+    }();
+    return on && std::ranges::any_of(kSteps, [program](const auto& one) { return one.first == program && one.second != Step::Depth; });
+}
+void StepNext(VkBuffer buffer, VkDeviceSize offset, std::span<const u8> bytes) {
+    t_next_step.buffer = buffer, t_next_step.offset = offset, t_next_step.flip = g_flips;
+    t_next_step.bytes.assign(bytes.begin(), bytes.end());
+    t_step_told = true;
+}
 
 void FocusNotePipeline(VkPipeline pipeline, const std::string& name, bool window_places, const GlassSet* glass) {
     if (g_side == 0) return;
@@ -2281,13 +2413,17 @@ bool TaaPatch(std::span<const u32> code, std::vector<u32>& out) {
 
 // PERF-GT7-803: falling rain (hull 11dde19e, ps 1448492e) is up to 23,500 streaks an eye, each cut into 8 triangles wherever it is, and
 // lit at all four corners. Now a streak too faint for the pixel shader's own limit, or outside the view (the sharp view's window when
-// that is drawn), gets level 0 and no lamps, and only corner 0, the one that is read, is lit. SHADGT_VR_RAIN_CULL=1 turns it on: all falling rain together costs
-// about 2 pictures/s at High Speed Ring (+2.1 +-3.7 without any), so the gain is small, and heavy rain has not been compared yet.
+// that is drawn), gets level 0 and no lamps, and only corner 0, the one that is read, is lit. SHADGT_VR_RAIN_CULL=0: as the game has it.
+// PERF-GT7-849: on by default. How much rain falls differs from start to start: at Suzuka 7 to 314 million of its pixels a picture in the sharp view, up to
+// 2.3 ms. All of the rain hidden: +5.4 % pictures there, with this +3.2 %. No streak shows in daylight or under Tokyo's lamps either way.
+// PERF-GT7-855: nearly all of them are 0.1 to 0.4 % opaque, some 28 one over the other at every pixel in heavy rain (100 to 400 million pixels in the sharp
+// view). SHADGT_VR_RAIN_FAINT=<opacity>: of the fainter ones some are drawn, as strong as that, so that the light stays the same: by their number in
+// the draw, so the same ones in both eyes and in both views. 0.001: all of them.
 // With it, SHADGT_VR_RAIN_FINE=1 to 5: streaks at the game's least width are that much narrower in the sharp view, with the same light in all.
 bool RainPatch(std::span<const u32> code, std::vector<u32>& out) {
     static const bool wanted = [] {
         const char* const env = std::getenv("SHADGT_VR_RAIN_CULL");
-        return FocusWanted() && env && env[0] == '1';
+        return FocusWanted() && !(env && env[0] == '0');
     }();
     if (!wanted || g_side == 0 || code.size() != kRainWords || code[0] != 0x07230203 || code[3] != kRainBound) return false;
     for (const auto& change : kRainChanges) {
@@ -2296,6 +2432,10 @@ bool RainPatch(std::span<const u32> code, std::vector<u32>& out) {
     static const float fine = [] {
         const char* const env = std::getenv("SHADGT_VR_RAIN_FINE");
         return env && *env ? std::clamp(std::strtof(env, nullptr), 1.0f, 5.0f) : 1.0f;
+    }();
+    static const float faint = [] { // PERF-GT7-855
+        const char* const env = std::getenv("SHADGT_VR_RAIN_FAINT");
+        return env && *env ? std::clamp(std::strtof(env, nullptr), 0.0f, 1.0f) : 0.001f;
     }();
     std::vector<u32> changed(code.begin(), code.end());
     for (const auto& change : kRainChanges) changed[change.at] = change.now;
@@ -2308,7 +2448,7 @@ bool RainPatch(std::span<const u32> code, std::vector<u32>& out) {
         out.insert(out.end(), changed.begin() + from, changed.begin() + insert.before);
         for (u32 i = 0; i < insert.count; ++i) {
             const u32 word = kRainAdded[insert.first + i];
-            out.push_back(word == kRainSide ? std::bit_cast<u32>(2.0f / side) : word == kRainSharp ? std::bit_cast<u32>(2.0f * sharp / side) : word == kRainFine ? std::bit_cast<u32>(1.0f / fine) : word);
+            out.push_back(word == kRainSide ? std::bit_cast<u32>(2.0f / side) : word == kRainSharp ? std::bit_cast<u32>(2.0f * sharp / side) : word == kRainFine ? std::bit_cast<u32>(1.0f / fine) : word == kRainFaint ? std::bit_cast<u32>(faint) : word);
         }
         from = insert.before;
     }
@@ -2317,13 +2457,17 @@ bool RainPatch(std::span<const u32> code, std::vector<u32>& out) {
     return true;
 }
 
-// GFX-GT7-787: known by its numbers too. Not the one for a depth with several samples a pixel, which the headset's has not.
-bool SprayPatch(std::span<const u32> code, std::vector<u32>& out) {
+bool SprayWanted() {
     static const bool wanted = [] {
         const char* const env = std::getenv("SHADGT_VR_SPRAY");
         return FocusWanted() && !(env && env[0] == '0');
     }();
-    if (!wanted || code.size() <= 5 || code[0] != 0x07230203) return false;
+    return wanted;
+}
+
+// GFX-GT7-787: known by its numbers too. Not the one for a depth with several samples a pixel, which the headset's has not.
+bool SprayPatch(std::span<const u32> code, std::vector<u32>& out) {
+    if (!SprayWanted() || code.size() <= 5 || code[0] != 0x07230203) return false;
     constexpr std::array<u32, 3> kNumbers{0x410028f6u, 0xc080a9a0u, 0x3a03126fu}; // 8.01, -4.0207, 0.0005
     u32 seen = 0;
     for (size_t at = 5; at < code.size();) {

@@ -565,6 +565,7 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
                         areas.Count(Native::MemoAreaOldPending);
                         return false;
                     }
+                    mirror.Ask(base, size); // PERF-GT7-880
                     if (mirror.used_frame != frame) mirror.used_frame = frame;
                     areas.Count(Native::MemoAreaMirror);
                 } else {
@@ -802,6 +803,19 @@ void NativeRenderer::SetLean(bool on, bool check) {
 // and drop some of the pictures that went idle in on turns: the first makes the difference shown too
 // small, the second that of the idle pictures too large (the phases show those).
 void NativeRenderer::BufferAreasFrame() {
+    // PERF-GT7-909: SHADGT_VR_KEEP_SETUP=c with SHADGT_MEMO_COUNTS=1: what was kept and compared, a picture, every 600.
+    static const bool compared = Common::VrAsked() && Native::MemoCountsOn() && Native::g_setup_verify.load();
+    if (static u64 since = 0; compared && frame >= since + 600) {
+        const auto each = [&](Native::MemoCounter which) { return double(Native::g_memo_counts[which].exchange(0)) / double(frame - since); };
+        const double state = each(Native::MemoStateKept), made = each(Native::MemoStateMade), pass = each(Native::MemoPassKept), noted = each(Native::MemoNoteKept),
+                     states = each(Native::MemoStateVerified), passes = each(Native::MemoPassVerified), wrong_state = each(Native::MemoStateDiffered),
+                     wrong_pass = each(Native::MemoPassDiffered);
+        if (since != 0) {
+            std::fprintf(stderr, "[setup] PERF-GT7-909: a frame: %.0f parts of the state kept, %.0f made; %.0f passes kept, %.0f with their writes noted; compared %.0f states, %.0f "
+                         "passes; %.3f states and %.3f passes DIFFERED\n", state, made, pass, noted, states, passes, wrong_state, wrong_pass);
+        }
+        since = frame;
+    }
     if (BufferAreas* const areas = Ctx().buffer_areas.get()) {
         for (u32 i = 0; i < areas->counts.size(); ++i) {
             if (areas->counts[i]) {

@@ -812,6 +812,12 @@ void RytyWatchWrites(std::uint64_t address, std::uint32_t ms, std::string label)
 // PERF-098: precompile progress.
 inline std::atomic<u64> g_precompile_total{};
 inline std::atomic<u64> g_precompile_done{};
+// FIX-GT7-897: why this start builds them, in words for the splash screen. The first reason stays:
+// a new generation of files has no record yet either.
+inline std::atomic<const char*> g_precompile_reason{""};
+inline void SetPrecompileReason(const char* reason) {
+    if (*g_precompile_reason.load(std::memory_order_relaxed) == 0) g_precompile_reason = reason;
+}
 
 // PERF-102: while the precompile runs at start, the game waits on the splash screen (its clocks
 // held, so it sees no time pass), as if the splash screen were frozen until it is done.

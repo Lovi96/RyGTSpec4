@@ -257,6 +257,7 @@ private:
     std::array<u64, Shader::Backend::MaxDescriptorSets> set_layout_hashes{};
     mutable RytyVr::GlassSet glass; ///< GFX-GT7-452
     bool joins_eyes = false; ///< PERF-GT7-714
+    bool sharp_step = false; ///< PERF-GT7-871
     std::array<u16, MaxShaderStages> eye_words{};
     const RytyVr::GlassSet* NotedGlass() const {
         glass.pipeline_layout = static_cast<VkPipelineLayout>(*pipeline_layout);
@@ -270,6 +271,10 @@ public:
     /// PERF-GT7-714: one command can draw both eyes.
     bool JoinsEyes() const {
         return joins_eyes;
+    }
+    /// PERF-GT7-871: the sharp view wants to know its constants.
+    bool IsSharpStep() const {
+        return sharp_step;
     }
     bool HasEyeWords() const {
         return std::ranges::any_of(eye_words, [](u16 words) { return words != 0; });

@@ -191,6 +191,7 @@ NativeRenderer::Stream& NativeRenderer::Begin() {
     ++s.serial;        // OPT-015
     ForgetBindings(s); // OPT-014
     s.full_barrier_mark = ~u64{0}; // PERF-SGT-447: a list's first full barrier is always recorded
+    s.fills.mark = ~u64{0};
     // What was recorded before this list (earlier lists, the presenter) is finished first.
     GlobalBarrier();
     MakePendingMirrors(); // NAT-150: behind the barrier the list starts with anyway
@@ -408,7 +409,11 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shad
 bool NativeRenderer::GpuTimeOn() {
     static constinit Common::ReadOnce<bool> on_once;
     const bool on = on_once([] {
+#ifdef RYGT_VR_DEV
+        const char* env = std::getenv("SHADGT_DIAG_GPU_TIME"); // the VR test build too
+#else
         const char* env = Common::DiagEnv("SHADGT_DIAG_GPU_TIME");
+#endif
         return env && env[0] == '1';
     });
     return on;
@@ -459,9 +464,11 @@ void NativeRenderer::GpuTimeMark(Stream& s, u32 line) {
     seg.upload_bytes += upload_bytes - t->upload_bytes_at;
     t->uploads_at = uploads;
     t->upload_bytes_at = upload_bytes;
-    seg.width = s.render.width;
-    seg.height = s.render.height;
-    seg.layers = s.render.num_layers;
+    if (seg.max_prims == 0) { // no draw: the last pass's
+        seg.width = s.render.width;
+        seg.height = s.render.height;
+        seg.layers = s.render.num_layers;
+    }
     seg.closed = line;
     s.cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, t->pool, t->used++);
     t->segments.emplace_back();
@@ -505,7 +512,16 @@ void NativeRenderer::GpuTimeCollect() {
         if (result == vk::Result::eNotReady) {
             break; // the GPU has not run it yet (later lists come after it)
         }
-        if (result == vk::Result::eSuccess && t.used >= 2) {
+        if (result == vk::Result::eSuccess && t.compute) { // DIAG-GT7-819
+            static u64 from = 0;
+            if (t.frame >= from + 600) from = t.frame;
+            for (u32 i = 0; t.frame >= 100 && t.frame < from + 3 && i + 1 < t.used && i < t.segments.size(); ++i) {
+                const GpuSegment& g = t.segments[i];
+                std::fprintf(stderr, "[ga] f%llu %.4f %.4f | %u>%u | %u cs %llx x%llu |%s\n", (unsigned long long)t.frame,
+                             double(stamps[i] % 1000000000000ull) * period_ms, double(stamps[i + 1] - stamps[i]) * period_ms, g.opened, g.closed,
+                             g.dispatches, (unsigned long long)g.max_groups_cs, (unsigned long long)g.max_groups, g.note.c_str());
+            }
+        } else if (result == vk::Result::eSuccess && t.used >= 2) {
             const double list_ms = double(stamps[t.used - 1] - stamps[0]) * period_ms;
             const double gap_ms = gpu_timing_prev_end != 0 && stamps[0] > gpu_timing_prev_end
                                       ? double(stamps[0] - gpu_timing_prev_end) * period_ms
@@ -628,7 +644,11 @@ void NativeRenderer::GpuTimeCollect() {
         }
         LOG_WARNING(Render_Vulkan, "GPU-KINDS {:.0f} frames: {:.2f} ms a frame in {:.0f} segments, {} kinds",
                     frames, all / frames, segments / frames, kinds.size());
-        for (size_t i = 0; i < std::min<size_t>(kinds.size(), 70); ++i) {
+        static const size_t most = [] { // 70 rows hold four fifths of the time
+            const char* const env = std::getenv("SHADGT_DIAG_GPU_KINDS");
+            return env && *env ? std::strtoull(env, nullptr, 10) : 70;
+        }();
+        for (size_t i = 0; i < std::min(kinds.size(), most); ++i) {
             const auto& [key, kind] = kinds[i];
             LOG_WARNING(Render_Vulkan,
                         "GPU-KIND {:.3f} ms, {:.1f} times: {} {}x{}x{} {:#x}, {:.1f} draws, {:.1f} dispatches",
@@ -1207,7 +1227,7 @@ void NativeRenderer::BeginRendering(const RenderState& state) {
         .clearValue = vk::ClearValue{.depthStencil =
                                          vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
     };
-    const auto rates = RytyVr::PassRates(state.width, state.height, state.num_layers, db.has_depth && !state.full_detail); // FEAT-GT7-300
+    const auto rates = RytyVr::PassRates(state.width, state.height, state.num_layers, db.has_depth && !state.full_detail, state.full_detail == 2); // FEAT-GT7-300
     s.cmd.beginRendering(vk::RenderingInfo{
         .pNext = rates ? &*rates : nullptr,
         .renderArea{.offset = {0, 0}, .extent = {state.width, state.height}},
@@ -1278,6 +1298,41 @@ void NativeRenderer::ReleaseFeedbackHold(Stream& s) {
     FlushFeedbackHold(&s);
 }
 
+bool NativeRenderer::BarrierForFill(Stream& s, const Native::ImageEntry* to, std::span<const Native::ImageEntry* const> from) {
+    // PERF-GT7-860 (SHADGT_VR_JOIN_CLEARS=1; off: pictures -1.4 % +-0.4 at Suzuka, -2.1 % +-1.2 in Tokyo, both in rain): the card drained for each clear before a race frame's
+    // particles and for each copy of a target into the texture over its memory, with nothing between them.
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_VR_JOIN_CLEARS");
+        return env && env[0] == '1';
+    }();
+    auto& run = s.fills;
+    CommandRing* const ring = s.cmd.Ring();
+    const auto in = [](const auto& list, const Native::ImageEntry* entry) { return std::ranges::find(list, entry) != list.end(); };
+    const bool joined = on && ring && run.ring == ring && run.mark == ring->Recorded() && !s.rendering && !s.open_writeback &&
+                        run.written.size() < run.written.capacity() && run.read.size() + from.size() <= run.read.capacity() &&
+                        !in(run.written, to) && !in(run.read, to) &&
+                        std::ranges::none_of(from, [&](const Native::ImageEntry* entry) { return in(run.written, entry); }) &&
+                        RytyVr::Ab::Side('g');
+    if (!joined) {
+        GlobalBarrier();
+        run.written.clear();
+        run.read.clear();
+    }
+    run.mark = ~u64{0}; // until FillRecorded
+    run.written.push_back(to);
+    if (from.size() <= run.read.capacity() - run.read.size()) {
+        run.read.insert(run.read.end(), from.begin(), from.end());
+        run.ring = ring;
+    } else {
+        run.ring = nullptr; // too many to remember: the next one takes its barrier
+    }
+    return !joined;
+}
+
+void NativeRenderer::FillRecorded(Stream& s) {
+    if (s.fills.ring) s.fills.mark = s.cmd.Ring()->Recorded();
+}
+
 void NativeRenderer::GlobalBarrier(std::source_location where) {
     GlobalBarrierWith({}, where);
 }
@@ -1297,6 +1352,7 @@ void NativeRenderer::GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> 
     }
 #endif
     Stream& s = Ctx().stream;
+    if (s.open_writeback) CloseWriteback(s); // PERF-GT7-833
     EndRendering(0, where);
     ++s.resource_recording_serial;
     // PERF-SGT-447: nothing recorded into this list's ring since its last full barrier: that one

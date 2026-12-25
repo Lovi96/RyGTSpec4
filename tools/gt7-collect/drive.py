@@ -1,6 +1,6 @@
 """Drives the test copy only: start <renderer.prx> <vr 0|1> | key <name> [hold s] | shot <file> [scale] | stop"""
 import ctypes as C, ctypes.wintypes as W, os, subprocess, sys, time, shutil, json
-G = r'D:\RyGT-dev\tour\ab'; STATE = r'D:\RyGT-dev\tour\drive.json'
+G = r'C:\gt7-collect\tour\ab'; STATE = r'C:\gt7-collect\tour\drive.json'
 u, g, k = C.windll.user32, C.windll.gdi32, C.windll.kernel32
 u.SetProcessDPIAware()
 for f, a in ((u.GetWindowDC, [W.HWND]), (g.CreateCompatibleDC, [W.HDC]), (g.CreateCompatibleBitmap, [W.HDC, C.c_int, C.c_int]), (g.SelectObject, [W.HDC, W.HANDLE])):
@@ -33,9 +33,9 @@ if a[0] == 'start':
     log = G + r'\logs\drive-' + time.strftime('%H%M%S'); os.mkdir(log)
     e = dict({'RYGT_RIG_PORTS': '10000'}, **os.environ) # no test may reach the belt tensioner, seat, fans or pedal
     e = dict(e, RYGT_LOG_DIRECTORY=log, SHADGT_GAME='gt7', SHADGT_SCRIPTS='0', RYTY_INTEROP_BASE='8000000000',
-             RYGT_NATIVE_INPLACE_RANGES='1020000000+412000,200000000+8000000', RYGT_NATIVE_INPLACE_FROM='e000000000', RYGT_NEO='1', SHADGT_VR=a[2], SHADGT_VR_TEST=r'D:\RyGT-dev\tour\vrtest\words', SHADGT_VR_WATCH=r'D:\RyGT-dev\tour\vrtest\watch')
+             RYGT_NATIVE_INPLACE_RANGES='1020000000+412000,200000000+8000000', RYGT_NATIVE_INPLACE_FROM='e000000000', RYGT_NEO='1', SHADGT_VR=a[2], SHADGT_VR_TEST=r'C:\gt7-collect\tour\vrtest\words', SHADGT_VR_WATCH=r'C:\gt7-collect\tour\vrtest\watch')
     p = subprocess.Popen([G + r'\Gran Turismo 7.exe'], cwd=G, env=e, stdout=open(log + r'\out.txt', 'wb'), stderr=open(log + r'\err.txt', 'wb'))
-    subprocess.Popen([sys.executable, r'D:\RyGT-dev\tomonitor2.py', str(p.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    subprocess.Popen([sys.executable, r'C:\gt7-collect\tomonitor2.py', str(p.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     json.dump(dict(pid=p.pid, log=log), open(STATE, 'w')); print(p.pid, log)
 elif a[0] == 'key':
     _, h, _, _ = window(); vk = KEYS[a[1]]; sc = u.MapVirtualKeyW(vk, 0)

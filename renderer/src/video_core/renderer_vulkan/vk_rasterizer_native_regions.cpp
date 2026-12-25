@@ -131,6 +131,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         }
         SortRegionWrites();
     }
+    CloseHeldWritebacks(); // before the regions change: a plan names them
     auto* direct = r.buffer_cache.GetDirectMemory();
     // The new region takes in every region it overlaps (their GPU-written contents kept).
     VAddr begin = Common::AlignDown(address, 4096);
@@ -330,7 +331,91 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
                      region_make_snapshots.load(), region_make_pictures, static_cast<unsigned long long>(CardWrites::g_unknown));
     }
 #endif
-    return &it->second;
+    // FIX-GT7-892: what the CPU wrote while it was made goes in before its first use, as where a region grows (the second use came too
+    // late: the first job may have written its result by then). Without the map's lock: this may fault and look into the map.
+    map_lock.unlock();
+    Region& made = it->second;
+    if (RegionMakeSafe()) RefreshRegionAfterSide(made, address, size);
+    return &made;
+}
+
+/// PERF-GT7-880 (SHADGT_MIRROR_NARROW=0: off): in one start of GT7 out of about five, the heap with the race's moving state (cars, cameras)
+/// lay in the same 4 MB as something the card reads. The mirror made there was widened over it (PERF-GTS-388) and stayed although the game
+/// writes it every frame (PERF-GT7-193): some 4,000 write faults a second and 200 pages a frame copied in for nobody. SUGO ran at 78
+/// instead of 84 pictures/s, and the race's tick took 40 us instead of 2 between the switch of the cars and that of the camera, so that the
+/// display's panels in the car jumped (FIX-GT7-874). A mirror in which the game writes six granules or more anew for 60 frames in a row
+/// that nobody has asked for (16 there; 3 to 5 in usual starts, which stay as they are) goes; what was asked for is made anew without them,
+/// and nothing is widened over those granules any more.
+bool NativeRenderer::NarrowMirrors() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_MIRROR_NARROW");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+bool NativeRenderer::NarrowOver(VAddr begin, VAddr end) const {
+    if (narrow_granules.empty() || begin >= end) return false;
+    for (u64 granule = begin >> 16; granule <= (end - 1) >> 16; ++granule) {
+        if (narrow_granules.contains(granule)) return true;
+    }
+    return false;
+}
+
+/// The end of a range with its slack (FIX-180), which does not reach into such granules.
+VAddr NativeRenderer::CutSlack(VAddr end, VAddr with_slack) const {
+    if (narrow_granules.empty()) return with_slack;
+    for (VAddr at = end; at < with_slack; at = ((at >> 16) + 1) << 16) {
+        if (narrow_granules.contains(at >> 16)) return at;
+    }
+    return with_slack;
+}
+
+/// The CPU wrote [from, to) of the mirror, `again`: also a few frames ago. True: the mirror has to go, its ranges are pending.
+bool NativeRenderer::NarrowMirror(Mirror& mirror, VAddr from, VAddr to, bool again) {
+    if (!again || !NarrowMirrors() || !mirror.asked) return false;
+    for (VAddr page = from; page < to; page += 4096) {
+        if (mirror.Asked(page)) return false;
+    }
+    constexpr u32 Many = 6;
+    if (mirror.extra_seen != frame) mirror.extra_seen = frame, mirror.extra_granules = 0;
+    const u32 before = mirror.extra_granules;
+    mirror.extra_granules += u32(((to - 1) >> 16) - (from >> 16) + 1);
+    if (before < Many && mirror.extra_granules >= Many) {
+        mirror.extra_writes = frame - mirror.extra_frame > 8 ? 1 : mirror.extra_writes + 1;
+        mirror.extra_frame = frame;
+    }
+    if (frame - mirror.extra_frame > 8) return false;
+    if (mirror.extra_writes >= 30) { // the granules written from now on until it goes
+        if (narrow_granules.size() > 100'000) narrow_granules.clear();
+        for (u64 granule = from >> 16; granule <= (to - 1) >> 16; ++granule) narrow_granules[granule] = frame;
+    }
+    if (mirror.extra_writes < 60) return false;
+    // The writes marked granules as the CPU's (IsDynamic), so that no mirror would be made there for minutes. NarrowOver and CutSlack keep the
+    // heap out; the rest may be asked for again, now or later.
+    for (u64 granule = mirror.begin >> 16; granule <= (mirror.end - 1) >> 16; ++granule) dynamic_granules.erase(granule), dynamic_strikes.erase(granule);
+    size_t ranges = 0;
+    u64 bytes = 0;
+    for (VAddr page = mirror.begin; page < mirror.end;) {
+        if (!mirror.Asked(page)) {
+            page += 4096;
+            continue;
+        }
+        const VAddr begin = page;
+        while (page < mirror.end && mirror.Asked(page)) page += 4096;
+        const VAddr end = CutSlack(page, std::min<VAddr>(page + 256_KB, mirror.end));
+        pending_mirrors.emplace_back(begin, end);
+        ++ranges, bytes += end - begin;
+    }
+#ifdef RYGT_VR_DEV
+    std::string hot;
+    for (u64 granule = mirror.begin >> 16; granule < mirror.end >> 16; ++granule) {
+        if (narrow_granules.contains(granule)) hot += fmt::format(" {:x}", granule << 16);
+    }
+    std::fprintf(stderr, "[narrow] frame %llu: mirror %llx to %llx goes, %zu ranges in it are asked for, %llu KB with slack; written by the game:%s\n",
+                 (unsigned long long)frame, (unsigned long long)mirror.begin, (unsigned long long)mirror.end, ranges, (unsigned long long)(bytes >> 10), hot.c_str());
+#endif
+    return true;
 }
 
 void NativeRenderer::SortRegionWrites() {
@@ -399,12 +484,12 @@ void NativeRenderer::SortRegionWrites() {
             Mirror& mirror = it->second;
             const VAddr from = std::max(begin, mirror.begin);
             const VAddr to = std::min(end, mirror.end);
-            bool dynamic = false;
+            bool dynamic = false, again = false; // again: written a few frames ago, too (PERF-GT7-880)
             u64 blocked_granule=~u64{0},blocked_age=~u64{0};
             for (u64 granule = from >> 16; granule <= (to - 1) >> 16; ++granule) {
                 const auto [written, first] = mirror_writes.try_emplace(granule, frame);
                 if (!first && written->second != frame && frame - written->second < 600) {
-                    dynamic = true;
+                    dynamic = true, again |= frame - written->second <= 8;
                     if(mirror_diag && blocked_granule==~u64{0}) {blocked_granule=granule<<16;blocked_age=frame-written->second;}
                     dynamic_granules[granule] = frame;
                     ++dynamic_strikes[granule]; // PERF-GTS-386 (the mirror goes below: once a drop)
@@ -441,7 +526,8 @@ void NativeRenderer::SortRegionWrites() {
             if (dynamic && keep_written) {
                 dynamic = false;
             }
-            if (dynamic) {
+            const bool narrow = !dynamic && NarrowMirror(mirror, from, to, again); // PERF-GT7-880
+            if (dynamic || narrow) {
                 if(mirror_diag)NoteMirrorDiagnostic(MirrorCpuDrop,begin,end,mirror.begin,mirror.end,unmap_generation.load(),blocked_granule,blocked_age);
                 mirror_bytes -= mirror.end - mirror.begin;
                 NATIVE_DIAGNOSTIC(++stats.mirrors_dropped);
@@ -591,6 +677,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr add
             g_mirror_miss = 2;
             return std::nullopt;
         }
+        mirror->Ask(address, size); // PERF-GT7-880
         mirror->used_frame = frame;
         NATIVE_DIAGNOSTIC(++stats.mirror_binds);
         Ctx().memo_kind = MemoKind::Mirror; // OPT-003
@@ -614,7 +701,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr add
         return (env && *env ? std::strtoull(env, nullptr, 10) : u64{256}) * 1024;
     }();
     const u64 reach = slack != 0 ? r.memory->ClampRangeSize(address, size + slack) : size;
-    const VAddr end = Common::AlignUp(address + std::max(size, reach), 4096);
+    const VAddr end = CutSlack(Common::AlignUp(address + size, 4096), Common::AlignUp(address + std::max(size, reach), 4096));
     if (mirror_candidates.size() > 65536) {
         mirror_candidates.clear(); // per-frame data at ever-new addresses
     }
@@ -626,7 +713,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr add
         g_mirror_miss = 3;
         return std::nullopt;
     }
-    candidate.end = std::max(candidate.end, end);
+    candidate.end = CutSlack(Common::AlignUp(address + size, 4096), std::max(candidate.end, end)); // PERF-GT7-880: an older end may reach too far
     if (candidate.frame == frame) {
         if(mirror_diag)NoteMirrorDiagnostic(MirrorCandidateSameFrame,address,address+size,begin,candidate.end,unmap_generation.load());
         g_mirror_miss = 4;
@@ -706,6 +793,7 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
         const bool copied = CopiedMirrors() || // PERF-SGT-265
                             (by_value && !GpuWroteLately(frame, run_begin, run_end - run_begin));
         if (!copied) {
+            if (!in_async) RytyVr::Early::Note(RytyVr::Early::LateCopy); // DIAG-GT7-910
             direct->ForEachPart(run_begin, run_end - run_begin,
                                 [&](const VideoCore::Buffer& view, u64 view_offset, u64 offset,
                                     u64 bytes) {
@@ -850,7 +938,7 @@ void NativeRenderer::MakePendingMirrors() {
                 (!CopiedMirrors() || // PERF-SGT-265: a copy needs mapped memory, not a view
                  r.memory->IsValidGpuMapping(wide_begin, wide_end - wide_begin)) &&
                 !RegionOver(wide_begin, wide_end - wide_begin) &&
-                !IsDynamic(wide_begin, wide_end, nullptr, nullptr)) {
+                !IsDynamic(wide_begin, wide_end, nullptr, nullptr) && !NarrowOver(wide_begin, wide_end)) {
                 bool allowed;
                 {
                     Native::CpuStackRegistry::Lease lease{Native::CpuStacks()};
@@ -1075,7 +1163,8 @@ void NativeRenderer::MakePendingMirrors() {
                                       .buffer = std::move(buffer),
                                       .dirty_pages = std::move(unfilled),
                                       .used_frame = frame,
-                                      .filled = r.scheduler.CurrentTick()});
+                                      .filled = r.scheduler.CurrentTick(),
+                                      .asked = std::make_unique<std::atomic<u64>[]>(((end - begin) >> 18) + 1)}); // PERF-GT7-880
         RytyVr::Events::Note("mirror made", begin, end);
         RytyVr::Events::Note("  taken in", begin, taken);
         RebuildMirrorIndex(); // PERF-SGT-046
@@ -1084,6 +1173,33 @@ void NativeRenderer::MakePendingMirrors() {
     if (copied) {
         s.buffers_written = true; // the next draw waits for the copies
     }
+}
+
+/// FIX-GT7-831 (SHADGT_MIRROR_CARD_WRITES=1: as before): the card writes this range in guest memory. The mirror over it goes,
+/// and at the second time within 600 frames none is made there for a while (IsDynamic). In some sessions a buffer of 0x108 bytes the rain's programs read lay less
+/// than the slack (FIX-180, 256 KB) before one the card writes every frame: its mirror was made and dropped again and again,
+/// a "new mirror" in 48 to 100 % of all frames, each held until the card was done with it (PERF-GT7-769).
+void NativeRenderer::DropMirrorsCardWrites(VAddr address, u64 size) {
+    static const bool again = [] {
+        const char* env = std::getenv("SHADGT_MIRROR_CARD_WRITES");
+        return env && env[0] == '1';
+    }();
+    const auto it = FirstMirror(address);
+    if (it == mirrors.end() || it->second.begin >= address + size) return;
+    for (auto at = it; !again && at != mirrors.end() && at->second.begin < address + size; ++at) {
+        const VAddr from = std::max(address, at->second.begin), to = std::min(address + size, at->second.end);
+        if (from >= to || to - from > 4_MB) continue;
+        for (u64 granule = from >> 16; granule <= (to - 1) >> 16; ++granule) {
+            const auto [last, first] = card_mirror_writes.try_emplace(granule, frame);
+            if (!first && last->second != frame && frame - last->second < 600) { // not at its first: that may be the only one
+                dynamic_granules[granule] = frame;
+                ++dynamic_strikes[granule];
+            }
+            last->second = frame;
+        }
+    }
+    if (card_mirror_writes.size() > 100'000) card_mirror_writes.clear();
+    DropMirrors(address, size);
 }
 
 void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason) {
@@ -1117,6 +1233,38 @@ bool NativeRenderer::PrepareRegionWritebackRange(WritebackPlan& plan,
     std::span<const std::pair<VAddr, u64>> writes, bool shader) {
     plan.shader = shader;
     if (!NativeRegionWritebackEnabled()) return true;
+    // PERF-GT7-842: a range names each page once, so its pages are looked for among those of the ranges before it only. Each was
+    // compared with every page so far: SUGO's culling took 73 us a job where its tables spanned many (9 to 15 us else).
+    const bool once = shader && writes.size() == 1;
+    const std::size_t parts_before = plan.parts.size(), forget_before = plan.forget_pages.size();
+    const auto planned_before = [&](VAddr base, VAddr page) {
+        return Native::WritebackPageAlreadyPlanned(std::span{plan.parts}.first(once ? parts_before : plan.parts.size()), base, page);
+    };
+#ifdef RYGT_VR_DEV
+    struct Told { // how large the plans are and what they take
+        const WritebackPlan& plan;
+        std::size_t parts, forget;
+        u64 bytes;
+        bool shader;
+        std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
+        ~Told() {
+            static u64 calls = 0, pages = 0, forgotten = 0, ns = 0, most = 0, size = 0;
+            static auto since = from;
+            if (!shader) return;
+            const auto now = std::chrono::steady_clock::now();
+            const u64 took = std::chrono::nanoseconds(now - from).count();
+            ++calls, pages += plan.parts.size() - parts, ns += took, size += bytes;
+            if (plan.forget_pages.size() > forget) forgotten += plan.forget_pages.size() - forget;
+            most = std::max(most, took);
+            if (now - since < std::chrono::seconds(5)) return;
+            std::fprintf(stderr, "[plan] %llu ranges a second, %llu KB, %.1f parts, %.1f forgotten, %llu ns each, at most %llu\n",
+                         (unsigned long long)calls / 5, (unsigned long long)(size / calls >> 10), double(pages) / calls, double(forgotten) / calls,
+                         (unsigned long long)(ns / calls), (unsigned long long)most);
+            calls = pages = forgotten = ns = most = size = 0;
+            since = now;
+        }
+    } told{plan, parts_before, forget_before, writes.empty() ? 0 : writes[0].second, shader};
+#endif
     auto* direct = r.buffer_cache.GetDirectMemory();
     const u64 alignment = r.instance.StorageMinAlignment();
     try {
@@ -1144,17 +1292,20 @@ bool NativeRenderer::PrepareRegionWritebackRange(WritebackPlan& plan,
                 std::size_t before_index = plan.before.size();
                 for (VAddr page = Common::AlignDown(from, 4096); page < to; page += 4096) {
                     const auto known = region.cpu_pages->find(page);
-                    const bool recent = known != region.cpu_pages->end() && frame >= known->second &&
-                                        frame - known->second <= 600;
+                    bool recent = known != region.cpu_pages->end() && frame >= known->second && frame - known->second <= 600;
+#ifdef RYGT_VR_DEV
+                    recent |= all_pages_recent; // PERF-GT7-861
+#endif
                     const bool listed = NativeInplaceWritebackEnabled() &&
                         std::ranges::any_of(NativeInplaceRanges(), [&](const auto& range) {
                             return page < range.second && range.first < page + 4096 &&
                                    from < range.second && range.first < to;
                         });
                     if (!recent && !listed) continue;
-                    if (shader && Native::WritebackPageAlreadyPlanned(plan.parts, region.begin, page)) continue;
+                    if (shader && planned_before(region.begin, page)) continue;
                     const auto forget = [&] {
-                        if (recent && std::ranges::find(plan.forget_pages, std::pair{region.begin, page}) == plan.forget_pages.end())
+                        const auto forgotten = plan.forget_pages.begin() + (once ? forget_before : plan.forget_pages.size());
+                        if (recent && std::find(plan.forget_pages.begin(), forgotten, std::pair{region.begin, page}) == forgotten)
                             plan.forget_pages.emplace_back(region.begin, page);
                         plan.skipped_listed |= listed;
                     };
@@ -1224,20 +1375,28 @@ bool NativeRenderer::PrepareRegionWritebackRange(WritebackPlan& plan,
                 }
             }
         }
-        std::erase_if(plan.forget_pages, [&](const auto& page) {
-            return Native::WritebackPageAlreadyPlanned(plan.parts, page.first, page.second);
-        });
+        if (once) { // its own pages are one or the other already
+            const std::span own = std::span{plan.parts}.subspan(parts_before);
+            plan.forget_pages.erase(std::remove_if(plan.forget_pages.begin(), plan.forget_pages.begin() + forget_before, [&](const auto& page) {
+                return Native::WritebackPageAlreadyPlanned(own, page.first, page.second);
+            }), plan.forget_pages.begin() + forget_before);
+        } else {
+            std::erase_if(plan.forget_pages, [&](const auto& page) {
+                return Native::WritebackPageAlreadyPlanned(plan.parts, page.first, page.second);
+            });
+        }
         Native::ReserveAdditional(Ctx().stream.writeback_plan_leases, 2);
         Native::ReserveAdditional(Ctx().stream.pooled_snapshots, plan.before.size());
         std::unordered_set<VAddr> pending_nodes;
-        for (const auto& part : plan.parts) {
+        for (const auto& part : std::span{plan.parts}.subspan(once ? parts_before : 0)) {
             auto found = regions.find(part.region_begin);
             if (found == regions.end() || found->second.buffer.get() != part.region_buffer) return false;
             auto& gpu_pages = *found->second.gpu_pages;
             const auto needed = gpu_pages.size() + plan.parts.size();
             if (needed > gpu_pages.bucket_count() * gpu_pages.max_load_factor())
                 gpu_pages.reserve(std::max(needed, gpu_pages.size() * 2 + 8));
-            const bool already_planned = std::ranges::any_of(plan.marks, [&](const auto& mark) {
+            const auto marks = std::span{plan.marks}.last(once ? std::min<std::size_t>(plan.marks.size(), 1) : plan.marks.size());
+            const bool already_planned = std::ranges::any_of(marks, [&](const auto& mark) { // (a page's parts stand together)
                 return mark.region_begin == part.region_begin && mark.node.value() == part.page;
             });
             if (!already_planned) {
@@ -1391,6 +1550,49 @@ void NativeRenderer::RecordRegionWriteback(const std::shared_ptr<WritebackPlan>&
         if (s.pooled_snapshots.size() == s.pooled_snapshots.capacity()) break;
         s.pooled_snapshots.push_back(std::move(before.copy));
     }
+}
+
+// PERF-GT7-833 (SHADGT_GT7_CULL_WRITEBACK=0: each job on its own, as before): GT7's culling 0x5972569e runs once a mesh. All jobs of
+// a round write the same two tables, and the game asks for no order between them, but the tables share pages with what its CPU
+// writes: each job got a snapshot before it, a comparison with guest memory after it and three full barriers. 15 jobs a frame at
+// Suzuka, 400 at GT7 1.73's SUGO, one after the other at 28 us each: 15 ms of the compute queue, and the graphics waited for it
+// some 8 to 11 ms a frame. The write-back is held now until anything but the next job of the round comes (GlobalBarrierWith).
+void NativeRenderer::HoldWriteback(Stream& s, DrawBindings& b) {
+    const auto plan = std::exchange(b.region_writeback, nullptr);
+    if (!plan || plan->parts.empty()) return;
+    for (auto& mark : plan->marks) { // the pages are the card's from now on, as after the write-back
+        const auto found = regions.find(mark.region_begin);
+        if (found == regions.end()) UNREACHABLE_MSG("native writeback region changed after preflight");
+        found->second.gpu_pages->insert(std::move(mark.node));
+    }
+    plan->marks.clear();
+    plan->writes.assign(b.gpu_writes.begin(), b.gpu_writes.end());
+    ASSERT(!s.open_writeback);
+    s.open_writeback = plan;
+}
+
+/// PERF-GT7-833: a region is about to be taken into another. What the jobs so far wrote goes back out of the old one first: the
+/// next job's snapshot, taken from the new one, would have it already, and no comparison after it would find it.
+void NativeRenderer::CloseHeldWritebacks() {
+    if (Ctx().stream.open_writeback) GlobalBarrier();
+    if (!in_async && Ctx().async_stream.open_writeback) {
+        SwapAsync(true);
+        GlobalBarrier();
+        SwapAsync(false);
+    }
+}
+
+void NativeRenderer::CloseWriteback(Stream& s) {
+    const auto plan = std::exchange(s.open_writeback, nullptr);
+    if (!plan) return;
+    if (!RegionPlanValid(*plan)) { // its region was made anew meanwhile, with what the card wrote in it
+        static std::atomic<u32> logged{};
+        if (Sample(logged)) LOG_WARNING(Render_Vulkan, "PERF-GT7-833: a held write-back is dropped, its region changed");
+        return;
+    }
+    Native::ReserveAdditional(s.writeback_plan_leases, 2);
+    Native::ReserveAdditional(s.pooled_snapshots, plan->before.size());
+    RecordRegionWriteback(plan);
 }
 
 // FIX-SGT-266 (SHADGT_CPU_WRITEBACK=0 off): with host imports refused (Wine/Proton, FIX-SGT-254) the

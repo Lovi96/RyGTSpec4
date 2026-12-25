@@ -669,9 +669,13 @@ private:
                     const IndirectSgprs* indirect = nullptr);
     /// MT-005: set by the indexed direct draw packets for the next RecordDraw (its index offset).
     std::optional<u32> staged_index_offset;
+    /// PERF-GT7-837: the same for the other eye's draw, which may go into the one before; not for a world space HUD's.
+    std::optional<u32> join_index_offset;
     /// Waits for the recorder thread to finish, before the command thread uses the rasterizer.
     bool WaitsYieldToRecorder() const; ///< PERF-GT7-046
     bool InFastLane() const;
+    void ChooseCullLane();
+    u32 fast_cull{}; ///< PERF-GT7-836: the culling's queue while it is in the fast lane, else 0
     /// PERF-GT7-723: the queue the work being decoded counts for: vqid + 1, or RainLane.
     u32 GuestLane(u32 vqid) const {
         const u32 lane = asc_lanes[(vqid + 1) & 63];

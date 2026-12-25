@@ -20,6 +20,7 @@ enum Reads : std::uint32_t {
     ByDispatch, ///< other memory bound where it is, by a dispatch in the graphics list (a compute list is waited for)
     InPlace,    ///< by a draw
     Listed,     ///< the same for the listed ranges, which the card mostly writes itself
+    LateCopy,   ///< DIAG-GT7-910: a mirror's pages the card copies when it gets there, where it wrote lately (RefreshMirror)
     Kinds,
 };
 inline std::atomic<std::uint32_t> g_reads{0};

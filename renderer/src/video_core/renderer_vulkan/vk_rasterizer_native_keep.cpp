@@ -368,6 +368,7 @@ NativeRenderer::Repeat NativeRenderer::RepeatDraw(const AmdGpu::Regs& regs,
             const Shader::Info* const ps = pipeline.GetStages()[PixelStage];
             seg->max_prims = prims;
             seg->max_prims_ps = ps ? ps->pgm_hash : 0;
+            seg->width = s.render.width, seg->height = s.render.height, seg->layers = s.render.num_layers;
         }
     }
     CaptureNativeFsr(pipeline, targets, b);

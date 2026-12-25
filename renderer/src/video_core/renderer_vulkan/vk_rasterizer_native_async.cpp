@@ -6,6 +6,7 @@
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_ab.h"
 #include "ryty_gpu/ryty_vr_times.h"
+#include <cstring>
 #include <map>
 #include <string>
 #include "video_core/amdgpu/guest_dispatch.h"
@@ -115,6 +116,8 @@ void NativeRenderer::StartAsync() {
     }
     async = std::make_unique<AsyncCompute>(r.instance, *r.scheduler.GetWorkSemaphore());
     async_same_queue = async->SameQueue();
+    if (!async_same_queue) r.scheduler.lanes_timeline.store(&async->Timeline(), std::memory_order_release); // PERF-GT7-852
+    if (!async_same_queue) PerFrameShadow::lane = r.scheduler.LaneRing(); // PERF-GT7-832
     if (const char* hold = std::getenv("SHADGT_HOLD_LISTS"); async_same_queue && hold) {
         r.scheduler.HoldLists(std::strtoull(hold, nullptr, 10));
     }
@@ -209,18 +212,146 @@ bool NativeRenderer::AsyncRangeOk(VAddr address, u64 size, u64& wait) {
 /// what the ring overwrites may still be read. Memory of one frame only comes back when the card is
 /// done with it; the rest is remembered here.
 void NativeRenderer::NoteGraphicsUseIn(VAddr address, u64 size) {
-    if (size > (64ull << 20)) {
+#ifdef RYGT_VR_DEV
+    static const bool lose = [] { // DIAG-GT7-890: RYGT_TEST_USE_CHECK=lose forgets every eighth note, to see the check report it
+        const char* const env = std::getenv("RYGT_TEST_USE_CHECK");
+        return env && env[0] == 'l';
+    }();
+    if (static u32 n = 0; lose && ++n % 8 == 0) return;
+#endif
+    if (size > (1ull << 30)) {
         return; // an unbounded descriptor says nothing
     }
+    if (size > (64ull << 20)) { // PERF-GT7-888: GT7's rain binds 77 to 85 MB over the culling's block: only what lies in the lanes' lists
+#ifdef RYGT_VR_DEV
+        static u64 wide = 0, since = frame;
+        ++wide;
+        if (frame >= since + 600) {
+            std::fprintf(stderr, "[usecheck] %.2f wide reads a frame, the last %llx+%llx\n", wide / double(frame - since), (unsigned long long)address, (unsigned long long)size);
+            wide = 0, since = frame;
+        }
+#endif
+        for (size_t i = 0; i < async_ranges.size(); ++i) {
+            auto& range = async_ranges[i];
+            if (range.exact || address >= range.end || range.begin >= address + size) continue; // (the depth grid's: the read only spans them)
+            range.used = r.scheduler.CurrentTick();
+            if (ExactUses()) NoteUse(std::max(address, range.begin), std::min(address + size, range.end));
+        }
+        return;
+    }
     const bool grids = CurrentAsyncQueue() == AsyncCompute::GridLane || GridRing() != 0;
+    bool meets = false;
     for (auto& range : async_ranges) {
         if (address < range.end && range.begin < address + size) {
             range.used = r.scheduler.CurrentTick();
+            meets = true;
             if (range.exact && !grids && !std::exchange(range.shared, true)) {
                 LOG_INFO(Render_Vulkan, "PERF-SGT-500: {:#x}+{:#x} is used outside the depth grid, which writes {:#x} to {:#x}: checked by blocks again",
                             address, size, range.begin, range.end);
             }
         }
+    }
+    if (meets && ExactUses()) NoteUse(address, address + size);
+}
+
+#ifdef RYGT_VR_DEV
+static bool UseCheckOn() {
+    static const bool on = std::getenv("RYGT_TEST_USE_CHECK") != nullptr;
+    return on;
+}
+
+struct BoundUse {
+    VAddr begin, end;
+    u64 tick, program;
+};
+static std::vector<BoundUse> bound_uses; // DIAG-GT7-890
+
+void NativeRenderer::CheckUse(VAddr address, u64 size, u64 program) {
+    if (!UseCheckOn() || in_async || address >= async_highest || address + size <= async_lowest) return;
+    const u64 tick = r.scheduler.CurrentTick();
+    for (const auto& range : async_ranges) {
+        const VAddr begin = std::max(address, range.begin), end = std::min(address + size, range.end);
+        if (begin >= end) continue;
+        if (bound_uses.size() >= 20000) std::erase_if(bound_uses, [&](const BoundUse& use) { return r.scheduler.IsFree(use.tick); });
+        if (std::ranges::none_of(bound_uses, [&](const BoundUse& use) { return use.begin == begin && use.end == end && use.tick == tick; })) {
+            bound_uses.push_back({begin, end, tick, program});
+        }
+    }
+}
+#endif
+
+bool NativeRenderer::ExactUses() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_VR_EXACT_USES");
+        return !(env && env[0] == '0');
+    }();
+    return on && Common::VrAsked(); // FIX-GT7-911: on a monitor planned buffers are bound without a note, the block rule covers them
+}
+
+bool NativeRenderer::UsesByList() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_VR_USE_LISTS");
+        return !(env && env[0] == '0');
+    }();
+    // On a monitor planned buffers are bound without a note, and a second queue may split a list while a job is bound.
+    return on && Common::VrAsked() && RytyVr::Ab::Side('e');
+}
+
+void NativeRenderer::NoteUseFrame() {
+    if (async_use_frames[0].first != frame || async_use_frames[0].second == 0) {
+        std::ranges::move_backward(async_use_frames.begin(), async_use_frames.end() - 1, async_use_frames.end());
+        async_use_frames[0] = {frame, r.scheduler.CurrentTick()};
+    }
+}
+
+u64 NativeRenderer::UseTick(u64 of_frame) const {
+    u64 tick = r.scheduler.CurrentTick();
+    for (const auto& [at, first] : async_use_frames) { // newest first: ends at the oldest one after that frame
+        if (first == 0 || at <= of_frame) break;
+        tick = first;
+    }
+    return tick;
+}
+
+/// PERF-GT7-882 (SHADGT_VR_USE_TABLE=0: off): room for four times as many uses, and one too many joins its nearest. Before, some dry starts of
+/// SUGO filled the 256, and the first entry grew over 60 GB: nearly each culling job met it and went with the graphics. (Joining all that touch
+/// cost 3.8 % a job.)
+static bool WideUseTable() {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_VR_USE_TABLE");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+void NativeRenderer::NoteUse(VAddr begin, VAddr end) {
+    NoteUseFrame();
+    AsyncUse* spare = nullptr;
+    const bool wide = WideUseTable();
+    for (AsyncUse& use : async_uses) {
+        if (use.begin == begin) {
+            if (use.frame != frame && r.scheduler.IsFree(UseTick(use.frame))) use.end = end;
+            use.end = std::max(use.end, end);
+            use.frame = frame;
+            use.used = r.scheduler.CurrentTick();
+            return;
+        }
+        if (!spare && use.frame != frame && r.scheduler.IsFree(UseTick(use.frame))) spare = &use;
+    }
+    if (spare) {
+        *spare = {begin, end, frame, r.scheduler.CurrentTick()};
+    } else if (async_uses.size() < (wide ? 1024 : 256)) {
+        async_uses.push_back({begin, end, frame, r.scheduler.CurrentTick()});
+    } else { // no room: one that holds both
+        const auto grown = [&](const AsyncUse& use) { return (std::max(use.end, end) - std::min(use.begin, begin)) - (use.end - use.begin); };
+        AsyncUse& use = wide ? *std::ranges::min_element(async_uses, {}, grown) : async_uses.front();
+        use = {std::min(use.begin, begin), std::max(use.end, end), frame, r.scheduler.CurrentTick()};
+#ifdef RYGT_VR_DEV
+        if (static u64 full = 0; full++ % 5000 == 0) {
+            std::fprintf(stderr, "[use] table full, %llu times (%s, %zu entries): one is now %llu KB long\n", (unsigned long long)full, wide ? "new" : "old", async_uses.size(),
+                         (unsigned long long)((use.end - use.begin) >> 10));
+        }
+#endif
     }
 }
 
@@ -304,6 +435,8 @@ bool NativeRenderer::AsyncBlocksOk(VAddr address, u64 size, u64& wait) {
     // PERF-GT7-399: by whole blocks. The particles' lists alternate between two fixed places but start a little
     // further along each frame: every one of them was new here.
     constexpr u64 Block = 256ull << 10;
+    const bool exact = ExactUses();
+    const VAddr first_byte = address, past_byte = address + size;
     size = Common::AlignUp(address + size, Block) - Common::AlignDown(address, Block);
     address = Common::AlignDown(address, Block);
     bool known = false;
@@ -312,6 +445,7 @@ bool NativeRenderer::AsyncBlocksOk(VAddr address, u64 size, u64& wait) {
             continue;
         }
         known |= range.begin <= address && address + size <= range.end;
+        if (exact) continue;
         if (r.scheduler.IsFree(range.used)) {
             continue;
         }
@@ -329,9 +463,58 @@ bool NativeRenderer::AsyncBlocksOk(VAddr address, u64 size, u64& wait) {
         wait = std::max(wait, range.used);
         async_job_side = std::max(async_job_side, r.scheduler.GetWorkSemaphore()->SideNeeded(range.used)); // PERF-SGT-496
     }
+    if (known && exact) { // PERF-GT7-854
+        NoteUseFrame();
+        for (const AsyncUse& use : async_uses) {
+            if (use.begin >= past_byte || first_byte >= use.end) continue;
+            const u64 tick = UsesByList() ? std::min(UseTick(use.frame), use.used) : UseTick(use.frame);
+            if (r.scheduler.IsFree(tick)) continue;
+#ifdef RYGT_VR_DEV
+            if (RyVr::g_times_on.load(std::memory_order_relaxed)) { // DIAG-GT7-854
+                std::fprintf(stderr, "[use] q%u writes %llx+%llx, drawn %llx+%llx frames ago %llu, tick %llu now %llu done %llu\n", AmdGpu::t_guest_queue, (unsigned long long)first_byte,
+                             (unsigned long long)(past_byte - first_byte), (unsigned long long)use.begin, (unsigned long long)(use.end - use.begin), (unsigned long long)(frame - use.frame),
+                             (unsigned long long)tick, (unsigned long long)r.scheduler.CurrentTick(), (unsigned long long)r.scheduler.GetWorkSemaphore()->KnownGpuTick());
+            }
+#endif
+            if (tick >= r.scheduler.CurrentTick()) {
+                async_why = "the graphics list uses what it writes";
+                ++async_stats.held;
+                return false;
+            }
+#ifdef RYGT_VR_DEV
+            static const bool ceiling = [] { // DIAG-GT7-854: what these waits cost at most, by turns with RYGT_VR_AB=y; the pictures may be wrong
+                const char* const env = std::getenv("RYGT_VR_AB");
+                return env && std::strchr(env, 'y');
+            }();
+            if (ceiling && RytyVr::Ab::Side('y')) continue;
+#endif
+            wait = std::max(wait, tick);
+            async_job_side = std::max(async_job_side, r.scheduler.GetWorkSemaphore()->SideNeeded(tick));
+        }
+#ifdef RYGT_VR_DEV
+        if (UseCheckOn()) {
+            static u64 asked = 0, missed = 0, since = frame;
+            ++asked;
+            for (const BoundUse& use : bound_uses) {
+                if (use.begin >= past_byte || first_byte >= use.end || use.tick <= wait || r.scheduler.IsFree(use.tick)) continue;
+                if (missed++ % 500 < 12) {
+                    std::fprintf(stderr, "[usecheck] MISSED: q%u writes %llx+%llx, program %llx reads %llx+%llx in list %llu, waits for %llu, now %llu\n", AmdGpu::t_guest_queue,
+                                 (unsigned long long)first_byte, (unsigned long long)(past_byte - first_byte), (unsigned long long)use.program, (unsigned long long)use.begin,
+                                 (unsigned long long)(use.end - use.begin), (unsigned long long)use.tick, (unsigned long long)wait, (unsigned long long)r.scheduler.CurrentTick());
+                }
+            }
+            if (frame >= since + 600) {
+                std::fprintf(stderr, "[usecheck] %llu writes let through, %llu over a use nobody waited for; %zu uses held\n", (unsigned long long)asked, (unsigned long long)missed,
+                             bound_uses.size());
+                asked = missed = 0, since = frame;
+            }
+        }
+#endif
+    }
     if (known) {
         return true;
     }
+    if (exact) NoteUse(first_byte, past_byte); // (by whom, nobody noted)
     AddAsyncRange(address, address + size, false);
 #ifdef RYGT_VR_DEV
     if (static u32 shown = 0; shown++ % 600 < 30) {
@@ -535,9 +718,10 @@ NativeRenderer::AsyncScope::AsyncScope(NativeRenderer& native_, const Shader::In
     }
     queue = CurrentAsyncQueue();
 #ifdef RYGT_VR_DEV
-    // DIAG-GT7-780: RYGT_VR_AB=x, m or g: what happens now and then done on purpose, on the new side only.
+    // DIAG-GT7-780: RYGT_TEST_STRESS=1 and RYGT_VR_AB=x, m or g: what happens now and then done on purpose, on the new side only.
     bool stress = false;
-    if (RytyVr::Ab::g_on && cs && cs->pgm_hash == kCullProgram && RytyVr::Ab::Side(RytyVr::Ab::g_what) &&
+    static const bool stress_asked = std::getenv("RYGT_TEST_STRESS") != nullptr; // (m and g also compare other things)
+    if (stress_asked && RytyVr::Ab::g_on && cs && cs->pgm_hash == kCullProgram && RytyVr::Ab::Side(RytyVr::Ab::g_what) &&
         (RytyVr::Ab::g_what == 'x' || RytyVr::Ab::g_what == 'm' || RytyVr::Ab::g_what == 'g')) {
         static u32 turn = 0, done = 0;
         if (++turn % 60 == 0) {
@@ -558,7 +742,7 @@ NativeRenderer::AsyncScope::AsyncScope(NativeRenderer& native_, const Shader::In
                 }
             }
             RytyVr::Events::Note("on purpose", turn);
-            if (done % 200 == 1) std::fprintf(stderr, "[stress] %c: %u of %u rounds\n", RytyVr::Ab::g_what, done, turn);
+            if (done % 200 == 1) std::fprintf(stderr, "[stress] %c: %u of %u rounds\n", RytyVr::Ab::g_what.load(), done, turn);
         }
     }
     if (stress) return;
@@ -638,11 +822,351 @@ NativeRenderer::AsyncScope::~AsyncScope() {
 
 void NativeRenderer::SwapAsync(bool to_async) {
     RecordContext& c = Ctx();
-    std::swap(c.stream, c.async_stream);
+    std::swap(c.stream_now, c.stream_aside); // PERF-GT7-835
     std::swap(c.snapshot_upload_memo, c.async_snapshot_memo);
     in_async = to_async;
     RytyVr::Early::g_compute_list = to_async; // FIX-GT7-779
     GpuMarkers::t_async = to_async;
+}
+
+int NativeRenderer::RepeatedJobs() {
+    static const int mode = [] {
+        const char* env = std::getenv("SHADGT_REPEAT_JOBS");
+        return env && env[0] == '0' ? 0 : env && env[0] == 'c' ? 2 : 1;
+    }();
+    return mode;
+}
+
+bool NativeRenderer::RepeatsDirectRows() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_REPEAT_JOBS_DIRECT");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+/// What the look-ups of a job of the compute list and its way there (AsyncScope) go by.
+NativeRenderer::RepeatedJob::Stamps NativeRenderer::JobStamps(const Stream& s) const {
+    const u32 queue = std::min<u32>(AmdGpu::t_guest_queue, 31);
+    return {frame,
+            s.serial,
+            s.resource_recording_serial,
+            regions_taken_in,
+            region_writes_sorted,
+            registry->Generation(),
+            samplers_dropped.load(std::memory_order_acquire),
+            AreaStamp(true),
+            PerFrameEnd(),
+            VideoCore::g_upload_epoch.load(std::memory_order_acquire),
+            r.scheduler.CurrentTick(),
+            u64(frame_writebacks.size()) << 32 | writebacks.size(),
+            async_after[queue],
+            async_side_after[queue],
+            gpu_write_notes.load(std::memory_order_acquire), // these two the job itself moves (NoteJob)
+            reinterpret_cast<u64>(s.open_writeback.get())};
+}
+
+#ifdef RYGT_VR_DEV
+#define JOB_END(why) (NoteJobEnd(why, __LINE__), false)
+static void NoteJobEnd(bool done, int line) {
+    static std::map<int, u32> ends;
+    static u32 total = 0;
+    ++ends[done ? 0 : line];
+    if (++total < 100000) return;
+    std::string text;
+    for (const auto& [at, n] : ends) text += at == 0 ? fmt::format(" repeated {}", n) : fmt::format(", {}: {}", at, n);
+    std::fprintf(stderr, "[again]%s\n", text.c_str());
+    ends.clear();
+    total = 0;
+}
+#define NOT_NOTED(why) NoteJobEnd(false, why)
+#else
+#define JOB_END(why) false
+#define NOT_NOTED(why) ((void)0)
+#endif
+
+bool NativeRenderer::RepeatJob(const ComputePipeline& pipeline, u32 x, u32 y, u32 z) {
+    RepeatedJob& last = repeated_job;
+    last.check.waiting = false;
+    // Whatever comes now, only this one's own notes may be repeated after it.
+    if (!last.pipeline) return JOB_END(false);
+    if (std::exchange(last.pipeline, nullptr) != &pipeline) return JOB_END(false);
+    RecordContext& c = Ctx();
+    const auto& guest = AmdGpu::t_guest_dispatch;
+    const Shader::Info& cs = pipeline.GetStage(Shader::SwStage::Compute);
+    {
+        const Stream& s = c.async_stream;
+        if (last.job + 1 != AmdGpu::t_recorder_jobs || last.queue != AmdGpu::t_guest_queue || in_async || !s.list || !binder ||
+            !AsyncOn() || QueueRests(last.queue)) {
+            return JOB_END(false);
+        }
+        // As RunNeedsBarrier has it: no barrier between two jobs the game does not order.
+        if (!guest.unsynced || guest.queue == ~0u || guest.queue != s.run_queue || s.run_program != cs.pgm_hash ||
+            s.run_commands != s.commands || s.run_serial != s.resource_recording_serial || !writebacks.empty() ||
+            s.buffers_written.foreign || !s.attach_dirty.entries.empty()) {
+            return JOB_END(false);
+        }
+        if (last.flat.size() != cs.flattened_ud_buf.size() || last.stamps != JobStamps(s) || per_frame_drop_due ||
+            has_pending_region_writes.load(std::memory_order_acquire) || device->PendingImageInit() || registry->HasPendingUploads() ||
+            r.FrameDumpActive() || GpuMarkers::On() || Native::GpuCheckpoints::Requested() ||
+            (s.open_writeback && !RegionPlanValid(*s.open_writeback))) {
+            return JOB_END(false);
+        }
+    }
+    struct Swapped {
+        NativeRenderer& renderer;
+        explicit Swapped(NativeRenderer& renderer_) : renderer{renderer_} {
+            renderer.SwapAsync(true);
+        }
+        ~Swapped() {
+            renderer.SwapAsync(false);
+        }
+        Swapped(const Swapped&) = delete;
+        Swapped& operator=(const Swapped&) = delete;
+    } swapped{*this};
+    Stream& s = c.stream;
+    const u32 commands = s.commands;
+    const DrawBindings& was = *last.bindings;
+    DrawBindings& b = NextBindings();
+    b.Clear();
+    b.push = was.push;
+    auto binding = PlanStageResourceBindings(cs, Shader::Backend::StageStart(u32(cs.sw_stage)), false).buffers;
+    const u8 set = u8(Shader::Backend::StageSet(u32(cs.sw_stage)));
+    u64 wait = 0;
+    async_job_side = async_side_after[last.queue];
+    const u32 rows_before = direct_rows;
+    const auto take = [&](u32 i) {
+        b.buffers.push_back(was.buffers[i]);
+        b.AppendStorageWrite(binding.unified++, true);
+        b.write_sets.push_back(set);
+        ++binding.buffer;
+    };
+    for (u32 i = 0; i < cs.buffers.size(); ++i) {
+        const auto& desc = cs.buffers[i];
+        if (!desc.IsSpecial()) {
+            std::array<u32, 4> now{}, before{};
+            desc.sharp_fetch.Fetch(cs.flattened_ud_buf.data(), reinterpret_cast<AmdGpu::Buffer*>(now.data()));
+            desc.sharp_fetch.Fetch(last.flat.data(), reinterpret_cast<AmdGpu::Buffer*>(before.data()));
+            if (now == before) {
+                take(i);
+                continue;
+            }
+            if (last.rows >> std::min<u32>(i, 63) & 1) return JOB_END(false); // the table taken over holds the old one
+            const auto sharp = desc.GetSharp(cs);
+            if (desc.is_written || !sharp.base_address || !sharp.GetSize()) return JOB_END(false);
+            const u64 reach = sharp.GetSize() > (64ull << 20) ? 64ull << 10 : sharp.GetSize(); // as AsyncShaderOk
+            if (!AsyncRangeOk(sharp.base_address, reach, wait)) return JOB_END(false);
+        } else if (desc.buffer_type == Shader::BufferType::DirectTable) { // no row in it, or only of buffers that stay (NoteJob)
+            take(i);
+            continue;
+        }
+        BindBuffers(cs, r.liverpool->DrawRegs(), true, binding, b, i, i + 1);
+    }
+    // One of them may have been brought up to date first, a region grown: the full way sees to what follows from that.
+    if (b.failed || b.writes_buffers || !b.gpu_writes.empty() || b.region_writeback || b.buffers.size() != was.buffers.size() ||
+        direct_rows != rows_before || s.commands != commands || last.stamps != JobStamps(s)) {
+        return JOB_END(false);
+    }
+    if (RepeatedJobs() == 2) {
+        last.check.waiting = true;
+        last.check.stamps = last.stamps;
+        last.check.wait = std::max(async_wait, wait);
+        last.check.push = b.push;
+        last.check.buffers.assign(b.buffers.begin(), b.buffers.end());
+        return JOB_END(true);
+    }
+    RYVR_TIME('p', u64(AmdGpu::t_guest_queue) << 48 | (cs.pgm_hash & 0xffffffff));
+    async_wait = std::max(async_wait, wait);
+    async_side_wait = std::max(async_side_wait, async_job_side);
+    ++async_stats.taken;
+    struct RingHold { // PERF-GT7-834
+        CommandRing* ring;
+        explicit RingHold(CommandRing* ring_) : ring{ring_} {
+            if (ring) ring->Hold();
+        }
+        ~RingHold() {
+            if (ring) ring->Release();
+        }
+        RingHold(const RingHold&) = delete;
+        RingHold& operator=(const RingHold&) = delete;
+    } ring_hold{PerFrameShadow::lane ? nullptr : r.scheduler.CommandThreadRing()};
+    const CmdBuf cmdbuf{s.cmd};
+    s.pipelines.Compute(pipeline.Handle(), r.instance.IsIntel(), [&] {
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.Handle());
+    });
+    PushBindings(pipeline, vk::PipelineBindPoint::eCompute, b);
+    cmdbuf.dispatch(x, y, z);
+    s.buffers_written = true; // what it wrote is noted since the job before, which wrote the same
+    s.buffers_written.foreign = false;
+    NATIVE_DIAGNOSTIC(++stats.dispatches);
+    s.run_commands = ++s.commands;
+    last.pipeline = &pipeline;
+    last.bindings = &b;
+    last.job = AmdGpu::t_recorder_jobs;
+    last.flat.assign(cs.flattened_ud_buf.begin(), cs.flattened_ud_buf.end());
+    (void)JOB_END(true);
+#ifdef RYGT_VR_DEV
+    AmdGpu::g_job_width = 1, AmdGpu::g_job_height = 0; // told apart from those recorded in full
+    if (s.gpu_timing) GpuTimeMark(s, __LINE__); // DIAG-GT7-819
+#endif
+    return true;
+}
+
+void NativeRenderer::NoteJob(const ComputePipeline& pipeline, const DrawBindings& b, const RepeatedJob::Stamps& before, u32 rows_before) {
+    RepeatedJob& last = repeated_job;
+    const Shader::Info& cs = pipeline.GetStage(Shader::SwStage::Compute);
+    const Stream& s = Ctx().stream;
+    const u64 rows = direct_rows != rows_before ? direct_row_bits : 0;
+    if (b.failed || b.region_writeback || b.fill_pattern || b.buffers.size() != cs.buffers.size() || !cs.images.empty() ||
+        !cs.samplers.empty() || cs.uses_dma || (rows != 0 && (!RepeatsDirectRows() || rows >> 63)) || Common::BindlessOn() || GridVramMode() != 0) {
+        NOT_NOTED(2000 + b.failed + 2 * bool(b.region_writeback) + 4 * bool(b.fill_pattern) + 8 * !cs.images.empty() + 16 * !cs.samplers.empty() +
+                  32 * cs.uses_dma + 64 * (direct_rows != rows_before));
+        return;
+    }
+    const auto after = JobStamps(s);
+    // Its own notes aside: the last two.
+    if (const auto other = std::mismatch(before.begin(), before.end() - 2, after.begin()); other.first != before.end() - 2) {
+        NOT_NOTED(3000 + int(other.first - before.begin()));
+        return;
+    }
+    for (u32 i = 0; i < cs.buffers.size(); ++i) {
+        const auto& desc = cs.buffers[i];
+        if (desc.IsSpecial()) {
+            if (desc.buffer_type != Shader::BufferType::Flatbuf && desc.buffer_type != Shader::BufferType::SharedMemory &&
+                desc.buffer_type != Shader::BufferType::DirectTable) {
+                NOT_NOTED(4000 + int(desc.buffer_type));
+                return;
+            }
+            continue;
+        }
+        const auto sharp = desc.GetSharp(cs);
+        if (!sharp.base_address || !sharp.GetSize()) continue; // bound empty, and again as long as it says so
+        const bool row = rows >> std::min<u32>(i, 63) & 1; // read in guest memory: it has no descriptor
+        if (row && desc.is_written) { // each write there is noted
+            NOT_NOTED(7000 + int(i));
+            return;
+        }
+        if (!b.buffers[i].buffer && !row) {
+            NOT_NOTED(5000 + int(i));
+            return;
+        }
+        if (desc.is_written) continue;
+        // PERF-GT7-843: a large list copied for this job alone (its mirror was not ready) may have its mirror by the next one. The
+        // copy held the same, but no stamp tells of the change: 2 of 2.3 million repeats differed from the full way like that.
+        if (!row && b.buffers[i].range >= 64_KB && std::ranges::any_of(s.chunks, [&](const auto& chunk) {
+                return vk::Buffer{Handle<VkBuffer_T>(chunk.buffer->NativeHandle())} == b.buffers[i].buffer;
+            })) {
+            NOT_NOTED(8000 + int(i));
+            return;
+        }
+        // One it reads where it writes would be looked up anew: what lies there is the card's now.
+        const u64 reach = std::min<u64>(sharp.GetSize(), b.buffers[i].range);
+        for (const auto& [address, size] : b.gpu_writes) {
+            if (sharp.base_address < address + size && address < sharp.base_address + reach) {
+                NOT_NOTED(6000 + int(i));
+                return;
+            }
+        }
+    }
+    last.pipeline = &pipeline;
+    last.bindings = &b;
+    last.job = AmdGpu::t_recorder_jobs;
+    last.queue = AmdGpu::t_guest_queue;
+    last.stamps = after;
+    last.rows = rows;
+    last.flat.assign(cs.flattened_ud_buf.begin(), cs.flattened_ud_buf.end());
+}
+
+void NativeRenderer::CheckRepeatedJob(const DrawBindings& b, bool barrier) {
+    auto& check = repeated_job.check;
+    check.waiting = false;
+    static u64 checked = 0, wrong = 0, moved = 0;
+    // What another thread changed since the repeat would have been recorded: the full way took the newer state, a repeat of
+    // that moment the one that held. No fault. (The last two the job itself moves.)
+    const auto now = JobStamps(Ctx().stream);
+    const auto other = std::mismatch(check.stamps.begin(), check.stamps.end() - 2, now.begin());
+    const auto uploaded = [&](vk::Buffer buffer) {
+        return std::ranges::any_of(Ctx().stream.chunks, [&](const auto& chunk) {
+            return vk::Buffer{Handle<VkBuffer_T>(chunk.buffer->NativeHandle())} == buffer;
+        });
+    };
+    int at = -1;
+    if (barrier || !in_async || b.region_writeback || check.wait != async_wait) {
+        at = barrier ? 1000 : !in_async ? 1001 : b.region_writeback ? 1002 : 1003;
+    } else if (check.buffers.size() != b.buffers.size() || std::memcmp(&check.push, &b.push, sizeof(b.push)) != 0) {
+        at = 1004;
+    }
+    for (size_t i = 0; at < 0 && i < b.buffers.size(); ++i) {
+        const auto &x = check.buffers[i], &y = b.buffers[i];
+        if (uploaded(x.buffer) && uploaded(y.buffer) ? x.range != y.range : x != y) at = int(i);
+    }
+    ++checked;
+    if (at >= 0 && other.first != check.stamps.end() - 2) {
+        ++moved;
+        std::fprintf(stderr, "[vr] job repeat check: differs at %d, but stamp %d moved meanwhile (%llu)\n", at,
+                     int(other.first - check.stamps.begin()), (unsigned long long)moved);
+        at = -1;
+    }
+    if (at >= 0 && at < 1000) {
+        const auto &x = check.buffers[at], &y = b.buffers[at];
+        std::fprintf(stderr, "[vr] job repeat check: %p +%llx %llx%s, in full %p +%llx %llx%s\n", (void*)VkBuffer(x.buffer), (unsigned long long)x.offset,
+                     (unsigned long long)x.range, uploaded(x.buffer) ? " copied" : "", (void*)VkBuffer(y.buffer), (unsigned long long)y.offset,
+                     (unsigned long long)y.range, uploaded(y.buffer) ? " copied" : "");
+    }
+    if (at >= 0 && wrong++ < 40) {
+        std::fprintf(stderr, "[vr] job repeat check: differs at %d of %zu buffers (%llu of %llu)\n", at, b.buffers.size(),
+                     (unsigned long long)wrong, (unsigned long long)checked);
+    }
+    if (checked % 100000 == 0) {
+        std::fprintf(stderr, "[vr] job repeat check: %llu checked, %llu wrong\n", (unsigned long long)checked, (unsigned long long)wrong);
+    }
+}
+
+std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::LendCounters(VAddr base, const LentCounters::Job& job) {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_VR_LEND_COUNTERS");
+        return !(env && env[0] == '0');
+    }();
+    LentCounters& c = lent_counters;
+    c.lent = false;
+    auto* const direct = r.buffer_cache.GetDirectMemory();
+    if (!on || !in_async || !RytyVr::Ab::Side('a') || !direct || RegionOver(base, job.size) || !direct->EnsureImported(base, job.size)) {
+        return std::nullopt;
+    }
+    const auto view = direct->FindBuffer(base, job.size);
+    if (!view) return std::nullopt;
+    if (!c.buffer) {
+        c.buffer = device->CreateBuffer({.size = 256 * c.Slots,
+                                         .usage = Native::Rhi::BufferUsageStorage | Native::Rhi::BufferUsageTransferDst |
+                                                  Native::Rhi::BufferUsageTransferSrc,
+                                         .memory = Native::Rhi::MemoryKind::DeviceLocal,
+                                         .name = "GT7 particle counters"});
+        if (!c.buffer) return std::nullopt;
+        std::fprintf(stderr, "[vr] the particles are counted in the card's memory\n");
+    }
+    c.guest = view->first->Handle();
+    c.guest_offset = view->second;
+    c.offset = u64{256} * (c.next++ % c.Slots);
+    c.job = &job;
+    c.lent = true;
+    return std::pair{vk::Buffer{Handle<VkBuffer_T>(c.buffer->NativeHandle())}, c.offset};
+}
+
+/// Behind the barrier before the job, and ahead of the next one's.
+void NativeRenderer::FetchCounters(Stream& s) {
+    const LentCounters& c = lent_counters;
+    s.cmd.copyBuffer(c.guest, vk::Buffer{Handle<VkBuffer_T>(c.buffer->NativeHandle())},
+                     vk::BufferCopy{.srcOffset = c.guest_offset, .dstOffset = c.offset, .size = c.job->size});
+    s.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeCompute);
+}
+
+void NativeRenderer::ReturnCounters(Stream& s) {
+    LentCounters& c = lent_counters;
+    s.list->Barrier(Native::Rhi::ScopeCompute, Native::Rhi::ScopeTransfer);
+    s.cmd.copyBuffer(vk::Buffer{Handle<VkBuffer_T>(c.buffer->NativeHandle())}, c.guest,
+                     vk::BufferCopy{.srcOffset = c.offset + c.job->counted, .dstOffset = c.guest_offset + c.job->counted, .size = c.job->counted_size});
+    s.list->Barrier(Native::Rhi::ScopeAll, Native::Rhi::ScopeAll); // whoever comes next reads them in guest memory
+    c.lent = false;
 }
 
 NativeRenderer::Stream& NativeRenderer::BeginAsync() {
@@ -650,11 +1174,17 @@ NativeRenderer::Stream& NativeRenderer::BeginAsync() {
     if (s.list) {
         return s;
     }
-    CommandRing* const ring = r.scheduler.CommandThreadRing();
+    CommandRing* const ring = PerFrameShadow::lane ? PerFrameShadow::lane : r.scheduler.CommandThreadRing();
     s.list = device->AcquireDeferredCommandList(ring, true);
     ASSERT_MSG(s.list, "no command list for the compute queue");
     s.list->Begin();
     s.cmd = CmdBuf{ring, reinterpret_cast<const vk::CommandBuffer*>(s.list->NativeHandleSlot())};
+#ifdef RYGT_VR_DEV
+    if (GpuTimeOn()) { // DIAG-GT7-819
+        GpuTimeBegin(s);
+        if (s.gpu_timing) s.gpu_timing->compute = true;
+    }
+#endif
     s.rendering = false;
     s.dynamic.Invalidate();
     s.pipelines.Invalidate();
@@ -666,6 +1196,7 @@ NativeRenderer::Stream& NativeRenderer::BeginAsync() {
     ++s.upload_incarnation;
     ForgetBindings(s);
     s.full_barrier_mark = ~u64{0};
+    s.fills.mark = ~u64{0};
     // Does the card take the list up at all, and does it get past the list's first barrier? (PERF-GT7-332)
     { const CommandMark mark{s.cmd, "list begun", std::source_location::current(), {}}; }
     // PERF-GT7-345 (SHADGT_VR_RING_OPEN: 0 a full barrier, 1 compute and copies only, 2 none): the card hung in
@@ -706,6 +1237,8 @@ void NativeRenderer::SubmitAsync() {
         if (Sample(logged)) {
             LOG_ERROR(Render_Vulkan, "FEAT-GT7-300: graphics submitted inside compute work");
         }
+        // PERF-GT7-832: the copies the open list has made so far are what those draws read too.
+        if (PerFrameShadow::lane) r.scheduler.PushLane(std::exchange(PerFrameShadow::lane_needs, 0), 0);
         return;
     }
     if (++async_stats.ends % 1000 == 0) {
@@ -727,15 +1260,24 @@ void NativeRenderer::SubmitAsync() {
     { const CommandMark mark{s.cmd, "list before its last barrier", std::source_location::current(), {}}; }
     GlobalBarrier();
     { const CommandMark mark{s.cmd, "list past its last barrier", std::source_location::current(), {}}; }
-    s.list->End();
     // The graphics submission that is next (or being made) waits for this one.
     const u64 tick = ActiveSubmitSignal() ? ActiveSubmitSignal() : r.scheduler.CurrentTick();
+#ifdef RYGT_VR_DEV
+    if (s.gpu_timing) GpuTimeEnd(s, tick); // DIAG-GT7-819
+#endif
+    s.list->End();
     Semaphore* const second_queue = r.scheduler.SideSemaphore(); // PERF-SGT-496
+    CommandRing* const lane = PerFrameShadow::lane; // PERF-GT7-832
     const u64 value =
-        async->Submit(*r.scheduler.CommandThreadRing(),
+        async->Submit(lane ? *lane : *r.scheduler.CommandThreadRing(),
                       reinterpret_cast<const vk::CommandBuffer*>(s.list->NativeHandleSlot()),
                       r.scheduler.GetWorkSemaphore()->Handle(), async_wait, second_queue ? second_queue->Handle() : vk::Semaphore{},
                       async_side_wait);
+    if (lane) {
+        // One that waits for the second queue's lists keeps its place: those go out in the main ring.
+        r.scheduler.PushLane(async_side_wait != 0 ? r.scheduler.CommandThreadRing()->Recorded()
+                                                  : std::exchange(PerFrameShadow::lane_needs, 0), async_wait);
+    }
     async_side_wait = 0;
     async_waited = std::max(async_waited, async_wait);
     async_wait = 0;
@@ -796,6 +1338,12 @@ void NativeRenderer::AsyncWaitsFor(u64 tick) {
 
 void NativeRenderer::AsyncAfterSide(u64 value) {
     if (const u32 queue = AsyncQueueNow(); queue != 0) {
+        // FIX-GT7-891: a list for the second queue still open goes out first. It waits for the main list being recorded, which waits
+        // for this lane's: with the lane waiting for it, the three would wait for each other for good.
+        if (Ctx().side.open && value >= Ctx().side.value) {
+            std::scoped_lock lock{mutex};
+            SendSide();
+        }
         async_side_after[queue] = std::max(async_side_after[queue], value);
     }
 }

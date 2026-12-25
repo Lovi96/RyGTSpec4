@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's vertex and index buffers, moved from vk_rasterizer_native.cpp.
+#include "ryty_gpu/ryty_vr_ab.h"
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "ryty_gpu/ryty_vr_probe.h"
@@ -98,6 +99,8 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
             near_generation == buffer_generation && base >= near->begin &&
             base + sharp_size <= near->end && near->dirty_pages.empty()) {
             via_near = true;
+            near->Ask(base, sharp_size); // PERF-GT7-880
+            NoteGraphicsUse(base, sharp_size); // PERF-GT7-888: the copy that fills a new mirror reads it
             size = sharp_size;
             found = std::pair{vk::Buffer{Handle<VkBuffer_T>(near->buffer->NativeHandle())},
                               u64{base - near->begin}};
@@ -113,6 +116,7 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
             near_generation = buffer_generation;
         }
 #ifdef RYGT_VR_DEV
+        if (found && !via_near && Ctx().last_bound != Bound::Mirror) CheckUse(base, size, pipeline.GetStage(Shader::SwStage::Vertex).pgm_hash);
         if (const u64 vs = pipeline.GetStage(Shader::SwStage::Vertex).pgm_hash; RytyVr::Probe::Follows(vs)) { // DIAG-GT7-784
             const Region* const over = base && size ? RegionOver(base, size) : nullptr;
             RytyVr::Probe::NoteRead(vs, 'v', index, base, sharp_size, guest.GetStride(), over ? over->begin : FrameShadow(base) ? 1 : 0);
@@ -624,6 +628,25 @@ const AmdGpu::Buffer* NativeRenderer::RawVertexSharps() {
     return records && records->key_known ? records->sharps : nullptr;
 }
 
+/// PERF-GT7-907: what became of the draws that asked for a record, a picture, in the log every 600.
+namespace VertexRecordCheck {
+static void Count(Native::MemoCounter what, u64 frame) {
+    static std::array<std::atomic<u64>, Native::MemoCounters> counts{};
+    static std::atomic<u64> since{0};
+    counts[what].fetch_add(1, std::memory_order_relaxed);
+    u64 from = since.load(std::memory_order_relaxed);
+    if (from != 0 && frame < from + 600) return;
+    if (!since.compare_exchange_strong(from, frame)) return;
+    const auto each = [&](Native::MemoCounter which) { return double(counts[which].exchange(0)) / double(std::max<u64>(frame - from, 1)); };
+    const double hit = each(Native::MemoVertexHit), none = each(Native::MemoVertexNone), cut = each(Native::MemoVertexCut), touched = each(Native::MemoVertexTouched),
+                 refused = each(Native::MemoVertexInPlace), pending = each(Native::MemoVertexPending), other = each(Native::MemoVertexNotPlain), differed = each(Native::MemoVertexDiffered);
+    if (from != 0) {
+        std::fprintf(stderr, "[vertices] PERF-GT7-907: a frame: %.0f draws from a record; not: %.0f none, %.0f can have none, %.0f cut, %.0f touched, %.0f pending, %.0f not plain; %.3f DIFFERED from the lookup\n",
+                     hit, none, refused, cut, touched, pending, other, differed);
+    }
+}
+} // namespace VertexRecordCheck
+
 const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
     const GraphicsPipeline& pipeline, const AmdGpu::Regs& regs, bool is_indexed, u32 index_offset,
     VertexIndexState& v) {
@@ -638,13 +661,15 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
 #endif
     auto& owned = Ctx().vertex_records;
     if (owned) owned->key_known = false;
-    if (!allowed || !Native::VertexRecordsOn()) {
+    if (!allowed || !Native::VertexRecordsOn() || !RytyVr::Ab::Side('r')) {
         return nullptr;
     }
     if (!owned) owned = std::make_unique<VertexRecords>();
     VertexRecords& c = *owned;
-    const auto no = [](Native::MemoCounter why) -> const VertexRecord* {
+    const bool checked = Native::VertexRecordsChecked();
+    const auto no = [&](Native::MemoCounter why) -> const VertexRecord* {
         Native::MemoCount(why);
+        if (checked) VertexRecordCheck::Count(why, frame);
         return nullptr;
     };
     if (GpuMarkers::On() || InPlaceSampled()) {
@@ -723,8 +748,14 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
         }
     }
     if (number == VertexRecords::None) {
-        const u32 candidate = c.index[mixed & (VertexRecords::IndexSlots - 1)];
+        const size_t slot = mixed & (VertexRecords::IndexSlots - 1);
+        u32 candidate = c.index[slot];
+        if (candidate == VertexRecords::None || !(c.pool[candidate].key == c.key)) candidate = c.index[slot ^ 1]; // PERF-GT7-907: two may share a place
         if (candidate == VertexRecords::None || !(c.pool[candidate].key == c.key)) {
+            if (const auto& refused = c.refused[mixed & (c.refused.size() - 1)]; refused.mixed == mixed && frame < refused.until) {
+                c.key_known = false; // none will be made
+                return no(Native::MemoVertexInPlace);
+            }
             return no(Native::MemoVertexNone);
         }
         number = candidate;
@@ -756,6 +787,31 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
         }
         record.epoch = buffer_generation;
     }
+    // The ranges the draw reads, as the lookup asks for them: between a mesh's vertices and its indices may lie others.
+    const u64 index_size = is_indexed ? u64(regs.num_indices) * (is_index16 ? 2 : 4) : 0;
+    const auto each_range = [&](auto&& take) {
+        const auto& attributes = pipeline.GetFetchShader().attributes;
+        VAddr from = 0, to = 0;
+        u32 at = VertexRecord::NullSource;
+        for (u32 i = 0; i < c.count; ++i) {
+            const u32 source = u32(record.source_map >> (i * 3)) & 7;
+            if (source == VertexRecord::NullSource) continue;
+            const VAddr begin = c.sharps[i].base_address + (record.fetch_offsets ? attributes[i].inst_offset : 0), end = begin + c.sharps[i].GetSize();
+            if (source == at && begin <= to && end >= from) {
+                from = std::min(from, begin), to = std::max(to, end);
+                continue;
+            }
+            if (at != VertexRecord::NullSource) take(at, from, to - from);
+            at = source, from = begin, to = end;
+        }
+        if (at != VertexRecord::NullSource) take(at, from, to - from);
+        if (record.index_source != VertexRecord::NullSource && index_size != 0) take(u32(record.index_source), index_address, index_size);
+    };
+    const auto held = [&](const Region* region, u32 number) {
+        bool any = false;
+        each_range([&](u32 source, VAddr begin, u64 size) { any |= source == number && region->HeldOver(begin, size); });
+        return any;
+    };
     for (u32 i = 0; i < record.sources; ++i) {
         const auto& source = record.source[i];
         if (Mirror* const mirror = source.MirrorOf()) {
@@ -763,10 +819,11 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
                 return no(Native::MemoVertexPending);
             }
             if (mirror->used_frame != frame) mirror->used_frame = frame;
-        } else if (!source.RegionOf()->dirty_pages.empty()) {
+        } else if (Region* const region = source.RegionOf(); !region->dirty_pages.empty() || (region->HeldOver(source.Begin(), source.hull_size) && held(region, i))) { // PERF-GT7-720
             return no(Native::MemoVertexPending);
         }
     }
+    each_range([&](u32, VAddr begin, u64 size) { NoteGraphicsUse(begin, size); }); // PERF-GT7-888; 880's notes were made with the record, and stay
     // It does: the addresses to bind and the indices.
     for (u32 i = 0; i < c.count; ++i) {
         c.bases[i] = c.sharps[i].base_address;
@@ -784,7 +841,7 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
         v.index_buffer = source.buffer;
         v.index_offset = index_address - source.zero;
     }
-    if (Native::g_setup_verify.load(std::memory_order_relaxed)) {
+    if (checked || Native::g_setup_verify.load(std::memory_order_relaxed)) {
         static thread_local VertexIndexState kept, full;
         kept = v;
         FillVertexState(record, kept);
@@ -802,6 +859,7 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
         Native::MemoCount(Native::MemoVertexVerified);
         if (!same_layout || !same_vertices || !same_indices) {
             Native::MemoCount(Native::MemoVertexDiffered);
+            if (checked) VertexRecordCheck::Count(Native::MemoVertexDiffered, frame);
             static std::atomic<u32> logged{0};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 20) {
                 LOG_WARNING(Render_Vulkan,
@@ -817,6 +875,7 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
     c.used[number] = u32(frame);
     if (c.order_now.size() < VertexRecords::MaxOrder) c.order_now.push_back(u64(tag) << 32 | number);
     Native::MemoCount(Native::MemoVertexHit);
+    if (checked) VertexRecordCheck::Count(Native::MemoVertexHit, frame);
     return &record;
 }
 
@@ -864,6 +923,10 @@ void NativeRenderer::MakeVertexRecord(const GraphicsPipeline& pipeline, const Ve
         return;
     }
     VertexRecord made{.key = c.key};
+    const auto refuse = [&](Native::MemoCounter why) { // PERF-GT7-907
+        Native::MemoCount(why);
+        c.refused[c.mixed & (c.refused.size() - 1)] = {c.mixed, frame + 120 + (c.mixed >> 20 & 63)};
+    };
     const auto source_of = [&](vk::Buffer buffer, VAddr address, u64 size, u64 offset) -> u32 {
         const VAddr zero = address - offset;
         u32 i = 0;
@@ -894,7 +957,7 @@ void NativeRenderer::MakeVertexRecord(const GraphicsPipeline& pipeline, const Ve
         if (v.buffers[i]) {
             source = source_of(v.buffers[i], base, v.sizes[i], v.offsets[i]);
             if (source == VertexRecord::NullSource) {
-                Native::MemoCount(Native::MemoVertexWide);
+                refuse(Native::MemoVertexWide);
                 return;
             }
         } else if (base != 0 && raw.GetSize() != 0) {
@@ -908,7 +971,7 @@ void NativeRenderer::MakeVertexRecord(const GraphicsPipeline& pipeline, const Ve
         const u64 size = u64(c.key.index_count) * (v.index_type == vk::IndexType::eUint16 ? 2 : 4);
         const u32 source = source_of(v.index_buffer, address, size, v.index_offset);
         if (source == VertexRecord::NullSource) {
-            Native::MemoCount(Native::MemoVertexWide);
+            refuse(Native::MemoVertexWide);
             return;
         }
         made.index_source = u8(source);
@@ -918,11 +981,11 @@ void NativeRenderer::MakeVertexRecord(const GraphicsPipeline& pipeline, const Ve
         // (FIX-GTS-520), and hold new data each frame; a range read in place has no owner, and may
         // get a mirror any time.
         if (ListedInPlace(made.source[i].Begin(), made.source[i].hull_size)) {
-            Native::MemoCount(Native::MemoVertexListed);
+            refuse(Native::MemoVertexListed);
             return;
         }
         if (!OwnsSource(made.source[i])) {
-            Native::MemoCount(Native::MemoVertexInPlace);
+            refuse(Native::MemoVertexInPlace);
             return;
         }
     }
@@ -953,7 +1016,10 @@ void NativeRenderer::MakeVertexRecord(const GraphicsPipeline& pipeline, const Ve
     }
     c.pool[number] = made;
     c.used[number] = u32(frame);
-    c.index[c.mixed & (VertexRecords::IndexSlots - 1)] = number;
+    size_t slot = c.mixed & (VertexRecords::IndexSlots - 1);
+    if (const u32 here = c.index[slot], other = c.index[slot ^ 1]; here != VertexRecords::None && here != number &&
+        (other == VertexRecords::None || other == number || c.used[other] < c.used[here])) slot ^= 1;
+    c.index[slot] = number;
     if (c.order_now.size() < VertexRecords::MaxOrder) {
         c.order_now.push_back((c.mixed & ~u64{0xFFFFFFFF}) | number);
     }

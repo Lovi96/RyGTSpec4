@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <stop_token>
 #include <thread>
 
@@ -46,7 +47,7 @@ class RecorderBinder {
 public:
     using RunFn = void (*)(void* owner, Job& job, Vulkan::CommandRing& ring);
     static constexpr std::uint64_t Slots = 128;         ///< jobs made and not yet run
-    static constexpr std::uint64_t EndSlots = 1u << 14; ///< jobs run and not yet replayed
+    static constexpr std::uint64_t EndSlots = 1u << 15; ///< jobs run and not yet replayed: at most half of them
 
     RecorderBinder(void* owner_, RunFn run_) : owner{owner_}, run{run_} {
         thread = std::jthread([this](std::stop_token stop) { Loop(stop); });
@@ -67,19 +68,27 @@ public:
         const std::uint64_t seq = made.load(std::memory_order_relaxed) + 1;
         // PERF-GT7-420: the other threads write these two with every job, so each look is a miss: only when
         // what was seen last doesn't do.
-        while (seq - done_seen > Slots || seq - replayed_seen > EndSlots) {
+        while (seq - done_seen > Slots || seq - replayed_seen > EndSlots / 2) {
             done_seen = done.load(std::memory_order_acquire);
             replayed_seen = replayed.load(std::memory_order_acquire);
-            if (seq - done_seen > Slots || seq - replayed_seen > EndSlots) {
+            if (seq - done_seen > Slots || seq - replayed_seen > EndSlots / 2) {
                 Pause();
             }
         }
         return jobs[seq % Slots];
     }
 
+    /// PERF-GT7-832, recorder: the ring for jobs whose placeholders are replayed out of order with the others'
+    /// (the compute lists' lane). Fill such a job's commands with this one and Push(true).
+    Vulkan::CommandRing& AsideRing() {
+        if (!aside_ring) aside_ring = std::make_unique<Vulkan::CommandRing>(PublicationWanted());
+        return *aside_ring;
+    }
+
     /// Recorder: hands over the job Next() returned; its number.
-    std::uint64_t Push() {
+    std::uint64_t Push(bool aside = false) {
         const std::uint64_t seq = made.load(std::memory_order_relaxed) + 1; // only this thread writes it
+        asides[seq % Slots] = aside;
         made.store(seq, std::memory_order_relaxed);
 #ifdef _WIN32
         {
@@ -141,14 +150,15 @@ public:
         }
     }
 
-    /// Command thread, after WaitDone(seq): where job seq's commands end in Ring().
+    /// Command thread, after WaitDone(seq): where job seq's commands end in its ring.
     std::uint64_t End(std::uint64_t seq) const noexcept {
         return ends[seq % EndSlots];
     }
 
     /// Command thread: job seq's commands were replayed (its end slot may be reused).
+    /// (Those of the two rings come in no order: the furthest counts, and half of the end slots stay free for it.)
     void Replayed(std::uint64_t seq) noexcept {
-        replayed.store(seq, std::memory_order_release);
+        if (seq > replayed.load(std::memory_order_relaxed)) replayed.store(seq, std::memory_order_release);
     }
 
     Vulkan::CommandRing& Ring() noexcept {
@@ -192,9 +202,10 @@ private:
             }
             static Common::SlowStage slow{Common::SlowSetting("SHADGT_SLOW_BINDER")}; // DIAG-GT7-322
             slow.Begin();
-            run(owner, jobs[next % Slots], ring);
+            Vulkan::CommandRing& into = asides[next % Slots] ? *aside_ring : ring;
+            run(owner, jobs[next % Slots], into);
             slow.End();
-            ends[next % EndSlots] = ring.FinishJob();
+            ends[next % EndSlots] = into.FinishJob();
             done.store(next, std::memory_order_release);
             ++next;
         }
@@ -204,13 +215,16 @@ private:
     RunFn run;
     std::array<Job, Slots> jobs{};
     std::array<std::uint64_t, EndSlots> ends{};
-    Vulkan::CommandRing ring{[] {
+    static Vulkan::CommandRing::Publication PublicationWanted() {
         using Publication = Vulkan::CommandRing::Publication;
         const char* setting = std::getenv("SHADGT_BINDER_BATCH_PUBLISH"); // PERF-SGT-215
         return !(setting && setting[0] == '0' && setting[1] == '\0')
                    ? Publication::AtJobEnd
                    : Publication::PerCommand;
-    }()};
+    }
+    Vulkan::CommandRing ring{PublicationWanted()};
+    std::unique_ptr<Vulkan::CommandRing> aside_ring; ///< made before the first job that goes there is handed over
+    std::array<bool, Slots> asides{};
     std::atomic<std::uint64_t> made{0}; ///< written by the recorder only
     std::uint64_t done_seen{0}, replayed_seen{0}; ///< the recorder's own (PERF-GT7-420)
     alignas(64) std::atomic<std::uint64_t> published{0};

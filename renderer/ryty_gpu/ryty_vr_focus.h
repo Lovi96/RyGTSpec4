@@ -65,11 +65,17 @@ void EyesNoteModule(VkShaderModule module, u32 words); ///< each module made
 u32 EyesWordsOf(VkShaderModule module);
 inline constexpr u32 kBothEyes = 1u << 30;
 void GlassNext(VkImageView seen, VkImageLayout layout); ///< in the order of the commands: what the next draw's glass looks at
+/// PERF-GT7-871 (SHADGT_VR_STEP_CONSTANTS=1): a full-screen step whose constants the sharp view changes.
+bool StepReads(u32 program);
+inline constexpr u32 kStepBytes = 1024;
+/// In the order of the commands: what the buffer the next draw reads its constants from holds there.
+void StepNext(VkBuffer buffer, VkDeviceSize offset, std::span<const u8> bytes);
 /// A pixel shader that can be told the wide view's places (GFX-GT7-371); false if it needs no change.
 bool FocusPatch(std::span<const u32> code, std::vector<u32>& out);
 /// GFX-GT7-430: vr_taa.frag for the game's TAA (ps cfa125dd); false for any other shader.
 bool TaaPatch(std::span<const u32> code, std::vector<u32>& out);
 bool SprayPatch(std::span<const u32> code, std::vector<u32>& out); ///< GFX-GT7-787
+bool SprayWanted(); ///< whether SprayPatch puts vr_spray.frag in place of the game's shader (but for several samples a pixel)
 bool RainPatch(std::span<const u32> code, std::vector<u32>& out);  ///< PERF-GT7-803
 /// FEAT-GT7-730: the interface's lettering and icons with 16 looks a pixel; false for any other shader.
 bool InterfacePatch(std::span<const u32> code, std::vector<u32>& out);
@@ -116,6 +122,11 @@ inline u32 EyesWordsOf(VkShaderModule) {
 }
 inline constexpr u32 kBothEyes = 1u << 30;
 inline void GlassNext(VkImageView, VkImageLayout) {}
+inline bool StepReads(u32) {
+    return false;
+}
+inline constexpr u32 kStepBytes = 1024;
+inline void StepNext(VkBuffer, VkDeviceSize, std::span<const u8>) {}
 inline bool FocusPatch(std::span<const u32>, std::vector<u32>&) {
     return false;
 }
@@ -123,6 +134,9 @@ inline bool RainPatch(std::span<const u32>, std::vector<u32>&) {
     return false;
 }
 inline bool SprayPatch(std::span<const u32>, std::vector<u32>&) {
+    return false;
+}
+inline bool SprayWanted() {
     return false;
 }
 inline bool TaaPatch(std::span<const u32>, std::vector<u32>&) {

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <stop_token>
 #include <vector>
@@ -59,13 +60,16 @@ public:
     /// drops it: the driver's caches keep it, and a later build of the same pipeline is quick.
     bool SaveRecipe(const std::filesystem::path& file, std::span<const u32> spirv) const;
     static u64 RecipePolicy(const Instance& instance, const Shader::Profile& profile);
+    /// FIX-GT7-897: with `instead`, that gets the create info and nothing is built here.
+    using RecipeUse = std::function<void(const vk::ComputePipelineCreateInfo&)>;
     static bool WarmFromRecipe(const Instance& instance, const Shader::Profile& profile, vk::PipelineCache cache,
-                               const std::filesystem::path& file, std::stop_token stop);
+                               const std::filesystem::path& file, std::stop_token stop,
+                               const RecipeUse& instead = {});
     /// The same, from a recipe's words. FEAT-SGT-118: with `wanted`, only while it says so, asked
     /// as `stop` is (at the gate and once through it).
     static bool WarmFromWords(const Instance& instance, const Shader::Profile& profile, vk::PipelineCache cache,
                               std::span<const u32> words, std::stop_token stop,
-                              bool (*wanted)() = nullptr);
+                              bool (*wanted)() = nullptr, const RecipeUse& instead = {});
     /// FEAT-SGT-118: the set's bindings of a compute shader; the constructor's rule.
     static u32 StageBindings(const Shader::Info& info,
                              std::vector<vk::DescriptorSetLayoutBinding>& bindings);

@@ -8401,6 +8401,7 @@ static void ApplyEnvironmentPatches(u8* base) {
 }
 void InstallPhotoExport(); // GTS-010, gts_photo_export.cpp
 void InstallFileShareDelete(); // GTS-014, gts_file_share.cpp
+void InstallReadRetry(); // FIX-GT7-905, gts_file_share.cpp
 
 // GTS-012: a retail build. pdiext::MProductInformation::GetVersionBuild (eboot 0x10c5500) looks up
 // "VersionBuild" in the game's product information, and in this build it says "debug". The
@@ -10708,6 +10709,16 @@ u32 Gt7RaceRate::Refreshes() {
 std::chrono::steady_clock::time_point Gt7RaceRate::Refresh(std::chrono::steady_clock::time_point due) {
     return Installed() ? Gt7RaceRateHooks::Refresh(due) : due;
 }
+// FIX-GT7-895
+bool Gt7RaceRate::HeadsetInstalled() {
+    return Gt7RaceRateHooks::g_headset;
+}
+void Gt7RaceRate::HeadsetUpdate(const u8* race, u32 rate) {
+    Gt7RaceRateHooks::HeadsetUpdate(race, rate);
+}
+void Gt7RaceRate::HeadsetStep(bool ticks, bool passes, bool ticked, float past) {
+    Gt7RaceRateHooks::HeadsetStep(ticks, passes, ticked, past);
+}
 
 void RytyApplyGamePatches() {
     // FEAT-GT7-821: which update of GT7 runs, before the first patch asks. Only where 1.73's place is mapped.
@@ -10723,6 +10734,7 @@ void RytyApplyGamePatches() {
     InstallScopedMenuCompiles(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallPhotoCaptureWatch(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FIX-SGT-049
     InstallFileShareDelete();
+    InstallReadRetry();
     InstallRetailBuild(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallDebugSettingsTab(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallGt7SkipIntro(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));

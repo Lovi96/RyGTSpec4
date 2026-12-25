@@ -49,6 +49,8 @@
 #undef far
 #endif
 
+#include "ryty_gpu/native/debug_memory.h"
+
 namespace Native::Rhi {
 #ifdef RYGT_VR_DEV
 namespace {
@@ -1206,6 +1208,9 @@ std::unique_ptr<Buffer> VulkanDevice::CreateBuffer(const BufferDesc& asked) {
     auto made = std::make_unique<VulkanBuffer>(*this, buffer, allocation, vk::DeviceMemory{},
                                                desc.size, address,
                                                static_cast<u8*>(info.pMappedData));
+#ifdef RYGT_VR_DEV
+    DebugMemory::Note(allocator, buffer, info);
+#endif
     if (recycle_bytes) {
         made->recycle_bytes = recycle_bytes;
         made->recycle_usage = desc.usage;

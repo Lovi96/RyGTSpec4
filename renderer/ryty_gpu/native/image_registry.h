@@ -234,6 +234,14 @@ public:
     /// wrote it (samples 0: the standard ones), which its layout changes must carry. Recorder
     /// thread only, set in draw order.
     mutable Vulkan::SampleLocations::Pattern written_locations{};
+    /// PERF-GT7-867: on a cube, jobs store into its levels directly; on the small picture of one level and face, such a
+    /// store went to the cube, which is among its sources from then on. Recorder thread only.
+    bool in_place = false;
+    /// PERF-GT7-869: the same for levels that are drawn: on the texture that holds them all, and on the target of one level.
+    bool drawn_in_place = false;
+    bool levels_apart = false; ///< on that target: a picture over it is laid out otherwise than that texture: the old way
+    u32 level_frames = 0;      ///< on that target: frames in a row it was drawn in (up to eight left out in between)
+    u64 level_frame = 0;       ///< the last of them
 #ifdef SHADGT_DIAGNOSTICS
     /// DIAG-SGT-071 (diagnostics builds only): the last frame a draw or dispatch sampled it,
     /// through the recorder's binds or a prepared draw's commit, whatever SHADGT_ONE_OFF_LEARN
@@ -441,6 +449,7 @@ public:
     void ReturnRememberedFill(ImageEntry& entry, FillClaim& claim);
     /// PERF-GT7-755 (SHADGT_KEPT_MAP_TWINS=0: off): GT7's moving shadow map: two of 5120x5120 with 16 bits, each a depth
     /// picture and a storage picture of the same memory (FIX-212). It goes on to the other one every hundred frames or so.
+    /// (Not SUGO's and Trial Mountain's smaller ones, 3584 and 3840: kept, SUGO lost 5 of 83 pictures/s.)
     static bool MapTwin(const VideoCore::ImageInfo& info);
     /// NAT-120: uploads the image from guest memory before its next use.
     // Admission happens on actual image use, not on each intermediate streaming write.
@@ -563,6 +572,9 @@ public:
     const Stats& GetStats() const {
         return stats;
     }
+
+    /// PERF-GT7-869: `made` is made of `part`, a level drawn into the texture that holds it: of that texture then too.
+    static void LinkThrough(ImageEntry& made, ImageEntry& part, const SourcePlace& place);
 
 private:
     struct Shard {
@@ -913,7 +925,11 @@ inline bool PictureSetsOn() {
 }
 
 /// FEAT-SGT-088 to 090: the fifth phase of SHADGT_SETUP_AB: a draw's set-up done both ways.
-inline std::atomic<bool> g_setup_verify{false};
+/// SHADGT_VR_KEEP_SETUP=c: at every draw.
+inline std::atomic<bool> g_setup_verify{[] {
+    const char* v = std::getenv("SHADGT_VR_KEEP_SETUP");
+    return v && v[0] == 'c' && Common::VrAsked();
+}()};
 
 /// FEAT-SGT-094 (SHADGT_KEEP_PIXEL=1: on): a draw's pixel stage stays bound while the game leaves it
 /// as it was. FEAT-SGT-095 (SHADGT_REPEAT_DRAWS=1: on): a draw that changes neither state nor pipeline
@@ -962,9 +978,17 @@ inline bool VertexRecordsOn() {
     static constinit Common::ReadOnce<bool> env_once;
     const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_VERTEX_RECORDS");
-        return v && *v ? v[0] != '0' : !Common::VrAsked();
+        return !(v && v[0] == '0'); // PERF-GT7-907: with a headset too
     });
     return env && g_vertex_records.load(std::memory_order_relaxed);
+}
+/// PERF-GT7-907: SHADGT_VERTEX_RECORDS=c compares each record with the lookup, and counts.
+inline bool VertexRecordsChecked() {
+    static constinit Common::ReadOnce<bool> env_once;
+    return env_once([] {
+        const char* v = std::getenv("SHADGT_VERTEX_RECORDS");
+        return v && v[0] == 'c';
+    });
 }
 
 /// For rare events (any thread): straight to the shared counts.

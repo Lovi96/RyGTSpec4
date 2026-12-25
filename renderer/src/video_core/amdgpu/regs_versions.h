@@ -197,6 +197,12 @@ inline void ApplyVersioned(std::span<const u32> delta, Regs& regs, RegVersions& 
     if (groups != 0) versions.Touch(groups);
 }
 
+/// PERF-GT7-838: a headset's full draws keep dynamic state and pass too (SHADGT_VR_KEEP_SETUP=1; c: both ways,
+/// compared, with what differs in the log; unset or 0: at every draw, as before). The two switches below win.
+inline bool SetupKeptByDefault() {
+    const char* v = std::getenv("SHADGT_VR_KEEP_SETUP");
+    return !Common::VrAsked() || (v && (v[0] == '1' || v[0] == 'c'));
+}
 /// FEAT-SGT-088: a draw's dynamic state is worked out again only where registers it is made of
 /// changed (SHADGT_STATE_VERSIONS=0: at every draw, as before; SHADGT_SETUP_AB=1 with
 /// SHADGT_SEEN_AB: by phase).
@@ -205,7 +211,7 @@ inline bool StateVersionsOn() {
     static constinit Common::ReadOnce<bool> env_once;
     const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_STATE_VERSIONS");
-        return v && *v ? v[0] != '0' : !Common::VrAsked();
+        return v && *v ? v[0] != '0' : SetupKeptByDefault();
     });
     return env && g_state_versions.load(std::memory_order_relaxed);
 }
@@ -216,7 +222,7 @@ inline bool KeepPassOn() {
     static constinit Common::ReadOnce<bool> env_once;
     const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_KEEP_PASS");
-        return v && *v ? v[0] != '0' : !Common::VrAsked();
+        return v && *v ? v[0] != '0' : SetupKeptByDefault();
     });
     return env && g_keep_pass.load(std::memory_order_relaxed);
 }
