@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: NativeRenderer's bind watches and image eviction, moved from vk_rasterizer_native.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "video_core/renderer_vulkan/light_picture_log.h" // DIAG-GT7-335
 
 namespace Vulkan {
 
@@ -729,6 +730,7 @@ void NativeRenderer::EvictImages() {
     };
     trace.Next(3);
     const auto on_evict = [&](Native::ImageEntry& entry) {
+        LightPictureLog::Drop(entry, frame); // DIAG-GT7-335
         std::erase_if(kept_texture_scan, [&](const auto& candidate) { return candidate.entry == &entry; });
         if (kept_textures.erase(&entry) != 0) {
             kept_texture_bytes -= std::min<u64>(kept_texture_bytes,

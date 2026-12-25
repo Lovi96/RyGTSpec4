@@ -3,6 +3,7 @@
 #include <chrono>
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "video_core/renderer_vulkan/light_picture_log.h" // DIAG-GT7-335
 #include "ryty_gpu/ryty_vr_in_place.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_probe.h"
@@ -1889,6 +1890,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
         }
         (storage ? b.stored : b.sampled).push_back(entry); VrTaaRead(entry, storage); // GFX-GT7-366 (test builds)
         if (!storage && one_off_observer) one_off_observer->Sampled(entry->info.guest_address);
+        if (!storage) LightPictureLog::Read(*entry, frame, stage.pgm_hash); // DIAG-GT7-335
         note_entry(entry);
         slot_text([&] {
             return fmt::format("{} {:#x} {}x{} v{}", entry->from_cpu ? "texture" : "target",
