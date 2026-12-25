@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 RyGT Team
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// PERF-SGT-498: see gt7_late_frames.h. All addresses are those of update 1.71 (ryty_vr_places.h has 1.73's). The
+// PERF-SGT-501: see gt7_late_frames.h. All addresses are those of update 1.71 (ryty_vr_places.h has 1.73's). The
 // headset has hooks of its own at the same places (ryty_vr.cpp); only one of the two is ever installed.
 
 #include <array>
@@ -31,6 +31,8 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using RytyVr::Places::At;
+
+constexpr int kLongestWait = 30; ///< s, for the card to finish a frame
 
 enum class Mode { Off, On, Turns };
 
@@ -76,7 +78,7 @@ public:
         if (now - told >= std::chrono::seconds{10} && arms[0].frames && arms[1].frames) {
             const auto mean = [](const Arm& arm) { return arm.ms / static_cast<double>(arm.frames); };
             LOG_WARNING(Render_Vulkan,
-                        "PERF-SGT-498 in 10 s: ms a frame (frames): handed over early {:.3f} ({}), when the card is done "
+                        "PERF-SGT-501 in 10 s: ms a frame (frames): handed over early {:.3f} ({}), when the card is done "
                         "{:.3f} ({}); of the early ones the builder waited {:.2f} ms a frame for the card; from one frame to "
                         "the next {:.2f} and {:.2f} ms",
                         mean(arms[0]), arms[0].frames, mean(arms[1]), arms[1].frames,
@@ -133,9 +135,15 @@ void Complete(bool wait) {
         if (!wait && !done()) {
             return;
         }
-        // Not for good: a lost device signals nothing any more.
-        if (!g.cv.wait_for(lock, std::chrono::seconds(5), done)) {
-            LOG_ERROR(Render_Vulkan, "PERF-SGT-498: the card did not finish a frame in 5 s; the game goes on");
+        // Not for good, but for longer than a driver or a start of the recorder has ever stood still: what is given back here the
+        // card may still read. (A lost device ends the game by itself.)
+        for (int passed = 5; !g.cv.wait_for(lock, std::chrono::seconds(5), done); passed += 5) {
+            const bool on = passed >= kLongestWait;
+            LOG_ERROR(Render_Vulkan, "PERF-SGT-501: the card has not finished a frame for {} s; {}", passed,
+                      on ? "the game goes on" : "the game waits");
+            if (on) {
+                break;
+            }
         }
         frame = g.book.TakeFrame(g.end);
     }
@@ -234,8 +242,9 @@ u64 PS4_SYSV_ABI TakeHook(u8* queue, void* out) {
         g.book.BeforeTake();
     }
     const u64 result = CallGame(0x304f400, queue, out);
-    // In the pause menu and off the track the refreshes are the game's own 60: there it stays as the game does it.
-    const bool race = Gt7RaceRate::Refreshes() > 60;
+    // In the pause menu and off the track the refreshes are the game's own 60: there it stays as the game does it. The rate
+    // stays up for 30 more updates once a race is left; the race's code is gone sooner, and its memory with it.
+    const bool race = Gt7RaceRate::Refreshes() > 60 && RytyVr::SceneRuns();
     const bool ahead = Wanted() == Mode::Turns ? g_turns.Next(race) : race;
     g.ahead.store(ahead, std::memory_order_relaxed);
     std::scoped_lock lock{g.mutex};
@@ -248,7 +257,7 @@ u64 PS4_SYSV_ABI BuildHook(void* loop, void* entry) {
         std::unique_lock lock{g.mutex};
         if (!g.book.BuilderMayGoOn()) {
             const auto from = Clock::now();
-            g.cv.wait_for(lock, std::chrono::seconds(6), [] { return g.book.BuilderMayGoOn(); });
+            g.cv.wait_for(lock, std::chrono::seconds(kLongestWait + 1), [] { return g.book.BuilderMayGoOn(); });
             if (Wanted() == Mode::Turns) {
                 g_turns.builder_waits.fetch_add(
                     static_cast<u64>(std::chrono::nanoseconds(Clock::now() - from).count()), std::memory_order_relaxed);
@@ -283,19 +292,19 @@ void Install(u8* exe_base) {
     if (!Matches(game, 0x1796c20, end) || !Matches(game, 0x1796c6d, release) || !Matches(game, 0x1796dfd, after) ||
         !Matches(game, 0x30542bc, take) || !Matches(game, 0x3054331, waits) || !Matches(game, 0x305436a, context) ||
         !Matches(game, 0x30543a2, next) || !Matches(game, 0x304f4a0, build)) {
-        std::fprintf(stderr, "[patch] PERF-SGT-498: GT7's submit loop is not the one known, SHADGT_RACE_AHEAD not applied\n");
+        std::fprintf(stderr, "[patch] PERF-SGT-501: GT7's submit loop is not the one known, SHADGT_RACE_AHEAD not applied\n");
         return;
     }
     static Native::NearCode code{exe_base};
     u8* const cave = code.Alloc(256);
     if (!cave) {
-        std::fprintf(stderr, "[patch] PERF-SGT-498: no memory near the game's code, SHADGT_RACE_AHEAD not applied\n");
+        std::fprintf(stderr, "[patch] PERF-SGT-501: no memory near the game's code, SHADGT_RACE_AHEAD not applied\n");
         return;
     }
     g.game = game;
     g.build = reinterpret_cast<decltype(g.build)>(
         Native::HookEntry(code, exe_base, At(0x304f4a0), RytyVr::Places::Bytes(0x304f4a0, build),
-                          reinterpret_cast<void*>(&BuildHook), "PERF-SGT-498 GT7 frame build"));
+                          reinterpret_cast<void*>(&BuildHook), "PERF-SGT-501 GT7 frame build"));
     if (!g.build) {
         return;
     }
@@ -350,9 +359,9 @@ void Install(u8* exe_base) {
     patch(0x3054336, 5, 0xe8, do_numbers);
     patch(0x305436a, 5, 0xe9, do_context);
     g.ready = patched; // without it no end is early, and each hook does what the game did
-    std::fprintf(stderr, patched ? "[patch] PERF-SGT-498 applied: in races above 60 pictures a second the next one is handed "
+    std::fprintf(stderr, patched ? "[patch] PERF-SGT-501 applied: in races above 60 pictures a second the next one is handed "
                                    "over while the card draws%s\n"
-                                 : "[patch] PERF-SGT-498: the game's code cannot be changed%s\n",
+                                 : "[patch] PERF-SGT-501: the game's code cannot be changed%s\n",
                  patched && Wanted() == Mode::Turns ? ", by turns of 128" : "");
 }
 

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 RyGT Team
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// PERF-SGT-498 (SHADGT_RACE_AHEAD): in a race on a monitor GT7 hands its next picture over while the card
+// PERF-SGT-501 (SHADGT_RACE_AHEAD): in a race on a monitor GT7 hands its next picture over while the card
 // still draws the last one. The game has it built by then, but its submit thread keeps it until the card is
 // done. The card then had nothing to do until the first of its work was decoded and recorded (1.4 of 9.0 ms
 // in a race), and the renderer's threads stood still for the rest of the card's time.

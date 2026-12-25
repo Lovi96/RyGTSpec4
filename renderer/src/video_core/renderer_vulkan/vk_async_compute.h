@@ -33,7 +33,7 @@ public:
     /// the car, the drops on the windows (new ones, their way, their sorting).
     static constexpr u32 RainLane = 31;
     /// PERF-SGT-500 (SHADGT_GRID_LANE=0: off; 2: on, and the order of its signals is checked): so does the queue of GT7's depth grid while a race hands its pictures over early
-    /// (PERF-SGT-498). The game cannot finish a picture before the grid's answer, and asks for it with all of the last picture
+    /// (PERF-SGT-501). The game cannot finish a picture before the grid's answer, and asks for it with all of the last picture
     /// still before the card. The second queue's lists (PERF-SGT-496) come behind that; a lane takes along what its jobs need
     /// beforehand and waits only for work on the same memory. At other times the second queue is the better place: all graphics
     /// work waits for the lanes before it.

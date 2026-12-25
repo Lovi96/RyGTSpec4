@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 RyGT Team
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// PERF-SGT-498: GT7 hears of a frame's end before the card is done with it, and what waits for the card then
+// PERF-SGT-501: GT7 hears of a frame's end before the card is done with it, and what waits for the card then
 // (ryty_gpu/gt7_late_frames.h).
 
 #include <algorithm>

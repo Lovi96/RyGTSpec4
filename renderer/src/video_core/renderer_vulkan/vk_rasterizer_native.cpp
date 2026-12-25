@@ -209,6 +209,7 @@ void NativeRenderer::DrawBindings::Clear() {
     num_flats = 0;
     right_eye = {};
     cube_parts.clear(); // PERF-GT7-867
+    noted_job = 0; // PERF-SGT-503
     pixel = {}; // FEAT-SGT-094
 }
 

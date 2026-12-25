@@ -589,7 +589,7 @@ Clock::time_point Refresh(Clock::time_point due) {
         }
         g_renderer_ready = false;
         lock.unlock();
-        // PERF-SGT-498: not too close behind the last one, or two pictures travel as a pair.
+        // PERF-SGT-501: not too close behind the last one, or two pictures travel as a pair.
         if (const auto even = Vulkan::Gt7LateFrames::EvenRefresh(due); even > due) {
             if (const auto now = Clock::now(); now < even) {
                 Common::AccurateSleep(even - now, nullptr, false);

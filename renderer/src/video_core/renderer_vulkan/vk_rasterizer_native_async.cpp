@@ -885,6 +885,59 @@ static void NoteJobEnd(bool done, int line) {
 #define NOT_NOTED(why) ((void)0)
 #endif
 
+bool NativeRenderer::RepeatTable(const Shader::Info& cs, DrawBindings& b, u64& wait) {
+    const RepeatedJob& last = repeated_job;
+    if (b.noted_job != last.job || !b.TablesOnly() || b.failed || b.buffers.size() != cs.buffers.size() ||
+        b.buffer_places.size() != cs.buffers.size()) {
+        return false;
+    }
+    const u32 set = Shader::Backend::StageSet(u32(cs.sw_stage));
+    const auto start = PlanStageResourceBindings(cs, Shader::Backend::StageStart(u32(cs.sw_stage)), false).buffers;
+    if (!repeated_part) repeated_part = std::make_unique<DrawBindings>();
+    DrawBindings& part = *repeated_part;
+    for (u32 i = 0; i < cs.buffers.size(); ++i) {
+        const auto& desc = cs.buffers[i];
+        if (!desc.IsSpecial()) {
+            std::array<u32, 4> now{}, before{};
+            desc.sharp_fetch.Fetch(cs.flattened_ud_buf.data(), reinterpret_cast<AmdGpu::Buffer*>(now.data()));
+            desc.sharp_fetch.Fetch(last.flat.data(), reinterpret_cast<AmdGpu::Buffer*>(before.data()));
+            if (now == before) {
+                continue;
+            }
+            if (last.rows >> std::min<u32>(i, 63) & 1) return false; // the direct table holds the old one
+            const auto sharp = desc.GetSharp(cs);
+            if (desc.is_written || !sharp.base_address || !sharp.GetSize()) return false;
+            const u64 reach = sharp.GetSize() > (64ull << 20) ? 64ull << 10 : sharp.GetSize(); // as AsyncShaderOk
+            if (!AsyncRangeOk(sharp.base_address, reach, wait)) return false;
+        } else if (desc.buffer_type == Shader::BufferType::DirectTable) { // no row in it, or only of buffers that stay (NoteJob)
+            continue;
+        }
+        // As BeginTables leaves it for this buffer: at the same place in a table of the same size.
+        const u32 row = 8 + i * 4;
+        part.Clear();
+        part.direct_tables = true;
+        part.table_sets = b.table_sets;
+        part.heap = b.heap;
+        part.slot_sequence = b.slot_sequence;
+        part.push = b.push;
+        part.tables[set].assign(b.tables[set].size(), 0u);
+        part.table_next[set] = row;
+        auto binding = start;
+        binding.unified += i;
+        binding.buffer += i;
+        BindBuffers(cs, r.liverpool->DrawRegs(), true, binding, part, i, i + 1);
+        if (part.failed || part.writes_buffers || !part.gpu_writes.empty() || part.region_writeback || part.buffers.size() != 1 ||
+            part.buffer_places.size() != 1) {
+            return false;
+        }
+        b.push = part.push; // (its offset in it)
+        b.buffers[i] = part.buffers[0];
+        b.buffer_places[i] = part.buffer_places[0];
+        std::copy_n(part.tables[set].begin() + row, 4, b.tables[set].begin() + row);
+    }
+    return true;
+}
+
 bool NativeRenderer::RepeatJob(const ComputePipeline& pipeline, u32 x, u32 y, u32 z) {
     RepeatedJob& last = repeated_job;
     last.check.waiting = false;
@@ -896,7 +949,7 @@ bool NativeRenderer::RepeatJob(const ComputePipeline& pipeline, u32 x, u32 y, u3
     const Shader::Info& cs = pipeline.GetStage(Shader::SwStage::Compute);
     {
         const Stream& s = c.async_stream;
-        if (last.job + 1 != AmdGpu::t_recorder_jobs || last.queue != AmdGpu::t_guest_queue || in_async || !s.list || !binder ||
+        if (last.job + 1 != AmdGpu::t_recorder_jobs || last.queue != AmdGpu::t_guest_queue || in_async || !s.list || bool(binder) == Common::BindlessOn() ||
             !AsyncOn() || QueueRests(last.queue)) {
             return JOB_END(false);
         }
@@ -926,10 +979,14 @@ bool NativeRenderer::RepeatJob(const ComputePipeline& pipeline, u32 x, u32 y, u3
     } swapped{*this};
     Stream& s = c.stream;
     const u32 commands = s.commands;
+    const bool bindless = Common::BindlessOn(); // PERF-SGT-503: NextBindings is the one of the job before
     const DrawBindings& was = *last.bindings;
     DrawBindings& b = NextBindings();
-    b.Clear();
-    b.push = was.push;
+    if (bindless && &b != &was) return JOB_END(false);
+    if (!bindless) {
+        b.Clear();
+        b.push = was.push;
+    }
     auto binding = PlanStageResourceBindings(cs, Shader::Backend::StageStart(u32(cs.sw_stage)), false).buffers;
     const u8 set = u8(Shader::Backend::StageSet(u32(cs.sw_stage)));
     u64 wait = 0;
@@ -941,7 +998,8 @@ bool NativeRenderer::RepeatJob(const ComputePipeline& pipeline, u32 x, u32 y, u3
         b.write_sets.push_back(set);
         ++binding.buffer;
     };
-    for (u32 i = 0; i < cs.buffers.size(); ++i) {
+    if (bindless && !RepeatTable(cs, b, wait)) return JOB_END(false);
+    for (u32 i = 0; !bindless && i < cs.buffers.size(); ++i) {
         const auto& desc = cs.buffers[i];
         if (!desc.IsSpecial()) {
             std::array<u32, 4> now{}, before{};
@@ -963,7 +1021,7 @@ bool NativeRenderer::RepeatJob(const ComputePipeline& pipeline, u32 x, u32 y, u3
         BindBuffers(cs, r.liverpool->DrawRegs(), true, binding, b, i, i + 1);
     }
     // One of them may have been brought up to date first, a region grown: the full way sees to what follows from that.
-    if (b.failed || b.writes_buffers || !b.gpu_writes.empty() || b.region_writeback || b.buffers.size() != was.buffers.size() ||
+    if ((!bindless && (b.failed || b.writes_buffers || !b.gpu_writes.empty() || b.region_writeback || b.buffers.size() != was.buffers.size())) ||
         direct_rows != rows_before || s.commands != commands || last.stamps != JobStamps(s)) {
         return JOB_END(false);
     }
@@ -973,6 +1031,7 @@ bool NativeRenderer::RepeatJob(const ComputePipeline& pipeline, u32 x, u32 y, u3
         last.check.wait = std::max(async_wait, wait);
         last.check.push = b.push;
         last.check.buffers.assign(b.buffers.begin(), b.buffers.end());
+        if (bindless) last.check.table = b.tables[set];
         return JOB_END(true);
     }
     RYVR_TIME('p', u64(AmdGpu::t_guest_queue) << 48 | (cs.pgm_hash & 0xffffffff));
@@ -995,7 +1054,7 @@ bool NativeRenderer::RepeatJob(const ComputePipeline& pipeline, u32 x, u32 y, u3
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.Handle());
     });
     PushBindings(pipeline, vk::PipelineBindPoint::eCompute, b);
-    cmdbuf.dispatch(x, y, z);
+    if (!b.failed) cmdbuf.dispatch(x, y, z); // (as in full: no memory for its table)
     s.buffers_written = true; // what it wrote is noted since the job before, which wrote the same
     s.buffers_written.foreign = false;
     NATIVE_DIAGNOSTIC(++stats.dispatches);
@@ -1003,6 +1062,7 @@ bool NativeRenderer::RepeatJob(const ComputePipeline& pipeline, u32 x, u32 y, u3
     last.pipeline = &pipeline;
     last.bindings = &b;
     last.job = AmdGpu::t_recorder_jobs;
+    b.noted_job = b.failed ? 0 : last.job;
     last.flat.assign(cs.flattened_ud_buf.begin(), cs.flattened_ud_buf.end());
     (void)JOB_END(true);
 #ifdef RYGT_VR_DEV
@@ -1018,7 +1078,7 @@ void NativeRenderer::NoteJob(const ComputePipeline& pipeline, const DrawBindings
     const Stream& s = Ctx().stream;
     const u64 rows = direct_rows != rows_before ? direct_row_bits : 0;
     if (b.failed || b.region_writeback || b.fill_pattern || b.buffers.size() != cs.buffers.size() || !cs.images.empty() ||
-        !cs.samplers.empty() || cs.uses_dma || (rows != 0 && (!RepeatsDirectRows() || rows >> 63)) || Common::BindlessOn() || GridVramMode() != 0) {
+        !cs.samplers.empty() || cs.uses_dma || (rows != 0 && (!RepeatsDirectRows() || rows >> 63)) || (Common::BindlessOn() && !b.TablesOnly()) || GridVramMode() != 0) {
         NOT_NOTED(2000 + b.failed + 2 * bool(b.region_writeback) + 4 * bool(b.fill_pattern) + 8 * !cs.images.empty() + 16 * !cs.samplers.empty() +
                   32 * cs.uses_dma + 64 * (direct_rows != rows_before));
         return;
@@ -1053,9 +1113,12 @@ void NativeRenderer::NoteJob(const ComputePipeline& pipeline, const DrawBindings
         if (desc.is_written) continue;
         // PERF-GT7-843: a large list copied for this job alone (its mirror was not ready) may have its mirror by the next one. The
         // copy held the same, but no stamp tells of the change: 2 of 2.3 million repeats differed from the full way like that.
-        if (!row && b.buffers[i].range >= 64_KB && std::ranges::any_of(s.chunks, [&](const auto& chunk) {
-                return vk::Buffer{Handle<VkBuffer_T>(chunk.buffer->NativeHandle())} == b.buffers[i].buffer;
-            })) {
+        // PERF-SGT-503: or gathered on the card for this list: 3 of 323,525 repeats with bindless.
+        if (!row && b.buffers[i].range >= 64_KB &&
+            (std::ranges::any_of(s.chunks, [&](const auto& chunk) {
+                 return vk::Buffer{Handle<VkBuffer_T>(chunk.buffer->NativeHandle())} == b.buffers[i].buffer;
+             }) ||
+             std::ranges::any_of(s.gathers, [&](const auto& gather) { return vk::Buffer{gather.second} == b.buffers[i].buffer; }))) {
             NOT_NOTED(8000 + int(i));
             return;
         }
@@ -1071,6 +1134,7 @@ void NativeRenderer::NoteJob(const ComputePipeline& pipeline, const DrawBindings
     last.pipeline = &pipeline;
     last.bindings = &b;
     last.job = AmdGpu::t_recorder_jobs;
+    b.noted_job = last.job;
     last.queue = AmdGpu::t_guest_queue;
     last.stamps = after;
     last.rows = rows;
@@ -1093,12 +1157,25 @@ void NativeRenderer::CheckRepeatedJob(const DrawBindings& b, bool barrier) {
     int at = -1;
     if (barrier || !in_async || b.region_writeback || check.wait != async_wait) {
         at = barrier ? 1000 : !in_async ? 1001 : b.region_writeback ? 1002 : 1003;
-    } else if (check.buffers.size() != b.buffers.size() || std::memcmp(&check.push, &b.push, sizeof(b.push)) != 0) {
-        at = 1004;
+    } else {
+        auto repeated = check.push, full = b.push;
+        for (u32 set = 0; Common::BindlessOn() && set < Shader::Backend::MaxDescriptorSets; ++set) { // where its table went
+            if (b.table_sets & (1u << set)) repeated.SetBindlessTable(set, 0), full.SetBindlessTable(set, 0);
+        }
+        if (check.buffers.size() != b.buffers.size() || std::memcmp(&repeated, &full, sizeof(full)) != 0) at = 1004;
     }
     for (size_t i = 0; at < 0 && i < b.buffers.size(); ++i) {
         const auto &x = check.buffers[i], &y = b.buffers[i];
-        if (uploaded(x.buffer) && uploaded(y.buffer) ? x.range != y.range : x != y) at = int(i);
+        const bool copied = uploaded(x.buffer) && uploaded(y.buffer);
+        if (copied ? x.range != y.range : x != y) at = int(i);
+        if (Common::BindlessOn() && at < 0) { // PERF-SGT-503: its row in the table (a copy lies somewhere else each time)
+            const auto& table = b.tables[Shader::Backend::StageSet(u32(Shader::SwStage::Compute))];
+            const size_t row = 8 + i * 4, from = copied ? 2 : 0;
+            if (row + 4 > table.size() || check.table.size() != table.size() ||
+                !std::equal(table.begin() + row + from, table.begin() + row + 4, check.table.begin() + row + from)) {
+                at = 1100 + int(i);
+            }
+        }
     }
     ++checked;
     if (at >= 0 && other.first != check.stamps.end() - 2) {

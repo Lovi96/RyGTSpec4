@@ -349,7 +349,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
 bool NativeRenderer::NarrowMirrors() {
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_MIRROR_NARROW");
-        return !(env && env[0] == '0');
+        return env && *env ? env[0] != '0' : Common::VrAsked(); // (PERF-SGT-502, see DropMirrorsCardWrites)
     }();
     return on;
 }
@@ -1179,10 +1179,13 @@ void NativeRenderer::MakePendingMirrors() {
 /// and at the second time within 600 frames none is made there for a while (IsDynamic). In some sessions a buffer of 0x108 bytes the rain's programs read lay less
 /// than the slack (FIX-180, 256 KB) before one the card writes every frame: its mirror was made and dropped again and again,
 /// a "new mirror" in 48 to 100 % of all frames, each held until the card was done with it (PERF-GT7-769).
+/// PERF-SGT-502: in the headset only, unless the switch says otherwise. On a monitor what has no mirror is read over PCIe: with this and
+/// PERF-GT7-880 a dry race on an RTX 4070 Laptop, the card the limit, took 8.7 ms a picture, without the two 7.8 (one start each; the
+/// version before both 8.1), and one in the rain 13.6 and 12.9. Which of the two it is was not looked at.
 void NativeRenderer::DropMirrorsCardWrites(VAddr address, u64 size) {
     static const bool again = [] {
         const char* env = std::getenv("SHADGT_MIRROR_CARD_WRITES");
-        return env && env[0] == '1';
+        return env && *env ? env[0] == '1' : !Common::VrAsked();
     }();
     const auto it = FirstMirror(address);
     if (it == mirrors.end() || it->second.begin >= address + size) return;

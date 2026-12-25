@@ -177,7 +177,7 @@ static void WriteDeferredFence(void* address, const void* data, u32 num_bytes) {
 }
 
 /// PERF-GT7-395: at a frame's end interrupt, whether the game hears of it once all is decoded: by `signal`, then.
-/// Not in ProcessGraphics: a branch more there and its profile (pgo/renderer.profdata) no longer fits (PERF-SGT-498).
+/// Not in ProcessGraphics: a branch more there and its profile (pgo/renderer.profdata) no longer fits (PERF-SGT-501).
 template <typename Signal>
 [[gnu::noinline]] static bool EndsEarlyAtDecode(const void* pipe, const void* renderer, InterruptSelect interrupt,
                                                 u64 eop_submit, const Signal& signal) noexcept {

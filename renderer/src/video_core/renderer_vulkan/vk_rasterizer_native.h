@@ -437,6 +437,7 @@ private:
         u32 num_flats = 0;
         std::array<u8*, Shader::MaxStageTypes> right_eye{}; ///< PERF-GT7-714: where the right eye's flat words go
         boost::container::static_vector<CubePart, 8> cube_parts; ///< PERF-GT7-867: of `sampled` and `stored`
+        mutable u64 noted_job = 0; ///< PERF-SGT-503: the job NoteJob left these for (0: bound anew since)
         /// FEAT-SGT-094: the pixel stage's part of all this, always the first of each list.
         struct Pixel {
             u64 run = 0; ///< SelectedStage::run (0: nothing to keep)
@@ -3006,6 +3007,7 @@ private:
             u64 wait = 0;
             Shader::PushData push{};
             std::vector<vk::DescriptorBufferInfo> buffers;
+            std::vector<u32> table; ///< PERF-SGT-503
         } check;
     } repeated_job;
     u32 direct_rows = 0; ///< buffers BindBuffers left to the direct table (a descriptor says nothing of them)
@@ -3020,6 +3022,10 @@ private:
     RepeatedJob::Stamps JobStamps(const Stream& s) const;
     /// Records the job from the one before; false: nothing was done, the full way it is.
     bool RepeatJob(const ComputePipeline& pipeline, u32 x, u32 y, u32 z);
+    /// PERF-SGT-503: with bindless there is one place for the bindings of all work, and the job before is still in it, its table
+    /// too. The buffers with other words are bound anew, by themselves, and put in theirs' place. False: the full way it is.
+    bool RepeatTable(const Shader::Info& cs, DrawBindings& b, u64& wait);
+    std::unique_ptr<DrawBindings> repeated_part;
     /// After a job of the compute list was recorded in full. `before`: from before its first look-up.
     void NoteJob(const ComputePipeline& pipeline, const DrawBindings& b, const RepeatedJob::Stamps& before, u32 rows_before);
     void CheckRepeatedJob(const DrawBindings& b, bool barrier);
