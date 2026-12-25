@@ -3017,14 +3017,20 @@ namespace RyGT
             files.Controls.Add(state);
             var official = new ToggleRow { Name = "SophyOfficialTracks", Text = "Sophy only on official tracks",
                                            Checked = SophyOfficialOnly(settings.Env), Enabled = ready, NoLine = true };
+            var pileups = Hint("Might cause erratic AI behaviour, expect pileups.");
+            pileups.Name = "SophyTracksWarning";
+            pileups.ForeColor = Dark.AccentText;
+            pileups.Visible = !official.Checked;
             official.CheckedChanged += delegate
             {
+                pileups.Visible = !official.Checked;
                 var s = SettingsOf(GameKind.GT7);
                 SetSophyOfficialOnly(s.Env, official.Checked);
                 try { s.Save(); }
                 catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
             };
             files.Controls.Add(official);
+            files.Controls.Add(pileups);
             files.Controls.Add(Hint("Sophy knows ten layouts that GT7 never offers with her, such as High Speed Ring reversed, and can " +
                                     "weave and spin there. On: the game's own drivers race you on those. Off: Sophy does."));
         }
