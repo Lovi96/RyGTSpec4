@@ -19,9 +19,9 @@ namespace {
 std::atomic<bool> g_off{false};
 
 u32 Asked(const Instance& instance) {
-    const char* const env = std::getenv("SHADGT_GT7_WET_MIRROR_SMOOTH");
+    const char* const env = std::getenv(Common::IsGt7() ? "SHADGT_GT7_WET_MIRROR_SMOOTH" : "SHADGT_GTS_WET_MIRROR_SMOOTH");
     const Choice choice = ChoiceOf(env ? u32(std::strtoul(env, nullptr, 10)) : 0);
-    if (!Common::IsGt7() || choice.samples == 1) {
+    if ((!Common::IsGt7() && g_width == 512) || choice.samples == 1) { // (GT Sport: 1024 once its plan is changed)
         return 1;
     }
     // The larger picture could not be planned (another version of the game): the most samples in its own.

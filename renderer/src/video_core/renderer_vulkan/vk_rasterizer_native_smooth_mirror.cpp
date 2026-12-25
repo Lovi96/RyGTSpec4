@@ -1,4 +1,6 @@
 // FEAT-SGT-511: the several-sample pictures behind the mirror of GT7's wet roads (smooth_mirror.h).
+#include <bit>
+#include "common/game_title.h"
 #include "video_core/host_shaders/fs_tri_vert.h"
 #include "video_core/host_shaders/ms_image_blit_frag.h"
 #include "video_core/host_shaders/smooth_mirror_copy_frag.h"
@@ -208,6 +210,23 @@ void NativeRenderer::SeedSmoothMirror(vk::ImageView game) {
         return 0;
     }
     auto& db = targets.state.depth_stencil_attachment;
+    if (depth && m.depth_fill != depth->rewrite_clock) {
+        // GT Sport clears the depth with a job that fills its memory, not with the pass (GT7 does both): ours gets the same.
+        m.depth_fill = depth->rewrite_clock;
+        if (!db.depth_clear && depth->rewrite_pattern[0] == depth->rewrite_pattern[1] &&
+            depth->rewrite_bytes >= depth->info.guest_size) {
+            db.depth_clear = db.has_depth;
+            db.stencil_clear = db.has_stencil;
+            db.clear_value[0] = depth->rewrite_pattern[0];
+            db.clear_value[1] = depth->stencil_clear_value;
+            m.depth_address = depth->info.guest_address;
+            static bool told = false;
+            if (!std::exchange(told, true)) {
+                LOG_WARNING(Render_Vulkan, "FEAT-GTS-537: the mirror's depth is cleared with the game's, to {} and {} (frame {})",
+                            std::bit_cast<float>(db.clear_value[0]), db.clear_value[1], frame);
+            }
+        }
+    }
     if (depth && m.depth_address != depth->info.guest_address) {
         if (!db.depth_clear) {
             // Never seen: the game clears the depth at the start of the mirror. What it held is not brought over.
@@ -218,7 +237,7 @@ void NativeRenderer::SeedSmoothMirror(vk::ImageView game) {
             }
             db.depth_clear = db.has_depth;
             db.stencil_clear = db.has_stencil;
-            db.clear_value[0] = 0;
+            db.clear_value[0] = std::bit_cast<u32>(Common::IsGt7() ? 0.0f : 1.0f); // the far end
             db.clear_value[1] = 0;
         }
         m.depth_address = depth->info.guest_address;
@@ -242,10 +261,11 @@ void NativeRenderer::SeedSmoothMirror(vk::ImageView game) {
     if (!m.seed || m.color_address == 0 || b.sampled.size() != 1 || b.failed || !targets.colors[0]) {
         return;
     }
-    // GT7's program that makes a level of the one above it (its library's part of the number changes with the version).
+    // The program that makes a level of the one above it, GT7's (its library's part of the number changes with the
+    // version) and GT Sport's.
     const Shader::Info* const fs = pipeline.GetStages()[u32(Shader::SwStage::Fragment)];
     const Native::ImageEntry* const mirror = b.sampled[0];
-    if (!fs || u32(fs->pgm_hash) != 0x339649b3 || !mirror || mirror->info.guest_address != m.color_address ||
+    if (!fs || (u32(fs->pgm_hash) != 0x339649b3 && u32(fs->pgm_hash) != 0x90885c7b) || !mirror || mirror->info.guest_address != m.color_address ||
         mirror->info.size.width != SmoothMirror::Width() || mirror->info.size.height != SmoothMirror::Height() ||
         mirror->info.pixel_format != vk::Format::eB10G11R11UfloatPack32 ||
         targets.color_formats[0] != mirror->info.pixel_format) {

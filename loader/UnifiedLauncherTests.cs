@@ -1364,54 +1364,76 @@ namespace RyGT
             Check(CustomEnvironment.Describe(new List<EnvVar>()) == null, "No line without custom variables");
         }
 
-        /// FEAT-SGT-511: GT7's Wet road reflections: what the Graphics page saves, and what the game is started with.
-        static void WetRoadChecks(string root)
+        /// FEAT-RT-173: the Picture card of both games: what is offered, what each choice saves, and what the game is started with.
+        static void PictureChecks(string root)
         {
-            foreach (object saved in new object[] { null, "1", "2", "128", "8x", 8, true })
-                Check(LoaderForm.WetRoadVariable(saved) == null, "Wet road reflections stay the game's own for: " + saved);
-            string folder = Folder(root, "wet-road"), config = GameInfo.GT7.ConfigPath(folder);
-            Put(Path.Combine(folder, "GT7.exe"), "MZ");
-            Put(config, "{\"GPU\":{\"wet_mirror_smooth\":\"4\"}}");
-            using (var form = new LoaderForm(GameKind.GT7, folder))
+            foreach (GameKind game in new[] { GameKind.GT7, GameKind.GTSport })
             {
-                var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
-                    .GetField("pages", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(form);
-                var list = (System.Windows.Forms.ComboBox)pages["Graphics"].Controls.Find("WetRoadReflections", true).Single();
-                Check((string)list.SelectedItem == "Smooth (4x)", "The saved wet road reflections are selected");
-                Check(list.Items.Count == 6, "The wet road reflections offered");
-                foreach (int i in new[] { 2, 0, 1, 3, 4, 5 })
+                bool gt7 = game == GameKind.GT7;
+                string own = gt7 ? "SHADGT_GT7_" : "SHADGT_GTS_", folder = Folder(root, "picture-" + game), config = GameInfo.Of(game).ConfigPath(folder);
+                Put(Path.Combine(folder, gt7 ? "GT7.exe" : "GTSport.exe"), "MZ");
+                Put(config, "{\"GPU\":{\"wet_reflections\":true}}");
+                Func<Dictionary<string, string>> started = delegate
                 {
-                    list.SelectedIndex = i;
-                    string samples = new[] { "1", "4", "8", "16", "32", "64" }[i];
-                    Check(File.ReadAllText(config).Contains("\"wet_mirror_smooth\":\"" + samples + "\""), list.SelectedItem + " is saved as " + samples);
-                    Check(LoaderForm.WetRoadVariable(samples) == (i == 0 ? null : samples), list.SelectedItem + ": what the game is started with");
-                }
-            }
-            // FEAT-SGT-513: Car reflections, on the same page.
-            foreach (object saved in new object[] { null, "256", "2048", 512, true })
-                Check(LoaderForm.CarReflectionVariable(saved) == null, "Car reflections stay the game's own for: " + saved);
-            using (var form = new LoaderForm(GameKind.GT7, folder))
-            {
-                var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
-                    .GetField("pages", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(form);
-                var list = (System.Windows.Forms.ComboBox)pages["Graphics"].Controls.Find("CarReflections", true).Single();
-                Check(list.SelectedIndex == 0 && list.Items.Count == 3, "Car reflections are the game's own unless chosen");
-                foreach (int i in new[] { 1, 2, 0 })
+                    var found = new System.Collections.Specialized.StringDictionary();
+                    var gpu = (Dictionary<string, object>)new System.Web.Script.Serialization.JavaScriptSerializer()
+                        .Deserialize<Dictionary<string, object>>(File.ReadAllText(config))["GPU"];
+                    PictureSettings.Apply(game, key => gpu.ContainsKey(key) ? gpu[key] : null, found);
+                    return found.Keys.Cast<string>().ToDictionary(key => key.ToUpperInvariant(), key => found[key]);
+                };
+                // List, item, the switch and its value; no switch: the game's own.
+                var expected = new List<string[]> {
+                    new[] { "TextureSharpness", "0", null, null }, new[] { "TextureSharpness", "2", "RYGT_TEXTURE_LOD_BIAS", "-1" },
+                    new[] { "ShadowResolution", "0", own + "SHADOW_MAP_SIZE", "512" }, new[] { "ShadowResolution", "1", null, null },
+                    new[] { "ShadowResolution", "4", own + "SHADOW_MAP_SIZE", "8192" },
+                    new[] { "WetRoadReflections", "0", "SHADGT_WET_REFLECTIONS", "0" }, new[] { "WetRoadReflections", "1", own + "WET_MIRROR_STEPS", "-1" },
+                    new[] { "WetRoadReflections", "2", null, null }, new[] { "WetRoadReflections", "3", own + "WET_MIRROR_SMOOTH", "4" },
+                    new[] { "WetRoadReflections", "6", own + "WET_MIRROR_SMOOTH", "32" },
+                    new[] { "CarReflections", "0", own + "CUBE_PIXELS", "64" }, new[] { "CarReflections", "2", null, null },
+                    new[] { "CarReflections", "4", own + "CUBE_PIXELS", "1024" },
+                    new[] { "Spectators", "0", own + "NO_SPECTATORS", "1" }, new[] { "Spectators", "1", null, null } };
+                if (gt7)
                 {
-                    list.SelectedIndex = i;
-                    string pixels = new[] { "256", "512", "1024" }[i];
-                    Check(File.ReadAllText(config).Contains("\"cube_pixels\":\"" + pixels + "\""), list.SelectedItem + " is saved as " + pixels);
-                    Check(LoaderForm.CarReflectionVariable(pixels) == (i == 0 ? null : pixels), list.SelectedItem + ": what the game is started with");
+                    expected.Add(new[] { "WetRoadReflections", "7", own + "WET_MIRROR_SMOOTH", "64" });
+                    expected.Add(new[] { "ShadowDistance", "0", own + "SHADOW_RANGE", "far=0.5,split=0.5" });
+                    expected.Add(new[] { "ShadowDistance", "3", own + "SHADOW_RANGE", "4" });
                 }
-            }
-            folder = Folder(root, "wet-road-unset");
-            Put(Path.Combine(folder, "GT7.exe"), "MZ");
-            using (var form = new LoaderForm(GameKind.GT7, folder))
-            {
-                var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
-                    .GetField("pages", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(form);
-                Check(((System.Windows.Forms.ComboBox)pages["Graphics"].Controls.Find("WetRoadReflections", true).Single()).SelectedIndex == 0,
-                      "Wet road reflections are the game's own unless chosen");
+                using (var form = new LoaderForm(game, folder))
+                {
+                    var pages = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
+                        .GetField("pages", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(form);
+                    Func<string, System.Windows.Forms.ComboBox> list = name => (System.Windows.Forms.ComboBox)pages["Graphics"].Controls.Find(name, true).SingleOrDefault();
+                    foreach (var setting in PictureSettings.For(game))
+                    {
+                        Check(setting.Saved == null || setting.Saved.Length == setting.Items.Length, game + ", " + setting.Label + ": a saved value for each item");
+                        Check(list(setting.Name) != null && list(setting.Name).SelectedIndex == setting.Default, game + ", " + setting.Label + ": the game's own unless chosen");
+                    }
+                    Check((list("ShadowDistance") != null) == gt7, game + ": shadow distance only in GT7");
+                    Check(started().Count == 0, game + ": nothing is set for the game's own way");
+                    foreach (var row in expected)
+                    {
+                        list(row[0]).SelectedIndex = int.Parse(row[1]);
+                        var set = started();
+                        Check(row[2] == null ? set.Count == 0 : set.Count == 1 && set.ContainsKey(row[2]) && set[row[2]] == row[3],
+                              game + ", " + row[0] + ", " + list(row[0]).SelectedItem + ": what the game is started with");
+                        using (var again = new LoaderForm(game, folder))
+                        {
+                            var pagesAgain = (Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
+                                .GetField("pages", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(again);
+                            Check(((System.Windows.Forms.ComboBox)pagesAgain["Graphics"].Controls.Find(row[0], true).Single()).SelectedIndex == int.Parse(row[1]),
+                                  game + ", " + row[0] + ", " + list(row[0]).SelectedItem + ": selected again");
+                        }
+                        list(row[0]).SelectedIndex = PictureSettings.For(game).Single(s => s.Name == row[0]).Default;
+                    }
+                }
+                // Values nobody offers, and those an older launcher saved.
+                foreach (string saved in new[] { "\"128x\"", "8", "true", "null" })
+                {
+                    Put(config, "{\"GPU\":{\"wet_mirror_smooth\":" + saved + ",\"cube_pixels\":" + saved + ",\"shadow_map_size\":" + saved + "}}");
+                    Check(started().Count == 0, game + ": the game's own for the saved value " + saved);
+                }
+                Put(config, "{\"GPU\":{\"wet_reflections\":false,\"wet_mirror_smooth\":\"16\"}}");
+                Check(started().Count == 1 && started()["SHADGT_WET_REFLECTIONS"] == "0", game + ": wet road reflections off wins over their quality");
             }
         }
 
@@ -1910,7 +1932,7 @@ namespace RyGT
                 DumpChecks(root);
                 CustomEnvironmentLogChecks();
                 RaceFrameRateChecks(root, args.Length > 0 ? args[0] : null);
-                WetRoadChecks(root);
+                PictureChecks(root);
                 PlayerProfileChecks(root);
             }
             catch (Exception e) { Console.Error.WriteLine("FAIL: " + e); return 1; }

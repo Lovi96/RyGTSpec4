@@ -1,4 +1,4 @@
-﻿// FEAT-GTS-290: what only Gran Turismo 7 has in the unified launcher: its Display, Graphics and
+// FEAT-GTS-290: what only Gran Turismo 7 has in the unified launcher: its Display, Graphics and
 // Controls pages (ControlsPage.cs), Online and Account (Online.cs), its Set up (GT7Setup.cs, the Offline
 // mode patch) and how it starts GT7.exe.
 // SPDX-License-Identifier: GPL-2.0-only
@@ -417,138 +417,8 @@ namespace RyGT
             graphics.Controls.Add(fpsNote);
             fpsLock.SelectedIndex = Array.IndexOf(RaceFrameRates, OfferedRaceFrameRate(ReadIntSetting("GPU", "race_fps_lock", 30)));
             fpsNote.Visible = RaceFrameRates[fpsLock.SelectedIndex] > 60;
-            // Texture sharpness (GPU.texture_lod_bias, the game gets it as RYGT_TEXTURE_LOD_BIAS):
-            // textures are read at finer detail levels than GT7 asks for. Two levels were far too
-            // strong in testing, so the list stops at one.
-            var sharpnessValues = new[] { "0", "-0.5", "-1" };
-            var sharpness = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230, FlatStyle = FlatStyle.Flat };
-            sharpness.Items.AddRange(new object[] { "Game default", "Sharper (half a level)", "Sharpest (one level)" });
-            graphics.Controls.Add(new SettingRow("Texture sharpness", sharpness) { NoLine = true });
-            // The setting's line goes under its hint.
-            var sharpnessHint = Hint("Sharper textures cost some GPU time and can shimmer in the distance.");
-            sharpnessHint.AutoSize = false;
-            sharpnessHint.MaximumSize = Size.Empty;
-            sharpnessHint.Dock = DockStyle.Fill;
-            sharpnessHint.Height = 28;
-            sharpnessHint.Margin = new Padding(0);
-            sharpnessHint.Paint += (sender, e) => { using (var line = new Pen(Dark.Line)) e.Graphics.DrawLine(line, 0, sharpnessHint.Height - 1, sharpnessHint.Width, sharpnessHint.Height - 1); };
-            graphics.Controls.Add(sharpnessHint);
-            sharpness.SelectedIndex = Math.Max(0, Array.IndexOf(sharpnessValues, ReadStringSetting("GPU", "texture_lod_bias", "0")));
-            sharpness.SelectedIndexChanged += delegate
-            {
-                try { WriteSetting("GPU", "texture_lod_bias", sharpnessValues[sharpness.SelectedIndex]); }
-                catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
-            };
-            // FEAT-SGT-476: shadow distance (GPU.shadow_range, the game gets it as SHADGT_GT7_SHADOW_RANGE):
-            // GT7's real-time shadows reach further before the coarse whole-circuit shadow map takes
-            // over. The Advanced page's SHADGT_GT7_SHADOW_RANGE wins, for other values.
-            var shadowValues = new[] { "1", "2", "4" };
-            var shadowRange = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230, FlatStyle = FlatStyle.Flat };
-            shadowRange.Items.AddRange(new object[] { "Game default", "Longer (2x)", "Longest (4x)" });
-            graphics.Controls.Add(new SettingRow("Shadow distance", shadowRange) { NoLine = true });
-            var shadowHint = Hint("Sharp shadows further from the car. Costs some GPU time.");
-            shadowHint.AutoSize = false;
-            shadowHint.MaximumSize = Size.Empty;
-            shadowHint.Dock = DockStyle.Fill;
-            shadowHint.Height = 28;
-            shadowHint.Margin = new Padding(0);
-            shadowHint.Paint += (sender, e) => { using (var line = new Pen(Dark.Line)) e.Graphics.DrawLine(line, 0, shadowHint.Height - 1, shadowHint.Width, shadowHint.Height - 1); };
-            graphics.Controls.Add(shadowHint);
-            shadowRange.SelectedIndex = Math.Max(0, Array.IndexOf(shadowValues, ReadStringSetting("GPU", "shadow_range", "1")));
-            shadowRange.SelectedIndexChanged += delegate
-            {
-                try { WriteSetting("GPU", "shadow_range", shadowValues[shadowRange.SelectedIndex]); }
-                catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
-            };
-            // FEAT-SGT-477: shadow resolution (GPU.shadow_map_size, the game gets it as
-            // SHADGT_GT7_SHADOW_MAP_SIZE): the real-time shadow cascades at 2048, 4096 or 8192 texels.
-            // Extreme (8192) takes about 1 GB of video memory for the shadows alone: an accent line says so.
-            var shadowSizes = new[] { "1024", "2048", "4096", "8192" };
-            var shadowSize = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230, FlatStyle = FlatStyle.Flat };
-            shadowSize.Items.AddRange(new object[] { "Game default (1024)", "High (2048)", "Ultra (4096)", "Extreme (8192)" });
-            graphics.Controls.Add(new SettingRow("Shadow resolution", shadowSize));
-            var shadowSizeWarning = noteLabel();
-            shadowSizeWarning.ForeColor = Dark.AccentText;
-            shadowSizeWarning.Text = "Very experimental: Extreme shadows may lower the frame rate and use about 1 GB more video " +
-                                     "memory. The game was never made for shadow maps this big, so it may crash or fail to " +
-                                     "load a race. If it does, pick Ultra.";
-            graphics.Controls.Add(shadowSizeWarning);
-            shadowSize.SelectedIndex = Math.Max(0, Array.IndexOf(shadowSizes, ReadStringSetting("GPU", "shadow_map_size", "1024")));
-            shadowSizeWarning.Visible = shadowSize.SelectedIndex == 3;
-            shadowSize.SelectedIndexChanged += delegate
-            {
-                shadowSizeWarning.Visible = shadowSize.SelectedIndex == 3;
-                try { WriteSetting("GPU", "shadow_map_size", shadowSizes[shadowSize.SelectedIndex]); }
-                catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
-            };
-            // FEAT-SGT-511: wet road reflections (GPU.wet_mirror_smooth, the game gets it as
-            // SHADGT_GT7_WET_MIRROR_SMOOTH): the picture a wet road mirrors with 4 to 64 samples for
-            // each pixel of the game's 512x256; from 16 on it is larger (1024x512, at 64 2048x1024).
-            var wetRoad = new DarkComboBox { Name = "WetRoadReflections", DropDownStyle = ComboBoxStyle.DropDownList, Width = 230, FlatStyle = FlatStyle.Flat };
-            wetRoad.Items.AddRange(new object[] { "Game default", "Smooth (4x)", "Smoother (8x)", "Finer (16x)", "Finer (32x)", "Finest (64x)" });
-            graphics.Controls.Add(new SettingRow("Wet road reflections", wetRoad) { NoLine = true });
-            var wetRoadHint = Hint("No flickering lamps on wet roads. From 16x the reflections are sharper too; costs GPU time.");
-            wetRoadHint.AutoSize = false;
-            wetRoadHint.MaximumSize = Size.Empty;
-            wetRoadHint.Dock = DockStyle.Fill;
-            wetRoadHint.Height = 28;
-            wetRoadHint.Margin = new Padding(0);
-            wetRoadHint.Paint += (sender, e) => { using (var line = new Pen(Dark.Line)) e.Graphics.DrawLine(line, 0, wetRoadHint.Height - 1, wetRoadHint.Width, wetRoadHint.Height - 1); };
-            graphics.Controls.Add(wetRoadHint);
-            wetRoad.SelectedIndex = Math.Max(0, Array.IndexOf(WetRoadSamples, ReadStringSetting("GPU", "wet_mirror_smooth", WetRoadSamples[0])));
-            wetRoad.SelectedIndexChanged += delegate
-            {
-                try { WriteSetting("GPU", "wet_mirror_smooth", WetRoadSamples[wetRoad.SelectedIndex]); }
-                catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
-            };
-            // FEAT-SGT-513: car reflections (GPU.cube_pixels, the game gets it as SHADGT_GT7_CUBE_PIXELS): the picture
-            // around the cars that their paint and glass mirror, with sides of 512 or 1024 pixels.
-            var carMirror = new DarkComboBox { Name = "CarReflections", DropDownStyle = ComboBoxStyle.DropDownList, Width = 230, FlatStyle = FlatStyle.Flat };
-            carMirror.Items.AddRange(new object[] { "Game default (256)", "High (512)", "Ultra (1024, expensive)" });
-            graphics.Controls.Add(new SettingRow("Car reflections", carMirror) { NoLine = true });
-            var carMirrorHint = Hint("Sharper on the cars and in rear-view mirrors. Needs PS4 Pro mode.");
-            carMirrorHint.AutoSize = false;
-            carMirrorHint.MaximumSize = Size.Empty;
-            carMirrorHint.Dock = DockStyle.Fill;
-            carMirrorHint.Height = 28;
-            carMirrorHint.Margin = new Padding(0);
-            carMirrorHint.Paint += (sender, e) => { using (var line = new Pen(Dark.Line)) e.Graphics.DrawLine(line, 0, carMirrorHint.Height - 1, carMirrorHint.Width, carMirrorHint.Height - 1); };
-            graphics.Controls.Add(carMirrorHint);
-            // 1024 is 16 times the pixels of the game's own, about three 1080p pictures drawn anew each time: said when chosen.
-            var carMirrorWarning = noteLabel();
-            carMirrorWarning.Name = "CarReflectionsWarning";
-            carMirrorWarning.ForeColor = Dark.AccentText;
-            carMirrorWarning.Text = "Ultra is expensive: it draws 16 times the pixels of the game default, 4 times those of High, " +
-                                    "for every picture. It can lower the frame rate noticeably and uses more video memory. " +
-                                    "If races get slower, pick High.";
-            graphics.Controls.Add(carMirrorWarning);
-            carMirror.SelectedIndex = Math.Max(0, Array.IndexOf(CarReflectionSizes, ReadStringSetting("GPU", "cube_pixels", CarReflectionSizes[0])));
-            carMirrorWarning.Visible = carMirror.SelectedIndex == 2;
-            carMirror.SelectedIndexChanged += delegate
-            {
-                carMirrorWarning.Visible = carMirror.SelectedIndex == 2;
-                try { WriteSetting("GPU", "cube_pixels", CarReflectionSizes[carMirror.SelectedIndex]); }
-                catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
-            };
-            // FEAT-GT7-322: spectators (GPU.no_spectators, the game gets it as SHADGT_GT7_NO_SPECTATORS=1):
-            // Off loads every track without its crowd.
-            var spectators = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230, FlatStyle = FlatStyle.Flat };
-            spectators.Items.AddRange(new object[] { "On (game default)", "Off (faster)" });
-            graphics.Controls.Add(new SettingRow("Spectators", spectators) { NoLine = true });
-            var spectatorsHint = Hint("Off removes all crowds. Improves the frame rate a lot on start/finish straights.");
-            spectatorsHint.AutoSize = false;
-            spectatorsHint.MaximumSize = Size.Empty;
-            spectatorsHint.Dock = DockStyle.Fill;
-            spectatorsHint.Height = 28;
-            spectatorsHint.Margin = new Padding(0);
-            spectatorsHint.Paint += (sender, e) => { using (var line = new Pen(Dark.Line)) e.Graphics.DrawLine(line, 0, spectatorsHint.Height - 1, spectatorsHint.Width, spectatorsHint.Height - 1); };
-            graphics.Controls.Add(spectatorsHint);
-            spectators.SelectedIndex = ReadSetting("GPU", "no_spectators", false) ? 1 : 0;
-            spectators.SelectedIndexChanged += delegate
-            {
-                try { WriteSetting("GPU", "no_spectators", spectators.SelectedIndex == 1); }
-                catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
-            };
+            // Texture sharpness, shadows, reflections and spectators: the Picture card both games share.
+            AddPictureSettings(graphicsPage, GameKind.GT7);
             // Shader cache size (GPU.driver_cache_gb, GPU.driver_cache_unlimited; the game gets it as
             // RYGT_DRIVER_CACHE_MAX_MB): the renderer's saved GPU shader cache, like NVIDIA's own
             // setting. 0 turns it off; a bigger cache keeps more cars and tracks compiled, and is saved
@@ -598,21 +468,6 @@ namespace RyGT
             BuildTrophiesPage();
 
             return refresh;
-        }
-
-        /// FEAT-SGT-511: the samples a pixel of the Graphics page's "Wet road reflections"; the first is the game's own.
-        internal static readonly string[] WetRoadSamples = { "1", "4", "8", "16", "32", "64" };
-
-        /// FEAT-SGT-513: the pixels a side of "Car reflections"; the first is the game's own.
-        internal static readonly string[] CarReflectionSizes = { "256", "512", "1024" };
-
-        /// What the game is started with for a saved setting; null: nothing, the game's own.
-        internal static string WetRoadVariable(object saved) { return Chosen(WetRoadSamples, saved); }
-        internal static string CarReflectionVariable(object saved) { return Chosen(CarReflectionSizes, saved); }
-        static string Chosen(string[] offered, object saved)
-        {
-            int at = Array.IndexOf(offered, saved as string);
-            return at > 0 ? offered[at] : null;
         }
 
         static readonly string[] FirmwareModulesGt7 = { "libSceFont", "libSceFontFt", "libSceFreeTypeOt", "libSceJson2", "libSceNgs2" };
@@ -1809,26 +1664,10 @@ namespace RyGT
                     if (GpuSetting(root, "prepare_shaders") is bool && (bool)GpuSetting(root, "prepare_shaders") &&
                         !start.EnvironmentVariables.ContainsKey("SHADGT_PREPARE_SHADERS"))
                         start.EnvironmentVariables["SHADGT_PREPARE_SHADERS"] = "auto";
-                    // Texture sharpness from the Graphics page (detail levels added to every sampler's bias).
-                    start.EnvironmentVariables["RYGT_TEXTURE_LOD_BIAS"] = GpuSetting(root, "texture_lod_bias") as string ?? "0";
-                    // FEAT-SGT-476: shadow distance from the Graphics page; the game default sets nothing.
-                    string shadowRange = GpuSetting(root, "shadow_range") as string;
-                    if (!string.IsNullOrEmpty(shadowRange) && shadowRange != "1")
-                        start.EnvironmentVariables["SHADGT_GT7_SHADOW_RANGE"] = shadowRange;
-                    // FEAT-SGT-477: shadow resolution from the Graphics page; the game default sets nothing.
-                    string shadowMapSize = GpuSetting(root, "shadow_map_size") as string;
-                    if (shadowMapSize == "2048" || shadowMapSize == "4096" || shadowMapSize == "8192")
-                        start.EnvironmentVariables["SHADGT_GT7_SHADOW_MAP_SIZE"] = shadowMapSize;
-                    // FEAT-SGT-511: wet road reflections from the Graphics page; the game default sets nothing.
-                    string wetRoad = WetRoadVariable(GpuSetting(root, "wet_mirror_smooth"));
-                    if (wetRoad != null) start.EnvironmentVariables["SHADGT_GT7_WET_MIRROR_SMOOTH"] = wetRoad;
-                    // FEAT-SGT-513: car reflections, likewise.
-                    string carReflections = CarReflectionVariable(GpuSetting(root, "cube_pixels"));
-                    if (carReflections != null) start.EnvironmentVariables["SHADGT_GT7_CUBE_PIXELS"] = carReflections;
-                    // FEAT-GT7-322: no spectators, from the Graphics page; on sets nothing.
-                    object noSpectators = GpuSetting(root, "no_spectators");
-                    if (noSpectators is bool && (bool)noSpectators)
-                        start.EnvironmentVariables["SHADGT_GT7_NO_SPECTATORS"] = "1";
+                    // FEAT-RT-173: the Graphics page's Picture card; the game's own way sets nothing, but for the texture
+                    // sharpness, which the Advanced page does not list.
+                    start.EnvironmentVariables["RYGT_TEXTURE_LOD_BIAS"] = "0";
+                    PictureSettings.Apply(GameKind.GT7, key => GpuSetting(root, key), start.EnvironmentVariables);
                     // FEAT-RT-032: the game language from the Display page (a PS4 language id). Never
                     // chosen: nothing is set, so an RTY_SYSTEM_LANGUAGE set by hand still applies.
                     string language = GameSetting(root, "General", "system_language") as string;

@@ -9,6 +9,10 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FEAT-RT-173: both games' Graphics pages have the same Picture card: texture sharpness, shadow resolution, wet road
+  reflections, car reflections and spectators, and in GT7 shadow distance. New are lower steps for weak graphics cards
+  (shadows 512, car reflections 64 and 128, wet road reflections off or at half size, in GT7 shadows at half the distance),
+  and in GT Sport everything but wet road reflections off, which was a checkbox. Each game keeps its own values.
 * FEAT-GT7-334: GT7's Game page has a Power Pack switch, for players who own the pack: its ship is on the world map from
   the start. Off by default. It is the Advanced page's `SHADGT_GT7_POWER_PACK`, so one switched on there shows as on.
 * FEAT-SGT-513: GT7's Graphics page has a Car reflections option: Game default (256), High (512) and Ultra (1024),
