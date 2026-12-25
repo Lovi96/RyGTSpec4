@@ -384,6 +384,7 @@ private:
                              const Shader::Backend::Bindings& binding); // FIX-SGT-048
     void BuildOnScreen();
     void UpdateCatchUp(std::chrono::steady_clock::time_point now);
+    void NarrowBuildsInRace(bool race_session); ///< PERF-SGT-505; catch_up_mutex held
     /// PERF-019: starts builds for the new pipelines of the draws after the current one.
     void ReadAhead(const DrawIndirectParams params, bool restore = true);
     /// PERF-020: while new pipelines keep appearing, reads each command buffer ahead as soon as
@@ -785,6 +786,7 @@ private:
         std::chrono::steady_clock::time_point play_window{};
         u64 play_frames{}, play_us{}, play_draws{};
         bool in_play{};
+        bool narrow{}; ///< PERF-SGT-505: builds held to a race's few at a time
         std::chrono::steady_clock::time_point stall_since{}; ///< FIX-GTS-519
         bool backlog{}; ///< FIX-GT7-106 (port)
         std::chrono::steady_clock::time_point backlog_checked{};
