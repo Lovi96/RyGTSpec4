@@ -188,6 +188,7 @@ std::atomic<Clock::time_point> g_refresh{}; ///< when the last one came
 Gt7RaceRate::RacePace g_pace;
 Gt7RaceRate::KeepsUp g_keeps_up;
 bool g_given_up = false;       ///< this race takes the game's own 60
+bool g_half_rate = false;      ///< the last packet's camera has a picture only every second refresh or less
 Clock::time_point g_begun{};   ///< the last picture
 Clock::time_point g_update{};  ///< the update
 double g_length = Tick;        ///< of its step, s
@@ -559,7 +560,10 @@ void PS4_SYSV_ABI UpdateHook() {
         g_given_up = false; // the next race may try again
         g_keeps_up.Start();
     }
-    u32 rate = on_track && !g_given_up ? g_wanted : NormalRate;
+    // FIX-GT7-331: the track cameras of the countdown, a pit stop and after the finish have 30 pictures a second,
+    // and the game's threads then wait for more refreshes with each. A refresh that waits for the renderer in turn
+    // would come only once kLongestTurn is over (9 pictures a second), so those cameras get the game's own 60.
+    u32 rate = on_track && !g_given_up && !g_half_rate ? g_wanted : NormalRate;
 #ifdef SHADGT_DIAGNOSTICS
     if (Turns::On()) {
         rate = g_turns_log.Rate(rate);
@@ -685,6 +689,7 @@ u64 PS4_SYSV_ABI WaitHook(s32 refreshes, u64 since) {
 
 void PS4_SYSV_ABI PutHook(u8* mailbox, u8** packet) {
     g_pictures.Packet(Read<u64>(*packet + kPacketNumber), g_raced);
+    g_half_rate = Read<s32>(*packet + kPacketDivisor) > 1; // read by the next update, on this same thread
     if (g_whole) {
         std::scoped_lock lock{g_turns};
         g_picture_ready = true; // before the renderer can have taken it
