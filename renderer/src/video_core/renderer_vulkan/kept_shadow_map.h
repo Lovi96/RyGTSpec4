@@ -24,6 +24,15 @@ constexpr bool IsKeptShadowMapShape(bool depth_z16, std::uint32_t pitch, std::ui
            pitch == height;
 }
 
+// FIX-GT7-337: the shape of the pictures that hold all of a circuit's baked light probes: square colour
+// faces, six a probe, of every probe in one array (858 layers of 32x32 and 1024 of 128x128 with mips
+// at Autopolis). The single cubes and the sets of up to 64 layers GT7 draws again as it needs them
+// don't match; the 64 is a heuristic, from the pictures seen on one PC.
+constexpr bool IsBakedProbeArrayShape(bool depth, std::uint32_t width, std::uint32_t height,
+                                      std::uint32_t layers, std::uint32_t samples) {
+    return !depth && width == height && width >= 8 && width <= 512 && layers > 64 && samples == 1;
+}
+
 // GFX-GT7-454: GT7 has two such maps on a track: the circuit's own (5120 at Lago Maggiore) and one of the whole
 // surroundings (2048), which the hills read with one plain sample: a texel is metres wide there, and a tree's shadow
 // became a blurred square. The shaders read it by fractions of its size, so the picture alone grows, four times each way
