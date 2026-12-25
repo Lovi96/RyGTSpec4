@@ -927,6 +927,10 @@ private:
     u64 graphics_fences_made{};
     std::atomic<u64> graphics_fences_ran{};
     std::array<u64, 32> last_graphics_fence{};
+    /// PERF-SGT-500: and each queue's last one of the compute queue's (AsyncCompute::Defer), for one with the graphics.
+    std::array<u64, 32> last_lane_fence{};
+    u64 AfterLaneFences(bool compute_queue, u64 same_label) noexcept;
+    void WatchGridOrder(bool compute_queue, Common::UniqueFunction<void>& signal) noexcept;
     tsl::robin_map<VAddr, u64, Common::AddressHash> last_label_fence;
     /// PERF-SGT-496: what a pending fence waits for on the second queue, and whose fence it is.
     struct FenceSide {

@@ -53,6 +53,10 @@ bool CullQueue() {
     return on;
 }
 
+/// PERF-SGT-500: the first program of GT7's depth grid; it clears the lists. Its ring runs nothing but the grid and what the
+/// game does with its answer.
+constexpr u64 kGridProgram = 0x5ddb85fd;
+
 /// Compared within a run (RYGT_VR_AB=c): on the other side its work goes with the graphics, and is noted there.
 bool QueueRests(u32 queue) {
     return !RytyVr::Ab::Side('c') && queue == AsyncCompute::cull_queue.load(std::memory_order_relaxed);
@@ -60,7 +64,7 @@ bool QueueRests(u32 queue) {
 
 u32 CurrentAsyncQueue() {
     const u32 queue = AmdGpu::t_guest_queue;
-    if (queue == AsyncCompute::RainLane) {
+    if (queue == AsyncCompute::RainLane || queue == AsyncCompute::GridLane) {
         return queue;
     }
     if (AsyncQueues() == 0) {
@@ -79,7 +83,30 @@ bool AsyncOn() {
     return AsyncCompute::enabled.load(std::memory_order_relaxed) && !AsyncCompute::resting.load(std::memory_order_relaxed) &&
            RytyVr::SceneRuns();
 }
+
+/// PERF-SGT-500: the lane of the depth grid for a job of its ring that does not go there now, else 0: where the main list has
+/// it is noted all the same, for the first one that does.
+u32 GridRing() {
+    const u32 queue = AmdGpu::t_guest_queue;
+    return queue != 0 && queue == AsyncCompute::grid_ring.load(std::memory_order_relaxed) ? AsyncCompute::GridLane : 0;
+}
 } // namespace
+
+bool AsyncCompute::GridLaneOn() {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_GRID_LANE");
+        return !(env && env[0] == '0') && !RytyVr::Requested(); // (not tried in a headset)
+    }();
+    return on;
+}
+
+bool AsyncCompute::GridLaneChecked() {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_GRID_LANE");
+        return env && env[0] == '2';
+    }();
+    return on;
+}
 
 void NativeRenderer::StartAsync() {
     if (AsyncCompute::Asked() == '0' || !r.instance.GetAsyncComputeQueue() ||
@@ -185,9 +212,14 @@ void NativeRenderer::NoteGraphicsUseIn(VAddr address, u64 size) {
     if (size > (64ull << 20)) {
         return; // an unbounded descriptor says nothing
     }
+    const bool grids = CurrentAsyncQueue() == AsyncCompute::GridLane || GridRing() != 0;
     for (auto& range : async_ranges) {
         if (address < range.end && range.begin < address + size) {
             range.used = r.scheduler.CurrentTick();
+            if (range.exact && !grids && !std::exchange(range.shared, true)) {
+                LOG_INFO(Render_Vulkan, "PERF-SGT-500: {:#x}+{:#x} is used outside the depth grid, which writes {:#x} to {:#x}: checked by blocks again",
+                            address, size, range.begin, range.end);
+            }
         }
     }
 }
@@ -196,6 +228,74 @@ bool NativeRenderer::AsyncWriteOk(VAddr address, u64 size, u64& wait) {
     if (InPerFrameMemory(address, size)) {
         return true;
     }
+    return CurrentAsyncQueue() == AsyncCompute::GridLane ? AsyncExactOk(address, size, wait) : AsyncBlocksOk(address, size, wait);
+}
+
+/// A place written for the first time: who used it is not known, so this time the job goes with the graphics.
+void NativeRenderer::AddAsyncRange(VAddr begin, VAddr end, bool exact) {
+    if (async_ranges.size() >= 48) {
+        async_ranges.erase(std::ranges::find(async_ranges, false, &AsyncRange::exact)); // (few are, and those stay)
+    }
+    async_ranges.push_back({begin, end, r.scheduler.CurrentTick(), exact});
+    async_lowest = std::min(async_lowest, begin);
+    async_highest = std::max(async_highest, end);
+    async_blocks = {}; // PERF-GT7-766
+    for (const auto& range : async_ranges) {
+        const u64 first = range.begin >> AsyncBlockShift, last = (range.end - 1) >> AsyncBlockShift;
+        if (last - first >= 4095) {
+            async_blocks.fill(~u64{0});
+            break;
+        }
+        for (u64 block = first; block <= last; ++block) {
+            async_blocks[(block >> 6) & 63] |= u64{1} << (block & 63);
+        }
+    }
+    async_why = "a range written for the first time";
+    ++async_stats.held;
+}
+
+/// PERF-SGT-500: the depth grid writes to a few places that stay where they are and that only its own jobs use, as far as was ever
+/// seen. But some have a neighbour of the graphics' in the same 256 KB (16 bytes, 256 bytes further on, for one). By blocks its
+/// jobs waited for the last picture's work on that, and in every seventh picture the whole call went with the graphics. So here to
+/// the byte, until something else uses the place: then by blocks again. A draw that remembers its buffers is not noted each time
+/// (BufferBindMemo), but once: each new place makes them all look again. With another race come other places, and the game has
+/// the old ones for something else: what the grid has not written to for a while is forgotten.
+bool NativeRenderer::AsyncExactOk(VAddr address, u64 size, u64& wait) {
+    constexpr u64 AWhile = 1000; // pictures
+    const VAddr end = address + size;
+    const auto old = [&](const AsyncRange& range) { return range.exact && range.written + AWhile < frame; };
+    const auto at = std::ranges::find_if(async_ranges, [&](const AsyncRange& range) {
+        return range.exact && !old(range) && range.begin <= address && end <= range.end;
+    });
+    if (at == async_ranges.end()) {
+        std::erase_if(async_ranges, old);
+        if (std::ranges::count(async_ranges, true, &AsyncRange::exact) >= 16) {
+            return AsyncBlocksOk(address, size, wait);
+        }
+        ++buffer_generation;
+        ++buffer_hard_generation;
+        AddAsyncRange(address, end, true);
+        async_ranges.back().written = frame;
+        return false;
+    }
+    at->written = frame;
+    if (at->shared) {
+        return AsyncBlocksOk(address, size, wait);
+    }
+    if (r.scheduler.IsFree(at->used)) {
+        return true;
+    }
+    if (at->used >= r.scheduler.CurrentTick()) {
+        async_why = "the graphics list uses what it writes";
+        ++async_stats.held;
+        return false;
+    }
+    wait = std::max(wait, at->used);
+    async_job_side = std::max(async_job_side, r.scheduler.GetWorkSemaphore()->SideNeeded(at->used)); // PERF-SGT-496
+    return true;
+}
+
+bool NativeRenderer::AsyncBlocksOk(VAddr address, u64 size, u64& wait) {
     if (Ctx().side.open && !RegionOver(address, size) && !ListedInPlace(address, size)) {
         async_why = "a region would be made while a list for the second queue is open"; // PERF-SGT-496: it may take one in
         ++async_stats.region;
@@ -232,31 +332,12 @@ bool NativeRenderer::AsyncWriteOk(VAddr address, u64 size, u64& wait) {
     if (known) {
         return true;
     }
-    // First seen: who used it is not known, so this time it goes with the graphics.
-    if (async_ranges.size() >= 48) {
-        async_ranges.erase(async_ranges.begin());
-    }
-    async_ranges.push_back({address, address + size, r.scheduler.CurrentTick()});
-    async_lowest = std::min(async_lowest, address);
-    async_highest = std::max(async_highest, address + size);
-    async_blocks = {}; // PERF-GT7-766
-    static_assert(Block == u64{1} << AsyncBlockShift);
-    for (const auto& range : async_ranges) {
-        if ((range.end - range.begin) >> AsyncBlockShift >= 4096) {
-            async_blocks.fill(~u64{0});
-            break;
-        }
-        for (u64 block = range.begin >> AsyncBlockShift; block < range.end >> AsyncBlockShift; ++block) {
-            async_blocks[(block >> 6) & 63] |= u64{1} << (block & 63);
-        }
-    }
+    AddAsyncRange(address, address + size, false);
 #ifdef RYGT_VR_DEV
     if (static u32 shown = 0; shown++ % 600 < 30) {
         std::fprintf(stderr, "[ring] first %llx +%llx frame %llu known %zu\n", (unsigned long long)address, (unsigned long long)size, (unsigned long long)frame, async_ranges.size());
     }
 #endif
-    async_why = "a range written for the first time";
-    ++async_stats.held;
     return false;
 }
 
@@ -301,8 +382,16 @@ bool NativeRenderer::AsyncPictureOk(const Shader::ImageResource& image, const Sh
     }
     const auto& made = entry->image->Desc();
     async_why = "a large picture";
-    const bool four_maps = made.width == ::Native::cascade_side && made.height == ::Native::cascade_side && made.layers == 4 && made.mips == 1;
+    const bool four_maps = ::Native::IsSunMap(made.width, made.height, made.layers, made.mips);
     if (made.samples > 1 || ((made.width > 256 || made.height > 256) && !four_maps)) {
+        // PERF-SGT-499: once for each, so that a log tells which picture keeps a job, and what waits for it, with the graphics.
+        static std::vector<std::pair<u64, VAddr>> said;
+        if (const std::pair<u64, VAddr> one{cs.pgm_hash, tsharp.Address()};
+            said.size() < 16 && std::ranges::find(said, one) == said.end()) {
+            said.push_back(one);
+            LOG_WARNING(Render_Vulkan, "PERF-SGT-499: program {:#x} stays with the graphics for a picture of {}x{}, {} layers, {} mips",
+                        cs.pgm_hash, made.width, made.height, made.layers, made.mips);
+        }
         return false; // not shared between the queues
     }
     async_why = "a picture with work to do";
@@ -315,8 +404,17 @@ bool NativeRenderer::AsyncPictureOk(const Shader::ImageResource& image, const Sh
         return false;
     }
     const u64 uploaded = entry->upload_frame.load(std::memory_order_relaxed);
-    const u64 filled = std::max({entry->made_frame, entry->written_frame.load(std::memory_order_relaxed),
-                                 uploaded == UINT64_MAX ? u64{0} : uploaded});
+    const u64 brought = std::max(entry->made_frame, uploaded == UINT64_MAX ? u64{0} : uploaded);
+    const u64 written = entry->written_frame.load(std::memory_order_relaxed);
+    // PERF-SGT-499: the list that last drew into it is with the card already. So behind that one, and not behind the rest of
+    // its frame: GT7's particles read the sun's shadow maps, drawn at a frame's start, and the game cannot finish the next
+    // frame before they answer.
+    if (const u64 tick = entry->written_tick.load(std::memory_order_relaxed);
+        written > brought && tick != 0 && tick < r.scheduler.CurrentTick()) {
+        wait = std::max(wait, tick);
+        return true;
+    }
+    const u64 filled = std::max(brought, written);
     async_why = "a picture filled in this frame";
     for (const auto& [at, tick] : {async_frames[1], async_frames[0]}) { // the older one first
         if (filled < at && tick < r.scheduler.CurrentTick()) {
@@ -346,6 +444,12 @@ bool NativeRenderer::AsyncShaderOk(const Shader::Info& cs, u64& wait) {
             buffer.buffer_type == Shader::BufferType::SharedMemory) {
             continue;
         }
+        if (buffer.buffer_type == Shader::BufferType::GdsBuffer && AmdGpu::t_guest_queue == AsyncCompute::GridLane) {
+            if (!AsyncCountersOk(wait)) { // PERF-SGT-500
+                return false;
+            }
+            continue;
+        }
         if (buffer.IsSpecial()) {
             async_why = buffer.buffer_type == Shader::BufferType::GdsBuffer ? "the global counters"
                                                                            : "another special buffer";
@@ -366,8 +470,29 @@ bool NativeRenderer::AsyncShaderOk(const Shader::Info& cs, u64& wait) {
     return true;
 }
 
+bool NativeRenderer::AsyncCountersOk(u64& wait) {
+    const u64 used = gds_ticks[0];
+    if (used >= r.scheduler.CurrentTick()) {
+        async_why = "the graphics list uses the global counters";
+        ++async_stats.held;
+        return false;
+    }
+    wait = std::max(wait, used);
+    return true;
+}
+
+bool NativeRenderer::AsyncCopyOk(const AsyncCopy& copy, u64& wait) {
+    if ((copy.dst_gds || copy.src_gds) && !AsyncCountersOk(wait)) {
+        return false;
+    }
+    if (!copy.src_gds && !AsyncRangeOk(copy.src, copy.size, wait)) {
+        return false;
+    }
+    return copy.dst_gds || (AsyncRangeOk(copy.dst, copy.size, wait) && AsyncWriteOk(copy.dst, copy.size, wait));
+}
+
 NativeRenderer::AsyncScope::AsyncScope(NativeRenderer& native_, const Shader::Info* cs,
-                                       VAddr address, u64 size)
+                                       VAddr address, u64 size, const AsyncCopy* copy)
     : native{native_} {
     if (!native.async || native.in_async) {
         return;
@@ -393,6 +518,11 @@ NativeRenderer::AsyncScope::AsyncScope(NativeRenderer& native_, const Shader::In
         LOG_WARNING(Render_Vulkan, "PERF-GT7-756: the culling is guest queue {}", now);
         AsyncCompute::cull_queue.store(now, std::memory_order_relaxed);
         native.async_after[now] = native.r.scheduler.CurrentTick();
+    }
+    if (const u32 now = AmdGpu::t_guest_queue; cs && cs->pgm_hash == kGridProgram && now != 0 && now < AsyncCompute::GridLane &&
+                                               now != AsyncCompute::grid_ring.load(std::memory_order_relaxed)) {
+        LOG_WARNING(Render_Vulkan, "PERF-SGT-500: the depth grid is guest queue {}", now);
+        AsyncCompute::grid_ring.store(now, std::memory_order_relaxed);
     }
     if (cs) RYVR_TIME('p', u64(AmdGpu::t_guest_queue) << 48 | (cs->pgm_hash & 0xffffffff));
     for (size_t i = 0; cs && i < AsyncCompute::RainPrograms.size(); ++i) { // PERF-GT7-723
@@ -436,6 +566,14 @@ NativeRenderer::AsyncScope::AsyncScope(NativeRenderer& native_, const Shader::In
     if (queue == 0 || !AsyncOn() || QueueRests(queue)) {
         return;
     }
+    if (queue == AsyncCompute::GridLane) {
+        // What the ring had on the second queue before this lane took it over. A list still open there goes out now: a lane
+        // never waits for one (see vk_rasterizer_native_second_queue.cpp).
+        if (native.Ctx().side.open) {
+            native.SendSide();
+        }
+        native.async_side_after[queue] = std::max(native.async_side_after[queue], native.SideOf(AmdGpu::t_guest_dispatch.queue));
+    }
     // What this queue did or waits for among the graphics work: submitted, the list waits for it on
     // the GPU; still being recorded, this goes after it there.
     auto& scheduler = native.r.scheduler;
@@ -460,7 +598,7 @@ NativeRenderer::AsyncScope::AsyncScope(NativeRenderer& native_, const Shader::In
 #endif
         static std::vector<std::pair<u64, const char*>> said;
         const std::pair<u64, const char*> line{cs ? cs->pgm_hash : 0, how};
-        if (said.size() < 64 && std::ranges::find(said, line) == said.end()) {
+        if (said.size() < 128 && std::ranges::find(said, line) == said.end()) {
             said.push_back(line);
             LOG_WARNING(Render_Vulkan, "PERF-GT7-318: queue {} program {:#x}: {}", queue, line.first, how);
         }
@@ -474,8 +612,10 @@ NativeRenderer::AsyncScope::AsyncScope(NativeRenderer& native_, const Shader::In
         return;
     }
     u64 wait = pending ? after : 0;
-    if ((cs && !native.AsyncShaderOk(*cs, wait)) || !native.AsyncRangeOk(address, size, wait) ||
-        (!cs && !native.AsyncWriteOk(address, size, wait))) {
+    const bool fits = copy ? native.AsyncCopyOk(*copy, wait)
+                           : (!cs || native.AsyncShaderOk(*cs, wait)) && native.AsyncRangeOk(address, size, wait) &&
+                                 (cs || native.AsyncWriteOk(address, size, wait));
+    if (!fits) {
         told(native.async_why);
         return;
     }
@@ -490,9 +630,9 @@ NativeRenderer::AsyncScope::AsyncScope(NativeRenderer& native_, const Shader::In
 NativeRenderer::AsyncScope::~AsyncScope() {
     if (entered) {
         native.SwapAsync(false);
-    } else if (queue != 0) {
+    } else if (const u32 of = queue != 0 ? queue : GridRing(); of != 0) {
         const u64 tick = native.r.scheduler.CurrentTick();
-        native.async_after[queue] = native.Ctx().stream.list ? tick : tick - 1;
+        native.async_after[of] = native.Ctx().stream.list ? tick : tick - 1;
     }
 }
 
@@ -649,7 +789,7 @@ void NativeRenderer::WaitForAsync(SubmitInfo& info) {
 }
 
 void NativeRenderer::AsyncWaitsFor(u64 tick) {
-    if (const u32 queue = AsyncQueueNow(); queue != 0) {
+    if (const u32 queue = async ? (CurrentAsyncQueue() != 0 ? CurrentAsyncQueue() : GridRing()) : 0; queue != 0) {
         async_after[queue] = std::max(async_after[queue], tick);
     }
 }
@@ -662,6 +802,11 @@ void NativeRenderer::AsyncAfterSide(u64 value) {
 
 u32 NativeRenderer::AsyncQueueNow() const {
     return async ? CurrentAsyncQueue() : 0;
+}
+
+u32 NativeRenderer::AsyncOrderQueue() const {
+    const u32 queue = AsyncQueueNow();
+    return queue != 0 || !async ? queue : GridRing();
 }
 
 u64 NativeRenderer::AsyncFenceValue() {

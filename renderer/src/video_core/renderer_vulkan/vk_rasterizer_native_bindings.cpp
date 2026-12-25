@@ -271,6 +271,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             switch (desc.buffer_type) {
             case Shader::BufferType::GdsBuffer:
                 info = {Handle<VkBuffer_T>(gds->NativeHandle()), 0, gds->Size()};
+                gds_ticks[size_t(in_async)] = r.scheduler.CurrentTick(); // PERF-SGT-500
                 break;
             case Shader::BufferType::Flatbuf: {
                 const u32 size = static_cast<u32>(stage.flattened_ud_buf.size() * sizeof(u32));

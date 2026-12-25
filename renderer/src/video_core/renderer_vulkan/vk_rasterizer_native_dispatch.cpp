@@ -943,8 +943,8 @@ void NativeRenderer::DispatchDirect() {
     BindStagesStable(pipeline->GetStages(), regs, true, b);
     WritebacksAfterSide(b);
     if (in_async && std::ranges::any_of(b.sampled, [](const Native::ImageEntry* e) {
-            const bool four_maps = e && e->info.size.width == ::Native::cascade_side && e->info.size.height == ::Native::cascade_side &&
-                                   e->info.resources.layers == 4 && e->info.resources.levels == 1; // PERF-GT7-399
+            const bool four_maps = e && ::Native::IsSunMapSide(e->info.size.width) && e->info.size.height == e->info.size.width &&
+                                   e->info.resources.layers == 4 && e->info.resources.levels == 1; // PERF-GT7-399, PERF-SGT-499
             return e && (((e->info.size.width > 256 || e->info.size.height > 256) && !four_maps) ||
                          e->needs_upload.load(std::memory_order_relaxed));
         })) { // PERF-GT7-318: not the picture AsyncPictureOk looked at

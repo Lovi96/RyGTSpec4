@@ -201,6 +201,8 @@ public:
     /// before that one it was written in (0: none).
     std::atomic<u64> written_frame{0};
     std::atomic<u64> written_frame_before{0};
+    /// PERF-SGT-499: the scheduler's tick of the list that last wrote it (0: none).
+    std::atomic<u64> written_tick{0};
     /// FIX-SGT-048: the frame a draw into it was last skipped for want of its pipeline, and
     /// whether a shader has read it in a frame whose draws into it were all skipped (from then
     /// on, the pipelines of skipped draws into it are built first).

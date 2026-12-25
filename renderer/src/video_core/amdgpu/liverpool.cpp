@@ -61,6 +61,7 @@
 #include "video_core/renderer_vulkan/stage_contents.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "core/libraries/system/systemservice.h"
+#include "ryty_gpu/gt7_late_frames.h"
 #include "ryty_gpu/ryty_diag.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_ab.h"
@@ -173,6 +174,24 @@ static void WriteDeferredFence(void* address, const void* data, u32 num_bytes) {
 #else
     writeback();
 #endif
+}
+
+/// PERF-GT7-395: at a frame's end interrupt, whether the game hears of it once all is decoded: by `signal`, then.
+/// Not in ProcessGraphics: a branch more there and its profile (pgo/renderer.profdata) no longer fits (PERF-SGT-498).
+template <typename Signal>
+[[gnu::noinline]] static bool EndsEarlyAtDecode(const void* pipe, const void* renderer, InterruptSelect interrupt,
+                                                u64 eop_submit, const Signal& signal) noexcept {
+    if (!pipe || !renderer || interrupt == InterruptSelect::None || !Vulkan::Gt7LateFrames::EndsAtDecode() ||
+        !Vulkan::Gt7LateFrames::TakeEarlyEnd()) {
+        return false;
+    }
+    {
+        std::scoped_lock lock{g_early_end_mutex};
+        g_early_end_submit = eop_submit;
+        g_early_end = signal;
+    }
+    g_end_at_decode = true;
+    return true;
 }
 
 // PERF-095 (opt-in, SHADGT_LAZY_ASC_EPOCH=1): a compute-queue submission or wait only bumps the
@@ -3518,21 +3537,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 // PERF-GT7-395: a stereo frame's end already when all of it is decoded. The game has its next
                 // frame built and only waited to submit it. Nothing of this frame is given back before the GPU
                 // is done with it (PERF-GT7-316); prepared draws stay until the recorder has used them.
-                const bool at_decode = draw_pipe && rasterizer && event.int_sel.Value() != InterruptSelect::None &&
-                                       Vulkan::RytyVr::EndsAtDecode() && Vulkan::RytyVr::TakeEarlyFrameEnd();
-                if (at_decode) {
-                    std::scoped_lock lock{g_early_end_mutex};
-                    g_early_end_submit = eop_submit;
-                    g_early_end = [event, eop_submit] {
+                const bool at_decode = EndsEarlyAtDecode(
+                    draw_pipe.get(), rasterizer, event.int_sel.Value(), eop_submit, [event, eop_submit] {
                         event.SignalFence(
                             [](void* address, u64 data, u32 num_bytes) { WriteDeferredFence(address, &data, num_bytes); },
                             [eop_submit] {
                                 NoteEop(eop_submit);
                                 Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop);
                             });
-                    };
-                    g_end_at_decode = true;
-                }
+                    });
+
                 // PERF-031: fences are signaled in order behind the recorded work.
                 RecordLabelWrite(
                     reinterpret_cast<VAddr>(event.Address<u32>()),
@@ -3543,9 +3557,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         // done with it; the game waits for the GPU before it builds another.
                         const bool early = at_decode || (rasterizer &&
                                            event.int_sel.Value() != InterruptSelect::None &&
-                                           Vulkan::RytyVr::TakeEarlyFrameEnd());
+                                           Vulkan::Gt7LateFrames::TakeEarlyEnd());
                         if (early) {
-                            Vulkan::RytyVr::FrameEndRecorded(*rasterizer);
+                            Vulkan::Gt7LateFrames::EndRecorded(*rasterizer);
                         }
                         if (at_decode) {
                             retire_prepared();
@@ -3572,7 +3586,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                 [event, eop_submit, retire_prepared, early] {
                                     if (early) {
                                         SignalEarlyEnd(eop_submit);
-                                        Vulkan::RytyVr::FrameEndOnGpu();
+                                        Vulkan::Gt7LateFrames::EndOnGpu();
                                         return;
                                     }
                                     retire_prepared();
@@ -3595,7 +3609,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                 true); // D5: EOP submits; labels before it ride along
                         if (early && !deferred) {
                             SignalEarlyEnd();
-                            Vulkan::RytyVr::FrameEndOnGpu();
+                            Vulkan::Gt7LateFrames::EndOnGpu();
                         } else if (!deferred) {
                             if (rasterizer) {
                                 rasterizer->OnFence(Vulkan::Rasterizer::DrainSource::GfxEop);
@@ -4374,12 +4388,32 @@ static bool OnlyRain(std::span<const u32> acb) {
     return found;
 }
 
+[[gnu::noinline]] u8 Liverpool::GridLane(u32 vqid, u8 lane, bool nested) noexcept {
+    if (nested || lane != 0 || vqid + 1 != Vulkan::AsyncCompute::grid_ring.load(std::memory_order_relaxed) || !draw_pipe) {
+        return lane; // (a nested command buffer goes where the one that calls it goes)
+    }
+    const bool now = Vulkan::Gt7LateFrames::EndsAtDecode() && Vulkan::AsyncCompute::GridLaneOn() && Vulkan::RytyVr::SceneRuns();
+    if (now) {
+        if (!grid_in_lane) {
+            // The ring's calls before this one stand among the graphics' jobs, and none of them is to be overtaken.
+            fast_after = std::max(fast_after, draw_pipe->PushedJobs());
+        }
+        // "This call is done" goes with the call. PERF-GT7-723 leaves a queue's own last label with the graphics, for of the
+        // rain's queue only a part is in a lane. Here it overtook four labels that lie in the call's own memory: the game had
+        // used that again when they were written (a crash in its "PCL Event" thread, 2026-12-24).
+        asc_last_labels[(vqid + 1) & 63] = ~VAddr{0};
+    }
+    grid_in_lane = now;
+    return now ? u8(Vulkan::AsyncCompute::GridLane) : u8{0};
+}
+
 template <bool is_indirect>
 Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     FIBER_ENTER(acb_task_name[vqid]);
     auto& queue = asc_queues[{vqid}];
     const u8 outer_lane = asc_lanes[(vqid + 1) & 63];
     SCOPE_EXIT { asc_lanes[(vqid + 1) & 63] = outer_lane; };
+    asc_lanes[(vqid + 1) & 63] = GridLane(vqid, outer_lane, is_indirect); // PERF-SGT-500
     if (OnlyRain(acb)) {
         asc_lanes[(vqid + 1) & 63] = Vulkan::AsyncCompute::RainLane;
     }

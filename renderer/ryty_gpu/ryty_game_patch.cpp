@@ -58,6 +58,7 @@
 #include "core/memory.h"
 #include "ryty_gpu/native/cascade_side.h"
 #include "ryty_gpu/native/entry_hook.h"
+#include "ryty_gpu/gt7_late_frames.h" // PERF-SGT-498
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_places.h" // FEAT-GT7-821
 #include "ryty_gpu/ryty_wheel.h"
@@ -10756,6 +10757,7 @@ void RytyApplyGamePatches() {
     InstallGt7RivalCars(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));  // DIAG-GT7-808
     InstallGt7ShapePump(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));  // PERF-GT7-260
     Gt7RaceRateHooks::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // FEAT-GT7-317
+    Vulkan::Gt7LateFrames::Install(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // PERF-SGT-498, after it
     InstallGtsRaceStartSignal(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-006
     InstallGt7CpuOcclusion(reinterpret_cast<u8*>(GetModuleHandleA(nullptr))); // GAME-003
     InstallGt7JobIdle(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));      // GAME-008

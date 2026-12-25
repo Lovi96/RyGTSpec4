@@ -194,6 +194,9 @@ public:
     void AsyncAfterSide(u64 value);
     /// The guest queue whose job runs, if its work may go to the compute queue, else 0.
     u32 AsyncQueueNow() const;
+    /// PERF-SGT-500: whose signals the running job's stand in line with: that queue's, or the depth grid's lane for its ring
+    /// while it goes with the graphics; 0: only the graphics'.
+    u32 AsyncOrderQueue() const;
     /// The compute value a fence of that queue waits for; 0: it waits for the graphics work.
     u64 AsyncFenceValue();
     AsyncCompute* Async() const {
@@ -2782,6 +2785,9 @@ private:
     struct AsyncRange {
         VAddr begin, end;
         u64 used;
+        bool exact = false;  ///< PERF-SGT-500: the depth grid's, to the byte; the others' are whole blocks (PERF-GT7-399)
+        bool shared = false; ///< and work that is not the grid's has used it
+        u64 written = 0;     ///< and the last picture in which the grid wrote there
     };
     std::vector<AsyncRange> async_ranges;
     VAddr async_lowest = ~VAddr{0}, async_highest = 0;
@@ -2804,6 +2810,9 @@ private:
     }
     void NoteGraphicsUseIn(VAddr address, u64 size);
     bool AsyncWriteOk(VAddr address, u64 size, u64& wait);
+    bool AsyncBlocksOk(VAddr address, u64 size, u64& wait);
+    bool AsyncExactOk(VAddr address, u64 size, u64& wait);
+    void AddAsyncRange(VAddr begin, VAddr end, bool exact);
     bool AsyncPictureOk(const Shader::ImageResource& image, const Shader::Info& cs, u64& wait);
     /// What the graphics list copied from guest memory into regions, until the GPU is past it: the
     /// renderer's own work, which the guest's labels know nothing of.
@@ -2820,10 +2829,20 @@ private:
     void SwapAsync(bool to_async);
     bool AsyncRangeOk(VAddr address, u64 size, u64& wait);
     bool AsyncShaderOk(const Shader::Info& cs, u64& wait);
-    /// Around one dispatch or fill: recorded into the compute list where that is possible.
+    /// PERF-SGT-500: a copy of the game's, from or to memory or the global counters.
+    struct AsyncCopy {
+        VAddr dst, src;
+        u64 size;
+        bool dst_gds, src_gds;
+    };
+    bool AsyncCopyOk(const AsyncCopy& copy, u64& wait);
+    /// Whether a lane may use the global counters now: behind the last graphics list that did.
+    bool AsyncCountersOk(u64& wait);
+    /// Around one dispatch, fill or copy: recorded into the compute list where that is possible.
     class AsyncScope {
     public:
-        AsyncScope(NativeRenderer& native, const Shader::Info* cs, VAddr address = 0, u64 size = 0);
+        AsyncScope(NativeRenderer& native, const Shader::Info* cs, VAddr address = 0, u64 size = 0,
+                   const AsyncCopy* copy = nullptr);
         ~AsyncScope();
         AsyncScope(const AsyncScope&) = delete;
         AsyncScope& operator=(const AsyncScope&) = delete;
@@ -2835,6 +2854,8 @@ private:
     };
     std::unique_ptr<Native::ImageRegistry> registry;
     std::unique_ptr<Native::Rhi::Buffer> gds;
+    /// PERF-SGT-500: the scheduler's tick of the last list that used it: [0] the graphics' lists, [1] the lanes'.
+    std::array<u64, 2> gds_ticks{};
     std::unique_ptr<Native::Rhi::Buffer> lds;
     std::unique_ptr<Native::Rhi::Buffer> lds_async; // PERF-GT7-318: the compute queue's
     /// FIX-SGT-314: the guest's occlusion queries, one Vulkan query and one 32-bit predicate

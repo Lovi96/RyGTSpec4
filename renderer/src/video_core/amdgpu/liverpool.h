@@ -677,6 +677,9 @@ private:
         const u32 lane = asc_lanes[(vqid + 1) & 63];
         return lane ? lane : vqid + 1;
     }
+    /// PERF-SGT-500: the lane of a call on this queue, whose lane was `lane`: that of GT7's depth grid, if it is on its ring.
+    u8 GridLane(u32 vqid, u8 lane, bool nested) noexcept;
+    bool grid_in_lane{}; ///< PERF-SGT-500: the last call on that ring went there. Command thread only.
     std::array<u8, 64> asc_lanes{};          ///< by queue: the lane its open command buffer goes to, 0: none
     std::array<VAddr, 64> asc_last_labels{}; ///< by queue: the last label of its other command buffers
     u64 fast_after{}; ///< PERF-GT7-398: jobs that come before the fast lane's next

@@ -270,6 +270,7 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
         }
     }
     written->write_version.store(version, std::memory_order_relaxed);
+    written->written_tick.store(r.scheduler.CurrentTick(), std::memory_order_relaxed); // PERF-SGT-499
     // FIX-198: the frames it was drawn in.
     if (const u64 last = written->written_frame.load(std::memory_order_relaxed); last != frame) {
         written->written_frame_before.store(last, std::memory_order_relaxed);

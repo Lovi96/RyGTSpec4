@@ -32,6 +32,15 @@ public:
     /// PERF-GT7-723: the rain's simulation counts as a guest queue of its own (the game uses eight): the rain around
     /// the car, the drops on the windows (new ones, their way, their sorting).
     static constexpr u32 RainLane = 31;
+    /// PERF-SGT-500 (SHADGT_GRID_LANE=0: off; 2: on, and the order of its signals is checked): so does the queue of GT7's depth grid while a race hands its pictures over early
+    /// (PERF-SGT-498). The game cannot finish a picture before the grid's answer, and asks for it with all of the last picture
+    /// still before the card. The second queue's lists (PERF-SGT-496) come behind that; a lane takes along what its jobs need
+    /// beforehand and waits only for work on the same memory. At other times the second queue is the better place: all graphics
+    /// work waits for the lanes before it.
+    static constexpr u32 GridLane = 30;
+    static inline std::atomic<u32> grid_ring{0}; ///< that queue (vqid + 1), found by its first program; 0: not yet
+    static bool GridLaneOn();
+    static bool GridLaneChecked(); ///< SHADGT_GRID_LANE=2: its signals are watched, too
     static constexpr std::array<u64, 4> RainPrograms{0x27914ee1, 0x323618e9, 0xa0a712ee, 0x092c91ee};
     /// PERF-GT7-756: the guest queue of the culling; the rain comes in the same submits. Its label "this submit is done"
     /// must wait for rain work that went with the graphics too: told before it, the game used the memory again while the

@@ -27,6 +27,7 @@
 #ifdef RYTY_GPU
 #include "ryty_gpu/gt7_car_sign.h"
 #endif
+#include "ryty_gpu/gt7_late_frames.h"
 #include "ryty_gpu/ryty_diag.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_times.h"
@@ -2461,7 +2462,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     WaitGpuIdle();
     RYVR_TIME('D', liverpool->IsGpuIdle() ? 0 : 1);
     // PERF-GT7-395: a stereo frame ends when it is decoded; the next one is not held until it is recorded.
-    if (!liverpool->IsGpuIdle() && !Vulkan::RytyVr::EndsAtDecode()) {
+    if (!liverpool->IsGpuIdle() && !Vulkan::Gt7LateFrames::EndsAtDecode()) {
         submission_lock = true;
     }
     liverpool->SubmitDone();
