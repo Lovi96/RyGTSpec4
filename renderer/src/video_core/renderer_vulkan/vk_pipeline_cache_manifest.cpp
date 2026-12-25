@@ -63,8 +63,8 @@ void PipelineCache::WarmComputePipelines(std::stop_token stop) {
 }
 
 // FIX-GT7-897: see vk_driver_base_guard.h. The recipes say how to make the pipelines before the game
-// asks for any; they are made without the heap, so with bindless on (GT7 on a monitor) there is
-// nothing to ask, and the generation base.txt names is used.
+// asks for any; with bindless on (GT7 on a monitor) they are not asked here (FIX-SGT-506 builds them
+// ahead, no more), and the generation base.txt names is used.
 void PipelineCache::CheckDriverBase() {
     if (!Common::IsGt7() || instance.GetVendorID() != 0x10de || instance.IsPipelineBinarySupported() ||
         !PipelineCacheFiles::On(instance)) {

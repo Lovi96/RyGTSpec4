@@ -287,6 +287,8 @@ public:
     /// and returns without waiting for it; TakeComputeDeferred then says the recorder must look
     /// it up again at the dispatch.
     const ComputePipeline* GetComputePipeline(bool select_ahead = false);
+    /// PERF-SGT-507: the recorder's, with the lookup lock held. A new pipeline is waited for without the lock.
+    const ComputePipeline* GetComputePipelineUnlocked();
     bool TakeComputeDeferred() {
         return std::exchange(compute_deferred, false);
     }

@@ -984,7 +984,7 @@ const ComputePipeline* Rasterizer::AcquireComputePipeline() {
     const ComputePipeline* pipeline;
     {
         std::scoped_lock lk{pipeline_cache.LookupMutex()};
-        pipeline = pipeline_cache.GetComputePipeline();
+        pipeline = pipeline_cache.GetComputePipelineUnlocked(); // PERF-SGT-507
         if (!pipeline) {
 #ifndef NDEBUG
             if (GeometryTrace::current) GeometryTrace::Record("compute_no_pipeline", GeometryTrace::current, 2);
