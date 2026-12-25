@@ -84,6 +84,17 @@ vk::ShaderModule PipelineCache::LoadStoredModule(u64 pgm_hash, size_t perm_idx,
     return CompileSPV(spv, instance.GetDevice(), instance.IsShaderObjectEnabled());
 }
 
+vk::ShaderModule PipelineCache::TakePrefetchedModule(u64 pgm_hash, size_t perm_idx) {
+    std::scoped_lock lk{prefetched_mutex};
+    const auto it = prefetched_modules.find(HashCombine(pgm_hash, u64{perm_idx}));
+    if (it == prefetched_modules.end()) {
+        return {};
+    }
+    const auto module = it->second;
+    prefetched_modules.erase(it);
+    return module;
+}
+
 // PERF-GT7-118: the module of a stored permutation, made on a store reader from the SPIR-V it
 // just read instead of on the command thread when a draw matches it: GT7's first race frame
 // matched ~700 stored programs and opened, read and turned each one into a module there, one

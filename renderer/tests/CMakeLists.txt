@@ -464,6 +464,12 @@ target_compile_features(shadgt_precompile_record_test PRIVATE cxx_std_23)
 target_link_libraries(shadgt_precompile_record_test PRIVATE GTest::gtest_main fmt::fmt xxHash::xxhash)
 gtest_discover_tests(shadgt_precompile_record_test)
 
+add_executable(shadgt_driver_base_guard_test test_driver_base_guard.cpp) # FIX-GT7-897
+target_include_directories(shadgt_driver_base_guard_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_driver_base_guard_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_driver_base_guard_test PRIVATE GTest::gtest_main fmt::fmt xxHash::xxhash)
+gtest_discover_tests(shadgt_driver_base_guard_test)
+
 add_executable(shadps4_shared_build_map_test test_shared_build_map.cpp)
 target_include_directories(shadps4_shared_build_map_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(shadps4_shared_build_map_test PRIVATE cxx_std_23)
@@ -624,6 +630,12 @@ target_include_directories(shadgt_gt7_race_clock_test PRIVATE ${CMAKE_SOURCE_DIR
 target_compile_features(shadgt_gt7_race_clock_test PRIVATE cxx_std_23)
 target_link_libraries(shadgt_gt7_race_clock_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadgt_gt7_race_clock_test)
+# PERF-SGT-501: GT7 hears of a frame's end before the card is done with it.
+add_executable(shadgt_gt7_late_frames_test test_gt7_late_frames.cpp)
+target_include_directories(shadgt_gt7_late_frames_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_gt7_late_frames_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_gt7_late_frames_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_gt7_late_frames_test)
 # PERF-GT7-332: which draws of GT7's stars may be left out.
 add_executable(shadgt_gt7_stars_test test_gt7_stars.cpp)
 target_include_directories(shadgt_gt7_stars_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)

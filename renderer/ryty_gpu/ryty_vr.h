@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <optional>
 #include <string_view>
@@ -62,6 +63,9 @@ void InstallGamePatches(u8* exe_base);
 /// The display refreshes per second the game gets in a race, for the headset (SHADGT_VR_RATE, 90), the
 /// race's steps made as long; 0: the rate of the settings (menus, replays, no headset).
 u32 RaceRefreshRate();
+/// The timer behind those refreshes, at each one: it was due then. How much later than usual the next one is to come, a few
+/// millionths of a second (SHADGT_VR_LOCK_CLOCK, DIAG-GT7-877).
+std::chrono::nanoseconds RaceTickShift(std::chrono::steady_clock::time_point due);
 
 /// The most pictures a second in a race: half the headset's refreshes with SHADGT_VR_HALF_RATE=1, each
 /// shown for two of them, so that motion is even where the full rate is out of reach. 0: no limit.
@@ -130,7 +134,12 @@ bool WantsFoveation();
 /// depth put the finished picture together: cheap, and coarse there turns every edge into blocks. From
 /// any thread.
 std::optional<vk::RenderingFragmentShadingRateAttachmentInfoKHR> PassRates(u32 width, u32 height,
-                                                                           u32 layers, bool depth);
+                                                                           u32 layers, bool depth, bool soft = false);
+/// PERF-GT7-845: whether a pixel program draws something so soft that one run for 2x2 pixels shows no difference: falling rain,
+/// some 36 layers of streaks over each pixel of the sharp view. Its outlines stay as fine as they are. Passes of both eyes only.
+bool SoftProgram(u32 hash);
+/// Whether a pass was given the rates of soft things (the sharp view's own pass then gets them too).
+bool IsSoftRates(const void* chained);
 
 #else
 
@@ -162,6 +171,9 @@ inline float MonitorAspect() {
 }
 inline u32 RaceRefreshRate() {
     return 0;
+}
+inline std::chrono::nanoseconds RaceTickShift(std::chrono::steady_clock::time_point) {
+    return {};
 }
 inline u32 RacePictureLimit() {
     return 0;
@@ -206,8 +218,11 @@ inline bool WantsFoveation() {
     return false;
 }
 inline std::optional<vk::RenderingFragmentShadingRateAttachmentInfoKHR> PassRates(u32, u32, u32,
-                                                                                  bool) {
+                                                                                  bool, bool = false) {
     return std::nullopt;
+}
+inline bool SoftProgram(u32) {
+    return false;
 }
 
 #endif

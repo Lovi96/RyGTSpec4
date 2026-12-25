@@ -65,6 +65,9 @@ struct NeoCodeUse {
 /// FIX-101: true when the code uses V_MAD_LEGACY_F32 or V_MAC_LEGACY_F32, whose translations
 /// before FIX-101 made NaN from 0 * Inf.
 [[nodiscard]] bool HasLegacyMad(std::span<const u32> code);
+/// FIX-GT7-830: true when the code compares with S_CMPK_*_U32 and a constant from 0x8000 on, which translations
+/// before FIX-GT7-830 took as a negative number.
+[[nodiscard]] bool HasHighUnsignedCompareConstant(std::span<const u32> code);
 /// SHD-005: whether the program stores to memory (buffer, image or GDS writes and atomics).
 [[nodiscard]] bool HasMemoryWrites(std::span<const u32> code);
 

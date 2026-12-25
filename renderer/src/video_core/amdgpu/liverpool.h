@@ -669,14 +669,21 @@ private:
                     const IndirectSgprs* indirect = nullptr);
     /// MT-005: set by the indexed direct draw packets for the next RecordDraw (its index offset).
     std::optional<u32> staged_index_offset;
+    /// PERF-GT7-837: the same for the other eye's draw, which may go into the one before; not for a world space HUD's.
+    std::optional<u32> join_index_offset;
     /// Waits for the recorder thread to finish, before the command thread uses the rasterizer.
     bool WaitsYieldToRecorder() const; ///< PERF-GT7-046
     bool InFastLane() const;
+    void ChooseCullLane();
+    u32 fast_cull{}; ///< PERF-GT7-836: the culling's queue while it is in the fast lane, else 0
     /// PERF-GT7-723: the queue the work being decoded counts for: vqid + 1, or RainLane.
     u32 GuestLane(u32 vqid) const {
         const u32 lane = asc_lanes[(vqid + 1) & 63];
         return lane ? lane : vqid + 1;
     }
+    /// PERF-SGT-500: the lane of a call on this queue, whose lane was `lane`: that of GT7's depth grid, if it is on its ring.
+    u8 GridLane(u32 vqid, u8 lane, bool nested) noexcept;
+    bool grid_in_lane{}; ///< PERF-SGT-500: the last call on that ring went there. Command thread only.
     std::array<u8, 64> asc_lanes{};          ///< by queue: the lane its open command buffer goes to, 0: none
     std::array<VAddr, 64> asc_last_labels{}; ///< by queue: the last label of its other command buffers
     u64 fast_after{}; ///< PERF-GT7-398: jobs that come before the fast lane's next

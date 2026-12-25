@@ -668,3 +668,50 @@ TEST(Gt7RaceRate, AStopIsNotALongPicture) {
 }
 
 } // namespace
+
+// FIX-GT7-906: a headset's race has 90 steps a second. ryty_vr.cpp (RaceTicks) counts since the last tick in
+// 1/(60 * rate) s; a replay gets a frame for each tick, turned back to it where the step went on past it.
+TEST(Gt7RaceRate, AHeadsetsReplayHasSixtyFramesASecond) {
+    constexpr u32 kRate = 90;
+    ReplayFrames replay;
+    u32 since = 0, frames = 0;
+    bool passes = false;
+    double now = 0, before = 0, last = 0;
+    float past = 0;
+    for (u32 step = 1; step <= 900; ++step) {
+        if (passes) {
+            before = now; // KeepCarsBefore
+        }
+        now = step / double(kRate);
+        since = since % kRate + 60;
+        const bool ticks = since >= kRate;
+        since -= ticks ? kRate : 0;
+        ASSERT_EQ(ticks && since > 0, passes) << step;
+        if (ticks) {
+            past = since / 60.0f;
+        }
+        passes = since + 60 > kRate;
+        replay.Step(ticks);
+        if (!replay.Due()) {
+            continue;
+        }
+        ++frames;
+        const double shown = now + (before - now) * past; // ReplayCar
+        if (frames > 1) {
+            EXPECT_NEAR(shown - last, 1.0 / 60, 1e-9) << step;
+        }
+        last = shown;
+    }
+    EXPECT_EQ(frames, 600u);
+}
+
+// FIX-GT7-906: frames a second times the way of a frame is the way of a second, for ghosts and replays.
+TEST(Gt7RaceRate, AHeadsetsPlayersKeepTheirSpeed) {
+    for (const u32 rate : {60u, 72u, 90u, 120u}) {
+        const double step = 1.001 / rate;
+        const PlayerShares ghost = HeadsetPlayer(rate, true); // an update a step, always the game's own length
+        EXPECT_NEAR(rate * ghost.ticks * (1.001 / 60) * ghost.steps, 1.001, 1e-6) << rate;
+        const PlayerShares replay = HeadsetPlayer(rate, false); // 60 updates a second, the length left by a race
+        EXPECT_NEAR(60 * replay.ticks * step * replay.steps, 1.001, 1e-6) << rate;
+    }
+}

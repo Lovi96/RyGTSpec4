@@ -49,6 +49,11 @@
 // Everything else, menus and replays among it, keeps 60. So do online races: everyone else in them
 // takes the game's own steps. The addresses are those of updates 1.71 and 1.73; all of the code is
 // checked before any of it changes, and another version is left as it is.
+//
+// FIX-GT7-895 (SHADGT_VR_RACE_PHYSICS): in a headset the steps, the race's clock and the effects are ryty_vr.cpp's, with a
+// fixed 90 steps a second as a rule. What counts its steps, or only suits the game's own, was left as it is there: the
+// pedals went 1.5 times too fast, light damage healed and the slipstream's path ended in two thirds of the time. So the
+// headset takes those corrections from here (Parts), and tells how long the steps are (HeadsetUpdate, HeadsetStep).
 namespace Gt7RaceRateHooks {
 
 using namespace RaceRateFrames;
@@ -132,6 +137,7 @@ struct Shared {
     // The tyres' leave out what comes to less than these in a picture.
     float least = 0.3f, least_light = 0.1f, least_far = 0.01f, least_ground = 0.001f;
     // Replays.
+    float play_ticks = 1, play_steps = 1;                 ///< `ticks` and `steps` for a player
     float frame_least = 0;                                ///< the length of a frame recorded, s, is
     float frame_most = std::numeric_limits<float>::max(); ///< held between these two
     // With each step the game mixes what it shows of the throttle and of the brake: this much of the old
@@ -148,6 +154,9 @@ using RefereeFn = void(PS4_SYSV_ABI*)(u8*, float);
 
 u8* g_game = nullptr; // where the eboot's address 0 is
 Shared* g_shared = nullptr;
+bool g_headset = false; ///< FIX-GT7-895: the headset's part of the hooks is in; g_installed stays false then
+bool g_headset_replay = false; ///< FIX-GT7-906: and that of the replays (either can be in without the other)
+bool g_passes_tick = false;    ///< FIX-GT7-906: the headset's next step goes on past a tick
 template <typename Fn> Fn Game(const u64 (&function)[kVersions]) {
     return reinterpret_cast<Fn>(g_game + Here(function));
 }
@@ -254,17 +263,14 @@ void SetCarSteps(const u8* race, float length) {
     }
 }
 
-/// A race begins with its own rate, or the game has its own 60 again.
-void RateChanges(bool own) {
-    g_cars.Forget();
+/// What the counters and what is smoothed with each step get: the game's own numbers.
+void SetOwnShares() {
     Shared& shared = *g_shared;
-    Set<u64>(shared.since, 0);
-    Set(shared.step, kGameStep);
-    Set(shared.update, kGameStep);
     Set(shared.ticks, kGame.ticks);
     Set(shared.steps, kGame.steps);
+    Set(shared.play_ticks, kGame.play_ticks);
+    Set(shared.play_steps, kGame.play_steps);
     Set(shared.a_second, kGame.a_second);
-    Set(shared.counts, kGame.counts);
     Set(shared.in_a_second, kGame.in_a_second);
     Set(shared.one_less, kGame.one_less);
     Set(shared.a_tenth, kGame.a_tenth);
@@ -274,12 +280,48 @@ void RateChanges(bool own) {
         Set(shared.drift_many[i], kGame.drift_many[i]);
     }
     Set(shared.drift_points, kGame.drift_points);
-    Set(shared.frame_least, own ? kGame.frame_least : kGameStep);
-    Set(shared.frame_most, own ? kGame.frame_most : kGameStep);
     for (size_t pedal = 0; pedal < 2; ++pedal) {
         Set(shared.pedals_old[pedal], kGame.pedals_old[pedal]);
         Set(shared.pedals_new[pedal], kGame.pedals_new[pedal]);
     }
+}
+
+/// The same for steps of `length` s, of which a tick has `steps`.
+void SetShares(float steps, double length) {
+    Shared& shared = *g_shared;
+    Set(shared.ticks, 1 / steps);
+    Set(shared.steps, steps);
+    Set(shared.play_ticks, 1 / steps);
+    Set(shared.play_steps, steps);
+    Set(shared.a_second, kGame.a_second * steps);
+    // The game cuts in_a_second times the steps it has now down to a whole number.
+    Set(shared.in_a_second, (kGame.in_a_second + 0.5f) / steps);
+    Set(shared.one_less, kGame.one_less / steps);
+    Set(shared.a_tenth, 1 - Gt7RaceRate::Decay(1 - kGame.a_tenth, length));
+    // This one is of the throttle, and what a step lets go of it comes off again in each (kMakePedals): with this
+    // share of a step it stays where both hold it with the game's own.
+    Set(shared.a_fifth, kGame.a_fifth / (kGame.a_fifth + (1 - kGame.a_fifth) * steps));
+    for (size_t i = 0; i < std::size(shared.drift_many); ++i) {
+        Set(shared.drift_many[i], kGame.drift_many[i] / steps);
+    }
+    for (size_t pedal = 0; pedal < 2; ++pedal) {
+        const float old = Gt7RaceRate::Decay(kGame.pedals_old[pedal], length);
+        Set(shared.pedals_old[pedal], old);
+        Set(shared.pedals_new[pedal], 1 - old);
+    }
+}
+
+/// A race begins with its own rate, or the game has its own 60 again.
+void RateChanges(bool own) {
+    g_cars.Forget();
+    Shared& shared = *g_shared;
+    Set<u64>(shared.since, 0);
+    Set(shared.step, kGameStep);
+    Set(shared.update, kGameStep);
+    Set(shared.counts, kGame.counts);
+    SetOwnShares();
+    Set(shared.frame_least, own ? kGame.frame_least : kGameStep);
+    Set(shared.frame_most, own ? kGame.frame_most : kGameStep);
 }
 
 void PS4_SYSV_ABI UpdateHook() {
@@ -290,32 +332,15 @@ void PS4_SYSV_ABI UpdateHook() {
         Shared& shared = *g_shared;
         Set(shared.step, step);
         Set(shared.update, step);
-        Set(shared.ticks, 1 / steps);
-        Set(shared.steps, steps);
-        Set(shared.a_second, kGame.a_second * steps);
-        // The game cuts step * counts down to a whole number, and in_a_second times the steps it has now too.
+        // The game cuts step * counts down to a whole number.
         Set(shared.counts, (static_cast<float>(g_pace.StepCounts()) + 0.5f) / step);
-        Set(shared.in_a_second, (kGame.in_a_second + 0.5f) / steps);
-        Set(shared.one_less, kGame.one_less / steps);
-        Set(shared.a_tenth, 1 - Gt7RaceRate::Decay(1 - kGame.a_tenth, g_length));
-        // This one is of the throttle, and what a step lets go of it comes off again in each (kMakePedals): with this
-        // share of a step it stays where both hold it with the game's own.
-        Set(shared.a_fifth, kGame.a_fifth / (kGame.a_fifth + (1 - kGame.a_fifth) * steps));
+        SetShares(steps, g_length);
         Set(shared.ticking, g_pace.Ticks() ? 1u : 2u);
-        for (size_t i = 0; i < std::size(shared.drift_many); ++i) {
-            Set(shared.drift_many[i], kGame.drift_many[i] / steps);
-        }
-        for (size_t pedal = 0; pedal < 2; ++pedal) {
-            const float old = Gt7RaceRate::Decay(kGame.pedals_old[pedal], g_length);
-            Set(shared.pedals_old[pedal], old);
-            Set(shared.pedals_new[pedal], 1 - old);
-        }
     } else {
         SetStepScale(0);
     }
     Game<StepFn>(kUpdateModules)();
 }
-
 // The race's part of the update. Its steps get their length from the game's own code (kLengthStores).
 void PS4_SYSV_ABI SetStepsHook(u8* race, s32 steps) {
     static bool changed = false;
@@ -365,12 +390,106 @@ void PS4_SYSV_ABI RefereeHook(u8* race, float length) {
     }
 }
 
+// FIX-GT7-895: in a headset ryty_vr.cpp has the steps and calls these two.
+
+/// The race's part of an update, before its steps: `rate` of them a second from now on, 60 are the game's own.
+void HeadsetUpdate(const u8* race, u32 rate) {
+    if (!g_headset && !g_headset_replay) {
+        return;
+    }
+    if (g_headset_replay && g_passes_tick) {
+        g_cars.KeepBefore();
+    }
+    const bool own = rate == NormalRate;
+    const float steps = static_cast<float>(rate) / NormalRate;
+    if (g_headset) {
+        SetStepScale(own ? 0 : steps); // it makes the pedals' table anew where this changes
+    }
+    if (rate == g_rate.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const float step = kGameStep / steps;
+    Set(g_shared->step, step);
+    SetOwnShares(); // with them the next step counts as one with a tick: at 60 nothing sets that any more
+    if (!own) {
+        SetShares(steps, 1.0 / rate);
+    }
+    if (g_headset) {
+        SetCarSteps(race, step);
+    }
+    if (g_headset_replay) {
+        Set(g_shared->frame_least, own ? kGame.frame_least : kGameStep);
+        Set(g_shared->frame_most, own ? kGame.frame_most : kGameStep);
+        g_passes_tick = false;
+        g_cars.Forget();
+    }
+    g_rate.store(rate, std::memory_order_release);
+}
+
+/// A step ends: whether the race's clock moves on by a tick with the next one, and goes on past it. `ticked`: it did
+/// with this one, of which `past` came after the tick.
+void HeadsetStep(bool ticks, bool passes, bool ticked, float past) {
+    if (g_headset) {
+        Set(g_shared->ticking, ticks ? 1u : 2u);
+    }
+    if (g_headset_replay) {
+        if (ticked) {
+            g_cars.PastTick(past);
+        }
+        g_passes_tick = passes;
+        g_replay.Step(ticked);
+    }
+}
+
+/// DIAG-GT7-908 (RYGT_TEST_GHOST_LOG=1): every 90 updates of a ghost: the frames it went on by, its way in m, the shortest and
+/// longest way of an update, and the most that two updates one after the other differ by. A ghost that moves evenly has next to
+/// nothing there; one whose frames are too long runs ahead and jumps back.
+void TellGhost(const u8* block, const u8* before, float share, s32 number) {
+    static struct {
+        const u8* block;
+        double last[3], way, sum, least, most, change;
+        s32 first;
+        u32 updates;
+    } seen{};
+    double place[3], way = 0;
+    for (u32 n = 0; n < 3; ++n) {
+        const float to = Read<float>(block + CarFrame::Place + n * 4), from = before ? Read<float>(before + CarFrame::Place + n * 4) : to;
+        place[n] = from + double(to - from) * share;
+        way += (place[n] - seen.last[n]) * (place[n] - seen.last[n]);
+    }
+    way = std::sqrt(way);
+    if (seen.updates != 0) {
+        seen.sum += way, seen.least = std::min(seen.least, way), seen.most = std::max(seen.most, way);
+        if (seen.updates > 1) seen.change = std::max(seen.change, std::abs(way - seen.way));
+    }
+    std::memcpy(seen.last, place, sizeof(place));
+    seen.way = way;
+    if (seen.updates == 0) seen.first = number, seen.least = 1e9;
+    if (++seen.updates > 90) {
+        std::fprintf(stderr, "[ghost] DIAG-GT7-908: 90 updates, %d frames, %.2f m; an update %.3f to %.3f m, from one to the next %.3f at most\n",
+                     number - seen.first, seen.sum, seen.least, seen.most, seen.change);
+        seen.updates = 0, seen.sum = seen.most = seen.change = 0;
+    }
+}
+
 // A replay's player, another one of an update's jobs.
 void PS4_SYSV_ABI PlayHook(u8* player, void* update) {
     static const Player at{Here(kPlayerFrame),  Here(kPlayerKind), Here(kPlayerFree),       Here(kPlayerNumber),
                            Here(kPlayerRest),   Here(kPlayerCar),  Game<ShownFn>(kShownCar), Game<ShownFn>(kShownEntry)};
-    g_ghosts.Update(at, player, [&] { Game<PlayFn>(kPlay)(player, update); });
-}
+    if (g_headset_replay) {
+        const bool ghost = player[at.kind] == 2 && player[at.free] == 0;
+        const Gt7RaceRate::PlayerShares shares = Gt7RaceRate::HeadsetPlayer(g_rate.load(std::memory_order_relaxed), ghost);
+        Set(g_shared->play_ticks, shares.ticks);
+        Set(g_shared->play_steps, shares.steps);
+    }
+    static const bool told = std::getenv("RYGT_TEST_GHOST_LOG") != nullptr;
+    g_ghosts.Update(
+        at, player, [&] { Game<PlayFn>(kPlay)(player, update); },
+        [&](const u8* block, const u8* before, float share) {
+            if (told) {
+                TellGhost(block, before, share, Read<s32>(player + at.number));
+            }
+        });}
 
 struct Redirect {
     u64 call[kVersions];            // a rel32 call in the game...
@@ -462,12 +581,12 @@ constexpr ScaledPlace kScaledPlaces[][kVersions] = {
      {0x1528ed7, {0xc5, 0xf2, 0x59, 0xca, 0xc5, 0xfa, 0x11, 0x8b, 0x30, 0x01, 0x00, 0x00}, 12, 4, 1, offsetof(Shared, ticks)}},
     // A replay's player: how many frames an update moves it on by, how long each of them is, s, which it gets as the
     // length of the update, and the updates it had to wait before its first, one frame each.
-    {{0x1b6e0c4, {0xc5, 0xf2, 0xc2, 0xd2, 0x01, 0xc5, 0xfa, 0x58, 0xc4}, 9, 0, 4, offsetof(Shared, ticks)},
-     {0x366cf5d, {0xc5, 0xfa, 0xc2, 0xdb, 0x01, 0xc5, 0xf2, 0x58, 0xcc}, 9, 0, 4, offsetof(Shared, ticks)}},
-    {{0x1b6e0cd, {0xc5, 0xe8, 0x54, 0xd3, 0xc5, 0xf8, 0x29, 0x95, 0x50, 0xff, 0xff, 0xff}, 12, 4, 2, offsetof(Shared, steps)},
-     {0x366cf77, {0xc5, 0xe0, 0x54, 0xd2, 0x4c, 0x8d, 0x4b, 0x70}, 8, 4, 2, offsetof(Shared, steps)}},
-    {{0x1b6e0d9, {0xc5, 0xd2, 0x2a, 0x93, 0x14, 0x08, 0x13, 0x00}, 8, 8, 2, offsetof(Shared, ticks)},
-     {0x366cfa0, {0xc5, 0xd2, 0x2a, 0xd7, 0x29, 0xf9}, 6, 4, 2, offsetof(Shared, ticks)}},
+    {{0x1b6e0c4, {0xc5, 0xf2, 0xc2, 0xd2, 0x01, 0xc5, 0xfa, 0x58, 0xc4}, 9, 0, 4, offsetof(Shared, play_ticks)},
+     {0x366cf5d, {0xc5, 0xfa, 0xc2, 0xdb, 0x01, 0xc5, 0xf2, 0x58, 0xcc}, 9, 0, 4, offsetof(Shared, play_ticks)}},
+    {{0x1b6e0cd, {0xc5, 0xe8, 0x54, 0xd3, 0xc5, 0xf8, 0x29, 0x95, 0x50, 0xff, 0xff, 0xff}, 12, 4, 2, offsetof(Shared, play_steps)},
+     {0x366cf77, {0xc5, 0xe0, 0x54, 0xd2, 0x4c, 0x8d, 0x4b, 0x70}, 8, 4, 2, offsetof(Shared, play_steps)}},
+    {{0x1b6e0d9, {0xc5, 0xd2, 0x2a, 0x93, 0x14, 0x08, 0x13, 0x00}, 8, 8, 2, offsetof(Shared, play_ticks)},
+     {0x366cfa0, {0xc5, 0xd2, 0x2a, 0xd7, 0x29, 0xf9}, 6, 4, 2, offsetof(Shared, play_ticks)}},
 };
 
 // GT7's collisions: a step of its engine looks for contacts, solves them and moves the bodies, and the function
@@ -733,11 +852,42 @@ constexpr Code kGhostCode[][kVersions] = {
 // mov eax, 1.0f / 60: the length of a picture for the particles.
 constexpr u64 kLoadPicture[] = {0x349ee9d, 0x35ac23d};
 
-/// Whether the game has the code of the version that is set.
-bool KnownCode() {
+/// Which of the hooks: all three for the flat screen. A headset (FIX-GT7-895) has its own steps, clocks and effects.
+struct Parts {
+    bool flat = false;     ///< what only the flat screen's way has
+    bool counters = false; ///< what counts its steps, the pedals, the referee, and what is smoothed with each step
+    bool motion = false;   ///< the driveline, and what a car touches
+    bool replay = false;   ///< FIX-GT7-906: what records replays and ghosts, and plays them
+};
+
+constexpr size_t kReplayScaled = 9; // the places of kScaledPlaces from here on are a replay's player's
+
+/// Whether these parts have the constant. Of a headset's, `update` is left as it is: what shows the race reads it, and
+/// what that does there with another one is not known.
+constexpr bool Has(const Parts& parts, const ConstantRead& read) {
+    switch (read.member) {
+    case offsetof(Shared, update):
+    case offsetof(Shared, counts):
+    case offsetof(Shared, effects):
+    case offsetof(Shared, pictures):
+    case offsetof(Shared, least):
+    case offsetof(Shared, least_light):
+    case offsetof(Shared, least_far):
+    case offsetof(Shared, least_ground):
+        return parts.flat;
+    default:
+        return parts.counters;
+    }
+}
+bool Has(const Parts& parts, const Redirect& redirect) {
+    return &redirect.target == &kReferee ? parts.counters : &redirect.target == &kPlay ? parts.replay : parts.flat;
+}
+
+/// Whether the game has the code of the version that is set, at all places of these parts.
+bool KnownCode(const Parts& parts) {
     const GameCode game{g_game};
     const auto known = [&](const auto& each) { return game.Has(Here(each)); };
-    const auto called = [&](const Redirect& call) { return game.Calls(Here(call.call), Here(call.target)); };
+    const auto called = [&](const Redirect& call) { return !Has(parts, call) || game.Calls(Here(call.call), Here(call.target)); };
     const auto clock_stored = [&](const auto& at) { return game.Has(Here(at), kStoreClocksCode, sizeof(kStoreClocksCode)); };
     const auto clock_read = [&](const auto& each) { return game.Has(Here(each), kClocks); };
     const auto car_read = [&](const auto& each) {
@@ -745,51 +895,99 @@ bool KnownCode() {
         return game.Has(read.at, read.code, sizeof(read.code)) &&
                game.Has(read.at - sizeof(kCarNumberCode), kCarNumberCode, sizeof(kCarNumberCode));
     };
-    const auto constant = [&](const auto& each) { return game.Has(Here(each), kGame); };
+    const auto constant = [&](const auto& each) { return !Has(parts, Here(each)) || game.Has(Here(each), kGame); };
+    const std::span scaled{kScaledPlaces};
+    if (!std::ranges::all_of(kRedirects, called) || !std::ranges::all_of(kConstantReads, constant)) {
+        return false;
+    }
+    if (parts.motion && (!std::ranges::all_of(scaled.first(kReplayScaled), known) || !std::ranges::all_of(kContactPlaces, known) ||
+                         !std::ranges::all_of(kContactsPassed, known) || !known(kSlideRate))) {
+        return false;
+    }
     const u8* const car_step = g_game + Here(kSetCarStepCode);
+    if (parts.counters && (!std::ranges::all_of(kTickPlaces, known) || !std::ranges::all_of(kCarCode, known) ||
+                           !std::ranges::all_of(kPedalCode, known) ||
+                           !game.Has(Here(kDriftPoints), kDriftPointsCode, sizeof(kDriftPointsCode)) ||
+                           !game.Has(Here(kCarControlTable) + kSetCarStep, &car_step, sizeof(car_step)) ||
+                           !ReadableRange(g_game + Here(kStepScale), 8))) {
+        return false;
+    }
+    if (parts.replay && (!game.Has(Here(kKeepLength), Here(kKeepLengthCode), sizeof(kKeepLengthCode[0])) ||
+                         !game.Loads(Here(kLoadRecord), Here(kRecord)) || !std::ranges::all_of(kCarReads, car_read) ||
+                         !std::ranges::all_of(scaled.subspan(kReplayScaled), known) || !std::ranges::all_of(kGhostCode, known))) {
+        return false;
+    }
     const u8 mov_eax = 0xb8;
-    return std::ranges::all_of(kRedirects, called) && game.Has(Here(kLoadTicks), kLoadTicksCode, sizeof(kLoadTicksCode)) &&
-           game.Has(Here(kKeepLength), Here(kKeepLengthCode), sizeof(kKeepLengthCode[0])) &&
-           game.Has(Here(kDriftPoints), kDriftPointsCode, sizeof(kDriftPointsCode)) && known(kSlideRate) &&
-           game.Loads(Here(kLoadRecord), Here(kRecord)) && std::ranges::all_of(kStoreClocks, clock_stored) &&
-           std::ranges::all_of(kClockReads, clock_read) && std::ranges::all_of(kCarReads, car_read) &&
-           std::ranges::all_of(kScaledPlaces, known) && std::ranges::all_of(kTickPlaces, known) &&
-           std::ranges::all_of(kContactPlaces, known) && std::ranges::all_of(kContactsPassed, known) &&
-           std::ranges::all_of(kLengthStores, known) && std::ranges::all_of(kConstantReads, constant) &&
-           std::ranges::all_of(kCarCode, known) && std::ranges::all_of(kPedalCode, known) &&
-           std::ranges::all_of(kGhostCode, known) &&
-           game.Has(Here(kCarControlTable) + kSetCarStep, &car_step, sizeof(car_step)) &&
-           game.Has(Here(kLoadPicture), &mov_eax, 1) && game.Has(Here(kLoadPicture) + 1, &kGamePicture, 4) &&
-           ReadableRange(g_game + Here(kStepScale), 8);
+    return !parts.flat ||
+           (game.Has(Here(kLoadTicks), kLoadTicksCode, sizeof(kLoadTicksCode)) &&
+            std::ranges::all_of(kStoreClocks, clock_stored) && std::ranges::all_of(kClockReads, clock_read) &&
+            std::ranges::all_of(kLengthStores, known) && game.Has(Here(kLoadPicture), &mov_eax, 1) &&
+            game.Has(Here(kLoadPicture) + 1, &kGamePicture, 4));
+}
+
+/// SHADGT_VR_RACE_PHYSICS: 0 (or unset) nothing, 1 the counters, 2 the motion too.
+u32 HeadsetPhysics() {
+    static const u32 wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_RACE_PHYSICS");
+        return env && (env[0] == '1' || env[0] == '2') && env[1] == 0 ? static_cast<u32>(env[0] - '0') : 0u;
+    }();
+    return wanted;
+}
+
+/// SHADGT_VR_REPLAY_60 (FIX-GT7-906; 0: off): replays and ghosts of a headset's races are recorded with the 60 frames a second
+/// that the game plays them with, not with one for each of its 90 steps.
+bool HeadsetReplay() {
+    static const bool wanted = [] {
+        const char* const env = std::getenv("SHADGT_VR_REPLAY_60");
+        return !(env && env[0] == '0');
+    }();
+    return wanted;
 }
 
 void Install(u8* base) {
     g_wanted = Gt7RaceRate::ParseRate(std::getenv("SHADGT_RACE_RATE"));
-    // A headset has a race rate of its own, at the same places in the game's code (ryty_vr.cpp, HookRaceSteps).
-    if (g_wanted == NormalRate || !Common::IsGt7() || Vulkan::RytyVr::Requested()) {
+    // A headset has a race rate of its own, at the same places in the game's code (ryty_vr.cpp, HookRaceSteps), and takes
+    // only the parts that has nothing for. This comes before its patches, so the code is still the game's.
+    const bool headset = Vulkan::RytyVr::Requested();
+    if (!Common::IsGt7() || (headset ? HeadsetPhysics() == 0 && !HeadsetReplay() : g_wanted == NormalRate)) {
         return;
     }
-    if (!g_gt7_race_hook_installed.load(std::memory_order_relaxed) || !RaceStartSignalOn()) {
+    const bool physics = headset && HeadsetPhysics() != 0;
+    const char* const name = !headset ? "FEAT-GT7-317" : physics ? "FIX-GT7-895" : "FIX-GT7-906";
+    const char* const asked = !headset ? "SHADGT_RACE_RATE" : physics ? "SHADGT_VR_RACE_PHYSICS" : "SHADGT_VR_REPLAY_60";
+    Parts parts{.flat = !headset, .counters = !headset || physics, .motion = !headset, .replay = !headset || !physics};
+    if (!headset && (!g_gt7_race_hook_installed.load(std::memory_order_relaxed) || !RaceStartSignalOn())) {
         std::fprintf(stderr, "[patch] FEAT-GT7-317: SHADGT_RACE_RATE not applied, it needs GT7's race "
                              "signal (GAME-002 and GAME-006)\n");
         return;
     }
     g_game = base + kTextRvaShift;
-    for (g_version = 0; g_version < kVersions && !KnownCode();) {
+    for (g_version = 0; g_version < kVersions && !KnownCode(parts);) {
         ++g_version;
     }
     if (g_version == kVersions) {
         g_version = 0;
-        std::fprintf(stderr, "[patch] FEAT-GT7-317: this is neither GT7 1.71's code nor 1.73's, SHADGT_RACE_RATE not "
-                             "applied\n");
+        std::fprintf(stderr, "[patch] %s: this is neither GT7 1.71's code nor 1.73's, %s not applied\n", name, asked);
         return;
+    }
+    if (headset && HeadsetPhysics() == 2) {
+        parts.motion = KnownCode({.motion = true});
+        if (!parts.motion) {
+            std::fprintf(stderr, "[patch] FIX-GT7-895: the code of the driveline and the contacts is not the known one, they "
+                                 "stay as they are\n");
+        }
+    }
+    if (physics && HeadsetReplay()) {
+        parts.replay = KnownCode({.replay = true});
+        if (!parts.replay) {
+            std::fprintf(stderr, "[patch] FIX-GT7-906: the code of the replays is not the known one, they stay as they are\n");
+        }
     }
     // Apart from each other: writing next to code that runs is slow.
     u8* const data = AllocNear(base);
     u8* const page = data ? AllocNear(base, CodeChanges::kRoom) : nullptr;
     if (!page) {
-        std::fprintf(stderr, "[patch] FEAT-GT7-317: no memory near the game's code, SHADGT_RACE_RATE "
-                             "not applied\n");
+        std::fprintf(stderr, "[patch] %s: no memory near the game's code, %s not applied\n", name, asked);
         return;
     }
     g_shared = new (data) Shared{};
@@ -814,60 +1012,69 @@ void Install(u8* base) {
     const auto apply = [&](const auto& each) { changes.Apply(Here(each)); };
 
     for (const Redirect& redirect : kRedirects) {
-        changes.Call(Here(redirect.call), redirect.hook);
+        if (Has(parts, redirect)) {
+            changes.Call(Here(redirect.call), redirect.hook);
+        }
     }
 
-    // r14 = StepTicks(rax). The game calls a function right after, so its vector registers hold nothing it still needs.
-    changes.Replace(Here(kLoadTicks), sizeof(kLoadTicksCode), CodeChanges::kJump);
-    Xbyak::Label step_ticks;
-    changes.CallWith(step_ticks, code.rax, code.r14);
-    changes.GoOn();
-    changes.Address(step_ticks, reinterpret_cast<const void*>(&StepTicks));
-
-    // The clocks to the 1/3000 s are written before the game's own, in one piece each. A thread that reads them
-    // (kClockReads) in between finds the old ticks and the new time, never a time that goes back. rax is free here.
-    for (const auto& at : kStoreClocks) {
-        changes.Replace(Here(at), sizeof(kStoreClocksCode), CodeChanges::kJump);
-        Xbyak::Label held;
-        const auto note = [&](size_t member) {
-            code.imul(code.rax, code.rax, 50);
-            code.add(code.rax, code.qword[shared(offsetof(Shared, since))]);
-            code.mov(code.qword[shared(member)], code.rax);
-        };
-        code.jne(held);
-        code.vmovq(code.rax, code.xmm0);
-        note(offsetof(Shared, race_time));
-        code.L(held);
-        code.vpextrq(code.rax, code.xmm0, 1);
-        note(offsetof(Shared, session_time));
-        code.vmovdqu(code.ptr[code.rbx + kClocks], code.xmm0);
+    if (parts.flat) { // a headset has its own of these (ryty_vr.cpp, HookRaceSteps)
+        // r14 = StepTicks(rax). The game calls a function right after, so its vector registers hold nothing it still needs.
+        changes.Replace(Here(kLoadTicks), sizeof(kLoadTicksCode), CodeChanges::kJump);
+        Xbyak::Label step_ticks;
+        changes.CallWith(step_ticks, code.rax, code.r14);
         changes.GoOn();
+        changes.Address(step_ticks, reinterpret_cast<const void*>(&StepTicks));
+
+        // The clocks to the 1/3000 s are written before the game's own, in one piece each. A thread that reads them
+        // (kClockReads) in between finds the old ticks and the new time, never a time that goes back. rax is free here.
+        for (const auto& at : kStoreClocks) {
+            changes.Replace(Here(at), sizeof(kStoreClocksCode), CodeChanges::kJump);
+            Xbyak::Label held;
+            const auto note = [&](size_t member) {
+                code.imul(code.rax, code.rax, 50);
+                code.add(code.rax, code.qword[shared(offsetof(Shared, since))]);
+                code.mov(code.qword[shared(member)], code.rax);
+            };
+            code.jne(held);
+            code.vmovq(code.rax, code.xmm0);
+            note(offsetof(Shared, race_time));
+            code.L(held);
+            code.vpextrq(code.rax, code.xmm0, 1);
+            note(offsetof(Shared, session_time));
+            code.vmovdqu(code.ptr[code.rbx + kClocks], code.xmm0);
+            changes.GoOn();
+        }
+        for (const auto& each : kClockReads) {
+            changes.Apply(Here(each), kClocks, offsetof(Shared, race_time), offsetof(Shared, session_time));
+        }
     }
-    for (const auto& each : kClockReads) {
-        changes.Apply(Here(each), kClocks, offsetof(Shared, race_time), offsetof(Shared, session_time));
+
+    if (parts.replay) {
+        changes.Load(Here(kLoadRecord), reinterpret_cast<const void*>(&RecordHook));
+        changes.Hold(Here(kKeepLength), Here(kKeepLengthCode), sizeof(kKeepLengthCode[0]), offsetof(Shared, frame_least),
+                     offsetof(Shared, frame_most));
+
+        // A car's block for the recorder: reg = ReplayCar(reg). The game calls functions before it uses a vector register
+        // again.
+        Xbyak::Label replay_car;
+        for (const auto& each : kCarReads) {
+            const CarRead& read = Here(each);
+            changes.Replace(read.at, sizeof(read.code), CodeChanges::kJump);
+            code.db(read.code, sizeof(read.code));
+            changes.CallWith(replay_car, Xbyak::Reg64(read.reg), Xbyak::Reg64(read.reg));
+            changes.GoOn();
+        }
+        changes.Address(replay_car, reinterpret_cast<const void*>(&ReplayCar));
     }
 
-    changes.Load(Here(kLoadRecord), reinterpret_cast<const void*>(&RecordHook));
-    changes.Hold(Here(kKeepLength), Here(kKeepLengthCode), sizeof(kKeepLengthCode[0]), offsetof(Shared, frame_least),
-                 offsetof(Shared, frame_most));
-
-    // A car's block for the recorder: reg = ReplayCar(reg). The game calls functions before it uses a vector register
-    // again.
-    Xbyak::Label replay_car;
-    for (const auto& each : kCarReads) {
-        const CarRead& read = Here(each);
-        changes.Replace(read.at, sizeof(read.code), CodeChanges::kJump);
-        code.db(read.code, sizeof(read.code));
-        changes.CallWith(replay_car, Xbyak::Reg64(read.reg), Xbyak::Reg64(read.reg));
-        changes.GoOn();
+    for (size_t n = 0; n < std::size(kScaledPlaces); ++n) {
+        if (n < kReplayScaled ? parts.motion : parts.replay) {
+            apply(kScaledPlaces[n]);
+        }
     }
-    changes.Address(replay_car, reinterpret_cast<const void*>(&ReplayCar));
-
-    std::ranges::for_each(kScaledPlaces, apply);
-    std::ranges::for_each(kTickPlaces, apply);
-
-    changes.Replace(Here(kDriftPoints), sizeof(kDriftPointsCode), CodeChanges::kJump);
-    {
+    if (parts.counters) {
+        std::ranges::for_each(kTickPlaces, apply);
+        changes.Replace(Here(kDriftPoints), sizeof(kDriftPointsCode), CodeChanges::kJump);
         Xbyak::Label held;
         code.vaddss(code.xmm1, code.xmm0, code.dword[shared(offsetof(Shared, drift_points))]);
         code.xor_(code.eax, code.eax);
@@ -881,9 +1088,10 @@ void Install(u8* base) {
         changes.GoOn();
     }
 
-    changes.Spread(Here(kSlideRate), code.dword[code.rbx + Here(kSlideRateField)]);
-
-    for (size_t n = 0; n < std::size(kContactPlaces); ++n) {
+    if (parts.motion) {
+        changes.Spread(Here(kSlideRate), code.dword[code.rbx + Here(kSlideRateField)]);
+    }
+    for (size_t n = 0; n < std::size(kContactPlaces) && parts.motion; ++n) {
         const Code& place = Here(kContactPlaces[n]);
         switch (const auto what = static_cast<Contact>(n)) {
         case Contact::Step:
@@ -910,18 +1118,37 @@ void Install(u8* base) {
         }
     }
 
-    std::ranges::for_each(kLengthStores, apply);
-
-    changes.Replace(Here(kLoadPicture), 5, CodeChanges::kJump);
-    code.mov(code.eax, code.dword[shared(offsetof(Shared, picture))]);
-    changes.GoOn();
-
-    std::ranges::for_each(kConstantReads, apply);
+    if (parts.flat) {
+        std::ranges::for_each(kLengthStores, apply);
+        changes.Replace(Here(kLoadPicture), 5, CodeChanges::kJump);
+        code.mov(code.eax, code.dword[shared(offsetof(Shared, picture))]);
+        changes.GoOn();
+    }
+    for (const auto& each : kConstantReads) {
+        if (Has(parts, Here(each))) {
+            apply(each);
+        }
+    }
     if (const DWORD error = changes.GoIn(); error != 0) {
         std::fprintf(stderr,
-                     "[patch] FEAT-GT7-317: the game's code cannot be changed (error %lu), "
-                     "SHADGT_RACE_RATE not applied\n",
-                     error);
+                     "[patch] %s: the game's code cannot be changed (error %lu), %s not applied\n",
+                     name, error, asked);
+        return;
+    }
+    if (headset) {
+        g_headset = physics; // not g_installed: the refresh clock (VideoOut) stays the headset's
+        g_headset_replay = parts.replay;
+        if (parts.replay) {
+            std::fprintf(stderr, "[patch] FIX-GT7-906 applied (GT7 %s): replays and ghosts of the headset's races have 60 frames a "
+                                 "second, %zu places in all\n", Here(kVersionNames), changes.Count());
+        }
+        if (!physics) {
+            return;
+        }
+        std::fprintf(stderr,
+                     "[patch] FIX-GT7-895 applied (GT7 %s): in the headset the race's pedals, damage, slipstream, referee and "
+                     "other counters go by 1/60 s%s, %zu places\n",
+                     Here(kVersionNames), parts.motion ? ", its driveline and contacts too" : "", changes.Count());
         return;
     }
     g_installed = true;

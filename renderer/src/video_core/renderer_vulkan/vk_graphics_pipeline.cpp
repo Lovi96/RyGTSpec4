@@ -584,6 +584,7 @@ GraphicsPipeline::GraphicsPipeline(
         }
         joins_eyes = fits;
     }
+    if (const auto* const fs = infos[u32(Shader::SwStage::Fragment)]) sharp_step = RytyVr::StepReads(static_cast<u32>(fs->pgm_hash));
     BuildDescSetLayout(preloading);
     const auto debug_str = GetDebugString();
     const bool window_places = std::ranges::any_of(runtime_infos, [](const auto& one) { // GFX-GT7-371

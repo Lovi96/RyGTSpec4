@@ -265,7 +265,8 @@ bool ComputePipeline::SaveRecipe(const std::filesystem::path& file,
 }
 
 bool ComputePipeline::WarmFromRecipe(const Instance& instance, const Shader::Profile& profile, vk::PipelineCache cache,
-                                     const std::filesystem::path& file, std::stop_token stop) {
+                                     const std::filesystem::path& file, std::stop_token stop,
+                                     const RecipeUse& instead) {
     std::ifstream in{file, std::ios::binary};
     std::vector<u32> words;
     {
@@ -286,7 +287,7 @@ bool ComputePipeline::WarmFromRecipe(const Instance& instance, const Shader::Pro
             return false;
         }
     }
-    return WarmFromWords(instance, profile, cache, words, stop);
+    return WarmFromWords(instance, profile, cache, words, stop, nullptr, instead);
 }
 
 std::vector<u32> ComputePipeline::AheadRecipe(const Instance& instance,
@@ -301,7 +302,7 @@ std::vector<u32> ComputePipeline::AheadRecipe(const Instance& instance,
 
 bool ComputePipeline::WarmFromWords(const Instance& instance, const Shader::Profile& profile,
                                     vk::PipelineCache cache, std::span<const u32> words,
-                                    std::stop_token stop, bool (*wanted)()) {
+                                    std::stop_token stop, bool (*wanted)(), const RecipeUse& instead) {
     if (Common::BindlessOn()) {
         return false; // FEAT-SGT-082: recipes are made with stage sets, not the heap
     }
@@ -404,6 +405,10 @@ bool ComputePipeline::WarmFromWords(const Instance& instance, const Shader::Prof
         return false;
     }
     SCOPE_EXIT { if (gate) HeavyPipelineGate().release(); };
+    if (instead) { // FIX-GT7-897
+        instead(pipeline_ci);
+        return true;
+    }
     // FIX-SGT-192: with the binary store keeping every pipeline, the warm-up stores it there (and
     // has nothing to do when it is stored already).
     if (PipelineBinaryStore::StoresEverything(instance)) {

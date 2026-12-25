@@ -965,6 +965,9 @@ void VideoOutDriver::VblankThread(std::stop_token token, std::chrono::nanosecond
         period = std::chrono::nanoseconds(1000000000 / RefreshRate());
         // Advance the deadline even when paused. Never replay paused time on resume.
         LimitVblankCatchUp(next, period);
+#ifdef RYTY_GPU
+        next += Vulkan::RytyVr::RaceTickShift(next); // DIAG-GT7-877: a race's steps against the headset's refreshes
+#endif
         next += period;
         if (!DebugState.IsGuestThreadsPaused() && !Common::GuestClock::IsPaused()) {
             DeliverVblank();

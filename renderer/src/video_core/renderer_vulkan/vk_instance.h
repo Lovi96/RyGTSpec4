@@ -883,6 +883,7 @@ private:
     bool maintenance_8{};
     bool anti_lag{};
     bool pipeline_binary{}; // BIN-001
+    bool driver_cache_off{}; // PERF-GT7-865
     bool whole_pipeline_binaries_only{}; // PERF-GTS-482
     bool pipeline_binary_internal_cache_off{}; // FIX-SGT-192
     mutable bool pipeline_cache_files{};         // FIX-SGT-192

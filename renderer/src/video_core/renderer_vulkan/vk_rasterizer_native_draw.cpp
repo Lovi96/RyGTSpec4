@@ -7,6 +7,8 @@
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "video_core/renderer_vulkan/glass_motion.h"
 #include "video_core/renderer_vulkan/card_writes.h"
+#include "video_core/renderer_vulkan/corner_in_place.h"
+#include "video_core/renderer_vulkan/level_in_place.h"
 #include "video_core/renderer_vulkan/cull_watch.h"
 
 #ifdef RYGT_VR_DEV
@@ -897,6 +899,26 @@ bool Rasterizer::RepeatsDraws() {
     return DrawRepeatMode() != 0;
 }
 
+// PERF-GT7-879 (SHADGT_REPEAT_LETTERS=1; no gain at rainy Spa): draws with a geometry shader (GT7's lettering, two vertices each) are recorded
+// from the one before them too. Their pipeline is never one remembered by its registers: those leave out the geometry program.
+bool Rasterizer::RepeatsLetters() {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_REPEAT_LETTERS");
+        return env && env[0] == '1';
+    }();
+    return on && RytyVr::Ab::Side('7');
+}
+
+// PERF-GT7-879 (SHADGT_REPEAT_HULLS=1; no gain at rainy Spa): and tessellated ones, whose pipeline is still chosen the long way each time: only the
+// recorder's part is saved. Not with FIX-227's scratch memory (LdsEmulation, off by default): it is each draw's own.
+bool Rasterizer::RepeatsHulls() {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_REPEAT_HULLS");
+        return env && env[0] == '1';
+    }();
+    return on && RytyVr::Ab::Side('8');
+}
+
 namespace {
 struct RepeatCheck {
     bool waiting = false;
@@ -946,6 +968,74 @@ bool NativeRenderer::OcclusionIdle() const {
 #else
 #define JOIN_END(why) ((void)0)
 #endif
+#ifdef RYGT_VR_DEV
+// DIAG-GT7-887 (RYGT_TEST_CEILING=1, by turns with RYGT_VR_AB=x): what joining the two eyes of draws the card counts could bring at most. The second
+// one becomes a second draw of the first command, WITH THE LEFT EYE'S WORDS: the right eye lacks these objects. Only to be measured.
+struct Ceiling {
+    CmdBuf::IndirectNumbers* kept = nullptr;
+    u64 at = 0, job = 0, since = 0, joined = 0, late = 0, elsewhere = 0;
+    VAddr address = 0;
+};
+static Ceiling g_ceiling;
+static bool CeilingOn() {
+    static const bool on = std::getenv("RYGT_TEST_CEILING") != nullptr;
+    return on && RytyVr::Ab::Side('x');
+}
+#endif
+#ifdef RYGT_VR_DEV
+// DIAG-GT7-886 (RYGT_TEST_JOIN_CHECK=1): a pair is taken for the two eyes when some word of the vertex program goes from 0 to 1. Is it always the
+// same word of that program? Another one would be an object's own flag: two objects joined, and the pixels of both take the constants of one.
+static void CheckJoined(const GraphicsPipeline& pipeline, const Rasterizer::SelectedPipeline& selected, u64 frame) {
+    static const bool on = std::getenv("RYGT_TEST_JOIN_CHECK") != nullptr;
+    if (!on) return;
+    struct Seen {
+        std::map<u32, u64> words; ///< a word that went up -> joined draws
+        u64 several{}, pixels{};  ///< more than one went up; the pixel program's words differ too
+        u64 pixel_program{};
+    };
+    static std::map<u64, Seen> programs;
+    static u64 since = frame, joined = 0, layout = 0;
+    const auto stages = pipeline.GetStages();
+    ++joined;
+    std::vector<u32> up;
+    bool pixels = false;
+    for (u32 i = 0; i < Shader::MaxStageTypes && i < stages.size(); ++i) {
+        const Shader::Info* const left = stages[i];
+        const auto& right = selected.stages[i];
+        if ((left != nullptr) != right.present || (left && (left->pgm_base != right.pgm_base || left->flattened_ud_buf.size() != right.flattened.size() ||
+                                                           left->user_data.size() != right.num_user_data))) {
+            ++layout;
+            continue;
+        }
+        if (!left) continue;
+        for (u32 k = 0; k < right.flattened.size(); ++k) {
+            const u32 was = left->flattened_ud_buf[k], now = right.flattened[k];
+            if (i == u32(Shader::SwStage::Vertex) && was == 0 && now == 1) up.push_back(k);
+            pixels |= i == u32(Shader::SwStage::Fragment) && was != now;
+        }
+    }
+    const auto* const vs = stages[u32(Shader::SwStage::Vertex)];
+    const auto* const fs = stages[u32(Shader::SwStage::Fragment)];
+    if (vs) {
+        Seen& seen = programs[vs->pgm_hash];
+        for (const u32 word : up) ++seen.words[word];
+        seen.several += up.size() > 1, seen.pixels += pixels;
+        if (fs) seen.pixel_program = fs->pgm_hash;
+    }
+    if (frame < since + 900) return;
+    u64 unsure = 0;
+    std::string text;
+    for (const auto& [program, seen] : programs) {
+        if (seen.words.size() <= 1 && seen.several == 0) continue;
+        unsure += seen.several;
+        text += fmt::format(" | {:x}/{:x} several {} pixels {} words", program, seen.pixel_program, seen.several, seen.pixels);
+        for (const auto& [word, count] : seen.words) text += fmt::format(" {}:{}", word, count);
+    }
+    std::fprintf(stderr, "[joincheck] %llu draws joined, %llu with other stages, %zu vertex programs; %llu draws with several words up%s\n", (unsigned long long)joined,
+                 (unsigned long long)layout, programs.size(), (unsigned long long)unsure, text.c_str());
+    since = frame;
+}
+#endif
 // PERF-GT7-714 (SHADGT_VR_PAIRS=0: off): the second draw of an eye pair becomes more instances of the first, whose
 // command still lies in the ring; only the right eye's flat words are written (RytyVr::EyesPatch reads them).
 bool NativeRenderer::JoinDraw(const GraphicsPipeline& pipeline, bool is_indexed, u32 index_offset) {
@@ -977,6 +1067,9 @@ bool NativeRenderer::JoinDraw(const GraphicsPipeline& pipeline, bool is_indexed,
         return JOIN_END(4), false;
     }
     if (ring->Published() > last.numbers_at) return JOIN_END(5), false;
+#ifdef RYGT_VR_DEV
+    CheckJoined(pipeline, *selected, frame);
+#endif
     const auto& stages = pipeline.GetStages();
     for (u32 i = 0; i < Shader::MaxStageTypes; ++i) {
         const Shader::Info* const stage = stages[i];
@@ -997,17 +1090,205 @@ bool NativeRenderer::JoinDraw(const GraphicsPipeline& pipeline, bool is_indexed,
     return true;
 }
 
+/// Whether the draw of this job comes right after the one `repeated` holds, in the same list, with nothing it was
+/// recorded from changed since. (RepeatDraw's first test, JoinNext's too.)
+bool NativeRenderer::FollowsRepeated(bool is_indexed, bool indirect) {
+    const RepeatedDraw& last = repeated;
+    const Stream& s = Ctx().stream;
+    const auto* const selected = r.Rec().selected_pipeline;
+    static const bool trusted = Common::PerfFeatureEnabled(69);
+    return !(!last.pipeline || !trusted || !selected || selected->is_compute || selected->indirect != indirect ||
+             selected->is_quad_list || last.job + 1 != r.Rec().job || last.frame != frame || last.list != s.list ||
+             last.stream_serial != s.serial || last.recording_serial != s.resource_recording_serial || !s.rendering ||
+             last.generation != ReuseGeneration() || last.is_indexed != is_indexed ||
+             !binder || !s.cmd.Ring() || temporal.hud_batch_open || in_async || s.fb_held || s.fb_open ||
+             RytyVr::t_star_box.known || !late_bound_done.empty() || !binder_held.empty());
+}
+
+// PERF-GT7-837 (SHADGT_VR_JOIN_AHEAD=0: off): the command thread saw that this draw is the one before for the other
+// eye. It goes straight into that one's command, without a draw's set-up and without the comparison of each stage:
+// RepeatSelection chose the same pipeline from the same registers. False: nothing was done, the usual way it is.
+bool NativeRenderer::JoinNext(u32 index_offset) {
+    YieldToMappingChanges();
+    std::scoped_lock lock{mutex};
+    if (Ctx().side.open || !FollowsRepeated(true, false)) return false;
+    const auto* const selected = r.Rec().selected_pipeline;
+    const GraphicsPipeline* const pipeline = repeated.pipeline;
+    if (!selected->repeats || !selected->other_eye || selected->pipeline != pipeline ||
+        !PipelineOwnerMatches(pipeline, selected->keepalive[0]) || GlassMotion::Concerns(pipeline->GetGraphicsKey())) {
+        return false;
+    }
+#ifdef RYGT_VR_DEV
+    if (RytyVr::DrawLog::On(frame)) return false; // it is logged there
+#endif
+    if (!JoinDraw(*pipeline, true, index_offset)) return false;
+    Ctx().last_draw.plain = false; // FEAT-SGT-095: as with every draw
+#ifdef RYGT_VR_DEV
+    CountRepeat(Done, frame);
+    AmdGpu::g_job_kind = 2; // [jobs] shows these as r1x<height>
+    AmdGpu::g_job_width = 1;
+    AmdGpu::g_job_height = Ctx().stream.render.height;
+#endif
+    ChunkFlushCheck();
+    Report();
+    return true;
+}
+
+// PERF-GT7-872 (SHADGT_VR_EMPTY_SPRAY=1): GT7 clears a small picture, draws spray, smoke and dust into it and lays it over each
+// eye's view, whether there is any or not: 0.03 ms an eye with the sharp view's. vr_spray.frag leaves out a pixel whose nine texels
+// cover nothing, so over a picture that is still to be cleared (what is drawn into it has it cleared first) nothing is written.
+constexpr u64 kSprayProgram = 0xdf9189f9;
+
+static bool EmptySprayOn() {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_VR_EMPTY_SPRAY");
+        return env && env[0] == '1' && Common::IsGt7() && RytyVr::SprayWanted();
+    }();
+    return on;
+}
+
+bool NativeRenderer::NothingSprayed(const GraphicsPipeline& pipeline, const AmdGpu::Regs& regs) {
+    const Shader::Info* const fs = pipeline.GetStages()[u32(Shader::SwStage::Fragment)];
+    if (!fs || fs->pgm_hash != kSprayProgram || in_async) return false;
+#ifdef RYGT_VR_DEV
+    static u64 left_out = 0, made = 0, told = 0;
+    static std::map<std::string_view, u64> reasons;
+    if (left_out + made >= told + 1000) {
+        told = left_out + made;
+        std::string text;
+        for (const auto& [why, count] : reasons) text += fmt::format(" | {} {}", why, count);
+        std::fprintf(stderr, "[nospray] left out %llu, drawn %llu%s\n", (unsigned long long)left_out, (unsigned long long)made, text.c_str());
+    }
+#endif
+    const auto no = [&]([[maybe_unused]] const char* why) {
+#ifdef RYGT_VR_DEV
+        ++made;
+        if (++reasons[why] == 1) { // the first time for each reason: what the draw reads
+            std::string text;
+            for (const auto& one : fs->images) {
+                const auto t = one.GetSharp(*fs);
+                text += fmt::format(" | {:x} {}x{} type {} format {}/{} depth {} layers {}-{} levels {}-{} channels {}{}{}{}{}", t.Address(), t.width + 1, t.height + 1,
+                                    u32(t.GetType()), u32(t.GetDataFmt()), u32(t.GetNumberFmt()), u32(t.depth), u32(t.base_array), u32(t.last_array), u32(t.base_level),
+                                    u32(t.last_level), u32(t.dst_sel_x), u32(t.dst_sel_y), u32(t.dst_sel_z), u32(t.dst_sel_w), one.is_written ? " written" : "");
+            }
+            std::fprintf(stderr, "[nospray] drawn, %s, frame %llu:%s\n", why, (unsigned long long)frame, text.c_str());
+        }
+#endif
+        return false;
+    };
+    if (!RytyVr::Ab::Side('4')) return no("the other side");
+    // The small picture is the third (binding 3 of vr_spray.frag). With several samples a pixel the shader is the game's own.
+    if (fs->images.size() < 5) return no("too few pictures");
+    for (const auto& image : fs->images) {
+        const auto type = image.GetSharp(*fs).GetType();
+        if (image.is_written) return no("a picture it writes");
+        if (type == AmdGpu::ImageType::Color2DMsaa || type == AmdGpu::ImageType::Color2DMsaaArray) return no("several samples a pixel");
+    }
+    const auto& image = fs->images[2];
+    const auto tsharp = image.GetSharp(*fs);
+    if (tsharp.Address() == 0 || !r.memory->IsValidGpuMapping(tsharp.Address(), 0)) return no("no small picture");
+    // The game may call it an array, the shader reads one layer of it: all of them have to be empty then (below).
+    if (tsharp.GetType() != AmdGpu::ImageType::Color2D && tsharp.GetType() != AmdGpu::ImageType::Color2DArray) return no("the small picture's type");
+    if (tsharp.GetDataFmt() != AmdGpu::DataFormat::Format16_16_16_16 || tsharp.GetNumberFmt() != AmdGpu::NumberFormat::Float) return no("the small picture's format");
+    if (VideoCore::CheckImageDescriptorGeometry(tsharp, r.instance.GetImageLimits()) != VideoCore::ImageDescriptorGeometryError::None) return no("the small picture's size");
+    // How much it covers is read from alpha, wherever that comes from: 0 in a cleared picture unless it is a fixed 1.
+    if (tsharp.DstSelect().a == AmdGpu::CompSwizzle::One) return no("the small picture's alpha is 1");
+    // A clear of its target that the draw would make is not lost.
+    for (const auto& color : regs.color_buffers) {
+        if (color && color.CmaskAddress() != 0 && cleared_meta.contains(color.CmaskAddress())) return no("a target to be cleared");
+    }
+    const VAddr htile = regs.depth_htile_data_base.GetAddress();
+    if (regs.depth_render_control.depth_clear_enable || regs.depth_render_control.stencil_clear_enable ||
+        (htile != 0 && cleared_meta.contains(htile))) {
+        return no("a target to be cleared");
+    }
+    const VideoCore::TextureCache::ImageDesc desc{tsharp, image};
+    Native::ImageEntry* const entry = registry->Find(desc.info, false, frame, false);
+    if (!entry || !entry->image) return no("not made yet");
+    if (entry->info.resources.levels != 1 || entry->info.num_samples != 1 || entry->info.props.is_depth || entry->info.props.is_volume) return no("kept as another kind of picture");
+    using Rewrite = Native::ImageEntry::Rewrite;
+    if (entry->rewrite != Rewrite::Clear) return no("drawn into, or cleared before");
+    if (entry->rewrite_pattern[0] != 0 || entry->rewrite_pattern[1] != 0) return no("cleared to something else");
+    if (entry->rewrite_bytes < entry->info.guest_size) return no("not a clear of all of it"); // (its layers too)
+    if (entry->needs_upload.load(std::memory_order_acquire) || entry->force_upload.load(std::memory_order_acquire)) return no("to be uploaded");
+    if (entry->foreign_clock.load(std::memory_order_relaxed) > entry->rewrite_clock ||
+        entry->write_version.load(std::memory_order_relaxed) > entry->rewrite_clock ||
+        (entry->from_cpu && entry->gpu_rewritten.load(std::memory_order_relaxed) > entry->rewrite_seen)) {
+        return no("written after the clear");
+    }
+    if (entry->remembered_fill_pending && entry->remembered_fill_invalid) return no("a remembered clear that no longer holds");
+    {
+        // What is drawn into a target over its memory is copied in after the clear.
+        std::scoped_lock lock{entry->sources_mutex};
+        for (const auto& link : entry->sources) {
+            if (link.source->write_version.load(std::memory_order_relaxed) > entry->rewrite_clock) return no("drawn into a target of its own");
+        }
+    }
+#ifdef RYGT_VR_DEV
+    ++left_out;
+    static const bool checked = [] {
+        const char* const env = std::getenv("RYGT_TEST_SPRAY_CHECK");
+        return env && env[0] == '1';
+    }();
+    if (checked && left_out % 37 == 0) CheckNoSpray(*entry);
+#endif
+    return true;
+}
+
+#ifdef RYGT_VR_DEV
+/// RYGT_TEST_SPRAY_CHECK=1: every 37th time the small picture is made as the draw would have it and looked through.
+void NativeRenderer::CheckNoSpray(Native::ImageEntry& entry) {
+    struct Check {
+        std::unique_ptr<Native::Rhi::Buffer> texels;
+        u64 size = 0, tick = 0, frame = 0;
+    };
+    static std::vector<Check> waiting; // the recorder's
+    static u64 empty = 0, wrong = 0;
+    const u64 done = r.scheduler.GetWorkSemaphore()->KnownGpuTick();
+    std::erase_if(waiting, [&](const Check& check) {
+        if (check.tick > done) return false;
+        check.texels->Invalidate(0, check.size);
+        u64 covered = 0;
+        for (u64 at = 0; at < check.size; at += 8) { // any channel: alpha may be read from another one
+            u64 texel;
+            std::memcpy(&texel, check.texels->Mapped() + at, 8);
+            covered += (texel & 0x7fff7fff7fff7fffull) != 0;
+        }
+        ++(covered ? wrong : empty);
+        if (covered) std::fprintf(stderr, "[nospray] WRONG: frame %llu, %llu texels cover something\n", (unsigned long long)check.frame, (unsigned long long)covered);
+        if ((empty + wrong) % 20 == 0) std::fprintf(stderr, "[nospray] check: %llu empty, %llu not\n", (unsigned long long)empty, (unsigned long long)wrong);
+        return true;
+    });
+    if (waiting.size() >= 8) return;
+    const auto& made = entry.image->Desc();
+    Check check{.size = u64(made.width) * made.height * made.layers * 8, .frame = frame};
+    check.texels = device->CreateBuffer({.size = check.size,
+                                         .usage = Native::Rhi::BufferUsageTransferDst | Native::Rhi::BufferUsageStorage,
+                                         .memory = Native::Rhi::MemoryKind::Readback,
+                                         .name = "spray check"});
+    if (!check.texels || !check.texels->Mapped()) return;
+    Stream& s = Begin();
+    ApplyRewrite(entry);
+    RefreshSources(entry);
+    GlobalBarrier();
+    s.cmd.copyImageToBuffer(vk::Image{Handle<VkImage_T>(entry.image->NativeHandle())}, vk::ImageLayout::eGeneral,
+                            vk::Buffer{Handle<VkBuffer_T>(check.texels->NativeHandle())},
+                            vk::BufferImageCopy{
+                                .imageSubresource{.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = made.layers},
+                                .imageExtent = {made.width, made.height, 1},
+                            });
+    ++s.commands;
+    GlobalBarrier();
+    check.tick = r.scheduler.CurrentTick() + 1;
+    waiting.push_back(std::move(check));
+}
+#endif
+
 bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const IndirectDraw* indirect) {
     RepeatedDraw& last = repeated;
     Stream& s = Ctx().stream;
     auto* const selected = r.Rec().selected_pipeline;
-    static const bool trusted = Common::PerfFeatureEnabled(69);
-    if (!last.pipeline || !trusted || !selected || selected->is_compute || selected->indirect != (indirect != nullptr) ||
-        selected->is_quad_list || last.job + 1 != r.Rec().job || last.frame != frame || last.list != s.list ||
-        last.stream_serial != s.serial || last.recording_serial != s.resource_recording_serial || !s.rendering ||
-        last.generation != ReuseGeneration() || last.is_indexed != is_indexed ||
-        !binder || !s.cmd.Ring() || temporal.hud_batch_open || in_async || s.fb_held || s.fb_open ||
-        RytyVr::t_star_box.known || !late_bound_done.empty() || !binder_held.empty()) {
+    if (!FollowsRepeated(is_indexed, indirect != nullptr)) {
         REPEAT_END(NothingBefore);
         return false;
     }
@@ -1042,6 +1323,12 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
         if (!stage) continue;
         if (stage->pgm_base != next.pgm_base || stage->user_data.size() != next.num_user_data ||
             stage->flattened_ud_buf.size() != next.flattened.size()) {
+            REPEAT_END(OtherPipeline);
+            return false;
+        }
+    }
+    if (EmptySprayOn()) { // PERF-GT7-872: asked on the usual way
+        if (const auto* const fs = stages[u32(Shader::SwStage::Fragment)]; fs && fs->pgm_hash == kSprayProgram) {
             REPEAT_END(OtherPipeline);
             return false;
         }
@@ -1095,6 +1382,67 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
             last.index_base + last.num_indices * 2ull == now.index_base_address.Address<u64>() ? "next" : "other", now.viewports[0].xoffset));
     }
 #endif
+#ifdef RYGT_VR_DEV
+    if (indirect) { // DIAG-GT7-884: could the second eye's draw be more instances of the first's, too?
+        static std::array<u64, 6> pairs{}; // other words, no joining program; pairs with: the same arguments, the next ones, others near by, far ones
+        static u64 since = frame;
+        static VAddr address_before = 0, count_before = 0; // of the draw right before, if that was a repeat too (last.indirect: the one all were recorded from)
+        static u64 job_before = 0;
+        const bool follows = job_before + 1 == r.Rec().job;
+        const VAddr from = follows ? address_before : last.indirect.address, count_from = follows ? count_before : last.indirect.count_address;
+        address_before = indirect->address, count_before = indirect->count_address, job_before = r.Rec().job;
+        const s64 apart = s64(indirect->address) - s64(from);
+        ++pairs[!selected->repeats || !selected->other_eye ? 0 : !pipeline->JoinsEyes() ? 1 : apart == 0 ? 2 : apart == 20 ? 3 : std::abs(apart) < 65536 ? 4 : 5];
+        static u32 told = 0;
+        if (selected->repeats && selected->other_eye && told++ % 20000 < 6) {
+            std::fprintf(stderr, "[pairs] arguments %llx after %llx, stride %u, most %u, count at %llx after %llx\n", (unsigned long long)indirect->address, (unsigned long long)from,
+                         indirect->stride, indirect->max_count, (unsigned long long)indirect->count_address, (unsigned long long)count_from);
+        }
+        if (frame >= since + 600) {
+            const double frames = double(frame - since);
+            std::fprintf(stderr, "[pairs] indirect repeats a frame: no pair %.1f, pair but no joining program %.1f, pair with the same arguments %.1f, the next %.1f, near %.1f, far %.1f\n", pairs[0] / frames,
+                         pairs[1] / frames, pairs[2] / frames, pairs[3] / frames, pairs[4] / frames, pairs[5] / frames);
+            pairs = {}, since = frame;
+        }
+    }
+#endif
+#ifdef RYGT_VR_DEV
+    const auto ceiling_join = [&] {
+        Ceiling& c = g_ceiling;
+        auto* const kept = std::exchange(c.kept, nullptr);
+        if (!kept || !CeilingOn() || !selected->repeats || !selected->other_eye || !pipeline->JoinsEyes() || !is_indexed || c.job + 1 != r.Rec().job ||
+            indirect->address != c.address + 20 || indirect->stride != 20 || indirect->max_count != 1 || indirect->count_address != 0 || !OcclusionIdle()) {
+            return false;
+        }
+        CommandRing* const ring = s.cmd.Ring();
+        if (!ring || ring->Published() > c.at) return ++c.late, false;
+        const u64 recorded = ring->Recorded();
+        const auto found = ResolveIndirect(*indirect, true);
+        if (!found || found->args != kept->buffer || found->args_offset != kept->offset + 20 || ring->Recorded() != recorded || s.buffers_written || !s.rendering ||
+            ring->Published() > c.at) {
+            return ++c.elsewhere, false;
+        }
+        for (u32 i = 0; i < Shader::MaxStageTypes; ++i) {
+            const Shader::Info* const stage = stages[i];
+            u8* const to = stage && stage->eye_words != 0 ? last.bindings->right_eye[u32(stage->sw_stage)] : nullptr;
+            const auto& flat = selected->stages[i].flattened;
+            if (to) std::memcpy(to, flat.data(), std::min<size_t>(flat.size(), stage->eye_words) * sizeof(u32));
+        }
+        kept->draws = 2;
+        last.job = r.Rec().job;
+        ++s.commands;
+        ++c.joined;
+        ring->Hold();
+        ring->Release();
+        return true;
+    };
+    if (indirect && ceiling_join()) {
+        REPEAT_END(Done);
+        ChunkFlushCheck();
+        Report();
+        return true;
+    }
+#endif
     if (!indirect && JoinDraw(*pipeline, is_indexed, index_offset)) { // PERF-GT7-714
         REPEAT_END(Done);
         ChunkFlushCheck();
@@ -1114,7 +1462,7 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
         const char* env = std::getenv("SHADGT_REPEAT_PICTURES");
         return !(env && env[0] == '0');
     }();
-    const bool other_pictures = other_textures && (selected->other_pictures || !keeps_pictures || !RytyVr::Ab::Side('r'));
+    const bool other_pictures = other_textures && (selected->other_pictures || !keeps_pictures);
     static thread_local VertexIndexState indices; // its index half only, but for other vertex buffers
     DropDuePerFrameRegions();
     const auto taken_in = regions_taken_in;
@@ -1142,7 +1490,10 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
             BindTextures(*stage, regs, binding, b);
         }
     }
-    if (other_vertices && !b.failed) {
+    const VertexRecord* vertex_record = nullptr; // PERF-GT7-907: brings its indices too
+    const bool recordable = other_vertices && !indirect && !pipeline->LdsEmulation();
+    if (recordable && !b.failed) vertex_record = FindVertexRecord(*pipeline, regs, is_indexed, index_offset, indices);
+    if (other_vertices && !b.failed && !vertex_record) {
         indices.attributes.clear();
         indices.input_bindings.clear();
         indices.buffers.clear();
@@ -1150,10 +1501,12 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
         indices.sizes.clear();
         indices.strides.clear();
         indices.index_buffer = vk::Buffer{};
-        ResolveVertexBuffers(*pipeline, regs, indices);
+        ResolveVertexBuffers(*pipeline, regs, indices, recordable ? RawVertexSharps() : nullptr);
     }
-    const bool indices_found =
-        !other_indices || b.failed || ResolveIndices(regs, is_indexed, index_offset, false, indices);
+    const bool makes_record = recordable && !b.failed && !vertex_record && RawVertexSharps() != nullptr;
+    const bool indices_found = !(other_indices || makes_record) || b.failed || vertex_record ||
+                               ResolveIndices(regs, is_indexed, index_offset, false, indices);
+    if (makes_record && indices_found) MakeVertexRecord(*pipeline, indices);
     bool good = !b.failed && indices_found && !b.writes_buffers && b.gpu_writes.empty() && !b.region_writeback &&
                 taken_in == regions_taken_in && before.writes.size() >= buffers &&
                 b.buffers.size() == before.buffers.size() && last.list == s.list && s.rendering &&
@@ -1249,7 +1602,8 @@ bool NativeRenderer::RepeatDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     if (other_vertices) {
         if (!other_indices) indices.index_buffer = vk::Buffer{}; // stays bound
-        RecordVertexIndex(indices);
+        if (vertex_record) BindVertexRecord(*vertex_record, indices);
+        else RecordVertexIndex(indices);
     }
     if (other_indices) {
         if (is_indexed && (s.index_buffer != indices.index_buffer || s.index_offset != indices.index_offset ||
@@ -1324,6 +1678,14 @@ void NativeRenderer::CheckRepeat(const DrawBindings& b, const IndirectBuffers* a
         same = check.args == arguments->args && check.args_offset == arguments->args_offset && check.count == arguments->count &&
                check.count_offset == arguments->count_offset && check.max_count == arguments->max_count;
         if (!same) at = 2000;
+    }
+    static u64 staged = 0, staged_wrong = 0; // PERF-GT7-879: with a geometry or hull shader
+    if (const auto& stages = r.liverpool->DrawRegs().stage_enable; stages.gs_en || stages.hs_en) {
+        ++staged, staged_wrong += !same;
+        if (staged % 20000 == 0) {
+            std::fprintf(stderr, "[vr] draw repeat check: %llu with a geometry or hull shader, %llu of them differ\n",
+                         (unsigned long long)staged, (unsigned long long)staged_wrong);
+        }
     }
     ++checked;
     if (!same && wrong++ < 40) {
@@ -1564,6 +1926,16 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         AmdGpu::g_job_width = Ctx().stream.render.width;
         AmdGpu::g_job_height = Ctx().stream.render.height;
     };
+    if (AmdGpu::g_anew.what != 0) { // DIAG-GT7-878
+        AmdGpu::g_anew.indexed = is_indexed;
+        if (const auto* const chosen = r.Rec().selected_pipeline; chosen && !chosen->is_compute && chosen->pipeline) {
+            const auto& stages = chosen->pipeline->CanonicalStages(); // the draw's own are not installed yet
+            AmdGpu::g_anew.lds = chosen->pipeline->LdsEmulation() != 0;
+            for (u32 i = 0; i < AmdGpu::g_anew.programs.size(); ++i) {
+                AmdGpu::g_anew.programs[i] = stages[i] ? stages[i]->pgm_hash : 0;
+            }
+        }
+    }
 #endif
     if (!world_hud && r.Rec().same_registers && RepeatDraw(is_indexed, index_offset, indirect)) {
 #ifdef RYGT_VR_DEV
@@ -2047,6 +2419,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         if (RytyVr::LeaveProgramOut(fs ? 'p' : 'v', fs ? fs->pgm_hash : vs ? vs->pgm_hash : 0, frame, fs && r.liverpool->DrawRegs().depth_control.depth_enable && r.liverpool->DrawRegs().num_indices > 6)) return;
     }
 #endif
+    if (EmptySprayOn() && !indirect && NothingSprayed(*pipeline, regs)) return; // PERF-GT7-872
 #if !defined(NDEBUG)
     // DIAG-152 (SHADGT_NATIVE_SKIP_PS=<hex,...>): draws with these pixel shaders are skipped.
     static const std::vector<u64> skip_ps = [] {
@@ -3391,8 +3764,23 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             return entry && RytyVr::IsMirrorPicture(entry->info.size.width, entry->info.size.height,
                                                     entry->info.resources.layers);
         });
+    if (const Shader::Info* const ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)]; // PERF-GT7-845
+        ps && !targets.state.full_detail && targets.state.num_layers <= 2 && targets.state.width == targets.state.height && // (one layer: the right eye alone)
+        RytyVr::SoftProgram(u32(ps->pgm_hash)) && RytyVr::InStereo()) {
+        targets.state.full_detail = 2;
+    }
 #ifdef RYGT_VR_DEV
-    if (targets.state.full_detail && !whole_step) { // DIAG-GT7-822: the pictures the mirrors' glass reads
+    if (const Shader::Info* const ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)]; ps && RytyVr::SoftProgram(u32(ps->pgm_hash))) {
+        static u32 seen[4]{};
+        if (const u32 kind = targets.state.full_detail & 3; ++seen[kind] == 1 || seen[kind] % 20000 == 0) {
+            const auto& fs = pipeline->GetGraphicsKey();
+            std::fprintf(stderr, "[vr] soft ps %llx: %u with %u, pass %ux%ux%u, samples %u\n", (unsigned long long)ps->pgm_hash, seen[kind], kind, targets.state.width,
+                         targets.state.height, targets.state.num_layers, u32(fs.num_samples));
+        }
+    }
+#endif
+#ifdef RYGT_VR_DEV
+    if (targets.state.full_detail == 1 && !whole_step) { // DIAG-GT7-822: the pictures the mirrors' glass reads
         static std::mutex told_mutex;
         static std::set<std::pair<u64, const void*>> told;
         const Shader::Info* const ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
@@ -3768,6 +4156,16 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     SnapProgramMips(pipeline->GetStages(), b); // DIAG-234 (diagnosis)
 #endif
+    // PERF-GT7-869, 870
+    bool covered = false; // nothing of what the target held is left after the draw
+    if ((LevelInPlace::On() || CornerInPlace::On()) && Common::IsGt7() && targets.state.num_color_attachments == 1 && targets.colors[0] && !indirect && !prepared &&
+        !world_hud && !s.hud && !in_async && !use_game_taa && !raw_scene_state && !kept_result_state && !hud_black_state && !hud_white_state &&
+        !hud_batched && !hud_layer && !scale_composition && !native_fsr_composition && !scale_guest_display && feedback.empty() &&
+        !depth_snapshot && b.stored.empty() && !b.writes_buffers && b.gpu_writes.empty() && !b.region_writeback && !b.failed) {
+        const auto* const fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        if (LevelInPlace::On()) DrawLevelInPlace(targets, b, fs ? fs->pgm_hash : 0);
+        if (CornerInPlace::On() && !targets.level && fs && CornerInPlace::Is(fs->pgm_hash)) covered = DrawCornerInPlace(targets, b, regs, fs);
+    }
     PhaseClock record_clock{stats.phase_ns[7]};
     {
         PhaseClock part{stats.record_ns[0]}; // OPT-011
@@ -3849,7 +4247,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // FEAT-SGT-089: the draw before did, and nothing was written since.
     const bool parts_synced = PassStillKept(targets);
     const bool sync_verify = parts_synced && Native::g_setup_verify.load(std::memory_order_relaxed);
-    if (PartSyncOn() && (!parts_synced || sync_verify)) {
+    if (PartSyncOn() && !covered && (!parts_synced || sync_verify)) {
         SetupClock setup{Ctx().setup_timed, Native::MemoSetupTargetTicks};
         const u64 copies_before = stats.source_copies;
         const u64 sources_serial = Ctx().stream.resource_recording_serial; // DIAG-SGT-023
@@ -6063,6 +6461,15 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
             record_wide_draw(); // WIDE-008/031/060
         }
+#ifdef RYGT_VR_DEV
+        if (targets.level_view) { // PERF-GT7-869: the same draw into the target of its own, to compare
+            RenderState own = targets.state;
+            own.color_attachments[0].image_view = targets.level_view;
+            BeginRendering(own);
+            issue();
+            CheckLevel(targets, fs ? fs->pgm_hash : 0);
+        }
+#endif
         if (lds_used) {
             s.cmd.pushConstants(pipeline->GetLayout(), AllGraphicsStageBits,
                 u32(offsetof(Shader::PushData, quad_sample_mask)), 8u, b.push.quad_sample_mask.data());
@@ -6195,6 +6602,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             const Shader::Info* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
             seg->max_prims = prims;
             seg->max_prims_ps = ps ? ps->pgm_hash : 0;
+            seg->width = s.render.width, seg->height = s.render.height, seg->layers = s.render.num_layers;
         }
     }
     RecordPartitionClock tail_partition{parallel?&parallel->record_partition[partition_mode][1]:nullptr};
@@ -6515,7 +6923,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     if (plain_draw && r.Rec().job != ~u64{0} && !quad_list && !quad_triangles && !from_prepared &&
         !prepared && feedback.empty() && !depth_snapshot && !scale_composition && !native_fsr_composition &&
         !use_game_taa && !hud_layer && !hud_black_state && !hud_white_state && !hud_batched && !lds_safe_draw &&
-        !pipeline->LdsEmulation() && !regs.stage_enable.hs_en && b.stored.empty() && !b.writes_buffers &&
+        !pipeline->LdsEmulation() && (!regs.stage_enable.hs_en || Rasterizer::RepeatsHulls()) && b.stored.empty() && !b.writes_buffers &&
         b.gpu_writes.empty() && !b.region_writeback && !b.failed && !in_async && !world_hud &&
         !r.FrameDumpActive() && !Gt7TemporalActive() && s.rendering && s.list && binder && s.lds_readers.empty()) {
         repeated.bindings = &b;
@@ -6648,6 +7056,20 @@ void NativeRenderer::RecordIndirect(const IndirectDraw& indirect, const Indirect
     // The guest's argument structures are Vulkan's (pm4_cmds.h): index or vertex count,
     // instance count, first index or vertex, (base vertex,) first instance.
     const CmdBuf cmdbuf{Ctx().stream.cmd};
+#ifdef RYGT_VR_DEV
+    if (CeilingOn() && is_indexed && !buffers.count && buffers.max_count == 1 && indirect.stride == 20) {
+        Ceiling& c = g_ceiling;
+        c.kept = cmdbuf.drawIndexedIndirectKept({buffers.args, buffers.args_offset, 1, 20}, c.at);
+        c.address = indirect.address, c.job = r.Rec().job;
+        if (c.kept) Ctx().stream.cmd.Ring()->ExpectMore();
+        if (frame >= c.since + 600) {
+            const double frames = double(frame - c.since);
+            std::fprintf(stderr, "[ceiling] a frame: %.1f joined, %.1f too late, %.1f elsewhere\n", c.joined / frames, c.late / frames, c.elsewhere / frames);
+            c.joined = c.late = c.elsewhere = 0, c.since = frame;
+        }
+        return;
+    }
+#endif
     if (buffers.count) {
         if (is_indexed) {
             cmdbuf.drawIndexedIndirectCount(buffers.args, buffers.args_offset, buffers.count,

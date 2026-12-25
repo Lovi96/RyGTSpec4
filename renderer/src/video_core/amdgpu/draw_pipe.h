@@ -31,6 +31,15 @@ inline thread_local u64 t_recorder_jobs = 0;
 #ifdef RYGT_VR_DEV
 /// DIAG-GT7-402: what the recorder's present job is: 1 a draw, 2 a repeated one, 3 a dispatch; and the picture's size.
 inline u32 g_job_kind = 0, g_job_width = 0, g_job_height = 0; // the recorder's thread only
+/// DIAG-GT7-878 (RYGT_TEST_ANEW=1): the job's draw is one the repeat test never sees.
+struct AnewDraw {
+    u32 what = 0; ///< 0 none; kind (1 geometry shader, 2 tessellated, 3 quad list, 4 other) | AsBefore | OtherPiece
+    bool indexed = false, lds = false;
+    std::array<u64, 5> programs{}; ///< by SwStage
+    static constexpr u32 AsBefore = 8;    ///< state and mesh are the draw before's, only user data may differ
+    static constexpr u32 OtherPiece = 16; ///< state only: other indices
+};
+inline AnewDraw g_anew{}; // the recorder's thread only
 #endif
 namespace RecorderParts {
 enum class Part : u32 {
@@ -336,7 +345,7 @@ private:
     // The command thread writes the one per job, the recorder the other: each its own cache line.
     alignas(64) std::atomic<u64> pushed_jobs{};
     alignas(64) std::atomic<u64> finished_jobs{};
-    bool recorder_waiting{};
+    alignas(64) bool recorder_waiting{}; // PERF-GT7-858: read at each push, not on the line the recorder writes at each job
     const size_t max_pending;
     std::atomic<std::thread::id> recorder_id{};
     std::function<void()> thread_init;

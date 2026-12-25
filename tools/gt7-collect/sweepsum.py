@@ -1,6 +1,6 @@
 """sweepsum.py [id...]: for each run of sweep/: pictures a second while shaders load and once they are there, the card's load, warnings"""
 import sys, re, glob, os
-D='D:/RyGT-dev/tour/sweep/'
+D='C:/gt7-collect/tour/sweep/'
 def run(i):
     L=open(D+i+'.err',errors='replace').read().split('\n'); sec=[]; k=None
     for n,l in enumerate(L): # one entry a second: pictures, (compiled, loaded, left out) or None

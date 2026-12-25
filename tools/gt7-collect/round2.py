@@ -1,9 +1,9 @@
 """round.py <build> <list file>: races one after the other, "region to layout time seconds" a line; every race gives rivals new cars (cars.txt); the user's own game goes first"""
 import subprocess, sys, os, time, random, re
-os.chdir(r'D:\RyGT-dev\tour'); build, lst = sys.argv[1:3]
+os.chdir(r'C:\gt7-collect\tour'); build, lst = sys.argv[1:3]
 BASH = r'C:\Program Files\Git\bin\bash.exe'
 def user_plays():
-    o = subprocess.run(['pwsh', '-NoProfile', '-c', r"(Get-Process 'Gran Turismo 7','RyGTLauncher' -EA SilentlyContinue | Where-Object Path -like 'E:\Gran Turismo 7\RyGT\game\*').Count"], capture_output=True, text=True).stdout.strip()
+    o = subprocess.run(['pwsh', '-NoProfile', '-c', r"(Get-Process 'Gran Turismo 7','RyGTLauncher' -EA SilentlyContinue | Where-Object Path -like 'C:\RyGT\*').Count"], capture_output=True, text=True).stdout.strip()
     return o not in ('', '0')
 def say(t):
     t = time.strftime('%T ') + t; print(t, flush=True); open('round.txt', 'a').write(t + '\n')
@@ -23,18 +23,18 @@ while True: # the list is read anew each time: it can be changed while this runs
     if os.path.exists('round.build'): build = open('round.build').read().strip() # another build from the next race on
     r, to, lay, t, sec = line.split()
     for attempt in range(2):
-        while user_plays(): say('the user plays: waiting'); time.sleep(60)
+        while user_plays(): say('the player plays: waiting'); time.sleep(60)
         before = open('cars.txt').read() if os.path.exists('cars.txt') else ''
         car = player(); id_ = f'r-{r}-{to}-{lay}-{t}'
         env = dict(os.environ, WORDS='carsweep', WAIT=sec)
         with open('round.out', 'w') as out:
-            p = subprocess.Popen([BASH, 'race.sh', id_, r, to, lay, t, build, f'SHADGT_PLAYER_CAR={car}', 'SHADGT_PREPARE_SHADERS=0', 'SHADGT_COMPILE_PLAY_WIDTH=6', 'SHADGT_RIVAL_CARS=D:/RyGT-dev/tour/cars.txt'], env=env, stdout=out, stderr=subprocess.STDOUT)
+            p = subprocess.Popen([BASH, 'race.sh', id_, r, to, lay, t, build, f'SHADGT_PLAYER_CAR={car}', 'SHADGT_PREPARE_SHADERS=0', 'SHADGT_COMPILE_PLAY_WIDTH=6', 'SHADGT_RIVAL_CARS=C:/gt7-collect/tour/cars.txt'], env=env, stdout=out, stderr=subprocess.STDOUT)
             stopped = False
             while p.poll() is None:
                 try: p.wait(8)
                 except subprocess.TimeoutExpired: pass
                 if p.poll() is None and not stopped and user_plays():
-                    say('the user starts the game: mine ends'); subprocess.run([sys.executable, 'drive.py', 'stop']); stopped = True
+                    say('the player starts the game: the test ends'); subprocess.run([sys.executable, 'drive.py', 'stop']); stopped = True
         o = open('round.out', errors='ignore').read()
         s = subprocess.run([sys.executable, 'shsum.py', f'sweep/{id_}.err'], capture_output=True, text=True).stdout.strip()
         new = len(open('cars.txt').read().split()) - len(before.split()) if os.path.exists('cars.txt') else 0

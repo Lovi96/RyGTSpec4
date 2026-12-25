@@ -52,6 +52,7 @@
 #include "ryty_gpu/native/page_download_ranges.h"
 #include "ryty_gpu/native/safe_page_snapshot.h"
 #include "ryty_gpu/native/gpu_write_pages.h"
+#include "ryty_gpu/ryty_vr_ab.h"
 #include "ryty_gpu/native/upload_cause.h"
 #include "ryty_gpu/native/local_tiled_source.h"
 #include "video_core/renderer_vulkan/async_mirror_buffer.h"
@@ -2177,7 +2178,21 @@ inline size_t GpuWriteSlot(u64 page) {
 // with the frame that asks. SHADGT_GPU_WRITE_TABLE=0 (or SHADGT_GPU_WRITE_STAMPS=0): the record above.
 constexpr u64 GpuWriteTableEnd = u64{1} << 40;
 constexpr u64 GpuWriteBlockPages = 1024;
-inline std::array<std::atomic<std::atomic<u32>*>, (GpuWriteTableEnd >> 14) / GpuWriteBlockPages> gpu_write_blocks{};
+// PERF-GT7-885: beside the stamp (upper half) the first byte and the end of what was written in the page. Two words a page,
+// for even and odd spells of eight frames, so that one wide write is forgotten after 16 at most. A small table of the game's that shares its page with a list the card writes each frame
+// counted as just written: it was read over PCIe, not copied (the drops on GT7's windscreen, 0.4 to 0.8 ms a frame, only
+// in starts where the game put the two side by side). SHADGT_GPU_WRITE_EXACT=0: the page is all there is.
+inline std::array<std::atomic<std::atomic<u64>*>, (GpuWriteTableEnd >> 14) / GpuWriteBlockPages> gpu_write_blocks{};
+#ifdef RYGT_VR_DEV
+inline std::array<std::atomic<u64>, 2> gpu_write_asked{}; ///< small reads: written lately, only beside what was
+#endif
+inline bool GpuWriteExact() {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_GPU_WRITE_EXACT");
+        return !(env && env[0] == '0');
+    }();
+    return on && RytyVr::Ab::Side('z');
+}
 inline bool InGpuWriteTable(VAddr address, u64 size) {
     static const bool on = [] {
         const char* const table = std::getenv("SHADGT_GPU_WRITE_TABLE");
@@ -2186,12 +2201,12 @@ inline bool InGpuWriteTable(VAddr address, u64 size) {
     }();
     return on && address < GpuWriteTableEnd && size <= GpuWriteTableEnd - address;
 }
-inline std::atomic<u32>* GpuWriteBlock(u64 page) {
+inline std::atomic<u64>* GpuWriteBlock(u64 page) {
     auto& place = gpu_write_blocks[page / GpuWriteBlockPages];
     if (auto* const block = place.load(std::memory_order_acquire)) return block;
     std::scoped_lock lock{gpu_writes_mutex};
     if (auto* const block = place.load(std::memory_order_relaxed)) return block;
-    auto* const block = new std::atomic<u32>[GpuWriteBlockPages]{};
+    auto* const block = new std::atomic<u64>[GpuWriteBlockPages * 2]{};
     place.store(block, std::memory_order_release);
     return block;
 }
@@ -2210,6 +2225,14 @@ inline std::atomic<u64> gpu_notes_checked_from{~u64{0}};
 
 inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
     gpu_write_notes.fetch_add(1, std::memory_order_release); // FEAT-SGT-094
+#ifdef RYGT_VR_DEV
+    static std::atomic<u64> told{0};
+    if (u64 was = told.load(std::memory_order_relaxed); frame >= was + 600 && told.compare_exchange_strong(was, frame)) {
+        const double frames = was ? double(frame - was) : 600.0;
+        std::fprintf(stderr, "[exact] small reads a frame: %.1f of what the card wrote lately, %.1f only beside it\n", gpu_write_asked[0].exchange(0) / frames,
+                     gpu_write_asked[1].exchange(0) / frames);
+    }
+#endif
     if (g_frame_copy) g_frame_copy->Written(address, size); // PERF-GT7-303
     if (!ComputePrefixSnapshotOn() || size == 0) return;
     const bool ranged = size > 16_MB || !Native::GpuWritePages::Covers(address, size);
@@ -2223,12 +2246,18 @@ inline void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
         const u32 now = u32(frame + 1);
         const u64 last = (address + size - 1) >> 14;
         for (u64 page = address >> 14; page <= last;) {
-            std::atomic<u32>* const block = GpuWriteBlock(page);
+            std::atomic<u64>* const block = GpuWriteBlock(page);
             const u64 end = std::min(last + 1, (page / GpuWriteBlockPages + 1) * GpuWriteBlockPages);
             for (; page < end; ++page) {
-                auto& stamp = block[page % GpuWriteBlockPages];
-                u32 was = stamp.load(std::memory_order_relaxed);
-                while (was < now && !stamp.compare_exchange_weak(was, now)) { // only raised
+                auto& place = block[page % GpuWriteBlockPages * 2 + (now >> 3 & 1)];
+                const u64 from = std::max(address, page << 14) - (page << 14), to = std::min(address + size, (page + 1) << 14) - (page << 14);
+                u64 was = place.load(std::memory_order_relaxed);
+                while (true) { // the stamp is only raised; the same spell's writes stay in (PERF-GT7-885)
+                    const u32 stamp = u32(was >> 32);
+                    const bool together = was != 0 && stamp >> 3 >= now >> 3;
+                    const u64 next = u64{std::max(stamp, now)} << 32 | (together ? std::min(from, was >> 16 & 0xffff) : from) << 16 |
+                                     (together ? std::max(to, was & 0xffff) : to);
+                    if (next == was || place.compare_exchange_weak(was, next)) break;
                 }
             }
         }
@@ -2292,8 +2321,27 @@ inline bool GpuWroteLatelyByMap(u64 frame, VAddr address, u64 size) { // PERF-SG
                 page |= GpuWriteBlockPages - 1; // nothing wrote any page of this block
                 continue;
             }
-            const u64 stamp = block[page % GpuWriteBlockPages].load();
-            if (stamp != 0 && stamp + 4 > frame) return true;
+            bool lately = false;
+            u64 from = 0, to = 0;
+            for (u64 spell = 0; spell < 2; ++spell) {
+                const u64 place = block[page % GpuWriteBlockPages * 2 + spell].load(), stamp = place >> 32;
+                if (stamp == 0 || stamp + 4 <= frame) continue;
+                lately = true;
+                from = (page << 14) + (place >> 16 & 0xffff), to = (page << 14) + (place & 0xffff);
+                if ((from < address + size && address < to) || !GpuWriteExact()) {
+#ifdef RYGT_VR_DEV
+                    if (size <= 4_KB) gpu_write_asked[0].fetch_add(1, std::memory_order_relaxed);
+#endif
+                    return true;
+                }
+            }
+            if (!lately) continue;
+#ifdef RYGT_VR_DEV
+            if (const u64 n = gpu_write_asked[1].fetch_add(1, std::memory_order_relaxed); n < 6 || n % 200000 == 0) {
+                std::fprintf(stderr, "[exact] %llu: %llx + %llx lies beside what the card wrote, %llx to %llx\n", (unsigned long long)n, (unsigned long long)address,
+                             (unsigned long long)size, (unsigned long long)from, (unsigned long long)to);
+            }
+#endif
         }
         for (const auto& slot : gpu_write_range_slots) {
             if (slot.stamp.load() + 4 > frame && slot.begin.load() < address + size && address < slot.end.load()) return true;
@@ -2350,8 +2398,8 @@ inline bool GpuWroteLately(u64 frame, VAddr address, u64 size) { // PERF-SGT-472
     const bool table = by_table(), map = GpuWroteLatelyByMap(frame, address, size);
     if (frame >= gpu_notes_checked_from.load()) {
         Native::MemoCount(Native::MemoLeanAsked);
-        // (Asked again: another thread may have noted a write between the two.)
-        if (table != map && by_table() != GpuWroteLatelyByMap(frame, address, size)) {
+        // (Asked again: another thread may have noted a write between the two. The table knows whole pages only, PERF-GT7-885.)
+        if (map && !table && !by_table()) {
             Native::MemoCount(Native::MemoLeanDiffered);
             static std::atomic<u32> logged{};
             if (logged.fetch_add(1) < 16) {

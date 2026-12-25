@@ -609,6 +609,18 @@ bool Instance::CreateDevice() {
                         ? "one driver cache file, or a file per pipeline once it is big"
                         : "one driver cache file");
     }
+    // PERF-GT7-865 (SHADGT_DRIVER_SHADER_CACHE=1: left on): NVIDIA's own cache of shaders on the disk (GLCache) off for this device, while the
+    // pipelines are kept as files of ours. The driver begins that cache anew when it is full, and from then on refuses every file
+    // that was written beside the old one: GT7's 216,000 were worthless at once.
+    if (const char* env = std::getenv("SHADGT_DRIVER_SHADER_CACHE"); (env && *env ? env[0] == '0' : Common::IsGt7() && properties.vendorID == 0x10de && pipeline_cache_files) &&
+        !pipeline_binary && maintenance_5) {
+        const auto has = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDevicePipelineBinaryFeaturesKHR>();
+        const auto can = physical_device.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDevicePipelineBinaryPropertiesKHR>();
+        driver_cache_off = has.get<vk::PhysicalDevicePipelineBinaryFeaturesKHR>().pipelineBinaries &&
+                           can.get<vk::PhysicalDevicePipelineBinaryPropertiesKHR>().pipelineBinaryInternalCacheControl &&
+                           add_extension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+        LOG_WARNING(Render_Vulkan, "PERF-GT7-865: the driver's own cache of shaders is {}", driver_cache_off ? "off" : "on, it can't be turned off");
+    }
     if (whole_pipeline_binaries_only) {
         LOG_WARNING(Render_Vulkan, "PERF-GTS-482: whole pipelines are stored as pipeline binaries "
                                    "(libraries are not)");
@@ -1345,6 +1357,8 @@ bool Instance::CreateDevice() {
     // compositor gets its turn in time when the game keeps the card full. Rainy Suzuka, the compositor at work: 670 of 900
     // refreshes used and 34 pictures/s seen before, 879 and 55 with it. SHADGT_VR_CARD_PRIORITY=default: as before.
     vk::DeviceQueueGlobalPriorityCreateInfoKHR card_priority{.globalPriority = vk::QueueGlobalPriorityKHR::eLow};
+    vk::DeviceQueueGlobalPriorityCreateInfoKHR compute_priority{.globalPriority = vk::QueueGlobalPriorityKHR::eMedium};
+    if (const char* const own = std::getenv("SHADGT_VR_COMPUTE_PRIORITY"); own && own[0] == 'h') compute_priority.globalPriority = vk::QueueGlobalPriorityKHR::eHigh;
     const char* const in_headset = std::getenv("SHADGT_VR");
     const char* const wanted_priority = std::getenv("SHADGT_VR_CARD_PRIORITY");
     if (in_headset && in_headset[0] == '1' && !(wanted_priority && std::string_view{wanted_priority} == "default")) {
@@ -1353,6 +1367,11 @@ bool Instance::CreateDevice() {
         if (added) {
             for (auto& info : queue_infos) {
                 info.pNext = &card_priority;
+            }
+            // PERF-GT7-851 (SHADGT_VR_COMPUTE_PRIORITY=default, high): the compute queues' own.
+            if (const char* const own = std::getenv("SHADGT_VR_COMPUTE_PRIORITY"); own && (own[0] == 'd' || own[0] == 'h')) {
+                queue_infos[1].pNext = &compute_priority;
+                std::fprintf(stderr, "[vr] its compute queues: %s priority\n", own[0] == 'h' ? "high" : "default");
             }
         }
     }
@@ -1618,10 +1637,10 @@ bool Instance::CreateDevice() {
     if (!anti_lag) {
         device_chain.unlink<vk::PhysicalDeviceAntiLagFeaturesAMD>();
     }
-    if (!pipeline_binary) {
+    if (!pipeline_binary && !driver_cache_off) {
         device_chain.unlink<vk::PhysicalDevicePipelineBinaryFeaturesKHR>();
     }
-    if (!pipeline_binary || !pipeline_binary_internal_cache_off) {
+    if (!driver_cache_off && (!pipeline_binary || !pipeline_binary_internal_cache_off)) {
         device_chain.unlink<vk::DevicePipelineBinaryInternalCacheControlKHR>();
     }
     if (!xess_mutable_descriptor) {

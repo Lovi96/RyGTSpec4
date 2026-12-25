@@ -537,6 +537,8 @@ namespace RyGT
                 catch (Exception e) { MessageBox.Show(this, "Could not save the setting: " + e.Message); }
             };
 
+            BuildVrDetail(graphicsPage); // FEAT-GT7-899
+
             // ---- Controls: the page both games share (BuildControlsPage, FEAT-RT-062).
             BuildControlsPage();
 

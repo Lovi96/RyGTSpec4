@@ -138,6 +138,20 @@ void Rasterizer::applyTemporalDlss(const GraphicsPipeline* pipeline, const Rende
 
 
 
+#ifdef RYTY_GPU
+bool Rasterizer::JoinNext(u32 index_offset) { // PERF-GT7-837
+    if (host_markers_enabled || !native->JoinNext(index_offset)) {
+        return false;
+    }
+    if (auto& draws = Common::GetWorkCounters().draws; Common::RecorderMutex::On()) {
+        draws.store(draws.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    } else {
+        ++draws;
+    }
+    return true;
+}
+#endif
+
 void Rasterizer::Draw(bool is_indexed, u32 index_offset, bool world_hud) {
     RENDERER_TRACE;
     if (auto& draws = Common::GetWorkCounters().draws; Common::RecorderMutex::On()) {

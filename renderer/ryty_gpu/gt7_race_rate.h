@@ -23,4 +23,16 @@ u32 Refreshes();
 /// screen with a variable rate does. When it comes.
 std::chrono::steady_clock::time_point Refresh(std::chrono::steady_clock::time_point due);
 
+/// FIX-GT7-895 (SHADGT_VR_RACE_PHYSICS): the part of the hooks that corrects a headset's races is in the game's code.
+/// Installed() is false then: the steps and the refreshes are ryty_vr.cpp's.
+bool HeadsetInstalled();
+
+/// Called by ryty_vr.cpp in the race's part of each update, before its steps (`race`: GTFramework::Organizer::Impl): how
+/// many of them a second has, 60 are the game's own. Without the hooks nothing happens.
+void HeadsetUpdate(const u8* race, u32 rate);
+
+/// And at the end of each step: whether the race's clock moves on by a tick with the next one, and that step goes on
+/// past it; `ticked`: it did with this one, of which the share `past` came after the tick (FIX-GT7-906).
+void HeadsetStep(bool ticks, bool passes, bool ticked, float past);
+
 } // namespace Gt7RaceRate

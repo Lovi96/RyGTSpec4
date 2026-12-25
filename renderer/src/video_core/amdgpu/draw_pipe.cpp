@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
+#include <map>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -558,6 +559,9 @@ void DrawPipe::RunFast() {
         }
         ++t_recorder_jobs; // FEAT-SGT-094: no two draws stand side by side with this one between them
         work();
+#ifdef RYTY_GPU
+        Vulkan::CommandRing::PublishThread(); // as for a batch (FIX-GT7-748): a job may leave its commands held since PERF-GT7-834
+#endif
         ++fast_ran;
         std::scoped_lock lk{mutex};
         ++fast_finished;
@@ -632,6 +636,52 @@ struct JobCost {
     void Add(u64 t) { ++jobs, ticks += t; }
 };
 static std::unordered_map<u64, JobCost> job_kinds; // the recorder's thread only
+
+// DIAG-GT7-878 (RYGT_TEST_ANEW=1): the draws the repeat test never sees, by programs and target size, with what each
+// costs the recorder (its whole job) and how many are the draw before with other user data.
+static void NoteAnew(u64 ticks) {
+    struct Cost {
+        JobCost all{}, same{};
+        u64 pieces = 0;
+        void Add(u32 what, u64 t) {
+            all.Add(t);
+            if (what & AnewDraw::AsBefore) same.Add(t);
+            pieces += (what & AnewDraw::OtherPiece) != 0;
+        }
+    };
+    static std::map<std::array<u64, 7>, Cost> draws;
+    static std::array<Cost, 5> kinds{};
+    static auto since = std::chrono::steady_clock::now();
+    const u32 kind = std::min(g_anew.what & 7, 4u);
+    const auto& p = g_anew.programs;
+    draws[{u64{kind} << 2 | u64{g_anew.indexed} << 1 | u64{g_anew.lds}, u64{g_job_width} << 32 | g_job_height, p[0], p[1], p[2], p[3], p[4]}]
+        .Add(g_anew.what, ticks);
+    kinds[kind].Add(g_anew.what, ticks);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - since < std::chrono::seconds{10}) return;
+    const double s = std::chrono::duration<double>(now - since).count();
+    since = now;
+    static constexpr std::array<const char*, 5> names{"?", "geometry", "tessellated", "quads", "other"};
+    const auto cost = [&](const Cost& c) { // ticks / 4.3: ns, as in [jobs]
+        return fmt::format("{:.0f}/s {:.0f} ns {:.2f} ms/s, as before {:.0f} % {:.2f} ms/s, other piece {:.0f} %", c.all.jobs / s,
+                           double(c.all.ticks) / c.all.jobs / 4.3, c.all.ticks / 4.3e6 / s, 100.0 * c.same.jobs / c.all.jobs,
+                           c.same.ticks / 4.3e6 / s, 100.0 * c.pieces / c.all.jobs);
+    };
+    for (u32 i = 1; i < kinds.size(); ++i) {
+        if (kinds[i].all.jobs) std::fprintf(stderr, "[anew] all %s: %s\n", names[i], cost(kinds[i]).c_str());
+    }
+    std::vector<std::pair<std::array<u64, 7>, Cost>> sorted(draws.begin(), draws.end());
+    std::ranges::sort(sorted, [](const auto& a, const auto& b) { return a.second.all.ticks > b.second.all.ticks; });
+    if (sorted.size() > 20) sorted.resize(20);
+    for (const auto& [key, c] : sorted) {
+        std::fprintf(stderr, "[anew]   %s%s%s %ux%u vs %llx ps %llx gs %llx hs %llx ds %llx: %s\n", names[key[0] >> 2],
+                     key[0] & 2 ? " indexed" : "", key[0] & 1 ? " lds" : "", u32(key[1] >> 32), u32(key[1]),
+                     (unsigned long long)key[5], (unsigned long long)key[2], (unsigned long long)key[6],
+                     (unsigned long long)key[3], (unsigned long long)key[4], cost(c).c_str());
+    }
+    draws.clear();
+    kinds = {};
+}
 #endif
 
 void DrawPipe::Run(std::stop_token stop) {
@@ -797,11 +847,14 @@ void DrawPipe::Run(std::stop_token stop) {
             slow.Begin();
 #ifdef RYGT_VR_DEV
             g_job_kind = 0;
+            g_anew.what = 0;
             const u64 tsc = __rdtsc();
 #endif
             work();
 #ifdef RYGT_VR_DEV
-            job_kinds[g_job_kind == 0 ? 0 : u64{g_job_kind} << 32 | g_job_width << 16 | g_job_height].Add(__rdtsc() - tsc);
+            const u64 ticks = __rdtsc() - tsc;
+            job_kinds[g_job_kind == 0 ? 0 : u64{g_job_kind} << 32 | g_job_width << 16 | g_job_height].Add(ticks);
+            if (g_anew.what != 0) NoteAnew(ticks);
 #endif
             slow.End();
             ++ran;
@@ -823,7 +876,7 @@ void DrawPipe::Run(std::stop_token stop) {
 #else
             const u64 done = finished_jobs.fetch_add(1) + 1;
 #endif
-            if (const u64 target = stage_wait_target.load();
+            if (const u64 target = stage_enabled ? stage_wait_target.load() : 0; // PERF-GT7-858: it lies beside the pipe's mutex
                 target != 0 && done >= target) {
                 std::scoped_lock lk{stage_wait_mutex};
                 stage_wait_cv.notify_all();

@@ -198,6 +198,14 @@ Clock::time_point Refresh(Clock::time_point due) {
             due = std::max(due, Clock::now());
         }
         g_renderer_ready = false;
+        lock.unlock();
+        // PERF-SGT-501: not too close behind the last one, or two pictures travel as a pair (GT7).
+        if (const auto even = Vulkan::Gt7LateFrames::EvenRefresh(due); even > due) {
+            if (const auto now = Clock::now(); now < even) {
+                Common::AccurateSleep(even - now, nullptr, false);
+            }
+            due = even;
+        }
     }
     g_refresh.store(due, std::memory_order_release);
     return due;
@@ -380,6 +388,9 @@ public:
         for (auto& car : known) {
             car.store(nullptr, std::memory_order_relaxed);
         }
+        for (auto& has : has_before) {
+            has.store(false, std::memory_order_relaxed);
+        }
     }
     /// The race is about to take a step that goes on past a tick.
     void KeepBefore() {
@@ -480,6 +491,10 @@ public:
     }
     /// A player has its part of an update, in which `play` reads its frames on, each over the one before.
     template <typename Play> void Update(const Player& at, u8* player, const Play& play) {
+        Update(at, player, play, [](const u8*, const u8*, float) {});
+    }
+    /// `tell` hears what is shown: the car's block, the one of the frame before (or null) and the share of the first.
+    template <typename Play, typename Tell> void Update(const Player& at, u8* player, const Play& play, const Tell& tell) {
         const auto shown = [&](ShownFn function) {
             u8* const frame = Read<u8*>(player + at.frame);
             const s32 car = Read<s32>(player + at.car);
@@ -526,6 +541,7 @@ public:
             before = known.two ? &known.frames[known.before] : nullptr;
         }
         const float share = std::clamp(1 + Read<float>(player + at.rest), 0.0f, 1.0f);
+        tell(block, before ? before->car.data() : nullptr, share);
         for (const u32 shares : kCarShares) {
             Share(car + shares, block, before ? before->car.data() : nullptr, share);
         }
@@ -881,6 +897,9 @@ public:
         GoOn();
     }
 
+    size_t Count() const {
+        return changes.size();
+    }
     /// 0, or the error that kept all of it out.
     DWORD GoIn() {
         code.ready();

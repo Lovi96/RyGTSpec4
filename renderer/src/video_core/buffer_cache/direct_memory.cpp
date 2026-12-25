@@ -37,6 +37,7 @@
 #include "shader_recompiler/direct_learning.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/direct_memory.h"
+#include "video_core/buffer_cache/import_hold.h"
 #include "video_core/buffer_cache/defer_import_releases.h"
 #include "video_core/buffer_cache/import_cleanup_worker.h"
 #include "video_core/buffer_cache/imported_view_lease.h"
@@ -828,9 +829,13 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
     VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import, end - base,
                               memory_type_index};
     const VkResult forced = ForcedImportResult(); // FIX-SGT-258
-    const VkResult allocated = forced != VK_SUCCESS
-                                   ? forced
-                                   : d.vkAllocateMemory(device, &info, nullptr, &memory);
+    const VkResult allocated = [&] {
+        if (forced != VK_SUCCESS) return forced;
+#ifdef _WIN32
+        const ImportHold::Scope hold{base, end}; // FIX-GT7-905
+#endif
+        return d.vkAllocateMemory(device, &info, nullptr, &memory);
+    }();
     if (allocated != VK_SUCCESS) {
         unmap_alias(alias);
         NoteImportRefused(allocated); // FIX-SGT-254
@@ -1143,7 +1148,13 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
                               memory_type_index};
     trace.Next(3);
     if (const VkResult forced = ForcedImportResult(), // FIX-SGT-258
-        r = forced != VK_SUCCESS ? forced : d.vkAllocateMemory(device, &info, nullptr, &memory);
+        r = [&] {
+            if (forced != VK_SUCCESS) return forced;
+#ifdef _WIN32
+            const ImportHold::Scope hold{base, end}; // FIX-GT7-905
+#endif
+            return d.vkAllocateMemory(device, &info, nullptr, &memory);
+        }();
         r != VK_SUCCESS) {
         UnmapAlias()(alias);
         NoteImportRefused(r); // FIX-SGT-254

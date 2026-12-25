@@ -62,7 +62,7 @@ The second eye's interface surface is gone too: the interface's drawing context 
   eye, left -1.207 / 1.181 / 1.263 / -1.263 (`0x640c1b0`) and the right one mirrored (`0x640c1c0`).
   That is the same form as OpenXR's eye poses and field of view.
 
-- The same session lost the GPU device at 23:54:31, in the second the race was left with stereo still
+- The same session lost the GPU device in the second the race was left with stereo still
   on (`nvlddmkm` 153; DIAG-206: invalid read at `0x59ff000`). `RytyGtsInRace` falls only five seconds
   after that. Cause not found; stereo has to be off by then.
 
@@ -101,8 +101,6 @@ cockpit (dumped eye pictures: right view per eye, colours), the pause menu in st
 race from the pause menu seven times. 30 to 60 stereo pictures a second, 90 frames in the headset.
 
 Seen in the headset the same day: stereo from inside the car once the race starts.
-
-xrdesk covers the game if it is started after it ("VR game: already running"): Ctrl+Shift+Down.
 
 Retry used to lose the GPU device within 1 to 6 retries. Cause: the ultrawide HUD split (it draws the HUD a
 second time into pictures of its own), which the window's shape turns on and which does not know the eye
@@ -188,8 +186,8 @@ that is for is not known, and it was left alone.
 `ryty_vr_focus.cpp`. A part of each eye's picture, 2048 pixels for 42 degrees, the density the headset asks
 for, is drawn a second time. The headset gets both as one layer of four views (`XR_VARJO_quad_views`), and the
 runtime puts the sharp pair over the wide one. (Without that extension: a second projection layer with a soft
-edge. Varjo's runtime gives a second layer its own mask of hidden corners, black around the sharp part: the
-user's screenshot of 2026-12-19. Pictures read back from the layers do not show it, only what the headset
+edge. Varjo's runtime gives a second layer its own mask of hidden corners, black around the sharp part: seen
+in a screenshot. Pictures read back from the layers do not show it, only what the headset
 shows does: the Varjo Base window.) It follows the gaze; without eye tracking it stays in the middle. Its side is the wide one's
 (`SHADGT_VR_EYE_PIXELS`, 2048 if not given), so that the sizes the game keeps in constants hold in both.
 
@@ -270,7 +268,7 @@ at random places up to four texels away, by a tile of noise, weighed by depth, e
 sharp view a texel is some 25 pixels wide and a number of the noise three: squares behind every wheel. `vr_spray.frag` takes
 its place (`SprayPatch`): nine texels, a quadratic B-spline, the depth counting in proportion to the distance. The step is in
 `kSteps` as one that looks the depth up by pixel, so the sharp view uses its own. `SHADGT_VR_SPRAY=0`: the game's.
-Pictures, High Speed Ring in rain (reldev-769, 22 December): the game's has blocks over the wiper and bands behind cars, ours
+Pictures, High Speed Ring in rain (build 769): the game's has blocks over the wiper and bands behind cars, ours
 neither; the wiper's jagged pieces in rain were these blocks. Fine specks beside wheels are in both.
 
 ## Black when the head is far from the driver's place
@@ -285,7 +283,7 @@ helmet test `0x2498ad0` and the sound listener `0x1eeb840` use the pose too, but
 
 ## Draws a frame, and what was cut (2026-12-19)
 
-2026-12-19, standing in a race at 2048 with the sharp view, RTX 5090. Another program used about half the GPU,
+2026-12-19, standing in a race at 2048 with the sharp view, RTX 5090, while another program used about half the GPU,
 so pictures a second are rough; counts and the recorder's time per frame are not affected as much.
 
 - The limit is the recorder's thread: 19 to 20 ms a frame, 60 % of it in draws. Not shader compilation: while
@@ -303,7 +301,7 @@ so pictures a second are rough; counts and the recorder's time per frame are not
 - Not retried: a second GPU queue for compute (`exp/async-compute`), more recording threads: no gain. Fences or
   the frame's end told early: crashed.
 
-### With the PC to ourselves (2026-12-19, evening)
+### Without other programs running (2026-12-19)
 
 Same place, pictures a second: before the cuts about 45, with LTO, CPU culling and half the mirrors about 56.
 Now the card is the limit (recorder 10 to 12 ms of an 18 ms frame). `SHADGT_DIAG_GPU_TIME=1`, diagnostics build,
@@ -419,7 +417,7 @@ differ by about 5 %, so only the larger steps say something. All of these are of
 | without those three, sharp view 1024 | 77 |
 | particles frozen, 1024/1024 | 74 |
 
-- The picture on the monitor costs nothing that can be measured (`SHADGT_VR_MONITOR_EVERY`).
+- The picture on the monitor cost nothing that could be measured then (`SHADGT_VR_MONITOR_EVERY`); on 24 December, with the card the limit, 3.5 % (see below).
 - A wide view of 1024 floods the left eye with yellow glow; 1280 and up do not. Cause not known.
 - `SHADGT_VR_WIDE_WITHOUT=92b3458d` leaves the glow of lamps out of the wide view: visible at night, not looked at yet.
 - All of it together (1536/2048): 2 rounds and 12 Retries passed; the new menus with nothing set: 1 round. Not driven.
@@ -548,7 +546,7 @@ Northern Isle at noon (the slowest place), one run each, pictures a second over 
   both eyes, which the game squeezes into 16:9, is shown in the eyes' own shape (`MonitorAspect`, 2.45 to 1).
 - Soft distance is not the scenery's models: `eyefine` (`SHADGT_VR_EYE_LOD=3.4`, the screen's distances for all objects) adds only a
   few spectators and props at the Sunday Cup start; stands, fences, buildings and hills look the same.
-- The sharp view follows the gaze when the headset tracks the eyes: the user's own logs show "eye tracking: sharp where the eyes
+- The sharp view follows the gaze when the headset tracks the eyes: logs of drives show "eye tracking: sharp where the eyes
   look" with short losses; AimSharpView moves it when the gaze turns more than about 3 degrees.
 - `SHADGT_VR_AA=1`: an FXAA-like pass (vr_fxaa.glsl) on the wide view and in the sharp view's copy.
   87.6 -> 87.0; with the game's TAA 86.8. Softens the stair-steps on the A-pillar against the sky.
@@ -616,7 +614,7 @@ limits from eight neighbours, samples weighted by distance (exp(-3 d2)), the sam
 
 ## Cars' detail, small flat pictures, honest measuring (2026-12-21)
 
-- `SHADGT_VR_CAR_LOD` (GFX-GT7-380): cars switch models 3.4 times nearer in VR than on a screen (lodVR.discreteBase). Corrected
+- `SHADGT_VR_CAR_LOD` (GFX-GT7-380; FEAT-GT7-899: 3.4 unless set, a slider on the launcher's Graphics page, `loader/VrDetail.cs`): cars switch models 3.4 times nearer in VR than on a screen (lodVR.discreteBase). Corrected
   2026-12-22: the divisor is each course's own, 0.52 (Trial Mountain) to 3.9 (Le Mans), so 3.4 is not "as on a screen" everywhere; see GFX-GT7-739. It costs about 5 pictures a second in a pack (Sunday Cup start: 74.6 -> 69.1); off by default.
 - 2026-12-21, after the speed work (GFX-GT7-431): it is the full model's border that shows (a car 15 m ahead is the rough model
   without it); the rougher borders (constants 3, 20, 500 at 0x63c5680; word `carlow`) change nothing visible. Only the eyes' views
@@ -626,7 +624,7 @@ limits from eight neighbours, samples weighted by distance (exp(-3 d2)), the sam
   Words `carmid` (2.27), `carfine` (3.4), `carmix` (1.7 and rougher borders x2); script cartrip.sh switches them within one burst.
 - The room for it: a wide view of 1280 instead of 1536 (`SHADGT_VR_EYE_PIXELS=1280`, sharp view still 2048 and following the gaze).
   Real headset, Tokyo traffic with 3.4: 88-91, and again 86-91 (mostly 90), card 78-93 %; Sunday Cup start 87-91 (1536: 86-91).
-  So the user's settings are now `SHADGT_VR_CAR_LOD=3.4` with a 1280 wide view. The dev words no longer override the setting
+  So the settings used are now `SHADGT_VR_CAR_LOD=3.4` with a 1280 wide view. The dev words no longer override the setting
   unless one is given (`cargame` = 1).
 - FIX-GT7-382: before the start and in the pause menu the game draws one flat 1920x1080 picture into the corner of its 3200x1800
   display. That corner is stretched over the whole picture for the headset and the window.
@@ -649,7 +647,7 @@ in the pack ran at 72-73 pictures a second with the card 64-71 % busy: the proce
 - **PERF-GT7-386**: 32 binding slots in place of 8; the recorder waited for the binder.
 - A usage profile (PGO) recorded in this scene; the one before knew none of the new paths.
 
-Together 80-86 in the pack. `sampler.py`/`symprof.py` in the test folder show where each thread is, by function.
+Together 80-86 in the pack. A sampling profiler shows where each thread is, by function.
 
 - **PERF-GT7-387**: ranges over 16 MB written by the card are read without a lock (Tokyo writes one every frame, and
   every small buffer then asked the locked record).
@@ -752,7 +750,6 @@ Diagnostics build with `SHADGT_DIAG_GPU_TIME=1` (its recorder is 97 % busy, so t
   (30 to 60 lists a picture).
 - Development build's timeline: recording takes 11.3 ms in pictures with mirrors, 8.2 in those without; 11.1 are there at 90.
 
-Tools: `tlreal.sh`, `gapwhy.py`, `gpulist.py` in the test folder.
 
 ### A wait for the refresh between two frames (PERF-GT7-425, 2026-12-21)
 
@@ -840,7 +837,7 @@ shaders with a place do it. Parked, white columns of 508 across the line: 360 be
 
 What it was not: depth. The paint is drawn after the road with an offset of its own; 0 to 64 times the slope and 999 times the units change nothing.
 
-Tools (in `D:/RyGT-dev`): `hunt.py` finds by halves which pixel shaders a measured thing hangs on (needs a word that hides the draws of one shader, taken out again),
+Tools (not in this repository): `hunt.py` finds by halves which pixel shaders a measured thing hangs on (needs a word that hides the draws of one shader, taken out again),
 `ditherscan.py` lists the shaders with the tile.
 
 ### Signs that smeared while driving, and the course's textures (GFX-GT7-440, 442, 2026-12-21)
@@ -896,7 +893,7 @@ Tokyo's traffic and Lago Maggiore's start.
 
 ### A direct drive wheel's force (FEAT-GT7-450, FIX-RT-169, 2026-12-21)
 
-The player's Simucube 3 felt grainy and clicked every 1 to 3 degrees. A recording of the reports (`RYGT_WHEEL_TRACE`) shows the game is not to blame: 16-bit forces, about 65 to
+A Simucube 3 felt grainy and clicked every 1 to 3 degrees. A recording of the reports (`RYGT_WHEEL_TRACE`) shows the game is not to blame: 16-bit forces, about 65 to
 80 new ones a second, 8, 16 or 24 ms apart, each a little different from the one before. In the light car of the test they stay within 1 to 10 % of full force. libScePad then:
 
 - leaves out changes up to 96 / 32767 (0.07 Nm on 25 Nm): most of what is there. Played back, that alone is a jump every 2.2 degrees at gentle steering. **The clicks.**
@@ -913,14 +910,14 @@ The same drive in Tokyo with today's and the new handling, both without force on
 typical change 0.085 and 0.005 Nm. Replays with damping: largest jump 0.100 and 0.008 Nm at 15 degrees a second, 0.216 and 0.038 Nm at 140. Kerbs: shakes of 13 a second pass
 whole, 22 a second three quarters (0.92 before).
 
-Not felt by anyone yet. Time the base takes for one force: unknown; the output slows down by itself if it is long (a line in the log every minute).
-libScePad has the better place for this, and the hub's name in its own list now, but was not built here (its compiler and SDL2's source are not on this machine): until then
+Not tried on a wheel yet. Time the base takes for one force: unknown; the output slows down by itself if it is long (a line in the log every minute).
+libScePad has the better place for this, and the hub's name in its own list now, but was not built here: until then
 the launcher gives SDL2 the name.
 
-**The force that went away (FIX-GT7-790, 2026-12-22).** The player: "sometimes the force feedback just disappears and the wheel becomes extremely easy to rotate". Two faults of ours:
+**The force that went away (FIX-GT7-790, 2026-12-22).** The force went away now and then and the wheel turned freely. Two faults of ours:
 
 - The launcher's wheel page runs `ryty-wheel-probe.exe` while it is open, also during a race. It opens the wheel through SDL2, which always asks for it exclusively and resets
-  its forces, and it opens everything again at each controller that comes or goes (Windows' log of the drive has a Bluetooth controller going at 20:59:32 and 21:05:32). DirectInput
+  its forces, and it opens everything again at each controller that comes or goes. DirectInput
   gives the wheel to whoever asks last. SDL2 in the game takes it back at its next force; after a few rounds of that (6 in 0.1 s) every set succeeds, but the effect no longer
   plays, and nobody looks. Shown on the Simucube 3 with forces of 0 (`wheel_share.cpp`: `fight` beside the probe).
 - `ryty_wheel.cpp` looked for the game's wheel functions while the loader was still filling its table, found those to read and not the one to send, and gave up: "the game's wheel
@@ -930,7 +927,7 @@ Now a thread (`Guard`) asks 20 times a second whether the constant force plays (
 does not change just then. The search goes on until both are found. The launcher's wheel pages let go of the wheel while a game runs. On the wheel, forces of 0, taken four times by the
 probe and `wheel_share open` (`wheel_real.cpp`): 11 gaps, the longest 52 ms, playing at the end; before, silent for good. The log names each time ("another program had taken the wheel").
 
-**The grain that was left (FEAT-GT7-792, 2026-12-23).** The player: "still feels a little bit grainy", the same at 15 and 25 Nm. A race Porsche (dry, their car) shows two causes:
+**The grain that was left (FEAT-GT7-792, 2026-12-23).** Some grain was left, the same at 15 and 25 Nm. A race Porsche (dry) shows two causes:
 
 - The game's force changes a little in every race step, nearly at random (the road). Between 15 and 45 Hz that is 5 to 10 times the small car's the first version was tuned with.
   `Calm()` takes the quick part of the force, learns its usual size over seconds, and leaves a fifth of it while it stays below 3.5 times that; from 6 times on all of it passes.
@@ -941,7 +938,7 @@ Replays, typical second of the Porsche, mNm at 25 Nm, old and new: 8-15 Hz 76 an
 quick steering come no later; a gentle change of 1 Nm comes some 16 ms later. Both follow the smoothing slider (`FfbSmoothing`): 0 leaves the texture in. With the game's own driver the game
 sends no force, so a recording needs the made-up wheel (`wheelfast.sh`). Measures: `calm.py`, `damplag.py`.
 
-Tools: `renderer/tools/wheel/` (`wheel_replay.cpp`: a recording through both ways; `wheel_test.cpp`: the output without game or wheel); `wheeldrive.sh`, `wheelplayed.py`, `wtune.py`.
+Tools: `renderer/tools/wheel/` (`wheel_replay.cpp`: a recording through both ways; `wheel_test.cpp`: the output without game or wheel).
 
 ### Lamp covers, spinning rims, square shadows, ghosting signs (GFX-GT7-452 to 456, 2026-12-21)
 
@@ -984,16 +981,16 @@ the race). Both motions would have to be kept, the mesh's and that of what is be
 Speed of 452 to 455, release builds on the stand-in headset at 90, the car driving itself, one run each: Lago Maggiore 88 to 91 pictures a second after the start (without these changes 82 to 91), Tokyo
 83 to 91 and 74 for two seconds near the end (85 to 91); 75 to 195 MB more video memory in use.
 
-Build 584 (with 456) at Lago Maggiore: 71 to 84 in the pack for the first 16 s, then 85 to 91, on the Varjo itself (`fpsv.sh`); 75 to 84, then 84 to 90, on the stand-in. The stand-in is no
+Build 584 (with 456) at Lago Maggiore: 71 to 84 in the pack for the first 16 s, then 85 to 91, on the Varjo itself; 75 to 84, then 84 to 90, on the stand-in. The stand-in is no
 faster than the headset in the same race. Races differ by more than builds do: 570, 86 to 91 in one run, did 67 to 83 in the next.
 
 ### Slower because of other programs, not the builds (2026-12-22)
 
-"Perf went down today" was looked into on the Varjo, race start at Lago Maggiore, the car driving itself, first 15 s in the pack:
+A drop in speed was looked into on the Varjo, race start at Lago Maggiore, the car driving itself, first 15 s in the pack:
 
 | what else ran | pictures a second in the pack | runs |
 |---|---|---|
-| a haptics program with an animated window (snow), 4 to 5 % of the card by itself | 77.7 to 80.7, mean 79.4 | 9 (builds 506, 547, 584) |
+| another program with an animated window, 4 to 5 % of the card by itself | 77.7 to 80.7, mean 79.4 | 9 (builds 506, 547, 584) |
 | the same without the animation, or closed | 83.4, 86.5, 87.5 | 3 (build 584) |
 | a script on all processor cores | 18 to 55, and 54 to 64 | 2 |
 
@@ -1031,17 +1028,17 @@ draws left out, and one line says when it is over. Speeds are given apart for th
 
 ### Open: a start that ends by itself (2026-12-21)
 
-One start of 104 since the wheel code of GT7-450 ended within a second, without an error or a crash event, the last line of its log being the wheel's settings ("[wheel] strength ..."). So between that and
+One start of 104 (later found to be ended by a test script, not by the game) since the wheel code of GT7-450 ended within a second, without an error or a crash event, the last line of its log being the wheel's settings ("[wheel] strength ..."). So between that and
 the hooks in `dinput8.dll` (`ryty_wheel.cpp`, `Start`), or something else at the same time. The same start worked twice right after.
 
 ### The card is lost now and then: a draw of far too many instances (FIX-GT7-459, FIX-GT7-460, 2026-12-22)
 
-Two runs of 2026-12-21 lost the device, build 547 at Lago Maggiore (21:32) and a test in Tokyo (04:59): "the GPU did not finish a frame in 5 s", some 400 running waves in a program of 0x49d0 bytes, no
+Two runs of 2026-12-21 lost the device, build 547 at Lago Maggiore and a test in Tokyo: "the GPU did not finish a frame in 5 s", some 400 running waves in a program of 0x49d0 bytes, no
 bad address. **The program is found and its draws have a limit now. Why a count was wrong is not proven.**
 
 **The program** is vertex shader `bfa922ca` in both. The report's instruction addresses were laid over the compiled code of the captured shaders: the places where waves wait must be places where that
 code can wait. It fits at 8.7 and 9.8 standard deviations, the best of 2,796 wrong places at 4.3. Its two address windows are one program, not two; the guesses of before (cs `b8d2d8f4`, `905f97a8`)
-were wrong. Two losses of 2026-12-19 were its relatives: `ddf8e513` (09:41, 10.7) and `aa11f7b2` (10:27, 8.8). **It has no loop.** What can keep it busy for seconds is a draw of far too many instances.
+were wrong. Two losses of 2026-12-19 were its relatives: `ddf8e513` (10.7) and `aa11f7b2` (8.8). **It has no loop.** What can keep it busy for seconds is a draw of far too many instances.
 
 **Where the count comes from.** GT7 culls on the GPU, on a compute queue, about 17 rounds a frame: `5972569e` counts what is seen, `9c199f98` adds up, `7dd8d7b6` makes the list, `542d1c1c` copies the
 counts into the draws' arguments, with no upper limit. All draws of `bfa922ca` take their count from there.
@@ -1071,21 +1068,8 @@ arguments as they are in video memory at that moment (indices, instances, shader
 DIAG-GT7-458 and 459 say how often each fix had work to do. `RYGT_CULL_WATCH=1` in test builds checks the culling's numbers all the time.
 
 **Runs with it** on the Varjo, wheel without force: release build 612 (commit 8f0842189), Lago Maggiore three times and Tokyo twice, 45 s of race each: no lost device, 80 to 89 pictures a second at Lago Maggiore
-and 88 to 90 in Tokyo after the first seconds, as build 584. Before that 16 races with test builds 603 to 611, none lost. The loss is rare, so this does not prove that it is gone. One run (01:24) had
+and 88 to 90 in Tokyo after the first seconds, as build 584. Before that 16 races with test builds 603 to 611, none lost. The loss is rare, so this does not prove that it is gone. One run had
 loaded another track; the scripts now compare the number of the course's textures (Lago Maggiore 378) and leave such a run out.
-
-**The resets in Windows' log** (System, `nvlddmkm` 153) of 2026-12-21, compared with the test runs:
-
-| time | what |
-|---|---|
-| 04:59:55 | the loss in Tokyo |
-| 20:14:29 to 20:15:04 | no run; the Apple TV app had opened at 20:14:06 and written its copy protection's files at 20:14:20 |
-| 21:32:45 | the loss at Lago Maggiore; the Apple TV app was open too |
-| 21:33:16, 21:33:33, 21:33:51 | after that run had ended; the Apple TV app wrote its copy protection's files at 21:33:29 |
-| 22:37:51, 22:38:30 | between two runs, none of them lost the device; not explained. VarjoBase hung at 22:38:23 and 22:39:19, the PC was restarted from the Start menu at 22:40:20 |
-| 23:20:33 | one error, 2 s after a run was closed; probably the closing |
-
-The user's guess is that the Apple TV app, playing a protected film while xrdesk captured the screen, upset the driver. The times fit for 20:14 and 21:33. It does not explain the loss at 04:59.
 
 ### Rain (PERF-GT7-723, 2026-12-22)
 
@@ -1125,7 +1109,7 @@ On the Varjo, Blue Moon Bay at dusk, 12 cars: 85.9 -> about 88 pictures a second
 
 Road Atlanta looked as if all of it were drawn at the wide view's resolution. Its haze is pixel shader `86833379`, for courses whose sky does not move (the sky comes from one 512x256 picture), not
 `fe46fd51` as elsewhere. The sharp view replays only full-screen steps it knows (`kSteps` in `ryty_vr_focus.cpp`); an unknown one that writes the whole picture makes it take the wide view's, enlarged. The new
-step has its words for the pixel's place at 4 to 7, not 32 to 35. **To find such a course without looking at each picture:** `coarse.py` in the test folder compares the fine detail of the sharp view with
+step has its words for the pixel's place at 4 to 7, not 32 to 35. **To find such a course without looking at each picture:** a script compares the fine detail of the sharp view with
 that of an enlarged wide view (sharp courses 6 to 11, Road Atlanta 15 to 20 before the fix).
 
 ### What the card was at when it got lost (DIAG-GT7-737, 2026-12-22)
@@ -1213,11 +1197,11 @@ In 50,000 rounds guest memory was 0 at the start of every one.
 **The fix.** `ClearCullCounters`: the first culling of a round (a table not summed up yet) clears the table with a fill. `SHADGT_GT7_CLEAR_COUNTERS=0`: as before. In one race each with the watcher: the highest first instance 1,662 (before: 20,856, in an earlier race 64,997), the most
 instances of one draw 338 (before: 694).
 
-**Runs** at Fuji, 100 s each, wrong surfaces: five with the fix, none. Without it: one in two races the same evening, three large ones in seven races before. Three longer ones after that were clean too: 849 s in all, where about four were to be expected (chance: 1 or 2 in 100).
+**Runs** at Fuji, 100 s each, wrong surfaces: five with the fix, none. Without it: one in two races, three large ones in seven races before. Three longer ones after that were clean too: 849 s in all, where about four were to be expected (chance: 1 or 2 in 100).
 
 **Not it:** FIX-GT7-781, a try that kept the compute queue from making regions, is taken out again: its reason (a new region takes in its neighbours) was wrong, only overlapping ones are taken in. Provoked on purpose without more faults: regions remade, mirrors dropped, cullings moved to the graphics queue.
 
-**Open:** whether the lost cards come from the same counts (a table used before for floats could give a huge count) is a guess. Two gaps seen while reading, not mended: a CPU write while `MakeRegion` runs leaves no copy of the page before it; a region made without an overlap is not
+**Open:** whether the lost cards come from the same counts (a table used before for floats could give a huge count) is a guess. Two gaps seen while reading (the first mended by FIX-GT7-794, the second by FIX-GT7-892): a CPU write while `MakeRegion` runs leaves no copy of the page before it; a region made without an overlap is not
 refreshed before its first use.
 
 ### Loops without an end (FIX-GT7-774, 2026-12-22)
@@ -1244,8 +1228,8 @@ and the second at 0; every other count runs as before. `SHADGT_LOOP_LIMITS=0`: a
 - **805** Watkins Glen fell to 5-45 pictures/s about every ten seconds, and the headset missed refreshes too. A track's meshes lie one after the other in memory; each one drawn for the first time shared a page with the region
   behind it, so the region grew by a few KB at its front, and all 879 MB were made and copied again, up to 17 times in a quarter of a second. A region that grows towards the front gets 8 MB of room there now
   (`SHADGT_REGION_GROW_FRONT_MB`, 0: as before). Three races before: least 5 to 41, 55 to 62 big regions made; after: least 82, none. Test builds print `[made]` (large or slow allocations), `[grown]` (regions from 64 MB) and `[late]` (pictures after 60 ms).
-- **803** `SHADGT_VR_RAIN_CULL=1` (off): falling rain (hull 11dde19e, ps 1448492e) too faint for the pixel shader's own limit or outside the view is left out in the hull shader. Off because heavy rain has not been compared yet
-  and the gain is small. `SHADGT_VR_RAIN_FINE=1..5` with it: narrower streaks in the sharp view (another look).
+- **803** `SHADGT_VR_RAIN_CULL` (on since 849, 0: off): falling rain (hull 11dde19e, ps 1448492e) too faint for the pixel shader's own limit or outside the view is left out in the hull shader.
+  `SHADGT_VR_RAIN_FINE=1..5` with it: narrower streaks in the sharp view (another look).
 - **804** Dev word `passavg`: a frame in ten is timed again and again, every 12 the mean of each step (named by its last draw's pixel shader) and of the gaps between steps. **A step's time holds what it waited for**: the drops on the windscreen
   (f13d135c) showed 1.8 ms a frame, but a race with them hidden every other turn (`abw.sh`, word `hide=`) gained 1.5 to 2.6 pictures/s; the falling rain showed up to 1.2 ms and gave 2.1 +-3.7. Only believe a cost after that test.
 - The game picks other rivals and another sky for each start of the same race, so two launches of High Speed Ring in rain differ by up to 20 pictures/s with the same build. Compare inside one race.
@@ -1278,4 +1262,224 @@ Better: `SHADGT_VR_TREES`, `SHADGT_VR_GRASS` (does nothing on the six courses lo
   `libSceWebBrowserDialog.prx` of 2026-12-17 throws; the source has the cure (FIX-RT-171), the released library not. The renderer puts right ones over
   its six functions, for 1.71 too. Log: "closing a web page can't end the game (6 of 6 functions)". `SHADGT_GT7_DIALOG_FIX=0`: the library's.
 - FEAT-GT7-824: 1.73's five retry waits, in the renderer. `RYGT_GT7_RETRY_WAIT=1`: the game's waits.
-- Still off: the flat race view's own field of view (FEAT-GT7-202/258), the preparation tour, the game log.
+- The flat race view's own field of view (FEAT-GT7-202/258) comes from the renderer when libScePad is older than 1.73's support (FIX-GT7-900; nothing in the headset). Still off: the preparation tour, the game log.
+
+### SUGO, and what 1.73 does differently on the card (2026-12-23)
+
+SUGO (new in 1.73) ran at 0 to 10 pictures/s. Its culling runs once a mesh: 400 jobs of `5972569e` and 400 of `7dd8d7b6` a frame in some
+22 rounds, where Suzuka has 15 of each. Four things of ours cost time per job. At night, 16 cars, stand-in headset, mean pictures/s:
+
+| | pictures/s | card busy |
+|---|---|---|
+| before | 0 to 10 | |
+| PERF-GT7-818: a range the card wrote is compared with the game's bytes once an upload epoch, not once for each of its pages | 44 to 48 | 90 % |
+| PERF-GT7-826: the card's own ranges in the per-frame copy may be 8 MB (its lists are 1.15 to 1.3 MB; over 1 MB they stayed in the PC's memory, and each frame was held back until the card was done) | 47 to 49 | 89 % |
+| PERF-GT7-833: one snapshot and one write-back a culling round instead of one a job, each with three full barriers | 60 to 62 | 66 % |
+
+- Now the recorder sets the pace there. The compute queue's answers to the culling came after 6 ms, now after 0.4.
+- The game does rewrite memory the card wrote in the same frame (26 times in one race start). Leaving out the comparison for large ranges
+  within a frame lost the device: draws took their instance counts from old bytes.
+- PERF-GT7-833 holds the write-back in `Stream::open_writeback`; `GlobalBarrierWith` closes it before anything else is recorded.
+  `SHADGT_GT7_CULL_WRITEBACK=0`, `SHADGT_GT7_FRAME_COPY_LARGE=0`: as before.
+- How it was found: `SHADGT_DIAG_GPU_TIME=1 SHADGT_DIAG_GPU_FRAME=1` (test build too now). The graphics queue had 9 ms of work in a frame of 21
+  and one hole of 11 ms. `[ga]` lines time the compute queue's lists job by job; the word `times` prints `[ascb]` lines: what orders a job after
+  the one before, and where each of its buffers lies (R region, F per-frame copy, M mirror, G guest memory).
+
+Also found:
+
+- FIX-GT7-830: `s_cmpk_*_u32` takes its constant without a sign. 1.73's four light filters of the reflection probes ask
+  `(word & 0xffff) != 0xffff` (has this lamp a pattern?); against 0xffffffff that was always so, and each plain lamp was multiplied by another
+  lamp's pattern. Wrong lamp light in reflections on 1.73 only: at night, in tunnels, under track lamps. Stored translations with such a
+  constant are made again (fix bit 8192). `1efca59c` (`s3 >= 40000`) changes in both versions.
+- FIX-GT7-831: in a third of the launches a small mirror beside a buffer the card writes was made and dropped again every other frame, and each
+  such frame was held back (PERF-GT7-769 off for 45 to 67 % of the frames). No mirror is made there for a while now.
+- PERF-GT7-832 (`SHADGT_VR_LANE_RING=1`, off): the compute queue's lists get a ring of their own, so that they do not wait behind draws in the command
+  thread's. At Suzuka in the rain the five lists the game's build waits for lie there some 3 ms a frame. Not measured yet.
+- 1.73's own content at Suzuka: 5 to 8 % more draws, no texture limit, a map of the surroundings of 8192x8192 (GFX-GT7-454).
+- `SHADGT_ASYNC_COMPUTE=1` (PERF-SGT-496) needs bindless and does nothing in a headset.
+
+### SUGO's culling jobs, comparisons in one race, cheaper rain (2026-12-24)
+
+- PERF-GT7-834: the command ring is held for a whole repeated job, so its few commands are handed over at once.
+- PERF-GT7-835 (`SHADGT_REPEAT_JOBS`, `SHADGT_REPEAT_JOBS_DIRECT`): a culling job that differs from the one before only in its constants is recorded from that one: a job of
+  the recorder -8 to -10 % at SUGO, pictures +2 %. `=check` records each in full too and compares: 2 of 2.3 million differed, both a large list copied for one job whose mirror was
+  ready at the next. The bytes were the same; such a job is not repeated any more (PERF-GT7-843). Others differed because another thread changed something in between.
+- PERF-GT7-836 (`SHADGT_VR_FAST_CULL=1`, off): culling jobs overtake the draws before them. No gain (SUGO -1 % +-1.4, rainy Suzuka +0.9 % +-1.0): the game then waits elsewhere.
+- PERF-GT7-837 (`SHADGT_VR_JOIN_AHEAD`): the right eye's draw joins the left one's before it is queued: -2.7 % a job. PERF-GT7-838 (`SHADGT_VR_KEEP_SETUP=1`, off): -1.5 % a job.
+- FIX-GT7-839: `retired_samplers` has a lock of its own. The recorder and the binder waited for each other after some minutes and the game froze. The fault came with FEAT-SGT-022.
+  `SHADGT_TEST_SAMPLER_LIMIT=256` brings it on within half a minute without the fix.
+- PERF-GT7-842: a write-back plan compared each of its pages with all others. In one race a culling job went from 9 to 73 us that way. Test builds print `[plan]` lines.
+- DIAG-GT7-844: `RYGT_VR_AB=<letters>` compares several things by turns in one race; capitals hide the pixel programs of `RYGT_VR_AB_HIDE=<hash>,..`; `RYGT_VR_AB_FROM=<s>` leaves the
+  start alone. A script gets the speed, the comparisons, the recorder's profile, the chain of waits and the card's steps from one start.
+- **What a thing costs in truth is told by hiding it.** Rainy Suzuka, pictures/s without it: falling rain +5.4 % (+-1.7) and +3.1 % (+-0.8), drops on the windscreen +4.2 % (+-1.1), the
+  smoothing over time +3.6 % (+-0.8). `passstats` for one picture: the rain's 28,181 streaks shade 157 of the sharp view's 227 million pixels.
+- PERF-GT7-845 (`SHADGT_VR_SOFT=1448492e`, off): those are shaded once for 2x2 pixels (a shading rate for that pass, in both views): +1.4 % (+-0.8) on top of `SHADGT_VR_RAIN_CULL=1`.
+  Passes of one layer are the right eye's; without them only the left eye had it.
+- The recorder's profile at SUGO: 14 % of its time it is out of work, 5 % it waits for the card; nothing else takes more than 4 %.
+- **847** `RYGT_VR_AB_HIDE` also takes `p<W>x<H>` (all passes of that size), `sharp` (the sharp view) and `q<n>+<m>` (the compute jobs of those guest queues). Rainy Suzuka, pictures/s without: the 1280 passes +13.1 % (+-1.2),
+  the sharp view +18.1 % (+-2.1), the mirrors +0.5 % (+-0.9), queue 9 +1.2 %, queues 1 and 2 +5.8 % (+-1.0), queue 8 +1.6 %. SUGO: none of them gains anything, only the processor limits it.
+- **848** In a race in the headset the game keeps to one half of a processor with two groups of cores; the recorder, the decoder, the binder and the command thread get a core each on the other (`SHADGT_VR_PLACES=0`: as before;
+  needs `SHADGT_VR_HELPERS_AWAY=1`). In one race: SUGO +4.1 % (+-1.8) near the 90 limit (69-75 before, 84 after at the start of a race), rainy Suzuka +4.4 % (+-0.8).
+- **849** The cheaper rain (803) is on by default: how much falls differs from start to start, 7 to 314 million of its pixels a picture in the sharp view. In one race at Suzuka +3.2 %; no difference seen in daylight or under lamps.
+- **FIX 850** The descriptor pools have a lock of their own (the rarer freeze of 839's kind); the binder is only waited for when samplers are dropped. Compiled and raced, not provoked.
+- **851** (`SHADGT_VR_COMPUTE_PRIORITY=default|high`, off): the compute queues' priority is not what makes their lists slow; `high` is refused without administrator rights.
+- **852** (`SHADGT_VR_DROP_WAITS=0`: off): a submission does not wait for work of the card's other queue that is done already: rainy Suzuka +1.5 % (+-0.65), SUGO -1.3 % (+-1.1).
+- **853** (`SHADGT_VR_LEND_COUNTERS=0`: off): the particles' and the rain's jobs count each living particle in the game's own memory, a trip over the bus each. In a compute list they count in the card's
+  memory, with a copy before and after. Job 8f9bc4ac: 0.75 ms on average (2.5 at most) before, 0.09 after. Only from four groups up. Rainy Suzuka +5.8 % (+-0.8) and +5.7 % (+-0.7), SUGO +0.2 % (+-1.0).
+- **854** (`SHADGT_VR_EXACT_USES=1`, off): a compute list waits only for draws of the very bytes it writes: +0.5 % (+-0.5). With none of these waits at all (letter y): -1.7 % (+-0.6), so nothing is to be had there.
+- **855** (`SHADGT_VR_RAIN_FAINT=<opacity>`, off): nearly every streak of falling rain is 0.1 to 0.4 % opaque, some 28 of them over each other. Of those fainter than the limit some are drawn, as strong as the limit, by their number
+  in the draw (the same in both eyes and views): the light stays the same. With 0.004 to 0.02 the rain's pixels go from 25-30 to 6-13 million in the wide view. Not compared within one race: a limit is a constant of the shader.
+- **856** (`RYGT_VR_LEVEL=1`, test builds; the test scripts set it): a headset that lies on the desk is tilted, and the sharp view then looked at the windscreen's edge: 10 or 250 million pixels of rain in it from start to start. Now
+  the way it lies at the start counts as straight ahead and level, the tracking stays on. **Numbers from before are too good or too bad by that much.** How hard it rains at Suzuka differs from start to start too (60 or 80 pictures/s).
+- **857** (`SHADGT_VR_FRAME_COPIES=3`, off): three copies of GT7's per-frame memory take turns, so that the recorder does not wait for the card to be done with a page (190 waits of some 3 ms in 600 frames before, 25 after). Suzuka in rain
+  -1.1 % (+-0.7). With 836 and 832 again (+0.0 and -0.8 % +-0.8) and 854 that is the fourth wait that gains nothing there: the card's graphics queue is the limit (10.5 ms of lists, some 1.9 ms of Varjo's compositor).
+- In the driver's view, Suzuka in rain, pictures/s without: the drops on the windscreen +3.1 % (+-0.7), the falling rain +2.9 % (+-0.7), the whole sharp view +10.8 % (+-0.9).
+- **858** The decoder reads the queue's wake-up flags without taking the recorder's cache line. Not measured alone.
+- **859** The usage profile (PGO) can come from VR races on 1.73: SUGO twice, Suzuka and Tokyo in rain. The merge of 23 December had brought upstream's, from flat
+  GT Sport, into the release builds. SUGO: a job 1,423 -> 1,336 ns, slowest seconds 72-75 -> 80-84 pictures/s.
+- `twinlog`'s record of what each pass reads took a lock for every binding in test builds: only with `RYGT_VR_TWINLOG=1` now.
+- **860** (`SHADGT_VR_JOIN_CLEARS=1`, off): clears and whole copies straight after one another share a barrier: Suzuka in rain -1.4 % (+-0.4), Tokyo in rain -2.1 % (+-1.2). The fifth of the waits that gains nothing.
+- Lead, not done: in Tokyo at night one pass of the sharp view (264 draws, 1.6 ms at worst) shades every pixel four times, 32.9 for 8.4 million. Elsewhere hardly any overdraw (Suzuka: at most twice, in cheap passes). Drawing near things
+  first would give 0.4 to 0.8 ms there, but the order of coplanar draws (road markings) must stay.
+- A race counts only while the headset is awake: "900 frames not shown" in the log means its compositor slept. Another window over the preview is enough to make it sleep.
+- **SUGO in the headset is not the stand-in's SUGO**: 78 pictures/s and the card 94 % busy (stand-in 88, the processor the limit), in rain 66. Varjo's compositor takes a steady 8.6 % of the card whatever layers it gets (without the counter 8.4,
+  without the sharp view 8.6), the desktop 3 %. With the whole sharp view hidden SUGO gains only 1 % (+-3): the frame is a chain of some 3.4 answers the game waits for.
+- **854 is on now.** One particle job a frame (`e91f7a6f`) waited up to 9 ms for drawing by the block rule, and the culling behind it in the same queue with it: 2.1 ms a frame. Exact rule: SUGO in the headset +3.1 % (+-1.0). Tried again there and still
+  off: 836 +1.2 % (+-0.9), the lane ring -0.9 % (+-0.9), 857 -2.1 % (+-1.5).
+- **861** (`SHADGT_GT7_LIST_WRITEBACK=0`: off): the jobs of `7dd8d7b6` in a round share one write-back plan as those of `5972569e` do (833).
+- **FIX 862** (`SHADGT_PERFRAME_LOOK_AGAIN=0`: as before): the per-frame memory is mapped in blocks of 2 MB, now and then a later one first. A write there made a region, which grew over the culling's tables and stayed: a job of `7dd8d7b6` took 61 us
+  instead of 3, SUGO ran at 45 (37 of 2,013 test logs have the sign, "end kept"). Such a block counts as per-frame memory at once now. `RYGT_TEST_PERFRAME_HOLE=100` brings the case on: 44 pictures/s before, 78 and 85 after.
+  A half cure (the end known later, the region still there) lost the card: writes went to the per-frame copy, reads took the region, so counts were stale. The loss at Grand Valley on 23 December has the same sign in its log; over all logs
+  the losses are not more frequent with it, so this explains one of them at most.
+- **The monitor's picture costs 3.5 %** in the headset: by turns of 3 s (`RYGT_TEST_MONITOR=1`) with it 74.5 and without 77.1 at Suzuka in rain, 83.5 and 86.4 at SUGO (+-0.7 to 1.4). `RYGT_VR_AB` cannot tell: its count of pictures
+  hangs on that step. Default unchanged.
+- 915: the check of repeated jobs with 854, 861 and 862: 3.4 million at SUGO, none differs.
+
+### Stored pipelines and NVIDIA's own cache; the reflection cubes (863 to 868, 2026-12-24)
+
+- FIX-GT7-863: every file of a stored pipeline holds a 2 MB block that only fits the base in NVIDIA's own cache on the disk (`%LOCALAPPDATA%/NVIDIA/GLCache`). That
+  cache was emptied after it had grown to about 10 GB, and from then on the driver refused all files: 246 ms each instead of 0.3. It gives back what it was started with,
+  so a refused file was never replaced. Now it is dropped, and written anew at the next start. `KeyVersion` 3 makes a finished precompile count as not done; it does not
+  change the keys, so old files have to be moved away by hand.
+- PERF-GT7-865: the driver's own cache is off in GT7 on NVIDIA (`SHADGT_DRIVER_SHADER_CACHE=1`: on). The files hit just as well (4,960 of them, 0.3 ms) and the cache no longer
+  grows. It does **not** help when that cache is emptied: with its file moved aside all were refused again.
+- FIX-GT7-897 (`SHADGT_CACHE_BASE_GUARD=0`: off; written, not yet built or tried): the start asks whether the driver still takes the files. It makes up to 8 compute pipelines from the
+  very files that were taken at the last good start (`base.txt` in the pipelines folder). One taken: all is well. All refused, at least 4: everything is built once more on the splash
+  screen into files with a number in their names (`<key>-g1.vkpc`); nothing is deleted, and an earlier generation is used again when its files are taken again. Generation 0 is the
+  names and the precompile record of the builds before. With bindless on (GT7 on a monitor) there are no recipes to ask with; the generation in `base.txt` is used unasked.
+  All refused but no room for new ones (less than 20 GB free), another copy of the game writing the store, or `base.txt` not writable: nothing is built, and for that start no refused
+  file is removed or written over and no compute pipeline gets a new file, so the store stays whole and the next start notices the loss again. Until there is room the shaders are
+  compiled in the race at every start; the log says so.
+  A build of more than 5,000 pipelines now says on the splash screen why it is made and about how long it takes (`SHADGT_SPLASH_BUILD_TIME=0`: off; both games).
+- PERF-GT7-864 (dropped): pipeline binaries. Each loaded one keeps 2 MB of memory; 30 GB half way through.
+- PERF-GT7-866: the second face of the sky cube no longer waits for the first (`SHADGT_VR_SKY_FIRST=0`: off). 0.03 ms by the card's times; not seen in pictures/s.
+- PERF-GT7-867: the jobs that make the smaller levels of the reflection cubes read and write the cube itself (`SHADGT_CUBE_IN_PLACE=0`: off). Before, each level of each face
+  was a picture of its own, copied out, cleared and copied back. Suzuka in rain, headset: **+2.31 % (+-0.41)**, twice what the steps' times promised. `RYGT_TEST_CUBE_CHECK=1`
+  makes some jobs again the old way: 9,305 levels, none differs.
+- DIAG-GT7-868: every second cube left out (`RYGT_VR_AB_HIDE=h1+2`, `j1+2` the two relit ones alone). Suzuka in rain +3.4 % (+-0.8) and +0.3 % (+-0.9), SUGO +0.5 % (+-0.9) and
+  +1.6 % (+-1.1): it is the car's own cube that costs. Not built as a setting: its reflections would move at half the rate.
+- PERF-GT7-869: levels that the game draws one by one (car reflections, mirrors, light probes) are drawn into the picture that holds them (`SHADGT_LEVELS_IN_PLACE=0`: off). Headset:
+  Suzuka in rain **+1.81 % (+-0.44)**, SUGO +1.01 % (+-0.81); 4,400 draws made both ways (`RYGT_TEST_LEVEL_CHECK=1`), none differs. A first comparison said -2.5 % and -11 %: letter `m` also ran
+  the test of DIAG-GT7-780, which throws memory mirrors away. Such tests need `RYGT_TEST_STRESS=1` now. Look for a letter in `g_what ==` as well as in `Side(`.
+- The card at both tracks: 95 % busy, but 250 W. A picture is some 340 steps that wait for each other (SUGO 250); taking such full stops out gains more than the steps' own times say.
+- `SHADGT_PREWARM_LIMIT=4000` in tests: no wait on the splash screen while the store is not complete.
+
+### The VR part itself (2026-12-24)
+
+- **A lookup at every draw**: `LevelInPlace::On()` asked `getenv` outside of its static: 1.6 us for each full draw, SUGO 74 to 78 instead of 84, and `SHADGT_LEVELS_IN_PLACE=0` did not help.
+  Found by comparing the machine code of two builds and the `[jobs]` lines (draws dearer, everything else not). Switches belong inside the static's initialiser.
+- **Another program that asks for the headset's cameras** during a race probably costs speed (not measured); Varjo's log shows it: `Feature VideoRendering: ON/OFF`.
+- **The headset asleep:** Varjo's compositor stops ("Compositor standby: OFF -> RENDER") when nobody wears it and no window shows its view. Keeping Varjo Base's window, or its pop-up, in front is enough.
+- **Without eyes the sharp area is 44 degrees wide** in the middle, with them 30 around the gaze, both 2048 pixels. SUGO: words `dense gazeswing` 82.6, without 79.3 (one race each). Tests use the words now.
+- PERF-GT7-870 (`SHADGT_CORNER_IN_PLACE=0`: off): the glow's small pictures go straight into the textures the next step reads. Suzuka in rain +1.1 % (+-1.0), SUGO +2.1 % (+-1.9, headset asleep); 2,800 draws compared, none differs.
+- PERF-GT7-871 (`SHADGT_VR_STEP_CONSTANTS=1`) and 872 (`SHADGT_VR_EMPTY_SPRAY=1`): off. SUGO +1.5 % (+-2.3) and +1.1 % (+-1.8): right (21,000 and 80 compared), but not proven to gain.
+- Not worth it: leaving out what the lenses hide (17 % of the wide view's width, but 0.05 ms, its cost is triangles); the frame counter as a quad (0.05 ms). The headset takes four views as one layer already.
+- **The display panel that jumps** (DIAG-GT7-873, `RYGT_TEST_HUD_LOG=1`): for one picture it stands about 0.23 m ahead. Seen in two races (928, 933), not in five others; the game's own values were right in 7,400 passes, but in races without a jump.
+- SUGO's slow first ten seconds are the track's first upload, not its finish line: on lap 2 the car crosses it at 86 to 90.
+
+### Slow starts, the jumping display, the headset's pace (2026-12-24)
+
+- **Why one SUGO start in five was slow, and the display's panels jumped:** a mirror widened to 4 MB (PERF-GTS-388) over the heap with cars and cameras (ec064 to ec06b here), kept although written each frame (PERF-GT7-193).
+  Signs: `[watch]` calls 33,000 instead of 13,000 in 5 s with places at ec06...; the tick needs 40 us instead of 2 from the cars' switch to the camera's; `[hud] off` lines, all BETWEEN. 78.5 instead of 84 pictures/s.
+  PERF-GT7-880 (`SHADGT_MIRROR_NARROW=0`: off) makes such a mirror anew without what nobody reads; `[narrow]` lines tell. Seen to work in two starts. Not raced yet: Tokyo for long (FIX-180, mirrors without slack), the monitor.
+- FIX-GT7-874 (`SHADGT_VR_HUD_STEADY=0`: off): the panels take the car of the camera's tick. `RYGT_TEST_HUD_GAP=400` brings the fault about at will: 1,338 wrong updates without, 0 with it. With a pause and Retry (gap 400): one picture wrong around the pause (its three panels), none in 40 s after Retry. Replay not tested.
+- FEAT-GT7-881: number, Sophy sign and test title on one card. **No second quad layer:** with two, Varjo's compositor went to half its refreshes now and then ("refresh told 11.11 to 22.22 ms", 714 to 851 of 900 used), 74 instead of 84. Each alone cost nothing.
+- The headset's pace, by turns at SUGO (`RYGT_VR_AB_STRETCH=10`): 875 (`SHADGT_VR_HEAD_AT_SHOW=1`, `_AHEAD_MS=15`) head's age 16.2 +-4.8 ms instead of 18.4 +-8.2, same speed; 876 `SHADGT_VR_DELAY_KEEP=360` 0.64 wrong pictures a second instead of 1.58, but with 875 on 2.45 instead of 1.15: off; 877 clock lock 1.19 and 1.29: off; `SHADGT_VR_WAIT_LATE_MS=3` 1.73 instead of 0.50: worse.
+- PERF-GT7-879 (letters, hulls as repeats): 120,000 compared, none differs; -3.2 % and -2.0 % ns a job, +0.4 % (+-1.1) and +1.0 % (+-1.3) pictures: off.
+- 875 is on by default, 15 ms ahead: 4.4 ms give or take instead of 7.8, 15.6 ms old instead of 22.2. Its price: 1.2 wrong pictures a second instead of 0.8. Not judged by a wearer yet.
+- **Spa's starts differ because it rains in some of them** (time 2): 70.5, 78.8, 78.7 with rain, 81.6 without. Card, last 3 blocks of `SHADGT_DIAG_GPU_TIME=1`: 9.35 ms in rain, 8.95 dry; rainy SUGO 10.63. "1280x1280x1" on a GPU-KIND row is the size of the segment's LAST pass (the right eye's drops), the name its largest draw: the scene is not drawn one eye at a time. The drops (f13d135c, vertex 9dec127e) cost 0.05 ms in 11 starts and 0.4 to 1.2 in 8, also where they shade no pixel: DIAG-GT7-883 tells the memory of their lists.
+
+### Small tables beside what the card writes, and what joining can still bring (PERF-GT7-885, DIAG-GT7-886, DIAG-GT7-887, 2026-12-24)
+
+- The drops on the windscreen (pixel f13d135c, vertex 9dec127e) cost 0.05 to 0.1 ms a picture in most starts, 0.8 to 0.9 in some. In those the game's 4 KB table (slot 3) shares a 16 KB page with a list the card writes each
+  frame: it counted as just written and was read over PCIe, not copied. Seen in five starts of five of that kind. A second kind (0.4 to 0.6 ms with the table copied) is not explained.
+- PERF-GT7-885 (`SHADGT_GPU_WRITE_EXACT=0`: off): the record of card writes keeps the first and last byte written in each page, for spells of eight frames. Inline writes (WRITE_DATA) and pictures waiting to go back are noted
+  too now: the coarse pages had hidden that they were not. By turns (letter z): +2.0 % pictures (+-0.9) at rainy SUGO, +1.2 % (+-1.0) at rainy Suzuka; 1 to 2 reads a picture are concerned, 1,200 read what the card did write.
+- DIAG-GT7-886 (`RYGT_TEST_JOIN_CHECK=1`): is the word that tells the eyes of a joined draw (714, 837) always the same one of its program? Yes, in 7.7 million joins of 951 programs (rainy SUGO, Nuerburgring).
+- DIAG-GT7-887 (`RYGT_TEST_CEILING=1`, letter x): joins the eyes of card-counted draws with the wrong words, to see the most that could bring: a job -2.8 % (+-0.8), pictures +0.2 % (+-0.9) at rainy SUGO. Not built.
+- PERF-GT7-882 (`SHADGT_VR_USE_TABLE`): the larger table never ran full in rain and brings nothing there (+0.15 % +-1.27).
+
+### Rain and culling back beside the drawing (PERF-GT7-888, 889, 2026-12-24)
+
+- PERF-GT7-854 notes the bytes the graphics work uses, but only the frame of the use: each use of this frame counted as one of the list being recorded, though that one had gone out long ago. A rain job that writes such a list
+  went with the graphics, and all later jobs of its guest queue followed, the culling too: at rainy SUGO half of 92c91ee's and 2 to 49 % of 5972569e's, 0.25 to 0.45 ms of the graphics queue a picture.
+- PERF-GT7-888 (`SHADGT_VR_USE_LISTS=0`: off; letter e): the use has its list's number, as the block rule before 854 had. None of them goes with the graphics any more. By turns: rainy SUGO +4.6 % (+-1.3) and +3.2 %
+  (+-1.2), rainy Suzuka +2.9 % (+-0.8). Rainy SUGO 82.8 and 83.7 pictures/s, rainy Suzuka 85.0 (build 950).
+- PERF-GT7-889 (`SHADGT_GT7_WRITEBACK_SPRAY=0`: on): larger RGBA16F steps of exposure and spray stay on the card: -1.0 % (+-0.9), off.
+- The error given with [ab] is too small: a race with both sides alike (letter `-`, with the card's time measured) gave -2.2 % (+-1.0). Below 3 % repeat, or take several tracks.
+- `SHADGT_DIAG_GPU_KINDS=600`: more rows than the 70 largest, which hold 80 % of the time. The rest at rainy SUGO: 1.8 ms in 900 small kinds, among them 0.23 ms for the light's small steps (160 to 16 pixels, 17 passes).
+- After a review (build 953): reads in place that no memo answers, reads over 64 MB (only their overlap with the lanes' lists) and inline writes are noted too, and the rule holds in the headset only: on a monitor planned buffers
+  and vertex records are bound without a note. By turns again: rainy SUGO +4.7 % (+-0.8), Spa in rain +1.0 % (+-1.3).
+- `RYGT_TEST_USE_CHECK=1` (DIAG-GT7-890, test builds): keeps what shaders and vertices really bound and tells of each lane let through over a use nobody waited for. None in 473,000 writes at rainy SUGO and 417,000 at rainy
+  Suzuka (953); with every eighth note lost on purpose (`=lose`) some 30 in 600 frames. It does not see indices and arguments, which GuestBuffer notes for every draw.
+- No class members behind `RYGT_VR_DEV`: it is set for some files only, and the class then differs between them (951 crashed at the start; three older ones are mended too).
+
+### Fixes of 2026-12-24 (builds 955 to 958)
+
+- FIX-GT7-891: a list for the second queue still open goes out before a lane is told to wait for it; lane, side list and main list could wait for each other for good (second queue only, a monitor's default; never seen).
+- FIX-GT7-892: a region made without an older one under it takes in what the CPU wrote meanwhile before its first use.
+- FIX-GT7-894: cs 0x850c97f9's list length is limited to 4096 (`SHADGT_LOOP_LIMITS`). With 0x3f800000 forced (`RYGT_TEST_LIST_COUNT=1`, test builds) the race goes on.
+- FIX-GT7-895 (`SHADGT_VR_RACE_PHYSICS`, 0 until driven): the original project's corrections for more than 60 steps a second, by our fixed step. 1: pedals, damage, slipstream, referee and other counters; 2: driveline and contacts too.
+  `RYGT_TEST_STEP_COUNTS=1`: the slipstream counted 90 a second, 60 with it. Rainy SUGO 82.9 off, 80.3 and 81.6 on (one start each), the same work a job.
+- FIX-GT7-896 (`SHADGT_VR_CENTRE_ON_WEAR`): one recentre when the headset is put on. Tested with the stand-in (`FAKEHMD_WEAR=20`).
+- FIX-GT7-897 (`SHADGT_CACHE_BASE_GUARD`), FIX-GT7-898 (`SHADGT_DRIVER_CACHE_DIR`, or `driver-cache.txt` beside the stored shaders): NVIDIA 617.42 obeys `__GL_SHADER_DISK_CACHE_PATH`. Files copied into that folder are
+  thrown away at the start, with a higher size limit too, so a copy can't restore a lost cache; a folder the driver filled itself is taken again at every start (18,526 of 18,527 stored pipelines).
+- Tried and taken back: the kept shadow maps (755) for SUGO's 3584 and Trial Mountain's 3840 as well: no longer made anew, but dry SUGO 78.0 and 78.9 against 83.1 and 83.2 without. At larger maps (Nürburgring, rainy Suzuka) it costs nothing.
+  PERF-GT7-879 at rainy Spa: no gain, stays off.
+- Rainy Spa, 14 to 26 s after the start, has twice the objects: `SHADGT_VR_CAR_LOD` 3.4 -> 2.2 with `SHADGT_VR_EVEN_DETAIL` 1.5 -> 2 gives 86.9 instead of 81.3 (one race each). Not a default: visible.
+
+### More fixes of 2026-12-24 (builds 959 to 964)
+
+- FEAT-GT7-899: `SHADGT_VR_CAR_LOD` is 3.4 unless set; the launcher's Graphics page has it and `SHADGT_VR_EVEN_DETAIL` (`loader/VrDetail.cs`).
+- FIX-GT7-900: the flat race view's field of view on 1.73 (exe 0x1cfb592) by the renderer when libScePad answers Unavailable. Seen at 100 and 130 %.
+- FIX-GT7-901: in the flat seconds before the start the game counts two refreshes a picture, so `SetEffectsPicture` must not count the steps again: 2.00 s of effects a second before, 1.00 now.
+- PERF-GT7-902 (`SHADGT_RACE_PRELOAD_AHEAD`): the preload's shader modules are made by its readers; the lookup lock is held 0.27 to 0.48 s a race instead of 2.1. Loading stays 1 to 2 s longer
+  than without the preload (9.8 against 7.5 to 8.7 s, GAME-002 to GAME-006), also with 8 or 4 workers.
+- FIX-GT7-898 in use: 217,450 pipelines built in 35 minutes into `SHADGT_DRIVER_CACHE_DIR`; the driver's own part stays at 3 MB.
+- DIAG-GT7-903: GT7's script engine (thread ADTsk) crashed on 1.73 too, 2 s into loading Tokyo Expressway (exe 0x293b1cd: a call through the vtable of something that is not the object
+  expected). Test builds write `crash.dmp`.
+- Pull request 422 (PERF-SGT-498 to 500) raced in the headset: 498 is what 316 and 395 do here already; 499 by turns +0.2 % (+-0.8) at rainy SUGO, +0.2 % (+-1.1) at rainy Suzuka; 500 has nothing
+  to do, the CPU culls in the headset (with `SHADGT_GT7_OCCLUSION=gpu` 64.7, with the lane 55.1). Not merged.
+- Speed of 964, first 38 to 47 s: rainy SUGO 82.6, dry SUGO 82.3, rainy Suzuka 83.7, rainy Spa 84.3, rainy Tokyo 88.8.
+
+### Replays, a crash while loading, vertex records (2026-12-24, builds 965 to 978)
+
+- FIX-GT7-905, a rare crash while a race loads (7 of 1,837 test starts): when a piece of game memory is imported for the card (`vkAllocateMemory` with a host pointer), Windows reads the first byte of each 4 KB page and writes it back.
+  A byte the game writes in between is lost. `renderer/tests/import_hold_test.cpp` shows it on its own: 150,000 to 180,000 bytes lost in 3 s, all at offset 0 of a page. Now the pages of the piece are
+  read-only for the import (`video_core/buffer_cache/import_hold.h`): the game's writes wait in the fault handler (6 to 13 a race start, 2.2 ms at most), changes of protection wait too, and what
+  Windows itself writes (ReadFile below the runtime's fread, recv) fails and is repeated with the piece to itself. Windows has two errors for that, 998 and 1784. `SHADGT_IMPORT_HOLD=0` is the old way.
+  About 0.05 ms more for each import. The first form, a shared mutex, stood still once in the opening screens; the cause was not found. A wait of more than 0.5 s now names both threads in the log.
+- FIX-GT7-906 (`SHADGT_VR_REPLAY_60=0`: off): a race in the headset has 90 steps a second and wrote a frame of its replay at each, while the player shows 60. With it the recorder and the ghosts go by the
+  race's clock, as at other rates on a monitor (FEAT-GT7-317). Counted in `replay_a.dat` while a race ran: 90.0 before, 60.0 with it. Seen: a replay of three laps is 4:34 long like the race and
+  its clock runs at real speed; a ghost goes on by 60 frames in 90 updates with 2 mm between two steps at most (DIAG-GT7-908, `RYGT_TEST_GHOST_LOG=1`); leaving a race sets 60 steps back at once.
+  Replays recorded before stay wrong.
+- PERF-GT7-907 (on; `SHADGT_VERTEX_RECORDS=0`: off): the vertex buffers of a draw from its record (FEAT-SGT-090), for repeated draws too; a hit now also notes the use of the range for the
+  async lanes (888), what was asked of a mirror (880) and pictures held back (720). `=c` compares every hit with the lookup (the buffers, not the notes): 1,800 to 2,700 a
+  picture at rainy Spa and SUGO, 0 differed. By turns (build 975): rainy Spa a job 1653 -> 1547 ns, -6.3 % (+-0.9), pictures +2.3 % (+-1.4); rainy SUGO -0.4 % (+-0.8), +0.7 % (+-0.8). Draws whose buffers
+  lie in listed memory or are read in place can have no record and are left alone for 120 pictures.
+- DIAG-GT7-904: `lodpair` and `lodside` take turns between car detail 3.4 and 2.2 in a race. Car detail alone gave nothing that can be measured (rainy Spa +0.4 % +-1.4, rainy SUGO -3.3 % +-1.3; whole races 86.0 and 77.9).
+- Speed of 969: rainy SUGO 83.6, rainy Suzuka 87.9, rainy Spa 85.3.
+- PERF-GT7-909 (`SHADGT_VR_KEEP_SETUP`, still off): a job beside the drawing that writes where a target of the kept pass lies ends that pass; `=c` with `SHADGT_MEMO_COUNTS=1` counts and compares.
+  0 of some 1,500 states and 3,800 passes a picture differed at rainy Spa and SUGO. DIAG-GT7-910: `copied late` in the `[early]` lines, 0 there.
+- FIX-GT7-911, after a review for players without a headset: `SHADGT_VR_EXACT_USES` (854) holds in the headset only, as planned buffers are bound without a note on a monitor; a pipeline whose refused file
+  was taken away (863) stays out of the precompile's record, so the next start writes it; 863 looks at NVIDIA's files only; 865 only where pipelines are kept as files.

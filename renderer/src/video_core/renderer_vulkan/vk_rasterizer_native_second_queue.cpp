@@ -125,6 +125,7 @@ void NativeRenderer::SwapList(Stream& a, Stream& b) {
     std::swap(a.buffers_written, b.buffers_written);
     std::swap(a.attach_dirty, b.attach_dirty);
     std::swap(a.read, b.read);
+    std::swap(a.level_run, b.level_run);
     std::swap(a.run_program, b.run_program);
     std::swap(a.run_commands, b.run_commands);
     std::swap(a.run_queue, b.run_queue);
@@ -132,6 +133,7 @@ void NativeRenderer::SwapList(Stream& a, Stream& b) {
     std::swap(a.run_texels, b.run_texels);
     std::swap(a.sky_faces, b.sky_faces);
     std::swap(a.sky_cube, b.sky_cube);
+    std::swap(a.cube_run, b.cube_run);
     std::swap(a.resource_recording_serial, b.resource_recording_serial);
     std::swap(a.full_barrier_mark, b.full_barrier_mark);
     std::swap(a.full_barrier_ring, b.full_barrier_ring);
@@ -164,6 +166,7 @@ void NativeRenderer::SideEnter() {
         s.run_queue = ~0u;
         s.run_texels.Clear();
         s.full_barrier_mark = ~u64{0};
+        s.fills.mark = ~u64{0};
         s.hud = true; // no occlusion query is copied in it
         ++second.counts.lists;
         ++second.frame_lists;

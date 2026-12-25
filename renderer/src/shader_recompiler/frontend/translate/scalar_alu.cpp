@@ -479,9 +479,13 @@ void Translator::S_MOVK(const GcnInst& inst, bool is_conditional) {
 }
 
 void Translator::S_CMPK(ConditionOp cond, bool is_signed, const GcnInst& inst) {
-    const s32 simm16 = inst.control.sopk.simm;
+    // FIX-GT7-830: the unsigned forms take the constant without a sign. GT7 1.73's four light filters of the
+    // reflection probes ask "(word & 0xffff) != 0xffff" (s_cmpk_lg_u32: has this lamp a pattern?); against
+    // 0xffffffff that was always so, and each plain lamp was multiplied by some other lamp's pattern.
+    const s16 constant = inst.control.sopk.simm;
     const IR::U32 lhs = GetSrc(inst.dst[0]);
-    const IR::U32 rhs = ir.Imm32(simm16);
+    const IR::U32 rhs = ir.Imm32(is_signed ? static_cast<u32>(static_cast<s32>(constant))
+                                           : static_cast<u32>(static_cast<u16>(constant)));
     const IR::U1 result = [&] {
         switch (cond) {
         case ConditionOp::EQ:
