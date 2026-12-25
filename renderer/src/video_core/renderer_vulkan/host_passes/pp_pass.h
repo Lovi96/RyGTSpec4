@@ -8,6 +8,7 @@
 #include <span>
 
 #include "common/types.h"
+#include "shader_recompiler/gt7_map.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 
 typedef struct VmaAllocator_T* VmaAllocator;
@@ -61,7 +62,8 @@ public:
     /// The surface's 8-bit format cut the PQ picture to 256 levels a channel before the 10-bit
     /// swapchain (measured: 85 to 94% of the window's pixels on the 8-bit grid, 22 to 25% in
     /// the game's picture, which is chance).
-    bool HasGt7MapPipeline() const { return bool(map_pipeline); }
+    bool HasGt7MapPipeline() const { return bool(output_pipelines.back().layer_pipeline); }
+    bool HasGt7DialogPipeline() const { return map_pipeline_layout && hud_bar_buffer && hud_buffer; }
 
     static constexpr vk::Format HdrFrameFormat = vk::Format::eA2B10G10R10UnormPack32;
 
@@ -75,13 +77,15 @@ public:
                 vk::ImageView hud_black = {}, vk::ImageView hud_white = {},
                 std::span<const HudWidget> hud_widgets = {},
                 std::optional<vk::Rect2D> content_rect = {}, bool hud_overlay_probe = true,
-                std::array<vk::ImageView, 4> hud_map_coefficients = {},
-                std::array<std::array<u32, 4>, 2> hud_map_rects = {}, bool paused_hud = false);
+                std::array<vk::ImageView, Shader::Gt7Map::MaxPlanes> hud_map_coefficients = {},
+                std::array<std::array<u32, 4>, Shader::Gt7Map::MaxMaps> hud_map_rects = {},
+                bool paused_hud = false, bool pause_backdrop = false, bool pause_overlay = false);
 
 private:
     struct OutputPipeline {
         vk::Format format;
         vk::UniquePipeline pipeline{};
+        vk::UniquePipeline layer_pipeline{};
     };
     std::array<OutputPipeline, 3> output_pipelines{{
         {vk::Format::eR8G8B8A8Unorm},
@@ -91,7 +95,6 @@ private:
     vk::UniquePipelineLayout pipeline_layout{};
     vk::UniqueDescriptorSetLayout map_set_layout{};
     vk::UniquePipelineLayout map_pipeline_layout{};
-    vk::UniquePipeline map_pipeline{};
     vk::UniqueDescriptorSetLayout desc_set_layout{};
     vk::UniqueSampler sampler{};
     // GT7-UW: the HUD layout, one slot per recent frame.

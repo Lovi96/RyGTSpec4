@@ -98,6 +98,7 @@ public:
 
     // FIX-GT7-302: publish the game's output mode to its draw recorder.
     bool CanComposeGt7Maps() const;
+    bool CanComposeGt7Dialog() const { return pp_pass.HasGt7DialogPipeline(); }
 
     void SetHDR(bool enable) {
         if (!IsHDRSupported()) {

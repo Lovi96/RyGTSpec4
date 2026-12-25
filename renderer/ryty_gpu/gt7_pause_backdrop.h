@@ -17,6 +17,15 @@ constexpr bool IsLibraryShader(u64 hash, u32 low) {
 constexpr u32 CaptureWidth = 150;
 constexpr u32 CaptureHeight = 64;
 constexpr float Brightness = 0.45f;
+// FIX-GT7-860: the half-resolution dialog capture varies in height by
+// submenu. Its background is behind the same 50% dimmer as the paused HUD.
+constexpr u32 PanelWidth = 360;
+constexpr float PanelBrightness = 0.5f;
+
+constexpr bool IsCaptureHeight(u32 height) {
+    // The scratch target stores both blur passes, padded to tile rows.
+    return height == CaptureHeight || (height >= 512 && height <= 1088);
+}
 
 constexpr AmdGpu::BlendControl AttenuateColor() {
     using Blend = AmdGpu::BlendControl;
