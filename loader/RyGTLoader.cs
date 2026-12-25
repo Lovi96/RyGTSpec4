@@ -2961,7 +2961,7 @@ namespace RyGT
         const string SophyFolderName = "SHADGT_GT7_SOPHY_DIR";
         static readonly string[] SophyFiles = { "eboot.bin", @"contents\0\8\PMRUT", @"contents\9\M\6JKA3" };
 
-        /// FEAT-GT7-333: the renderer's switch behind "Sophy only on official tracks": on unless it is 0.
+        /// FEAT-GT7-333: the renderer's switch behind "Sophy only on official layouts": on unless it is 0.
         const string SophyOfficialName = "SHADGT_GT7_SOPHY_OFFICIAL_TRACKS";
 
         internal static bool SophyOfficialOnly(List<EnvVar> env)
@@ -3015,7 +3015,7 @@ namespace RyGT
                                     "contents\\0\\8\\PMRUT and contents\\9\\M\\6JKA3 (laid out as in the PS5 game)."));
             state.Text = SophyFolderState(box.Text.Trim());
             files.Controls.Add(state);
-            var official = new ToggleRow { Name = "SophyOfficialTracks", Text = "Sophy only on official tracks",
+            var official = new ToggleRow { Name = "SophyOfficialTracks", Text = "Sophy only on official layouts",
                                            Checked = SophyOfficialOnly(settings.Env), Enabled = ready, NoLine = true };
             var pileups = Hint("Might cause erratic AI behaviour, expect pileups.");
             pileups.Name = "SophyTracksWarning";
