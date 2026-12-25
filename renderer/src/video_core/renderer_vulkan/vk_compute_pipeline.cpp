@@ -303,9 +303,12 @@ std::vector<u32> ComputePipeline::AheadRecipe(const Instance& instance,
 bool ComputePipeline::WarmFromWords(const Instance& instance, const Shader::Profile& profile,
                                     vk::PipelineCache cache, std::span<const u32> words,
                                     std::stop_token stop, bool (*wanted)(), const RecipeUse& instead) {
-    if (Common::BindlessOn()) {
-        return false; // FEAT-SGT-082: recipes are made with stage sets, not the heap
+    // FIX-SGT-506: with bindless every compute pipeline has the heap's layout (the constructor), whatever sets the
+    // recipe names; nothing was built ahead with it on. FIX-GT7-897's check stays without an answer there, as before.
+    if (Common::BindlessOn() && instead) {
+        return false;
     }
+    BindlessHeap* const heap = BindlessHeap::Get(instance.GetDevice());
     if (!ValidateComputeWarmRecipe(words, RecipeSignature(instance, profile),
         instance.MaxPushDescriptors(), profile.supported_spirv,
         instance.IsIntel() && instance.IsSubgroupSizeControlSupported() && instance.SubgroupSize() == 32,
@@ -335,7 +338,7 @@ bool ComputePipeline::WarmFromWords(const Instance& instance, const Shader::Prof
     for (const auto& b : bindings) {
         next_binding += b.descriptorCount;
     }
-    if (push != (next_binding < instance.MaxPushDescriptors())) {
+    if (!heap && push != (next_binding < instance.MaxPushDescriptors())) {
         return false;
     }
     const u32 spirv_words = words[at++];
@@ -354,16 +357,20 @@ bool ComputePipeline::WarmFromWords(const Instance& instance, const Shader::Prof
         .bindingCount = u32(bindings.size()),
         .pBindings = bindings.data(),
     };
-    auto [set_result, set_layout] = device.createDescriptorSetLayoutUnique(set_ci);
-    if (set_result != vk::Result::eSuccess) {
-        return false;
+    vk::UniqueDescriptorSetLayout set_layout;
+    if (!heap) {
+        auto [set_result, made_set] = device.createDescriptorSetLayoutUnique(set_ci);
+        if (set_result != vk::Result::eSuccess) {
+            return false;
+        }
+        set_layout = std::move(made_set);
     }
     const vk::PushConstantRange push_constants = {
         .stageFlags = vk::ShaderStageFlagBits::eCompute,
         .offset = 0,
         .size = sizeof(Shader::PushData),
     };
-    const vk::DescriptorSetLayout set = *set_layout;
+    const vk::DescriptorSetLayout set = heap ? heap->Layout() : *set_layout;
     auto [layout_result, layout] = device.createPipelineLayoutUnique({
         .setLayoutCount = 1U,
         .pSetLayouts = &set,
