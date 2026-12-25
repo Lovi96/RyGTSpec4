@@ -1160,6 +1160,10 @@ PFN_vkGetInstanceProcAddr LoadInterposer() {
         return nullptr;
     }
     g_sl.module = module;
+    // FIX-SGT-504: RivaTuner's (RTSS) Vulkan layer has crashed inside vkCreateDevice once the DLSS device
+    // extensions are enabled (ryty_dlss.cpp), and Streamline adds them too. ryty_entry.cpp lets that
+    // layer in, so it is kept out here; the loader reads this switch when the instance is created.
+    SetEnvironmentVariableA("DISABLE_RTSS_LAYER", "1");
     g_sl.get_instance_proc_addr = gipa;
     LOG_WARNING(Render_Vulkan, "ryGT DLSS-G: Streamline started ({}{}); Vulkan goes through it",
                 Requested() ? "frame generation" : "",
