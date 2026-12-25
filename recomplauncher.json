@@ -625,6 +625,21 @@
       "defaults": {"GPU/anti_lag": "false"}
     },
     {
+      "id": "gts_race_fps",
+      "label": "GT Sport Race Frame Rate",
+      "group": "GT Sport: Graphics",
+      "in": "gts",
+      "help": "Above 60 is experimental, for offline races, and needs a fast processor; with one that is too slow the race goes on at 60. Menus, replays and online races stay at 60.",
+      "choices": [
+        {"label": "60 fps", "set": {"GPU/race_frame_rate": "60"}},
+        {"label": "90 fps", "set": {"GPU/race_frame_rate": "90"}},
+        {"label": "120 fps", "set": {"GPU/race_frame_rate": "120"}},
+        {"label": "144 fps", "set": {"GPU/race_frame_rate": "144"}},
+        {"label": "240 fps", "set": {"GPU/race_frame_rate": "240"}}
+      ],
+      "defaults": {"GPU/race_frame_rate": "60"}
+    },
+    {
       "id": "gts_fsr_sharpening",
       "label": "GT Sport FSR Sharpening",
       "group": "GT Sport: Graphics",

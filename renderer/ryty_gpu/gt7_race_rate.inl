@@ -4,9 +4,8 @@
 // FEAT-GT7-317 (SHADGT_RACE_RATE): GT7's races show 30 to 240 pictures a second instead of 60, at their normal
 // speed and each with a race step of its own.
 //
-// GT7's clock is the vblank event. Its update loop runs once per vblank, and in it the race takes a
-// step of 1/59.94 s and its clock moves on by a tick of 1/60 s. So 60 Hz was the most it could show,
-// and a faster vblank only sped the race up (120 Hz doubled it).
+// How its pictures come about is in race_rate_frames.inl. Here is what of GT7 that takes: with each update the race
+// takes a step of 1/59.94 s and its clock moves on by a tick of 1/60 s, and much of it only suits those.
 //
 // The way out is flyingkangooroo's, who made it for the 90 Hz of a headset (RyGT PR 405, commit
 // a7630035 and GFX-GT7-795); the places of the race's steps, its clock and the effects are from there:
@@ -38,19 +37,11 @@
 //   - spray, smoke and sparks, which take a picture for 1/60 s, get the time it stands for;
 //   - a replay is recorded with one frame per update and played with 60 a second, so its recorder gets
 //     one update per tick (ReplayFrames), and what it writes of the cars is turned back to that tick
-//     (ReplayCar);
+//     (RecordedCars);
 //   - a ghost is a replay played in a race, and moves on by the time an update stands for, as in slow motion.
 //     Each of its frames still is one of 60 a second, and most say how fast the car was, not where: with the length
 //     of a step in place of a frame's it fell behind and jumped, once a second or so (kScaledPlaces). Between
-//     two frames it is shown between them (PlayHook).
-//
-// In a headset nearly every refresh has its picture. On a screen the renderer is often slower, and with
-// steps of a fixed length some pictures then showed the race three of them further on and others one. So
-// here GT7 gets the vblank of a screen with a variable refresh rate: it comes when the renderer can begin
-// the next picture, and no sooner than the wanted rate allows (Refresh). Every update then has its picture
-// and every picture its update, which is what the game's threads are made for, and the race's step is as
-// long as the pictures are (RacePace). A PC whose updates are too slow for that goes on with the game's
-// own 60 (KeepsUp).
+//     two frames it is shown between them (Ghosts).
 //
 // Each car keeps the length of its steps from its last reset on, so it gets every new one (SetCarSteps). In a
 // race with boost the game works it out anew for each step, from how many of them 1/60 s has.
@@ -59,6 +50,8 @@
 // takes the game's own steps. The addresses are those of updates 1.71 and 1.73; all of the code is
 // checked before any of it changes, and another version is left as it is.
 namespace Gt7RaceRateHooks {
+
+using namespace RaceRateFrames;
 
 /// The updates of the game that are known. What differs between them, addresses above all, is there for each, in this
 /// order; a place that one of them lacks is empty.
@@ -69,10 +62,6 @@ size_t g_version = 0; // which one runs
 template <typename T> const T& Here(const T (&each)[kVersions]) {
     return each[g_version];
 }
-
-using Clock = std::chrono::steady_clock;
-using Gt7RaceRate::NormalRate;
-using Gt7RaceRate::Tick;
 
 // The update loop, once per vblank.
 constexpr u64 kUpdateModules[] = {0x30237a0, 0x3143c40}; // every module's update
@@ -112,9 +101,6 @@ constexpr u32 kCarState[] = {0x4b88, 0x4b98}; // a pointer
 constexpr u32 kCarKind = 3;          // in the state, u8; 4 keeps the race's own time
 constexpr u32 kCarTime = 0x144;      // its share of the race's time, 1 as a rule; the length of a step, s,
                                      // and the inverse of that follow
-
-constexpr float kGameStep = std::bit_cast<float>(0x3c88ab7cu); // 1.001/60
-constexpr u32 kGamePicture = 0x3c888889;                       // 1/60, as the code has it
 
 /// What the game's code reads in place of its constants, here with their values. In a page of its own
 /// near that code.
@@ -156,74 +142,14 @@ struct Shared {
 constexpr Shared kGame{};
 
 using StepFn = void(PS4_SYSV_ABI*)();
-using WaitFn = u64(PS4_SYSV_ABI*)(s32, u64);
-using PutFn = void(PS4_SYSV_ABI*)(u8*, u8**);
-using TakeFn = bool(PS4_SYSV_ABI*)(u8*, u8**);
 using SetStepsFn = void(PS4_SYSV_ABI*)(u8*, s32);
-using RecordFn = s32(PS4_SYSV_ABI*)(void*);
 using PlayFn = void(PS4_SYSV_ABI*)(u8*, void*);
 using RefereeFn = void(PS4_SYSV_ABI*)(u8*, float);
-using ShownFn = u8*(PS4_SYSV_ABI*)(u8*, s32);
 
 u8* g_game = nullptr; // where the eboot's address 0 is
 Shared* g_shared = nullptr;
-u32 g_wanted = NormalRate;
-bool g_installed = false;
-/// The refreshes a second VideoOut has to give at most; 0: the settings'.
-std::atomic<u32> g_refresh_rate{0};
-std::atomic<u32> g_rate{NormalRate}; ///< pictures a second at most
-Gt7RaceRate::PictureShares g_pictures;
-Gt7RaceRate::ReplayFrames g_replay;
-
-// The refresh, the update and the renderer take turns with every picture.
-constexpr std::chrono::milliseconds kLongestTurn{100}; // the game goes on where nothing is drawn
-std::mutex g_turns;
-std::condition_variable g_refresh_turn, g_update_turn, g_renderer_turn;
-bool g_in_turn = false;        ///< the race has pictures of its own length
-bool g_renderer_ready = false; ///< it waits for the next one
-bool g_picture_ready = false;  ///< all of its updates are done, and the renderer has yet to take it
-std::atomic<Clock::time_point> g_refresh{}; ///< when the last one came
-
-// The update's own. The race's steps may run on another thread, but within the update.
-Gt7RaceRate::RacePace g_pace;
-Gt7RaceRate::KeepsUp g_keeps_up;
-bool g_given_up = false;       ///< this race takes the game's own 60
-bool g_half_rate = false;      ///< the last packet's camera has a picture only every second refresh or less
-Clock::time_point g_begun{};   ///< the last picture
-Clock::time_point g_update{};  ///< the update
-double g_length = Tick;        ///< of its step, s
-bool g_whole = true;           ///< it is the picture's last one
-double g_work = 0;             ///< what the last ones have taken the PC, s
-double g_raced = 0;            ///< by the race, in all, s
-
 template <typename Fn> Fn Game(const u64 (&function)[kVersions]) {
     return reinterpret_cast<Fn>(g_game + Here(function));
-}
-
-double Between(Clock::time_point from, Clock::time_point to) {
-    return std::chrono::duration<double>(to - from).count();
-}
-
-template <typename T> T Read(const u8* from) {
-    T value;
-    std::memcpy(&value, from, sizeof(value));
-    return value;
-}
-
-/// The game's threads read these while an update or a picture sets them: each is whole at any time.
-template <typename T> void Set(T& shared, T value) {
-    std::atomic_ref<T>{shared}.store(value, std::memory_order_relaxed);
-}
-
-/// The race module says whether a race is on the track in each of its frames, and has none any more
-/// once the race is left.
-bool OnTrack() {
-    static u64 seen = 0;
-    static u32 quiet = 0;
-    const u64 frames = g_gt7_org_race_calls.load(std::memory_order_relaxed);
-    quiet = frames != seen ? 0 : quiet + 1;
-    seen = frames;
-    return quiet < 30 && g_gt7_offline_race.load(std::memory_order_relaxed);
 }
 
 /// How many steps the race has in 1/60 s, 0: the game's own. Seen to in every update: the game may make that
@@ -248,164 +174,63 @@ float SetStepScale(float steps) {
     return wanted;
 }
 
-// What the replay's recorder writes of a car: a block in the race's frame, which begins with pointers to its own two
-// parts. The game fills it anew with every step, at the same place all through a race.
-constexpr size_t kCarFrames = 22;
-constexpr u32 kCarFrameSize = 0x2180;
-constexpr u32 kCarFrameParts[] = {0x30, 0x9d0};
-// The numbers in it that move evenly, as a recorded race shows: first and last float of each run. All others are
-// switches, counters and the like, and are written as they are.
-struct Run {
-    u16 first, last;
-};
-constexpr u16 kCarRotation = 0x9d0, kCarPlace = 0x9e0; // of the body
-constexpr u16 kBones = 0xb90, kBoneSize = 0x20, kBoneCount = 28;  // of the driver: a rotation and a place each
-constexpr u16 kWheels = 0x1c70, kWheelSize = 0xd0, kWheelCount = 4; // a rotation, a place and more each
-constexpr Run kCarRuns[] = {
-    {0x9e0, 0x9e8}, {0x9f0, 0x9f8}, {0xa00, 0xa08}, {0xa10, 0xa1c}, {0xa28, 0xa30}, {0xa38, 0xa5c}, {0xa68, 0xa7c},
-    {0xa84, 0xa84}, {0xa8c, 0xa90}, {0xa98, 0xa9c}, {0xab0, 0xab0}, {0xacc, 0xacc}, {0xad4, 0xae4}, {0xafc, 0xafc},
-    {0xb04, 0xb1c}, {0x1bf0, 0x1bf0}, {0x1c0c, 0x1c10}, {0x1c18, 0x1c20}, {0x1fb0, 0x1fb8}, {0x1fc4, 0x1fd4},
-    {0x1ff0, 0x1ff8}, {0x2004, 0x2014}, {0x2034, 0x2034}, {0x2044, 0x2054}, {0x2074, 0x2074}, {0x2084, 0x2094},
-};
-constexpr Run kBoneRuns[] = {{0x10, 0x18}};
-constexpr Run kWheelRuns[] = {{0x10, 0x18}, {0x20, 0x28}, {0x30, 0x30}, {0x40, 0x4c}, {0x70, 0x74}, {0xa4, 0xa4}};
+/// What the replay's recorder writes of a car (RecordedCars), and what a ghost is shown from.
+struct CarFrame {
+    static constexpr u32 Size = 0x2180;
+    static constexpr u32 Parts[] = {0x30, 0x9d0}; // where the pointers at its start lead to
+    static constexpr u32 Pointers = 16;
+    static constexpr u32 Body = Parts[1], Rotation = Body, Place = 0x9e0;
+    static constexpr u32 EntrySize = 0x70, EntryWay = 0x68; // the block of a car's race; in it its way round the course
 
-using CarFrame = std::array<u8, kCarFrameSize>;
-std::array<std::atomic<u8*>, kCarFrames> g_car_frames{}; ///< where the game keeps them, as the recorder has shown
-std::vector<CarFrame> g_before; ///< as they were before the step that goes past a tick
-std::vector<CarFrame> g_due;    ///< as they were at the tick
-std::array<std::atomic<bool>, kCarFrames> g_has_before{};
-std::atomic<float> g_past_tick{0}; ///< how much of its step came after the last tick
+    // The numbers in it that move evenly, as a recorded race shows. All others are switches, counters and the like, and
+    // are written as they are.
+    static constexpr u32 Bones = 0xb90, BoneSize = 0x20, BoneCount = 28;    // of the driver: a rotation and a place each
+    static constexpr u32 Wheels = 0x1c70, WheelSize = 0xd0, WheelCount = 4; // a rotation, a place and more each
+    static constexpr Run Runs[] = {
+        {0x9e0, 0x9e8},   {0x9f0, 0x9f8},   {0xa00, 0xa08},   {0xa10, 0xa1c},   {0xa28, 0xa30},   {0xa38, 0xa5c},
+        {0xa68, 0xa7c},   {0xa84, 0xa84},   {0xa8c, 0xa90},   {0xa98, 0xa9c},   {0xab0, 0xab0},   {0xacc, 0xacc},
+        {0xad4, 0xae4},   {0xafc, 0xafc},   {0xb04, 0xb1c},   {0x1bf0, 0x1bf0}, {0x1c0c, 0x1c10}, {0x1c18, 0x1c20},
+        {0x1fb0, 0x1fb8}, {0x1fc4, 0x1fd4}, {0x1ff0, 0x1ff8}, {0x2004, 0x2014}, {0x2034, 0x2034}, {0x2044, 0x2054},
+        {0x2074, 0x2074}, {0x2084, 0x2094},
+    };
+    static constexpr Run BoneRuns[] = {{0x10, 0x18}};
+    static constexpr Run WheelRuns[] = {{0x10, 0x18}, {0x20, 0x28}, {0x30, 0x30}, {0x40, 0x4c}, {0x70, 0x74}, {0xa4, 0xa4}};
 
-/// The race is about to take a step that goes on past a tick.
-void KeepCarsBefore() {
-    for (size_t n = 0; n < kCarFrames; ++n) {
-        const u8* const car = g_car_frames[n].load(std::memory_order_acquire);
-        g_has_before[n].store(car && Core::RytyMemory::GuardedCopy(g_before[n].data(), car, kCarFrameSize),
-                              std::memory_order_release);
+    static bool Known(const u8* car) {
+        return Read<const u8*>(car) == car + Parts[0] && Read<const u8*>(car + 8) == car + Parts[1];
     }
-}
-
-void TurnBack(CarFrame& frame, const CarFrame& before, u32 at, std::span<const Run> runs, float back) {
-    for (const Run& run : runs) {
-        for (u32 number = at + run.first; number <= at + run.last; number += sizeof(float)) {
-            const float value =
-                Gt7RaceRate::Between(Read<float>(before.data() + number), Read<float>(frame.data() + number), back);
-            std::memcpy(frame.data() + number, &value, sizeof(value));
+    static void Turn(u8* frame, const u8* before, float back) {
+        TurnBackRotation(frame, before, Rotation, back);
+        TurnBack(frame, before, 0, Runs, back);
+        for (u32 bone = 0; bone < BoneCount; ++bone) {
+            const u32 at = Bones + bone * BoneSize;
+            TurnBackRotation(frame, before, at, back);
+            TurnBack(frame, before, at, BoneRuns, back);
+        }
+        for (u32 wheel = 0; wheel < WheelCount; ++wheel) {
+            const u32 at = Wheels + wheel * WheelSize;
+            TurnBackRotation(frame, before, at, back);
+            TurnBack(frame, before, at, WheelRuns, back);
         }
     }
-}
+};
+RecordedCars<CarFrame> g_cars;
+Ghosts<CarFrame> g_ghosts;
 
-void TurnBackRotation(CarFrame& frame, const CarFrame& before, u32 at, float back) {
-    using Rotation = std::array<float, 4>;
-    const Rotation turned = Gt7RaceRate::Between(Read<Rotation>(before.data() + at), Read<Rotation>(frame.data() + at), back);
-    std::memcpy(frame.data() + at, turned.data(), sizeof(turned));
-}
-
-/// The recorder writes a car, on any of the game's threads: from its block, or from that as it was at the tick.
 u8* PS4_SYSV_ABI ReplayCar(u8* car) {
-    size_t n = 0;
-    for (; n < kCarFrames; ++n) {
-        u8* known = nullptr;
-        if (g_car_frames[n].compare_exchange_strong(known, car, std::memory_order_acq_rel) || known == car) {
-            break;
-        }
-    }
-    const float back = g_past_tick.load(std::memory_order_acquire);
-    if (back == 0 || n == kCarFrames || !g_has_before[n].load(std::memory_order_acquire) ||
-        Read<u8*>(car) != car + kCarFrameParts[0] || Read<u8*>(car + 8) != car + kCarFrameParts[1]) {
-        return car;
-    }
-    const CarFrame& before = g_before[n];
-    CarFrame& frame = g_due[n];
-    std::memcpy(frame.data(), car, kCarFrameSize);
-    for (u32 way = 0; way < 3; ++way) {
-        const u32 at = kCarPlace + way * sizeof(float);
-        if (!(std::abs(Read<float>(before.data() + at) - Read<float>(car + at)) < 5)) {
-            return car; // it was put somewhere else
-        }
-    }
-    TurnBackRotation(frame, before, kCarRotation, back);
-    TurnBack(frame, before, 0, kCarRuns, back);
-    for (u32 bone = 0; bone < kBoneCount; ++bone) {
-        const u32 at = kBones + bone * kBoneSize;
-        TurnBackRotation(frame, before, at, back);
-        TurnBack(frame, before, at, kBoneRuns, back);
-    }
-    for (u32 wheel = 0; wheel < kWheelCount; ++wheel) {
-        const u32 at = kWheels + wheel * kWheelSize;
-        TurnBackRotation(frame, before, at, back);
-        TurnBack(frame, before, at, kWheelRuns, back);
-    }
-    for (size_t part = 0; part < std::size(kCarFrameParts); ++part) {
-        const u8* const place = frame.data() + kCarFrameParts[part];
-        std::memcpy(frame.data() + part * sizeof(place), &place, sizeof(place));
-    }
-    return frame.data();
+    return g_cars.AtTick(car);
 }
 
-// A ghost's player is up to a tick ahead of the race with the frame it has read last, and between two ticks that was
-// shown once more: the ghost stood still and skipped. The player knows how far it is from the frame before to that one,
-// and what the game shows a car of a frame with can take a share of each of two. It only has one, so it gets the one
-// before here.
-constexpr u32 kPlayerFrame[] = {0x130760, 0x1302c0};  // a pointer
-constexpr u32 kPlayerKind[] = {0x1306d0, 0x130230};   // u8: 2 is a ghost...
-constexpr u32 kPlayerFree[] = {0x13080f, 0x130377};   // u8: ...unless it has a time of its own
-constexpr u32 kPlayerNumber[] = {0x1307dc, 0x130344}; // s32: of the frame
-constexpr u32 kPlayerRest[] = {0x1307e8, 0x130350};   // float: how many frames it has yet to go on by, 0 at most
-constexpr u32 kPlayerCar[] = {0x130808, 0x130370};    // s32: the one of the frame's cars it shows
-// (frame, car): what shows that car, and what shows its race; null without such a car.
+// Where the replay's player has what a ghost is shown with, and (frame, car): what shows that car, and what shows its
+// race; null without such a car.
+constexpr u32 kPlayerFrame[] = {0x130760, 0x1302c0};
+constexpr u32 kPlayerKind[] = {0x1306d0, 0x130230};
+constexpr u32 kPlayerFree[] = {0x13080f, 0x130377};
+constexpr u32 kPlayerNumber[] = {0x1307dc, 0x130344};
+constexpr u32 kPlayerRest[] = {0x1307e8, 0x130350};
+constexpr u32 kPlayerCar[] = {0x130808, 0x130370};
 constexpr u64 kShownCar[] = {0x1fb80d0, 0x377c1b0};
 constexpr u64 kShownEntry[] = {0x1fb80a0, 0x377c180};
-// In these: a pointer into the car's block of the frame before and one into that of the last, and how much of each is
-// taken (two floats).
-constexpr u32 kCarShares[] = {0x20, 0x40, 0x70, 0xa0, 0xd0, 0x100, 0x128, 0x150, 0x178}; // body, wheels, suspensions
-constexpr u32 kEntryShares = 8;
-constexpr u32 kEntrySize = 0x70, kEntryWay = 0x68; // the block of a car's race; in it its way round the course, float
-
-struct Ghost {
-    struct Frame {
-        alignas(32) CarFrame car;
-        std::array<u8, kEntrySize> entry;
-    };
-    const u8* car = nullptr; ///< its block in the player
-    s32 number = 0;          ///< of its last frame
-    u64 used = 0;
-    bool two = false;  ///< `frames[before]` is the one before that
-    size_t before = 0; ///< the other one is spare
-    std::array<Frame, 2> frames;
-};
-std::vector<Ghost> g_ghosts; ///< a race has up to three
-
-/// Players have their part of an update on any of the game's threads, each on one.
-Ghost& GhostOf(const u8* car) {
-    static std::mutex lock;
-    static u64 turn = 0;
-    std::scoped_lock held{lock};
-    auto ghost = std::ranges::find(g_ghosts, car, &Ghost::car);
-    if (ghost == g_ghosts.end()) {
-        ghost = std::ranges::min_element(g_ghosts, {}, &Ghost::used);
-        ghost->car = car;
-        ghost->number = std::numeric_limits<s32>::min();
-        ghost->two = false;
-    }
-    ghost->used = ++turn;
-    return *ghost;
-}
-
-bool Near(const u8* before, const u8* after, u32 at) {
-    return std::abs(Read<float>(before + at) - Read<float>(after + at)) < 5;
-}
-
-/// `shown` takes `share` of the last frame, whose block it is in begins at `last`, and the rest of the one before. Null:
-/// all of the last.
-void Share(u8* shown, const u8* last, const u8* before, float share) {
-    const u8* const part = Read<const u8*>(shown + 8);
-    const u8* const other = before ? before + (part - last) : part;
-    const float shares[2] = {before ? 1 - share : 1, before ? share : 0};
-    std::memcpy(shown, &other, sizeof(other));
-    std::memcpy(shown + 16, shares, sizeof(shares));
-}
 
 /// Gives each car the length of the race's next step. It has had the one from its last reset, which is
 /// that of the rate the race had then.
@@ -429,15 +254,9 @@ void SetCarSteps(const u8* race, float length) {
     }
 }
 
-/// The race's pictures and refreshes: at most `rate` a second, or the game's own 60.
-void SetRate(u32 rate) {
-    const bool own = rate == NormalRate;
-    g_pace.Start(rate);
-    g_past_tick.store(0, std::memory_order_relaxed);
-    for (auto& car : g_car_frames) {
-        car.store(nullptr, std::memory_order_relaxed); // another race may have them elsewhere
-    }
-    g_length = Tick;
+/// A race begins with its own rate, or the game has its own 60 again.
+void RateChanges(bool own) {
+    g_cars.Forget();
     Shared& shared = *g_shared;
     Set<u64>(shared.since, 0);
     Set(shared.step, kGameStep);
@@ -461,122 +280,12 @@ void SetRate(u32 rate) {
         Set(shared.pedals_old[pedal], kGame.pedals_old[pedal]);
         Set(shared.pedals_new[pedal], kGame.pedals_new[pedal]);
     }
-    g_rate.store(rate, std::memory_order_release);
-    g_refresh_rate.store(own ? 0 : rate, std::memory_order_release);
-    {
-        std::scoped_lock lock{g_turns};
-        g_in_turn = !own;
-        g_renderer_ready = true; // as a rule it waits in the game's own take now
-    }
-    g_refresh_turn.notify_one();
-    g_renderer_turn.notify_one();
 }
-
-#ifdef SHADGT_DIAGNOSTICS
-/// SHADGT_DIAG_RACE_RATE=<seconds>: on the track, the wanted rate and the game's own 60 take turns,
-/// that long each, and a line for every turn goes to stderr. 0: no turns, a line every ten seconds.
-/// The race's clock has to read 1.000 s a second in both.
-struct Turns {
-    Clock::duration length{};
-    bool alternate{}, own{};
-    Clock::time_point began{};
-    u64 updates{}, steps{};
-    u64 clock{}, clock_began{}; // the race's own, in ticks
-    double busy{}, longest{};
-    std::atomic<u32> pictures{};
-
-    static bool On() {
-        static const bool on = Common::DiagEnv("SHADGT_DIAG_RACE_RATE") != nullptr;
-        return on;
-    }
-    /// An update begins, at `rate` if it is up to the race.
-    u32 Rate(u32 rate) {
-        const auto now = Clock::now();
-        if (began == Clock::time_point{} || rate == NormalRate) {
-            const long seconds = std::strtol(Common::DiagEnv("SHADGT_DIAG_RACE_RATE"), nullptr, 10);
-            alternate = seconds > 0;
-            length = std::chrono::seconds(alternate ? seconds : 10);
-            Begin(now); // off the track nothing is counted
-            own = false;
-            return rate;
-        }
-        if (now - began >= length) {
-            const double seconds = std::chrono::duration<double>(now - began).count();
-            const auto per_second = [&](u64 count) { return static_cast<double>(count) / seconds; };
-            std::fprintf(stderr,
-                         "[patch] DIAG-GT7-317 %s: %.1f s, race clock %.3f s/s, %.1f pictures/s, %.1f steps/s, "
-                         "%.1f updates/s of %.2f ms (longest %.2f)\n",
-                         own ? "the game's own 60" : "the wanted rate", seconds,
-                         static_cast<double>(static_cast<s64>(clock - clock_began)) / NormalRate / seconds,
-                         per_second(pictures.load(std::memory_order_relaxed)), per_second(steps), per_second(updates),
-                         updates ? busy / static_cast<double>(updates) : 0.0, longest);
-            Begin(now);
-            own = alternate && !own;
-        }
-        return own ? NormalRate : rate;
-    }
-    void Begin(Clock::time_point now) {
-        began = now;
-        clock_began = clock;
-        updates = steps = 0;
-        busy = longest = 0;
-        pictures.store(0, std::memory_order_relaxed);
-    }
-    /// The work of an update is done.
-    void Worked(Clock::duration work) {
-        const double ms = std::chrono::duration<double, std::milli>(work).count();
-        ++updates;
-        busy += ms;
-        longest = std::max(longest, ms);
-    }
-    void Stepped(const u8* session) {
-        ++steps;
-        clock = Read<u64>(session + kClocks);
-    }
-} g_turns_log;
-#endif
-
-/// VideoOut's: the refresh that is due. In a race with pictures of their own length it waits until the
-/// renderer can begin the next one. When it comes.
-Clock::time_point Refresh(Clock::time_point due) {
-    std::unique_lock lock{g_turns};
-    if (g_in_turn) {
-        if (!g_renderer_ready) {
-            g_refresh_turn.wait_for(lock, kLongestTurn, [] { return g_renderer_ready || !g_in_turn; });
-            due = std::max(due, Clock::now());
-        }
-        g_renderer_ready = false;
-    }
-    g_refresh.store(due, std::memory_order_release);
-    return due;
-}
-
-// The update loop, in the order of its pass.
 
 void PS4_SYSV_ABI UpdateHook() {
-    g_update = Clock::now();
-    const bool on_track = OnTrack();
-    if (!on_track) {
-        g_given_up = false; // the next race may try again
-        g_keeps_up.Start();
-    }
-    // FIX-GT7-331: the track cameras of the countdown, a pit stop and after the finish have 30 pictures a second,
-    // and the game's threads then wait for more refreshes with each. A refresh that waits for the renderer in turn
-    // would come only once kLongestTurn is over (9 pictures a second), so those cameras get the game's own 60.
-    u32 rate = on_track && !g_given_up && !g_half_rate ? g_wanted : NormalRate;
-#ifdef SHADGT_DIAGNOSTICS
-    if (Turns::On()) {
-        rate = g_turns_log.Rate(rate);
-    }
-#endif
-    if (rate != g_rate.load(std::memory_order_relaxed)) {
-        SetRate(rate);
-    }
-    if (rate != NormalRate) {
+    if (const float steps = BeginUpdate(); steps != 0) {
         // The race's next step goes to the game as a float, whatever its length. The game works out a car's step
         // by dividing its own by how many there are, and so does this one: all of them get the same.
-        g_length = g_pace.Update();
-        const float steps = Gt7RaceRate::StepsATick(g_length);
         const float step = kGameStep / SetStepScale(steps);
         Shared& shared = *g_shared;
         Set(shared.step, step);
@@ -610,212 +319,57 @@ void PS4_SYSV_ABI UpdateHook() {
 // The race's part of the update. Its steps get their length from the game's own code (kLengthStores).
 void PS4_SYSV_ABI SetStepsHook(u8* race, s32 steps) {
     static bool changed = false;
-    const bool own = g_rate.load(std::memory_order_relaxed) == NormalRate;
+    const bool own = !OwnRate();
     if (!own || changed) {
         SetCarSteps(race, g_shared->step);
     }
     changed = !own;
     if (!own && g_pace.PassesTick()) {
-        KeepCarsBefore();
+        g_cars.KeepBefore();
     }
     Game<SetStepsFn>(kSetSteps)(race, steps);
 }
 
 // A step ends: how many ticks it gives the race's clock.
-s32 PS4_SYSV_ABI StepTicks(u8* session) {
-    s32 ticks = Read<s32>(session + kTicksPerStep);
-    if (g_rate.load(std::memory_order_relaxed) != NormalRate) {
-        if (g_pace.Step()) {
-            g_past_tick.store(static_cast<float>(g_pace.PastTick()), std::memory_order_release);
-        } else {
-            ticks = 0;
-        }
-        // The game's readers add this to whole ticks, in the 1/3000 s they count in.
-        Set(g_shared->since, u64{g_pace.Counts()});
+s64 PS4_SYSV_ABI StepTicks(u8* session) {
+    const s32 ticks = Read<s32>(session + kTicksPerStep);
+    return EndStep(Read<u64>(session + kClocks)) ? ticks : 0;
+}
+/// The same, in a race with a rate of its own.
+void StepEnds(bool tick) {
+    if (tick) {
+        g_cars.PastTick(static_cast<float>(g_pace.PastTick()));
     }
-    g_raced += g_length;
-    g_replay.Step(ticks != 0);
-#ifdef SHADGT_DIAGNOSTICS
-    if (Turns::On()) {
-        g_turns_log.Stepped(session);
-    }
-#endif
-    return ticks;
+    // The game's readers add this to whole ticks, in the 1/3000 s they count in.
+    Set(g_shared->since, u64{g_pace.Counts()});
 }
 
-// The update has worked and waits for the refresh.
-u64 PS4_SYSV_ABI WaitHook(s32 refreshes, u64 since) {
-    static Clock::time_point before = g_update;
-    const auto done = Clock::now();
-#ifdef SHADGT_DIAGNOSTICS
-    if (Turns::On()) {
-        g_turns_log.Worked(done - g_update);
-    }
-#endif
-    const u32 wanted = g_rate.load(std::memory_order_relaxed);
-    const bool own = wanted == NormalRate;
-    const double work = Between(g_update, done);
-    g_work += (work - g_work) / 16;
-    g_whole = own || g_pace.Whole();
-    // With fewer pictures there are hardly more updates than the game's own 60.
-    if (wanted > NormalRate && !g_keeps_up.Update(Between(before, done), work, g_whole)) {
-        g_given_up = true; // from the next update on
-        std::fprintf(stderr, "[patch] FEAT-GT7-317: the race's updates are too slow on this PC for many more than 60 "
-                             "pictures a second; this race goes on with the game's own 60\n");
-    }
-    before = done;
-    if (!g_whole) {
-        // On with the picture's next update: the refresh is for all of them. The game puts this one's packet in
-        // the place of one that is still there, so the renderer has to have the picture before first.
-        std::unique_lock lock{g_turns};
-        g_update_turn.wait_for(lock, kLongestTurn, [] { return !g_picture_ready; });
-        return since;
-    }
-    const u64 now = Game<WaitFn>(kWaitRefresh)(refreshes, since);
-    // The picture begins: with the refresh, if its update was in time.
-    const auto refresh = g_refresh.load(std::memory_order_acquire);
-    const auto begun = std::max(refresh, done);
-    if (!own) {
-        g_pace.Picture(Between(g_begun, begun), g_work, done <= refresh);
-        // In the pause menu the game has its own 60 updates: what is held there goes on with each.
-        const u32 rate = g_pace.StandsStill() ? NormalRate : wanted;
-        if (rate != g_refresh_rate.load(std::memory_order_relaxed)) {
-            g_refresh_rate.store(rate, std::memory_order_release);
-        }
-    }
-    g_begun = begun;
-    return now;
-}
-
-void PS4_SYSV_ABI PutHook(u8* mailbox, u8** packet) {
-    g_pictures.Packet(Read<u64>(*packet + kPacketNumber), g_raced);
-    g_half_rate = Read<s32>(*packet + kPacketDivisor) > 1; // read by the next update, on this same thread
-    if (g_whole) {
-        std::scoped_lock lock{g_turns};
-        g_picture_ready = true; // before the renderer can have taken it
-    }
-    Game<PutFn>(kMailboxPut)(mailbox, packet);
-    if (g_whole) {
-        g_renderer_turn.notify_one();
-    }
-}
-
-// The render thread. It alone sets the effects' times.
-bool PS4_SYSV_ABI TakeHook(u8* mailbox, u8** packet) {
-    {
-        // Unless a picture waits for it, the refresh for the next one can come, and it begins once all of the
-        // picture's updates are done. The game's own wait for a packet follows: that one also ends with the game.
-        std::unique_lock lock{g_turns};
-        if (g_in_turn && !g_picture_ready) {
-            g_renderer_ready = true;
-            g_refresh_turn.notify_one();
-            g_renderer_turn.wait_for(lock, kLongestTurn, [] { return g_picture_ready || !g_in_turn; });
-        }
-    }
-    if (!Game<TakeFn>(kMailboxTake)(mailbox, packet)) {
-        return false;
-    }
-    {
-        std::scoped_lock lock{g_turns};
-        g_picture_ready = false;
-    }
-    g_update_turn.notify_one();
-    const auto share =
-        g_pictures.Picture(Read<u64>(*packet + kPacketNumber), static_cast<u64>(std::max(Read<s32>(*packet + kPacketDivisor), 0)));
-    if (!share) {
-        return true;
-    }
-#ifdef SHADGT_DIAGNOSTICS
-    g_turns_log.pictures.fetch_add(1, std::memory_order_relaxed);
-#endif
-    static u32 set_for = NormalRate;
-    const u32 rate = g_rate.load(std::memory_order_acquire);
-    if (rate == NormalRate && set_for == NormalRate) {
-        return true;
-    }
-    set_for = rate;
-    // How long the picture is, in the game's own. Where the race stands still, as long as that.
-    const double raced = share->length > 0 ? share->length : Tick;
-    const float length = rate == NormalRate ? 1.0f : static_cast<float>(raced / Tick);
+/// The render thread's next picture is `length` of the game's own long, and shows that many updates.
+void SetPicture(float length, u32 updates) {
     Shared& shared = *g_shared;
     Set(shared.pictures[0], kGame.pictures[0] / length);
     Set(shared.pictures[1], kGame.pictures[1] / length);
     // The game multiplies this one with the updates since the last picture.
-    Set(shared.effects, rate == NormalRate ? kGame.effects : kGame.effects * length / static_cast<float>(share->packets));
+    Set(shared.effects, kGame.effects * length / static_cast<float>(updates));
     Set(shared.picture, kGame.picture * length);
     Set(shared.least, kGame.least * length);
     Set(shared.least_light, kGame.least_light * length);
     Set(shared.least_far, kGame.least_far * length);
     Set(shared.least_ground, kGame.least_ground * length);
-    return true;
-}
-
-// The replay's recorder, one of the jobs of an update.
-s32 PS4_SYSV_ABI RecordHook(void* job) {
-    return g_replay.Due() ? Game<RecordFn>(kRecord)(job) : 0;
 }
 
 // The race's referee has a step a tick, as long as the game's own.
 void PS4_SYSV_ABI RefereeHook(u8* race, float length) {
     if (g_shared->ticking == kGame.ticking) {
-        const bool own = g_rate.load(std::memory_order_relaxed) == NormalRate;
-        Game<RefereeFn>(kReferee)(race, own ? length : kGameStep);
+        Game<RefereeFn>(kReferee)(race, OwnRate() ? kGameStep : length);
     }
 }
 
 // A replay's player, another one of an update's jobs.
 void PS4_SYSV_ABI PlayHook(u8* player, void* update) {
-    const auto shown = [&](const u64(&function)[kVersions]) {
-        u8* const frame = Read<u8*>(player + Here(kPlayerFrame));
-        const s32 car = Read<s32>(player + Here(kPlayerCar));
-        return frame && car >= 0 ? Game<ShownFn>(function)(frame, car) : nullptr;
-    };
-    const auto car_block = [](const u8* car) { return Read<const u8*>(car + kCarShares[0] + 8) - kCarFrameParts[1]; };
-    const auto entry_block = [](const u8* entry) { return Read<const u8*>(entry + kEntryShares + 8); };
-    const bool ghost = player[Here(kPlayerKind)] == 2 && player[Here(kPlayerFree)] == 0;
-    const bool own = g_rate.load(std::memory_order_relaxed) == NormalRate;
-    const s32 last = Read<s32>(player + Here(kPlayerNumber));
-    const u8* kept = nullptr; // the car whose last frame is kept
-    if (ghost && !own) {
-        const u8* const car = shown(kShownCar);
-        const u8* const entry = shown(kShownEntry);
-        if (car && entry) {
-            kept = car_block(car);
-            Ghost& known = GhostOf(kept);
-            Ghost::Frame& spare = known.frames[known.before ^ 1];
-            std::memcpy(spare.car.data(), kept, kCarFrameSize);
-            std::memcpy(spare.entry.data(), entry_block(entry), kEntrySize);
-        }
-    }
-    Game<PlayFn>(kPlay)(player, update);
-    u8* const car = ghost ? shown(kShownCar) : nullptr;
-    u8* const entry = ghost ? shown(kShownEntry) : nullptr;
-    if (!car || !entry || (own && Read<u8*>(car + kCarShares[0]) == Read<u8*>(car + kCarShares[0] + 8))) {
-        return;
-    }
-    const u8* const block = car_block(car);
-    const u8* const race = entry_block(entry);
-    const Ghost::Frame* before = nullptr;
-    if (!own) {
-        Ghost& known = GhostOf(block);
-        const s32 number = Read<s32>(player + Here(kPlayerNumber));
-        if (number != last || known.number != last) {
-            // The next one, or it has gone somewhere else: to the start of a lap, for one.
-            const u8* const spare = known.frames[known.before ^ 1].car.data();
-            known.two = kept == block && known.number == last && number == last + 1 &&
-                        Near(spare, block, kCarPlace) && Near(spare, block, kCarPlace + 4) &&
-                        Near(spare, block, kCarPlace + 8);
-            known.before ^= known.two ? 1 : 0;
-            known.number = number;
-        }
-        before = known.two ? &known.frames[known.before] : nullptr;
-    }
-    const float share = std::clamp(1 + Read<float>(player + Here(kPlayerRest)), 0.0f, 1.0f);
-    for (const u32 at : kCarShares) {
-        Share(car + at, block, before ? before->car.data() : nullptr, share);
-    }
-    const bool same_lap = before && Near(before->entry.data(), race, kEntryWay);
-    Share(entry + kEntryShares, race, same_lap ? before->entry.data() : nullptr, share);
+    static const Player at{Here(kPlayerFrame),  Here(kPlayerKind), Here(kPlayerFree),       Here(kPlayerNumber),
+                           Here(kPlayerRest),   Here(kPlayerCar),  Game<ShownFn>(kShownCar), Game<ShownFn>(kShownEntry)};
+    g_ghosts.Update(at, player, [&] { Game<PlayFn>(kPlay)(player, update); });
 }
 
 struct Redirect {
@@ -842,13 +396,6 @@ constexpr u8 kLoadTicksCode[] = {0x4c, 0x63, 0xb0, 0xe4, 0x07, 0x00, 0x00};
 constexpr u64 kStoreClocks[][kVersions] = {{0x1f1feed, 0x1d2137f}, {0x1f1ff95, 0x1d216d4}};
 constexpr u8 kStoreClocksCode[] = {0xc5, 0xfa, 0x7f, 0x83, 0xc8, 0x07, 0x00, 0x00};
 
-// imul rax, qword ptr [rax + clock], 50, then a division by 3: a clock in milliseconds. What follows
-// overwrites rdx, except in one place that has the divisor there and overwrites rcx.
-struct ClockRead {
-    u64 at;
-    bool session = false;
-    bool rdx_in_use = false;
-};
 constexpr ClockRead kClockReads[][kVersions] = {
     {{0x1f19d05}, {0x1d1be95}},
     {{0x1f1d407}, {0x1d1f6b7}},
@@ -862,12 +409,9 @@ constexpr ClockRead kClockReads[][kVersions] = {
     {{0x1f9c1e9}, {0x1d9c6a9}},
     {{0x2440eae}, {0x216c54e}},
 };
-constexpr u8 kReadClockCode[] = {0x48, 0x6b, 0x80, 0xc8, 0x07, 0x00, 0x00, 0x32};
-constexpr u32 kReadClockField = 3; // the byte that tells the clocks apart
 
 // lea rcx, [kRecord], where the recorder's job is made.
 constexpr u64 kLoadRecord[] = {0x1b6a3e7, 0x36693d7};
-constexpr u8 kLoadRecordCode[] = {0x48, 0x8d, 0x0d};
 
 // vmovss dword ptr [rbp - 0xd4], xmm0, in the recorder: the length of the frame. The replay's own length
 // is the sum of them.
@@ -886,7 +430,7 @@ constexpr CarRead kCarReads[][kVersions] = {
     {{0x1fb5a68, {0x49, 0x8d, 0x84, 0x04, 0x50, 0x44, 0x00, 0x00}, 0}, {0x3779b41, {0x49, 0x8d, 0x84, 0x04, 0x50, 0x44, 0x00, 0x00}, 0}},
     {{0x1b6caa1, {0x49, 0x8d, 0x8c, 0x04, 0x50, 0x44, 0x00, 0x00}, 1}, {0x366baa3, {0x49, 0x8d, 0x8c, 0x04, 0x50, 0x44, 0x00, 0x00}, 1}},
 };
-constexpr u8 kCarNumberCode[] = {0x48, 0x69, 0xc0, 0x80, 0x21, 0x00, 0x00}; // imul rax, rax, kCarFrameSize
+constexpr u8 kCarNumberCode[] = {0x48, 0x69, 0xc0, 0x80, 0x21, 0x00, 0x00}; // imul rax, rax, CarFrame::Size
 
 // Numbers that only suit the game's own step, scaled by how long the step is. Most are of how a car's driveline
 // twists between engine and wheels. The game works that out in a function of its own and in three more places, one
@@ -895,14 +439,6 @@ constexpr u8 kCarNumberCode[] = {0x48, 0x69, 0xc0, 0x80, 0x21, 0x00, 0x00}; // i
 //     own. With a shorter step it damps less, so the second length has to be a tick's;
 //   - a share of the twisting's speed goes to the axle's with every step, whatever its length. So it has to be
 //     less with a shorter one.
-// Whole instructions; the first `before` bytes of them work the number out that is corrected, and the others use it.
-struct ScaledPlace {
-    u64 at;
-    u8 code[12];
-    u32 size, before;
-    int vector; // as x64 numbers them
-    size_t member;
-};
 constexpr ScaledPlace kScaledPlaces[][kVersions] = {
     {{0x14a1714, {0xc5, 0xc2, 0x59, 0xe8, 0xc5, 0xd2, 0x59, 0xe8}, 8, 8, 5, offsetof(Shared, steps)},
      {0x157ed44, {0xc5, 0xc2, 0x59, 0xe8, 0xc5, 0xd2, 0x59, 0xe8}, 8, 8, 5, offsetof(Shared, steps)}},
@@ -936,13 +472,6 @@ constexpr ScaledPlace kScaledPlaces[][kVersions] = {
 
 // GT7's collisions: a step of its engine looks for contacts, solves them and moves the bodies, and the function
 // that calls it with the cars tells each what it has touched. Without a tick only the bodies move.
-struct Code {
-    u64 at;
-    u8 code[21];
-    u32 size;
-    u8 then[3]; // the contacts' search: what comes before going on without it
-    u32 then_size;
-};
 enum class Contact { Find, MarksGo, Tell, Step, PlaceBefore };
 constexpr Code kContactPlaces[][kVersions] = {
     // mov r15, qword ptr [rbp - 0x508] (the engine), where it begins to look for contacts. 1.73 has it in rbx, and in r9
@@ -973,15 +502,7 @@ constexpr Code kContactsPassed[][kVersions] = {
      {0x226ea79, {0x49, 0x8b, 0x41, 0x20, 0x4c, 0x39, 0xe8, 0x0f, 0x84}, 9}},
 };
 
-// Counters that take a step for 1/60 s, where the game mostly asks how many steps that has. Whole instructions: the
-// `count` bytes from `first` on count, or keep what was counted. They come before the others, which don't need them to
-// or say when it is enough. What follows goes by the flags of these or needs none; without any they say "not zero" and
-// "greater".
-struct TickPlace {
-    u64 at;
-    u8 code[13];
-    u32 size, first, count;
-};
+// Counters that take a step for 1/60 s, where the game mostly asks how many steps that has.
 constexpr TickPlace kTickPlaces[][kVersions] = {
     {{0x1441144, {0xfe, 0x88, 0x86, 0x0f, 0x00, 0x00}, 6, 0, 6},
      {0x1522039, {0xfe, 0x88, 0x8a, 0x0f, 0x00, 0x00}, 6, 0, 6}}, // the next point of a car's path
@@ -1049,21 +570,12 @@ constexpr u8 kDriftPointsCode[] = {0xc5, 0xfa, 0x2c, 0xc0, 0x8b, 0x8b, 0xa0, 0x0
 // the angle between where a car points and where it goes changes, from one step to the next. Traction control takes the
 // throttle away where that is too fast. What a contact does to a car comes all at once, though, and with a shorter step
 // that looked like a spin beginning, all along a wall. So this is spread over a tick.
-constexpr u64 kSlideRate[] = {0x142a2f0, 0x150803e};
-constexpr u8 kSlideRateCode[kVersions][16] = {
-    {0xc5, 0xd2, 0x59, 0xab, 0x4c, 0x01, 0x00, 0x00, 0xc5, 0xfa, 0x11, 0xab, 0x20, 0x10, 0x00, 0x00},
-    {0xc5, 0xd2, 0x59, 0xab, 0x4c, 0x01, 0x00, 0x00, 0xc5, 0xf8, 0x29, 0x8d, 0xc0, 0xfe, 0xff, 0xff}};
+constexpr ScaledPlace kSlideRate[] = {
+    {0x142a2f0, {0xc5, 0xd2, 0x59, 0xab, 0x4c, 0x01, 0x00, 0x00, 0xc5, 0xfa, 0x11, 0xab, 0x20, 0x10, 0x00, 0x00}, 16, 8, 5, offsetof(Shared, ticks)},
+    {0x150803e, {0xc5, 0xd2, 0x59, 0xab, 0x4c, 0x01, 0x00, 0x00, 0xc5, 0xf8, 0x29, 0x8d, 0xc0, 0xfe, 0xff, 0xff}, 16, 8, 5, offsetof(Shared, ticks)},
+};
 constexpr u32 kSlideRateField[] = {0x1020, 0x1024};
 
-// mov dword ptr [register + field], 1.001f / 60.
-struct LengthStore {
-    u64 at;
-    u8 code[4];
-    u32 code_size;
-    int reg; // as x64 numbers them
-    u32 field;
-    size_t member;
-};
 constexpr LengthStore kLengthStores[][kVersions] = {
     {{0x1ee7225, {0xc7, 0x41, 0x10}, 3, 1, 0x10, offsetof(Shared, step)},
      {0x1d03698, {0xc7, 0x41, 0x10}, 3, 1, 0x10, offsetof(Shared, step)}}, // the race's steps
@@ -1075,14 +587,7 @@ constexpr LengthStore kLengthStores[][kVersions] = {
      {0x1d09047, {0x41, 0xc7, 0x46, 0x10}, 4, 14, 0x10, offsetof(Shared, update)}}, // the same
 };
 
-// Instructions that read a constant, up to its rel32, and what they get instead.
-struct ConstantRead {
-    u64 at;
-    u8 code[4];
-    u32 code_size;
-    size_t member;
-    u32 size = 4;
-};
+// Constants of the game's code, and what it gets instead.
 constexpr ConstantRead kConstantReads[][kVersions] = {
     // The seconds of an update for what shows the race, and the last times a replay's speed.
     {{0x1e99121, {0xc5, 0xfa, 0x10, 0x05}, 4, offsetof(Shared, update)},
@@ -1230,80 +735,31 @@ constexpr u64 kLoadPicture[] = {0x349ee9d, 0x35ac23d};
 
 /// Whether the game has the code of the version that is set.
 bool KnownCode() {
-    const auto holds = [](u64 at, const void* bytes, size_t size) {
-        return ReadableRange(g_game + at, size) && std::memcmp(g_game + at, bytes, size) == 0;
-    };
-    const auto known = [&](const auto& each) {
-        const auto& place = Here(each);
-        return place.at == 0 || holds(place.at, place.code, place.size);
-    };
-    for (const Redirect& redirect : kRedirects) {
-        const u8* const call = g_game + Here(redirect.call);
-        if (!ReadableRange(call, 5) || call[0] != 0xe8 || call + 5 + Read<s32>(call + 1) != g_game + Here(redirect.target)) {
-            return false;
-        }
-    }
-    if (!holds(Here(kLoadTicks), kLoadTicksCode, sizeof(kLoadTicksCode)) ||
-        !holds(Here(kKeepLength), Here(kKeepLengthCode), sizeof(kKeepLengthCode[0])) ||
-        !holds(Here(kDriftPoints), kDriftPointsCode, sizeof(kDriftPointsCode)) ||
-        !holds(Here(kSlideRate), Here(kSlideRateCode), sizeof(kSlideRateCode[0])) ||
-        !holds(Here(kLoadRecord), kLoadRecordCode, sizeof(kLoadRecordCode)) ||
-        Here(kLoadRecord) + 7 + Read<s32>(g_game + Here(kLoadRecord) + 3) != Here(kRecord)) {
-        return false;
-    }
-    for (const auto& at : kStoreClocks) {
-        if (!holds(Here(at), kStoreClocksCode, sizeof(kStoreClocksCode))) {
-            return false;
-        }
-    }
-    for (const auto& each : kCarReads) {
+    const GameCode game{g_game};
+    const auto known = [&](const auto& each) { return game.Has(Here(each)); };
+    const auto called = [&](const Redirect& call) { return game.Calls(Here(call.call), Here(call.target)); };
+    const auto clock_stored = [&](const auto& at) { return game.Has(Here(at), kStoreClocksCode, sizeof(kStoreClocksCode)); };
+    const auto clock_read = [&](const auto& each) { return game.Has(Here(each), kClocks); };
+    const auto car_read = [&](const auto& each) {
         const CarRead& read = Here(each);
-        if (!holds(read.at, read.code, sizeof(read.code)) ||
-            !holds(read.at - sizeof(kCarNumberCode), kCarNumberCode, sizeof(kCarNumberCode))) {
-            return false;
-        }
-    }
-    if (!std::ranges::all_of(kScaledPlaces, known) || !std::ranges::all_of(kTickPlaces, known) ||
-        !std::ranges::all_of(kContactPlaces, known) || !std::ranges::all_of(kContactsPassed, known) ||
-        !std::ranges::all_of(kCarCode, known) || !std::ranges::all_of(kPedalCode, known) || !std::ranges::all_of(kGhostCode, known)) {
-        return false;
-    }
-    for (const auto& each : kClockReads) {
-        const ClockRead& read = Here(each);
-        auto code = std::to_array(kReadClockCode);
-        code[kReadClockField] += read.session ? 8 : 0;
-        if (!holds(read.at, code.data(), code.size())) {
-            return false;
-        }
-    }
-    for (const auto& each : kLengthStores) {
-        const LengthStore& store = Here(each);
-        if (!holds(store.at, store.code, store.code_size) || !holds(store.at + store.code_size, &kGameStep, sizeof(kGameStep))) {
-            return false;
-        }
-    }
-    for (const auto& each : kConstantReads) {
-        const ConstantRead& read = Here(each);
-        if (read.at == 0) {
-            continue;
-        }
-        // The constant has to be the one it is taken for.
-        if (!holds(read.at, read.code, read.code_size)) {
-            return false;
-        }
-        const u8* const next = g_game + read.at + read.code_size + 4;
-        const u8* const constant = next + Read<s32>(next - 4);
-        if (!ReadableRange(constant, read.size) ||
-            std::memcmp(constant, reinterpret_cast<const u8*>(&kGame) + read.member, read.size) != 0) {
-            return false;
-        }
-    }
+        return game.Has(read.at, read.code, sizeof(read.code)) &&
+               game.Has(read.at - sizeof(kCarNumberCode), kCarNumberCode, sizeof(kCarNumberCode));
+    };
+    const auto constant = [&](const auto& each) { return game.Has(Here(each), kGame); };
     const u8* const car_step = g_game + Here(kSetCarStepCode);
-    if (!holds(Here(kCarControlTable) + kSetCarStep, &car_step, sizeof(car_step))) {
-        return false;
-    }
     const u8 mov_eax = 0xb8;
-    return holds(Here(kLoadPicture), &mov_eax, 1) && holds(Here(kLoadPicture) + 1, &kGamePicture, 4) &&
+    return std::ranges::all_of(kRedirects, called) && game.Has(Here(kLoadTicks), kLoadTicksCode, sizeof(kLoadTicksCode)) &&
+           game.Has(Here(kKeepLength), Here(kKeepLengthCode), sizeof(kKeepLengthCode[0])) &&
+           game.Has(Here(kDriftPoints), kDriftPointsCode, sizeof(kDriftPointsCode)) && known(kSlideRate) &&
+           game.Loads(Here(kLoadRecord), Here(kRecord)) && std::ranges::all_of(kStoreClocks, clock_stored) &&
+           std::ranges::all_of(kClockReads, clock_read) && std::ranges::all_of(kCarReads, car_read) &&
+           std::ranges::all_of(kScaledPlaces, known) && std::ranges::all_of(kTickPlaces, known) &&
+           std::ranges::all_of(kContactPlaces, known) && std::ranges::all_of(kContactsPassed, known) &&
+           std::ranges::all_of(kLengthStores, known) && std::ranges::all_of(kConstantReads, constant) &&
+           std::ranges::all_of(kCarCode, known) && std::ranges::all_of(kPedalCode, known) &&
+           std::ranges::all_of(kGhostCode, known) &&
+           game.Has(Here(kCarControlTable) + kSetCarStep, &car_step, sizeof(car_step)) &&
+           game.Has(Here(kLoadPicture), &mov_eax, 1) && game.Has(Here(kLoadPicture) + 1, &kGamePicture, 4) &&
            ReadableRange(g_game + Here(kStepScale), 8);
 }
 
@@ -1328,66 +784,50 @@ void Install(u8* base) {
                              "applied\n");
         return;
     }
-    // Two pages: writing next to code that runs is slow.
+    // Apart from each other: writing next to code that runs is slow.
     u8* const data = AllocNear(base);
-    u8* const page = data ? AllocNear(base) : nullptr;
+    u8* const page = data ? AllocNear(base, CodeChanges::kRoom) : nullptr;
     if (!page) {
         std::fprintf(stderr, "[patch] FEAT-GT7-317: no memory near the game's code, SHADGT_RACE_RATE "
                              "not applied\n");
         return;
     }
     g_shared = new (data) Shared{};
+    g_cars.Prepare();
+    g_ghosts.Prepare();
+    g_frames = {.feature = "FEAT-GT7-317",
+                .wait = Game<WaitFn>(kWaitRefresh),
+                .put = Game<PutFn>(kMailboxPut),
+                .take = Game<TakeFn>(kMailboxTake),
+                .record = Game<RecordFn>(kRecord),
+                .packet_number = kPacketNumber,
+                .packet_divisor = kPacketDivisor,
+                .module_frames = &g_gt7_org_race_calls,
+                .on_the_track = &g_gt7_offline_race,
+                .rate_changes = &RateChanges,
+                .step_ends = &StepEnds,
+                .picture = &SetPicture};
 
-    struct Change {
-        u8* at;
-        std::vector<u8> bytes;
-    };
-    std::vector<Change> changes;
-    Xbyak::CodeGenerator code(0x1000, page);
-    const auto shared = [&](size_t member) { return code.rip + static_cast<const void*>(data + member); };
-    // The next stub stands in for `size` bytes of the game's code at `at`, by a call or a jump.
-    const auto replace = [&](u64 at, size_t size, u8 opcode) {
-        code.align(16);
-        Change change{g_game + at, std::vector<u8>(size, 0x90)};
-        const s32 distance = static_cast<s32>(code.getCurr() - (change.at + 5));
-        change.bytes[0] = opcode;
-        std::memcpy(&change.bytes[1], &distance, sizeof(distance));
-        changes.push_back(std::move(change));
-    };
-    constexpr u8 Call = 0xe8, Jump = 0xe9;
-    const auto go_on = [&] { code.jmp(changes.back().at + changes.back().bytes.size(), Xbyak::CodeGenerator::T_NEAR); };
+    CodeChanges changes{g_game, page, data, offsetof(Shared, ticking)};
+    Xbyak::CodeGenerator& code = changes.code;
+    const auto shared = [&](size_t member) { return changes.Shared(member); };
+    const auto apply = [&](const auto& each) { changes.Apply(Here(each)); };
 
     for (const Redirect& redirect : kRedirects) {
-        replace(Here(redirect.call), 5, Call);
-        code.jmp(code.ptr[code.rip]);
-        code.dq(reinterpret_cast<u64>(redirect.hook));
+        changes.Call(Here(redirect.call), redirect.hook);
     }
 
-    // r14 = StepTicks(rax), all else as it was. The game calls a function right after, so its vector
-    // registers hold nothing it still needs.
-    replace(Here(kLoadTicks), sizeof(kLoadTicksCode), Jump);
-    const Xbyak::Reg64 kept[] = {code.rax, code.rcx, code.rdx, code.rsi, code.rdi, code.r8, code.r9, code.r10, code.r11};
-    for (const Xbyak::Reg64& reg : kept) {
-        code.push(reg);
-    }
+    // r14 = StepTicks(rax). The game calls a function right after, so its vector registers hold nothing it still needs.
+    changes.Replace(Here(kLoadTicks), sizeof(kLoadTicksCode), CodeChanges::kJump);
     Xbyak::Label step_ticks;
-    code.sub(code.rsp, 8);
-    code.mov(code.rdi, code.rax);
-    code.call(code.ptr[code.rip + step_ticks]);
-    code.movsxd(code.r14, code.eax);
-    code.add(code.rsp, 8);
-    for (size_t i = std::size(kept); i-- > 0;) {
-        code.pop(kept[i]);
-    }
-    go_on();
-    code.L(step_ticks);
-    code.dq(reinterpret_cast<u64>(&StepTicks));
+    changes.CallWith(step_ticks, code.rax, code.r14);
+    changes.GoOn();
+    changes.Address(step_ticks, reinterpret_cast<const void*>(&StepTicks));
 
-    // The clocks to the 1/3000 s are written before the game's own, in one piece each. A thread that
-    // reads them (below) in between finds the old ticks and the new time, never a time that goes back.
-    // rax is free here.
+    // The clocks to the 1/3000 s are written before the game's own, in one piece each. A thread that reads them
+    // (kClockReads) in between finds the old ticks and the new time, never a time that goes back. rax is free here.
     for (const auto& at : kStoreClocks) {
-        replace(Here(at), sizeof(kStoreClocksCode), Jump);
+        changes.Replace(Here(at), sizeof(kStoreClocksCode), CodeChanges::kJump);
         Xbyak::Label held;
         const auto note = [&](size_t member) {
             code.imul(code.rax, code.rax, 50);
@@ -1401,218 +841,83 @@ void Install(u8* base) {
         code.vpextrq(code.rax, code.xmm0, 1);
         note(offsetof(Shared, session_time));
         code.vmovdqu(code.ptr[code.rbx + kClocks], code.xmm0);
-        go_on();
+        changes.GoOn();
     }
-
-    // Reading a clock: the time to the 1/3000 s if it belongs to these ticks (up to two ticks past
-    // them, see above), else the ticks alone, as the game does. They don't belong together after a new
-    // start, for example, until the next step.
     for (const auto& each : kClockReads) {
-        const ClockRead& read = Here(each);
-        replace(read.at, sizeof(kReadClockCode), Jump);
-        const Xbyak::Reg64 time = read.rdx_in_use ? code.rcx : code.rdx;
-        Xbyak::Label done;
-        code.imul(code.rax, code.qword[code.rax + kClocks + (read.session ? 8 : 0)], 50);
-        code.mov(time, code.qword[shared(read.session ? offsetof(Shared, session_time) : offsetof(Shared, race_time))]);
-        code.sub(time, code.rax);
-        code.cmp(time, 100);
-        code.ja(done);
-        code.add(code.rax, time);
-        code.L(done);
-        go_on();
+        changes.Apply(Here(each), kClocks, offsetof(Shared, race_time), offsetof(Shared, session_time));
     }
 
-    // The recorder's job gets the hook's address instead of the function's.
-    code.align(16);
-    {
-        Change change{g_game + Here(kLoadRecord) + sizeof(kLoadRecordCode), std::vector<u8>(4)};
-        const s32 distance = static_cast<s32>(code.getCurr() - (change.at + 4));
-        std::memcpy(change.bytes.data(), &distance, sizeof(distance));
-        changes.push_back(std::move(change));
-    }
-    code.jmp(code.ptr[code.rip]);
-    code.dq(reinterpret_cast<u64>(&RecordHook));
+    changes.Load(Here(kLoadRecord), reinterpret_cast<const void*>(&RecordHook));
+    changes.Hold(Here(kKeepLength), Here(kKeepLengthCode), sizeof(kKeepLengthCode[0]), offsetof(Shared, frame_least),
+                 offsetof(Shared, frame_most));
 
-    replace(Here(kKeepLength), sizeof(kKeepLengthCode[0]), Jump);
-    code.vminss(code.xmm0, code.xmm0, code.dword[shared(offsetof(Shared, frame_most))]);
-    code.vmaxss(code.xmm0, code.xmm0, code.dword[shared(offsetof(Shared, frame_least))]);
-    code.db(Here(kKeepLengthCode), sizeof(kKeepLengthCode[0]));
-    go_on();
-
-    // A car's block for the recorder: reg = ReplayCar(reg), all else as it was. The game calls functions
-    // before it uses a vector register again.
-    g_before.resize(kCarFrames);
-    g_due.resize(kCarFrames);
+    // A car's block for the recorder: reg = ReplayCar(reg). The game calls functions before it uses a vector register
+    // again.
     Xbyak::Label replay_car;
     for (const auto& each : kCarReads) {
         const CarRead& read = Here(each);
-        replace(read.at, sizeof(read.code), Jump);
-        const Xbyak::Reg64 block(read.reg);
+        changes.Replace(read.at, sizeof(read.code), CodeChanges::kJump);
         code.db(read.code, sizeof(read.code));
-        for (const Xbyak::Reg64& reg : kept) {
-            if (reg != block) {
-                code.push(reg);
-            }
-        }
-        code.mov(code.rdi, block);
-        code.call(code.ptr[code.rip + replay_car]);
-        code.mov(block, code.rax);
-        for (size_t i = std::size(kept); i-- > 0;) {
-            if (kept[i] != block) {
-                code.pop(kept[i]);
-            }
-        }
-        go_on();
+        changes.CallWith(replay_car, Xbyak::Reg64(read.reg), Xbyak::Reg64(read.reg));
+        changes.GoOn();
     }
-    code.L(replay_car);
-    code.dq(reinterpret_cast<u64>(&ReplayCar));
+    changes.Address(replay_car, reinterpret_cast<const void*>(&ReplayCar));
 
-    g_ghosts.resize(4);
+    std::ranges::for_each(kScaledPlaces, apply);
+    std::ranges::for_each(kTickPlaces, apply);
 
-    for (const auto& each : kScaledPlaces) {
-        const ScaledPlace& place = Here(each);
-        replace(place.at, place.size, Jump);
-        const Xbyak::Xmm number(place.vector);
-        code.db(place.code, place.before);
-        code.vmulss(number, number, code.dword[shared(place.member)]);
-        code.db(place.code + place.before, place.size - place.before);
-        go_on();
-    }
-
-    for (const auto& each : kTickPlaces) {
-        const TickPlace& place = Here(each);
-        if (place.at == 0) {
-            continue;
-        }
-        replace(place.at, place.size, Jump);
-        Xbyak::Label held;
-        code.cmp(code.dword[shared(offsetof(Shared, ticking))], 1);
-        code.jne(held);
-        code.db(place.code + place.first, place.count);
-        code.L(held);
-        code.db(place.code, place.first);
-        code.db(place.code + place.first + place.count, place.size - place.first - place.count);
-        go_on();
-    }
-
-    replace(Here(kDriftPoints), sizeof(kDriftPointsCode), Jump);
+    changes.Replace(Here(kDriftPoints), sizeof(kDriftPointsCode), CodeChanges::kJump);
     {
         Xbyak::Label held;
         code.vaddss(code.xmm1, code.xmm0, code.dword[shared(offsetof(Shared, drift_points))]);
         code.xor_(code.eax, code.eax);
-        code.cmp(code.dword[shared(offsetof(Shared, ticking))], 1);
+        changes.HasTick();
         code.jne(held);
         code.vcvttss2si(code.eax, code.xmm1);
         code.vxorps(code.xmm1, code.xmm1, code.xmm1);
         code.L(held);
         code.vmovss(code.dword[shared(offsetof(Shared, drift_points))], code.xmm1);
         code.db(kDriftPointsCode + 4, sizeof(kDriftPointsCode) - 4);
-        go_on();
+        changes.GoOn();
     }
 
-    replace(Here(kSlideRate), sizeof(kSlideRateCode[0]), Jump);
-    {
-        const Xbyak::Address before = code.dword[code.rbx + Here(kSlideRateField)];
-        Xbyak::Label own;
-        code.db(Here(kSlideRateCode), 8);
-        code.cmp(code.dword[shared(offsetof(Shared, ticks))], std::bit_cast<u32>(kGame.ticks));
-        code.je(own);
-        code.vsubss(code.xmm5, code.xmm5, before);
-        code.vmulss(code.xmm5, code.xmm5, code.dword[shared(offsetof(Shared, ticks))]);
-        code.vaddss(code.xmm5, code.xmm5, before);
-        code.L(own);
-        code.db(Here(kSlideRateCode) + 8, sizeof(kSlideRateCode[0]) - 8);
-        go_on();
-    }
+    changes.Spread(Here(kSlideRate), code.dword[code.rbx + Here(kSlideRateField)]);
 
     for (size_t n = 0; n < std::size(kContactPlaces); ++n) {
         const Code& place = Here(kContactPlaces[n]);
-        const auto what = static_cast<Contact>(n);
-        replace(place.at, place.size, Jump);
-        const auto has_tick = [&] { code.cmp(code.dword[shared(offsetof(Shared, ticking))], 1); };
-        const auto its_own = [&] { code.db(place.code, place.size); };
-        Xbyak::Label tick, held;
-        switch (what) {
+        switch (const auto what = static_cast<Contact>(n)) {
         case Contact::Step:
-            its_own();
+            changes.Replace(place.at, place.size, CodeChanges::kJump);
+            code.db(place.code, place.size);
             code.vminss(code.xmm15, code.xmm15, code.dword[shared(offsetof(Shared, most_contacts))]);
+            changes.GoOn();
             break;
         case Contact::MarksGo:
         case Contact::PlaceBefore:
-            has_tick();
-            code.jne(held);
-            its_own();
-            code.L(held);
+            changes.LeaveOutWithoutTick(place);
             break;
         case Contact::Find:
         case Contact::Tell:
-            its_own();
-            has_tick();
-            code.je(tick);
-            if (what == Contact::Tell) {
-                code.mov(code.r13, code.qword[code.r9 + 0x28]);
-                code.vpcmpeqd(code.xmm12, code.xmm12, code.xmm12);
-                code.vpslld(code.xmm12, code.xmm12, 31);
-            }
-            code.db(place.then, place.then_size);
-            code.jmp(g_game + Here(kContactsPassed[what == Contact::Tell]).at, Xbyak::CodeGenerator::T_NEAR);
-            code.L(tick);
+            changes.OnlyWithTick(place, Here(kContactsPassed[what == Contact::Tell]).at, [&] {
+                if (what == Contact::Tell) {
+                    code.mov(code.r13, code.qword[code.r9 + 0x28]);
+                    code.vpcmpeqd(code.xmm12, code.xmm12, code.xmm12);
+                    code.vpslld(code.xmm12, code.xmm12, 31);
+                }
+                code.db(place.then, place.then_size);
+            });
             break;
         }
-        go_on();
     }
 
-    for (const auto& each : kLengthStores) {
-        const LengthStore& store = Here(each);
-        replace(store.at, store.code_size + 4, Jump);
-        code.push(code.rax);
-        code.mov(code.eax, code.dword[shared(store.member)]);
-        code.mov(code.dword[Xbyak::Reg64(store.reg) + store.field], code.eax);
-        code.pop(code.rax);
-        go_on();
-    }
+    std::ranges::for_each(kLengthStores, apply);
 
-    replace(Here(kLoadPicture), 5, Jump);
+    changes.Replace(Here(kLoadPicture), 5, CodeChanges::kJump);
     code.mov(code.eax, code.dword[shared(offsetof(Shared, picture))]);
-    go_on();
+    changes.GoOn();
 
-    for (const auto& each : kConstantReads) {
-        const ConstantRead& read = Here(each);
-        if (read.at == 0) {
-            continue;
-        }
-        Change change{g_game + read.at + read.code_size, std::vector<u8>(4)};
-        const s32 distance = static_cast<s32>(data + read.member - (change.at + 4));
-        std::memcpy(change.bytes.data(), &distance, sizeof(distance));
-        changes.push_back(std::move(change));
-    }
-    code.ready();
-    FlushInstructionCache(GetCurrentProcess(), page, code.getSize());
-
-    // All of the code is made writable before any of it changes: the hooks go in together or not at
-    // all.
-    std::vector<DWORD> protections;
-    for (const Change& change : changes) {
-        DWORD protection = 0;
-        if (!VirtualProtect(change.at, change.bytes.size(), PAGE_EXECUTE_READWRITE, &protection)) {
-            break;
-        }
-        protections.push_back(protection);
-    }
-    const bool writable = protections.size() == changes.size();
-    const DWORD error = writable ? 0 : GetLastError();
-    for (const Change& change : changes) {
-        if (writable) {
-            std::memcpy(change.at, change.bytes.data(), change.bytes.size());
-        }
-    }
-    // Last to first: places on one page each saved what the one before had made of it.
-    for (size_t i = protections.size(); i-- > 0;) {
-        DWORD ignored = 0;
-        VirtualProtect(changes[i].at, changes[i].bytes.size(), protections[i], &ignored);
-        FlushInstructionCache(GetCurrentProcess(), changes[i].at, changes[i].bytes.size());
-    }
-    if (!writable) {
+    std::ranges::for_each(kConstantReads, apply);
+    if (const DWORD error = changes.GoIn(); error != 0) {
         std::fprintf(stderr,
                      "[patch] FEAT-GT7-317: the game's code cannot be changed (error %lu), "
                      "SHADGT_RACE_RATE not applied\n",

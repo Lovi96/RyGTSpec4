@@ -295,8 +295,8 @@ u32 FpsLock() {
     return fps_lock;
 }
 
-// The refreshes a second GT7 gets while a race is on the track: the headset's (FEAT-GT7-300) or at most
-// those of SHADGT_RACE_RATE (FEAT-GT7-317). 0: those of the settings.
+// The refreshes a second the game gets while a race is on the track: the headset's (FEAT-GT7-300) or at most
+// those of SHADGT_RACE_RATE (FEAT-GT7-317, FEAT-GTS-536). 0: those of the settings.
 u32 RaceRefreshRate() {
 #ifdef RYTY_GPU
     const u32 headset = Vulkan::RytyVr::RaceRefreshRate();
