@@ -1,8 +1,8 @@
-# Test build, not for upstream: db5b3a06 (the user's installed build) + FEAT-GT7-333, launcher and renderer only.
-name: Sophy official tracks test build
+# Test build, not for upstream: the installed renderer (gt7-173-black-cars-test) + FIX-GT7-338, renderer only.
+name: Sophy Power Pack layouts test build
 on:
   push:
-    branches: [gt7-sophy-official-tracks-test]
+    branches: [gt7-sophy-power-pack-layouts-test]
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [Launcher]
+        target: [Renderer]
     steps:
       - name: Support long paths
         run: git config --global core.longpaths true
@@ -48,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: gt7-sophy-official-tracks
+          ref: gt7-sophy-power-pack-layouts
           persist-credentials: false
       - name: Launcher tests on the pull request's branch
         shell: cmd
