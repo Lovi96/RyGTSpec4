@@ -8499,12 +8499,13 @@ void InstallGt7NoSpectators(u8* base) {
 // FIX-GT7-334: GT7 1.73's rivals keep their light further away. A car within 30 m mirrors the live
 // surroundings; one beyond takes a light picture made for that part of the track (eboot 0x22c0f1d,
 // for each car). On some tracks those pictures are black in RyGT, and every such car was black
-// wherever the sun did not reach it (Autopolis). Until they are right, the limit is 300 m: the two
-// places that load it read our number instead (the game's own is a global a constructor sets later).
-// SHADGT_GT7_CAR_LIGHT_RANGE=<metres>: 30 (the game's) to 1000.
+// wherever the sun did not reach it (Autopolis). FIX-GT7-337 keeps those pictures, so the limit is the
+// game's unless asked for: then the two places that load it read our number instead (the game's own
+// is a global a constructor sets later).
+// SHADGT_GT7_CAR_LIGHT_RANGE=<metres>: 30 (the default, the game's) to 1000.
 void InstallGt7CarLightRange(u8* base) {
     if (!Common::IsGt7()) return;
-    float metres = 300.0f;
+    float metres = 30.0f;
     if (const char* env = std::getenv("SHADGT_GT7_CAR_LIGHT_RANGE"); env && *env) {
         metres = std::strtof(env, nullptr);
     }
