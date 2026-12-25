@@ -7,6 +7,7 @@
 #include "ryty_gpu/ryty_vr_probe.h"
 #include "ryty_gpu/ryty_vr_places.h"
 #include "ryty_gpu/ryty_vr.h"
+#include "ryty_gpu/gt7_race_rate.h"
 #include "ryty_vr_programs.h"
 
 #ifdef RYGT_OPENXR
@@ -24,6 +25,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <map>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -45,8 +47,12 @@
 #include "common/thread.h"
 #include "ryty_gpu/native/entry_hook.h"
 #include "ryty_gpu/native/card_trail.h"
+#include "ryty_gpu/ryty_vr_cards.h"
 #include "ryty_gpu/ryty_vr_focus.h"
 #include "ryty_gpu/ryty_vr_in_place.h"
+#include "ryty_gpu/ryty_vr_hud_log.h"
+#include "ryty_gpu/ryty_vr_hud_steady.h"
+#include "ryty_gpu/ryty_vr_pace.h"
 #include "ryty_gpu/ryty_vr_times.h"
 #include "ryty_gpu/ryty_sophy.h"
 #include "core/memory.h"
@@ -179,7 +185,11 @@ struct Views {
     bool gaze_valid = false;
     bool valid = false;
     XrTime time = 0; ///< what the head was located for
+    XrTime newest_time = 0; ///< what the newest place of the head was for when the game took one (PERF-GT7-875)
     u64 steps = 0;   ///< the race's steps when the game took it
+#ifdef RYGT_VR_DEV
+    u64 picture = 0; ///< DIAG-GT7-873: its number in the log of the display's panels
+#endif
 };
 std::atomic<u64> g_steps_taken{}; // the race's, so far
 
@@ -200,6 +210,29 @@ std::mutex g_views_mutex;
 Views g_views;                     // the newest from the headset
 std::atomic<float> g_frame_jitter_x{}, g_frame_jitter_y{}; // GFX-GT7-366: the frame now recorded, of the eye picture
 std::array<Views, 3> g_drawn_with; // by eye picture: what the game was told for it
+
+/// PERF-GT7-875 (SHADGT_VR_HEAD_AT_SHOW=0: off): the head at the refreshes a picture begun now can be shown at. The newest place
+/// is for a fixed time after the headset's last refresh, but which refresh the picture gets is settled by its steps: the
+/// head's age changed by whole refreshes from picture to picture (7 to 8 ms give or take), and near things trembled.
+bool HeadAtShow() {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_VR_HEAD_AT_SHOW"); // 7.8 to 8.2 ms give or take without, 4.4 to 4.8 with it
+        return !env || env[0] != '0';
+    }();
+    return on;
+}
+struct HeadsAhead {
+    struct Place {
+        XrPosef head{{0, 0, 0, 1}, {0, 0, 0}};
+        std::array<XrPosef, 2> eye{};
+        XrTime time = 0;
+    };
+    bool valid = false;
+    s64 first = 0; ///< the refresh of places[0], one more for each after it
+    s64 delay = 0; ///< refreshes from a picture's steps to showing it, when these were made
+    std::array<Place, 6> places{};
+};
+HeadsAhead g_heads_ahead; // under g_views_mutex
 
 /// Asks the game for its headset-less VR mode or for its normal one, the way its own switch
 /// (0x30550c0) does; its frame loop takes the request at its next frame.
@@ -486,7 +519,11 @@ u64 PS4_SYSV_ABI LateStateHook(u8* queue, void* out) {
     if (on && !Dev("waitafter")) {
         AwaitBuild();
     }
-    return CallGame(0x304f400, queue, out);
+    const u64 result = CallGame(0x304f400, queue, out);
+#ifdef RYGT_VR_DEV
+    HudLog::StateTaken(); // DIAG-GT7-877
+#endif
+    return result;
 }
 /// Render thread: begins to build a frame.
 u64 PS4_SYSV_ABI LateBuildHook(void* loop, void* entry) {
@@ -546,8 +583,18 @@ u64 PS4_SYSV_ABI PoseHook(GamePoses* out, s32 index, u64 time) {
     const u64 before = steps;
     steps = steps > now + 3 ? now : std::max(now, steps + 1);
     if (steps > before) SetEffectsPicture(static_cast<int>(std::min<u64>(steps - before, 6))); // GFX-GT7-795
-    g_drawn_with[index].steps = steps;
-    const Views& views = g_views;
+    Views& views = g_drawn_with[index];
+    views.steps = steps;
+    views.newest_time = views.time;
+    if (g_heads_ahead.valid && Ab::Side('5')) { // a refresh outside the table gets its nearest end: no jump back to the other way
+        const s64 at = s64(steps) + g_heads_ahead.delay - g_heads_ahead.first;
+        const HeadsAhead::Place& place = g_heads_ahead.places[size_t(std::clamp<s64>(at, 0, s64(g_heads_ahead.places.size()) - 1))];
+        views.head = place.head, views.eye = place.eye, views.time = place.time;
+    }
+#ifdef RYGT_VR_DEV
+    views.picture = HudLog::NotePicture();
+    HudLog::CheckSteps(steps); // DIAG-GT7-877
+#endif
     if (!views.valid || Dev("nopose")) {
         return result; // the game's own fixed pose
     }
@@ -635,6 +682,21 @@ XrVector3f Turn(const XrQuaternionf& q, const XrVector3f& v) {
                        2.0f * (q.x * v.y - q.y * v.x)};
     return {v.x + q.w * t.x + q.y * t.z - q.z * t.y, v.y + q.w * t.y + q.z * t.x - q.x * t.z,
             v.z + q.w * t.z + q.x * t.y - q.y * t.x};
+}
+
+XrQuaternionf Times(const XrQuaternionf& a, const XrQuaternionf& b) {
+    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+/// `part` is given as seen from `whole`: where it is.
+XrPosef Placed(const XrPosef& whole, const XrPosef& part) {
+    const XrVector3f at = Turn(whole.orientation, part.position);
+    return {Times(whole.orientation, part.orientation), {whole.position.x + at.x, whole.position.y + at.y, whole.position.z + at.z}};
+}
+/// The other way round: `part` as seen from `whole`.
+XrPosef SeenFrom(const XrPosef& whole, const XrPosef& part) {
+    const XrQuaternionf back{-whole.orientation.x, -whole.orientation.y, -whole.orientation.z, whole.orientation.w};
+    return {Times(back, part.orientation), Turn(back, {part.position.x - whole.position.x, part.position.y - whole.position.y, part.position.z - whole.position.z})};
 }
 
 // --- OpenXR ----------------------------------------------------------------------------------------
@@ -868,6 +930,54 @@ Picture* g_recorded{};
 u64 g_sequence = 0;
 vk::Semaphore g_timeline{};
 
+/// DIAG-GT7-877: when the card finished each eye picture, to the microsecond. The headset's thread only sees which are done, once a refresh.
+struct FinishWatch {
+    struct Item {
+        vk::Semaphore timeline;
+        u64 tick = 0, steps = 0;
+    };
+    std::mutex mutex;
+    std::condition_variable handed_over;
+    std::vector<Item> items;
+    std::vector<Pace::Finished> finished;
+    bool begun = false;
+
+    void Submitted(const Item& item) {
+        {
+            std::scoped_lock lock{mutex};
+            if (items.size() < 16) items.push_back(item);
+            if (!std::exchange(begun, true)) std::thread{[this] { Run(); }}.detach();
+        }
+        handed_over.notify_one();
+    }
+    void Take(std::vector<Pace::Finished>& to) {
+        std::scoped_lock lock{mutex};
+        to.swap(finished);
+        finished.clear();
+    }
+    void Run() {
+        for (;;) {
+            Item item;
+            {
+                std::unique_lock lock{mutex};
+                handed_over.wait(lock, [&] { return !items.empty(); });
+                item = items.front();
+                items.erase(items.begin());
+            }
+            const vk::SemaphoreWaitInfo info{.semaphoreCount = 1, .pSemaphores = &item.timeline, .pValues = &item.tick};
+            const vk::Result result = g_vulkan->GetDevice().waitSemaphores(&info, 1'000'000'000);
+            const double now = Pace::Now();
+            if (result == vk::Result::eSuccess) {
+                std::scoped_lock lock{mutex};
+                if (finished.size() < 64) finished.push_back({item.steps, now});
+            } else if (result != vk::Result::eTimeout) {
+                return; // the device is gone
+            }
+        }
+    }
+};
+FinishWatch g_finish_watch;
+
 bool MakePicture(Picture& picture, u32 width, u32 height, u32 layers, vk::Format format) {
     if (picture.image && picture.width == width && picture.height == height &&
         picture.layers == layers && picture.format == format) {
@@ -969,6 +1079,51 @@ struct RecorderCore {
         *this = {};
     }
 } g_recorder_core; // the headset's thread only
+
+/// PERF-GT7-848: the game gets the other half of the processor, the renderer's threads this one: the four that pass each
+/// draw along a physical core each, the two that answer the game two cores between them each. The game's twelve job
+/// threads took turns with them on eight cores before; a recorder's job takes 19 % less now (SUGO 1,681 -> 1,358 ns, 78 -> 87
+/// pictures a second; placed and put back by turns in one race). What the halves share is read in one go, unlike in 307,
+/// where Windows moved every thread between them. SHADGT_VR_PLACES=0: as before.
+struct ThreadPlaces {
+    struct Place {
+        std::wstring_view name;
+        u32 first, count; ///< physical cores of the renderer's half, from its last one down
+    };
+    static constexpr std::array<Place, 6> kPlaces{{{L"shadGT:GpuRecorder", 0, 1},
+                                                   {L"shadGT:GpuCommandProcessor", 1, 1},
+                                                   {L"shadGT:Binder", 2, 1},
+                                                   {L"shadGT:VkCommands", 3, 1},
+                                                   {L"shadGT:GpuSchedPriorityPendingOpsRunner", 4, 2},
+                                                   {L"shadGT:AsyncComputeFences", 6, 2}}};
+    std::vector<ULONG> game, half; // the game's processors; all of the renderer's half
+    std::vector<std::pair<HANDLE, std::vector<ULONG>>> threads;
+    bool on = false;
+
+    static bool Wanted() {
+        static const bool wanted = [] {
+            const char* const env = std::getenv("SHADGT_VR_PLACES");
+            return !(env && env[0] == '0');
+        }();
+        return wanted;
+    }
+    void Set(bool wanted) {
+        if (threads.empty() || wanted == on) return;
+        const auto& rest = wanted ? game : half;
+        SetProcessDefaultCpuSets(GetCurrentProcess(), rest.data(), ULONG(rest.size()));
+        for (const auto& [thread, sets] : threads) {
+            SetThreadSelectedCpuSets(thread, wanted ? sets.data() : nullptr, wanted ? ULONG(sets.size()) : 0);
+        }
+        on = wanted;
+    }
+    void LetGo() {
+        for (const auto& [thread, sets] : threads) {
+            SetThreadSelectedCpuSets(thread, nullptr, 0);
+            CloseHandle(thread);
+        }
+        *this = {};
+    }
+} g_places; // the headset's thread only
 
 int RecorderCoreMode() {
     static const int mode = [] {
@@ -1090,6 +1245,7 @@ private:
         if (g_gaze_extension) {
             MakeGaze();
         }
+        away = gaze != XR_NULL_HANDLE; // FIX-GT7-896: the first time the eyes are seen counts too
         u32 count = 0;
         xrEnumerateSwapchainFormats(session, 0, &count, nullptr);
         std::vector<int64_t> formats(count);
@@ -1219,6 +1375,12 @@ private:
                 XrEventDataSessionStateChanged change;
                 std::memcpy(&change, &event, sizeof(change));
                 Log("session state %d", static_cast<int>(change.state));
+                // FIX-GT7-896: without eye tracking a headset that was taken off shows only here. VISIBLE and back to FOCUSED comes
+                // in the middle of a drive too and says nothing.
+                if (gaze == XR_NULL_HANDLE && centred && change.state <= XR_SESSION_STATE_SYNCHRONIZED) {
+                    away = true;
+                }
+                focused = change.state == XR_SESSION_STATE_FOCUSED;
                 if (change.state == XR_SESSION_STATE_FOCUSED && !centred) {
                     centred = recentre = true;
                 }
@@ -1255,6 +1417,11 @@ private:
         XrReferenceSpaceCreateInfo info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
         info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
         info.poseInReferenceSpace.orientation = {0, std::sin(yaw * 0.5f), 0, std::cos(yaw * 0.5f)};
+#ifdef RYGT_VR_DEV
+        // DIAG-GT7-856 (RYGT_VR_LEVEL=1): its tilt too. A headset that lies on the desk looked at the windscreen's edge: whether the sharp view
+        // showed road or roof differed from start to start (rain: 10 or 250 million pixels), and a driver looks at the road.
+        if (const char* const env = std::getenv("RYGT_VR_LEVEL"); env && env[0] == '1') info.poseInReferenceSpace.orientation = q;
+#endif
         info.poseInReferenceSpace.position = at.pose.position;
         XrSpace made = XR_NULL_HANDLE;
         if (!Ok(xrCreateReferenceSpace(session, &info, &made), "xrCreateReferenceSpace")) {
@@ -1264,8 +1431,65 @@ private:
         space = made;
         recentre = false;
         told_views = false;
+        still_since = 0, far_away = false; // the head's places so far were seen from the old middle (NoteWorn)
         Log("recentred: %.2f %.2f %.2f in the room, turned %.0f degrees", at.pose.position.x,
             at.pose.position.y, at.pose.position.z, yaw * 57.29578f);
+    }
+
+    /// FIX-GT7-896 (SHADGT_VR_CENTRE_ON_WEAR=0: off): the middle was set once, when the session got the focus. The headset may lie
+    /// away from the seat then and be turned away: its wearer saw black, beside the menu's panel or out of the
+    /// car. So once it is put on the middle is set anew, one time: the eyes are seen again after the head was more than 30 cm
+    /// from the middle without them, and then it is still for half a second (4 s at most, for the picture must not stay black).
+    /// The head's place counts only once the eyes were gone for a second: eye tracking also drops out for a moment while its wearer
+    /// leans over, and that place must not become the middle.
+    void NoteWorn(XrTime now) {
+        static const bool on = [] {
+            const char* const env = std::getenv("SHADGT_VR_CENTRE_ON_WEAR");
+            return !env || env[0] != '0';
+        }();
+        if (!on) return;
+        Views views;
+        {
+            std::scoped_lock lock{g_views_mutex};
+            views = g_views;
+        }
+        if (!views.valid || views.time == worn_views) return; // the head was not found this time
+        worn_views = views.time;
+        constexpr XrTime kMs = 1'000'000;
+        constexpr float kDegrees = 57.29578f;
+        const XrVector3f& p = views.head.position;
+        const float off = std::hypot(p.x, p.y, p.z);
+        const bool eyes = gaze != XR_NULL_HANDLE;
+        if (!(eyes ? views.gaze_valid : focused)) {
+            const bool gone = now - worn_at > 1000 * kMs; // not for a blink; worn_at is 0 until the headset is first put on
+            if (off > 0.30f && (gone || !eyes)) {
+                away = away || eyes; // without eye tracking Poll tells
+                far_away = far_away || away;
+            }
+            if (gone) settling = false;
+            return;
+        }
+        worn_at = now;
+        if (!away) return;
+        // The state came back only once the headset was on: the head may have moved before the first place was told.
+        if (!eyes && off > 0.30f) far_away = true;
+        if (RytyGt7RaceOnTrack() && !far_away) { // a race's middle was set when stereo came on
+            away = settling = false;
+            return;
+        }
+        if (!settling) settling = true, settles_from = now, still_since = 0;
+        const XrPosef moved = SeenFrom(still_at, views.head);
+        const float turned = 2.0f * std::acos(std::min(std::abs(moved.orientation.w), 1.0f)) * kDegrees;
+        if (still_since == 0 || std::hypot(moved.position.x, moved.position.y, moved.position.z) > 0.02f || turned > 4.0f) {
+            still_at = views.head, still_since = now;
+        }
+        if (now - still_since < 500 * kMs && now - settles_from < 4000 * kMs) return;
+        away = far_away = settling = false;
+        const XrQuaternionf& q = views.head.orientation;
+        const float yaw = std::atan2(2.0f * (q.w * q.y + q.x * q.z), 1.0f - 2.0f * (q.x * q.x + q.y * q.y)) * kDegrees;
+        if (off <= 0.05f && std::abs(yaw) <= 8.0f) return; // it is the middle already
+        Log("headset put on: %.2f m from the middle, turned %.0f degrees; recentred", off, yaw);
+        recentre = true;
     }
 
     /// A key, while the game has the keyboard.
@@ -1374,6 +1598,25 @@ private:
                 wait_sum / std::max(take_count, 1u), wait_most, end_sum / std::max(take_count, 1u), end_most,
                 period_least * 1e-6, period_most * 1e-6, not_shown);
         }
+        if (Pace::On() && show_eyes) pace.Report();
+        if (waits + waits_left_out != 0) { // PERF-GT7-876
+            Log("waited for a late picture %u times, %u were in time, %.1f ms each; %u times not, the last copies were slow", waits, waits_won,
+                waits_ms / std::max(waits, 1u), waits_left_out);
+            waits = waits_won = waits_left_out = 0, waits_ms = 0;
+        }
+        if (ahead_count != 0) { // PERF-GT7-875
+            Log("head located for %u refreshes ahead: %.2f ms a refresh, at most %.2f; the first is %.1f ms after the refresh now, each %.1f ms before its own",
+                static_cast<u32>(g_heads_ahead.places.size()), ahead_ms / ahead_count, ahead_most, ahead_lead / ahead_count, HeadAge());
+            ahead_ms = ahead_most = ahead_lead = 0, ahead_count = 0;
+        }
+#ifdef RYGT_VR_DEV
+        if (apart_count != 0) {
+            Log("the head's place for one refresh, asked twice a refresh apart: %.3f mm, %.4f degrees apart; for two refreshes, asked at once: %.3f mm, %.4f degrees",
+                apart_same[0] / apart_count, apart_same[1] / apart_count, apart_next[0] / apart_count, apart_next[1] / apart_count);
+            apart_same = apart_next = {}, apart_count = 0;
+        }
+        ReportSides();
+#endif
         wait_sum = wait_most = end_sum = end_most = period_least = period_most = 0;
         not_shown = 0;
         refresh_told = refresh;
@@ -1412,7 +1655,7 @@ private:
         if (by == std::array<float, 5>{}) {
             return;
         }
-        const double t = std::chrono::duration<double>(now.time_since_epoch()).count();
+        const double t = double(views.time) * 1e-9; // where it is at the time it was located for (PERF-GT7-875), not now
         const float wave = Dev("swing") ? float(std::sin(t * 1.5)) : 1.0f;
         const float yaw = by[0] * wave / 57.29578f * 0.5f, pitch = by[1] * wave / 57.29578f * 0.5f;
         const XrVector3f move{by[2] * wave * 0.01f, by[3] * wave * 0.01f, by[4] * wave * 0.01f};
@@ -1420,12 +1663,8 @@ private:
         const XrQuaternionf turn{cy * sp, sy * cp, -sy * sp, cy * cp};
         const auto apply = [&](XrPosef& pose) {
             const XrVector3f at = Turn(turn, pose.position);
-            const XrQuaternionf a = turn, b = pose.orientation;
             pose.position = {at.x + move.x, at.y + move.y, at.z + move.z};
-            pose.orientation = {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-                                a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-                                a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-                                a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+            pose.orientation = Times(turn, pose.orientation);
         };
         apply(views.head);
         apply(views.eye[0]);
@@ -1471,6 +1710,7 @@ private:
         }
         views.head = head_at.pose;
         views.time = time;
+        const std::array<XrPosef, 2> eyes_in_head{SeenFrom(views.head, views.eye[0]), SeenFrom(views.head, views.eye[1])};
 #ifdef RYGT_VR_DEV
         PretendMotion(views);
 #endif
@@ -1486,9 +1726,111 @@ private:
                     std::tan(fov.angleRight), std::tan(fov.angleUp), std::tan(fov.angleDown));
             }
         }
+        const HeadsAhead ahead = LocateAhead(views, eyes_in_head);
         std::scoped_lock lock{g_views_mutex};
         g_views = views;
+        g_heads_ahead = ahead;
     }
+
+    /// PERF-GT7-875: how long before its refresh a picture's place of the head is, ms. SHADGT_VR_HEAD_AHEAD_MS, else 15; -1: the mean
+    /// that the newest place would have had: then only the spread changes.
+    double HeadAge() const {
+        static const double set = [] {
+            const char* const env = std::getenv("SHADGT_VR_HEAD_AHEAD_MS");
+            return env && *env ? std::clamp(std::strtod(env, nullptr), -1.0, 60.0) : 15.0;
+        }();
+        return set >= 0 ? set : usual_age;
+    }
+
+    /// Here and not in PoseHook: that is a thread of the game's, and these calls go through whatever sits on top of OpenXR.
+    HeadsAhead LocateAhead(const Views& views, const std::array<XrPosef, 2>& eyes_in_head) {
+        HeadsAhead ahead;
+        if (!HeadAtShow() || !show_eyes || !InOrder() || !EvenMotion() || RacePictureLimit() != 0 || lag_count == 0) {
+            return ahead;
+        }
+        const auto from = std::chrono::steady_clock::now();
+        ahead.delay = delay;
+        ahead.first = std::max(s64(g_steps_taken.load(std::memory_order_relaxed)) + delay, s64(refresh) + 1);
+        for (size_t i = 0; i < ahead.places.size(); ++i) {
+            const double later = double(ahead.first + s64(i) - s64(refresh)) * refresh_length - HeadAge() * 1e6;
+            HeadsAhead::Place& place = ahead.places[i];
+            place.time = last_time + XrDuration(std::min(later, 100e6));
+            XrSpaceLocation at{XR_TYPE_SPACE_LOCATION};
+            constexpr XrSpaceLocationFlags need = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+            if (!XR_SUCCEEDED(xrLocateSpace(head, space, place.time, &at)) || (at.locationFlags & need) != need) {
+                if (i == 0) return {};
+                place = ahead.places[i - 1];
+                continue;
+            }
+            Views one = views;
+            one.head = at.pose, one.time = place.time;
+            for (u32 eye = 0; eye < 2; ++eye) one.eye[eye] = Placed(at.pose, eyes_in_head[eye]);
+#ifdef RYGT_VR_DEV
+            PretendMotion(one);
+#endif
+            place.head = one.head, place.eye = one.eye;
+        }
+        ahead.valid = true;
+        const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+        ahead_ms += took, ahead_most = std::max(ahead_most, took), ++ahead_count;
+        ahead_lead += double(ahead.places[0].time - last_time) * 1e-6;
+#ifdef RYGT_VR_DEV
+        CompareAhead(ahead);
+#endif
+        return ahead;
+    }
+#ifdef RYGT_VR_DEV
+    /// Does the runtime heed the time it is asked for? The same refresh located twice, a refresh apart, should differ less than two
+    /// refreshes located at once, as long as the head moves.
+    void CompareAhead(const HeadsAhead& ahead) {
+        const auto apart = [](const XrPosef& a, const XrPosef& b, std::array<double, 2>& sum) {
+            const double x = a.position.x - b.position.x, y = a.position.y - b.position.y, z = a.position.z - b.position.z;
+            const XrQuaternionf turn = SeenFrom(a, b).orientation;
+            sum[0] += std::sqrt(x * x + y * y + z * z) * 1000;
+            sum[1] += 2 * std::asin(std::min(1.0, std::sqrt(double(turn.x) * turn.x + double(turn.y) * turn.y + double(turn.z) * turn.z))) * 57.29578;
+        };
+        const s64 last = ahead.first - ahead_before.first;
+        if (ahead_before.valid && last >= 0 && last < s64(ahead.places.size())) {
+            apart(ahead.places[0].head, ahead_before.places[size_t(last)].head, apart_same);
+            apart(ahead.places[0].head, ahead.places[1].head, apart_next);
+            ++apart_count;
+        }
+        ahead_before = ahead;
+    }
+
+    // DIAG-GT7-877: RYGT_VR_AB with 5 (SHADGT_VR_HEAD_AT_SHOW), 6 (.._WAIT_LATE_MS), 9 (.._DELAY_KEEP), 0 (.._LOCK_CLOCK) or 1 (all): how even the
+    // pictures are on each side. The switch itself has to be on too. Give stretches of 10 s or more: RYGT_VR_AB_STRETCH=10.
+    struct SideCount {
+        u64 passed = 0, used = 0, pictures = 0, repeats = 0, wrong = 0, delays = 0, slow = 0, waits = 0, waits_won = 0, ages = 0;
+        double age = 0, age_squares = 0;
+    };
+    static constexpr std::array<char, 5> kSideLetters{'5', '6', '9', '0', '1'};
+    /// The side that is up, or null: no comparison, or it has only just changed.
+    SideCount* SideNow() {
+        if (!Ab::g_on || !show_eyes || !Ab::g_begun.load(std::memory_order_relaxed)) return nullptr;
+        const char what = Ab::g_what.load(std::memory_order_relaxed);
+        const bool now = Ab::g_side.load(std::memory_order_relaxed);
+        const auto letter = std::ranges::find(kSideLetters, what);
+        if (letter == kSideLetters.end()) return nullptr;
+        if (what != side_what || now != side_new) side_what = what, side_new = now, side_since = refresh;
+        const double settle = std::min(2.0, Ab::Stretch() / 4) * 90;
+        return double(refresh - side_since) < settle ? nullptr : &side_counts[size_t(letter - kSideLetters.begin())][now];
+    }
+    void ReportSides() const {
+        for (size_t i = 0; i < kSideLetters.size(); ++i) {
+            for (u32 side = 0; side < 2; ++side) {
+                const SideCount& c = side_counts[i][side];
+                if (c.passed == 0) continue;
+                const double seconds = double(c.passed) * refresh_length * 1e-9, n = double(std::max<u64>(c.ages, 1)), mean = c.age / n;
+                Log("by turns %c, %s, %.0f s: %.1f pictures/s; a second: %.2f wrong, %.2f repeats, %.2f delay changes, %.2f takes over 6 ms; head %.1f ms old, give or take %.2f; "
+                    "refreshes %llu passed, %llu used; waited %llu times, %llu in time",
+                    kSideLetters[i], side ? "new" : "old", seconds, double(c.pictures) / seconds, double(c.wrong) / seconds, double(c.repeats) / seconds, double(c.delays) / seconds,
+                    double(c.slow) / seconds, mean, std::sqrt(std::max(c.age_squares / n - mean * mean, 0.0)), static_cast<unsigned long long>(c.passed),
+                    static_cast<unsigned long long>(c.used), static_cast<unsigned long long>(c.waits), static_cast<unsigned long long>(c.waits_won));
+            }
+        }
+    }
+#endif
 
     bool MakeChain(Chain& chain, const Picture& picture) {
         if (chain.handle != XR_NULL_HANDLE && chain.width == picture.width &&
@@ -1532,24 +1874,42 @@ private:
         return true;
     }
 
-    // --- The counter of the game's pictures a second (FEAT-GT7-392) ---
-    // SHADGT_VR_FPS=1 shows it from the start; Insert turns it on and off. It counts new pictures of the game
-    // that reached the headset, not the headset's own refreshes. Its picture is made only when the number changes.
-    static constexpr u32 kCounterWidth = 256, kCounterHeight = 128;
+    // --- The card in the upper left: the game's pictures a second (FEAT-GT7-392), the Sophy sign (FEAT-GT7-468), a test's title (FEAT-GT7-881) ---
+    // SHADGT_VR_FPS=1 shows the number from the start; Insert turns it on and off. It counts new pictures of the game
+    // that reached the headset, not the headset's own refreshes. The card is painted only when something on it changes.
+    // The tag the game shows over a car in VR has no driver's name, so "(Sophy)" (FEAT-GT7-467) is not seen in a
+    // VR race. While Sophy drives the computer cars, the word SOPHY stands beside the number, for the first
+    // seconds after it took them (at the start and after each restart). SHADGT_GT7_SOPHY_VR_SIGN: the seconds,
+    // 0 = never, always = as long as Sophy drives.
+    /// It hangs a metre before the head, in the upper left quarter of the view; a pixel's size there (about 35 to a degree).
+    static constexpr float kCardLeft = -0.46f, kCardTop = 0.36f, kCardPixel = 0.0005f;
     bool counter_on = [] {
         const char* const env = std::getenv("SHADGT_VR_FPS");
         return env && env[0] == '1';
     }();
-    bool insert_down = false, counter_failed = false;
+    double sign_seconds = [] {
+        const char* const env = std::getenv("SHADGT_GT7_SOPHY_VR_SIGN");
+        if (!env || !env[0]) {
+            return 20.0;
+        }
+        return std::strcmp(env, "always") == 0 ? -1.0 : std::max(0.0, std::atof(env));
+    }();
+    bool insert_down = false, card_failed = false;
     u64 counted = 0;                               ///< pictures taken, ever
     std::array<std::pair<double, u64>, 3> counts{}; ///< time and `counted`, half a second apart
     u32 counter_value = ~0u;
+    double sign_since = 0.0;
     CoreTrial core_trial; ///< PERF-GT7-391
-
-    vk::Buffer counter_buffer;
-    u32* counter_pixels = nullptr;
-
-    bool MakeCounterBuffer() { return MakeSmallBuffer(kCounterWidth * kCounterHeight, counter_buffer, counter_pixels); }
+    struct CardShows {
+        u32 value = ~0u; ///< ~0: no number
+        bool sophy = false;
+        bool operator==(const CardShows&) const = default;
+    };
+    CardShows card_shows;
+    bool card_visible = false;
+    std::optional<Cards::Card> card_base; ///< without the number
+    vk::Buffer card_buffer;
+    u32* card_pixels = nullptr;
 
     /// A buffer of `pixels` pixels that this process writes and a headset picture is filled from.
     bool MakeSmallBuffer(u32 pixels, vk::Buffer& made, u32*& made_pixels) {
@@ -1583,177 +1943,134 @@ private:
         return false;
     }
 
-    void PaintCounter(u32 value) {
-        static constexpr std::array<std::array<u8, 7>, 10> Digits{{
-            {14, 17, 19, 21, 25, 17, 14}, {4, 12, 4, 4, 4, 4, 14}, {14, 17, 1, 2, 4, 8, 31}, {31, 2, 4, 2, 1, 17, 14},
-            {2, 6, 10, 18, 31, 2, 2}, {31, 16, 30, 1, 1, 17, 14}, {6, 8, 16, 30, 17, 17, 14}, {31, 1, 2, 4, 8, 8, 8},
-            {14, 17, 17, 14, 17, 17, 14}, {14, 17, 17, 15, 1, 2, 12}}};
-        std::fill_n(counter_pixels, kCounterWidth * kCounterHeight, 0x90000000u); // ABGR: dark, see-through
-        const u32 colour = value >= 88 ? 0xff50e050u : value >= 80 ? 0xff30d0f0u : 0xff4040ffu;
-        const std::string text = std::to_string(std::min(value, 999u));
-        constexpr u32 dot = 14;
-        const u32 left = (kCounterWidth - (u32(text.size()) * 6 - 1) * dot) / 2, top = (kCounterHeight - 7 * dot) / 2;
-        for (u32 n = 0; n < text.size(); ++n) {
-            for (u32 y = 0; y < 7 * dot; ++y) {
-                for (u32 x = 0; x < 5 * dot; ++x) {
-                    if (Digits[size_t(text[n] - '0')][y / dot] >> (4 - x / dot) & 1) {
-                        counter_pixels[(top + y) * kCounterWidth + left + n * 6 * dot + x] = colour;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Twice a second: the pictures of the last second, painted when the number changed.
-    void UpdateCounter() {
+    /// Twice a second: the pictures of the last second. Then the card, if anything on it changed.
+    void UpdateCard() {
         if (KeyPressed(VK_INSERT, insert_down)) {
             counter_on = !counter_on;
         }
         const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-        if (now - counts[2].first < 0.5) {
-            return;
-        }
-        counts = {counts[1], counts[2], {now, counted}};
-        if (!counter_on || counter_failed || counts[0].first == 0) {
-            return;
-        }
-        const u32 value = u32(std::lround(double(counts[2].second - counts[0].second) / (now - counts[0].first)));
-        if (value == counter_value && counter_chain.filled) {
-            return;
-        }
-        if (!counter_pixels && !MakeCounterBuffer()) {
-            counter_failed = true;
-            Log("no memory for the counter");
-            return;
-        }
-        PaintCounter(value);
-        Picture picture;
-        picture.width = kCounterWidth;
-        picture.height = kCounterHeight;
-        picture.layers = 1;
-        picture.swapped = false;
-        if (Fill(counter_chain, picture, counter_buffer)) {
-            counter_value = value;
-        } else {
-            counter_failed = true;
-        }
-    }
-
-    // --- The Sophy sign (FEAT-GT7-468) ---
-    // The tag the game shows over a car in VR has no driver's name, so "(Sophy)" (FEAT-GT7-467) is not seen in a
-    // VR race. While Sophy drives the computer cars, the word SOPHY stands low on the left, for the first
-    // seconds after it took them (at the start and after each restart). SHADGT_GT7_SOPHY_VR_SIGN: the seconds,
-    // 0 = never, always = as long as Sophy drives.
-    static constexpr u32 kSignWidth = 256, kSignHeight = 80;
-    double sign_seconds = [] {
-        const char* const env = std::getenv("SHADGT_GT7_SOPHY_VR_SIGN");
-        if (!env || !env[0]) {
-            return 20.0;
-        }
-        return std::strcmp(env, "always") == 0 ? -1.0 : std::max(0.0, std::atof(env));
-    }();
-    vk::Buffer sign_buffer;
-    u32* sign_pixels = nullptr;
-    double sign_since = 0.0;
-    bool sign_shown = false, sign_failed = false;
-
-    void UpdateSign() {
-        const bool driving = sign_seconds != 0.0 && !sign_failed && RytySophy::DrivenCars() > 0;
-        if (!driving) {
-            sign_since = 0.0;
-            sign_shown = false;
-            return;
-        }
-        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-        if (sign_since == 0.0) {
-            sign_since = now;
-        }
-        sign_shown = sign_seconds < 0.0 || now - sign_since < sign_seconds;
-        if (!sign_shown || sign_chain.filled) {
-            return;
-        }
-        if (!MakeSmallBuffer(kSignWidth * kSignHeight, sign_buffer, sign_pixels)) {
-            sign_failed = true;
-            Log("no memory for the Sophy sign");
-            return;
-        }
-        static constexpr std::array<std::array<u8, 7>, 5> Letters{{{15, 16, 16, 14, 1, 1, 30},     // S
-                                                                   {14, 17, 17, 17, 17, 17, 14},  // O
-                                                                   {30, 17, 17, 30, 16, 16, 16},  // P
-                                                                   {17, 17, 17, 31, 17, 17, 17},  // H
-                                                                   {17, 17, 10, 4, 4, 4, 4}}};    // Y
-        std::fill_n(sign_pixels, kSignWidth * kSignHeight, 0x90000000u); // ABGR: dark, see-through
-        constexpr u32 dot = 8;
-        const u32 left = (kSignWidth - (u32(Letters.size()) * 6 - 1) * dot) / 2, top = (kSignHeight - 7 * dot) / 2;
-        for (u32 n = 0; n < Letters.size(); ++n) {
-            for (u32 y = 0; y < 7 * dot; ++y) {
-                for (u32 x = 0; x < 5 * dot; ++x) {
-                    if (Letters[n][y / dot] >> (4 - x / dot) & 1) {
-                        sign_pixels[(top + y) * kSignWidth + left + n * 6 * dot + x] = 0xfff0f0f0u;
-                    }
-                }
+        if (now - counts[2].first >= 0.5) {
+            counts = {counts[1], counts[2], {now, counted}};
+            if (counts[0].first != 0) {
+                counter_value = u32(std::lround(double(counts[2].second - counts[0].second) / (now - counts[0].first)));
             }
         }
+        const bool driving = sign_seconds != 0.0 && RytySophy::DrivenCars() > 0;
+        if (!driving) {
+            sign_since = 0.0;
+        } else if (sign_since == 0.0) {
+            sign_since = now;
+        }
+        const CardShows shows{counter_on ? counter_value : ~0u, driving && (sign_seconds < 0.0 || now - sign_since < sign_seconds)};
+#ifdef RYGT_VR_DEV
+        const bool title = !Cards::Test().title.empty();
+#else
+        constexpr bool title = false;
+#endif
+        card_visible = shows.value != ~0u || shows.sophy || title;
+        if (!card_visible || card_failed || (shows == card_shows && card_chain.filled)) {
+            return;
+        }
+        if (!card_base || (shows.value != ~0u) != (card_shows.value != ~0u) || shows.sophy != card_shows.sophy) {
+#ifdef RYGT_VR_DEV
+            if (title) {
+                card_base.emplace(Cards::kTitleWidth, Cards::kTitleTop + Cards::kTitleHeight);
+                Cards::Title(*card_base, Cards::Test());
+            } else
+#endif
+                card_base.emplace(Cards::kRateWidth + 10 + Cards::kSophyWidth, Cards::kRateHeight);
+            Cards::Base(*card_base, shows.value != ~0u, shows.sophy);
+        }
+        Cards::Card card = *card_base;
+        if (shows.value != ~0u) Cards::Rate(card, shows.value);
+        if (!card_pixels && !MakeSmallBuffer(card.Width() * card.Height(), card_buffer, card_pixels)) {
+            card_failed = true;
+            Log("no memory for the card");
+            return;
+        }
+        std::memcpy(card_pixels, card.Pixels().data(), card.Pixels().size() * sizeof(u32));
         Picture picture;
-        picture.width = kSignWidth;
-        picture.height = kSignHeight;
+        picture.width = card.Width();
+        picture.height = card.Height();
         picture.layers = 1;
         picture.swapped = false;
-        if (Fill(sign_chain, picture, sign_buffer)) {
-            Log("FEAT-GT7-468: the Sophy sign is in the headset");
+        if (Fill(card_chain, picture, card_buffer)) {
+            card_shows = shows;
         } else {
-            sign_failed = true;
+            card_failed = true;
         }
     }
 
     /// Copies a finished picture into the chain's next image.
     bool Fill(Chain& chain, const Picture& picture, vk::Buffer from_buffer = {}) {
-        if (!MakeChain(chain, picture)) {
-            return false;
+        const Filling one{&chain, &picture, from_buffer};
+        return Fill({&one, 1}) == 1;
+    }
+    struct Filling {
+        Chain* chain;
+        const Picture* picture;
+        vk::Buffer from_buffer{};
+    };
+    /// Several at once, with one submission and one wait for the card (PERF-GT7-876). How many of them, from the first on, were done.
+    size_t Fill(std::span<const Filling> all) {
+        std::array<vk::Image, 2> targets{};
+        size_t count = 0;
+        for (; count < std::min(all.size(), targets.size()); ++count) {
+            Chain& chain = *all[count].chain;
+            if (!MakeChain(chain, *all[count].picture)) {
+                break;
+            }
+            u32 at = 0;
+            if (!Ok(xrAcquireSwapchainImage(chain.handle, nullptr, &at), "xrAcquireSwapchainImage")) {
+                break;
+            }
+            XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+            wait.timeout = XR_INFINITE_DURATION;
+            if (!Ok(xrWaitSwapchainImage(chain.handle, &wait), "xrWaitSwapchainImage")) {
+                break;
+            }
+            targets[count] = vk::Image{chain.images[at].image};
         }
-        u32 at = 0;
-        if (!Ok(xrAcquireSwapchainImage(chain.handle, nullptr, &at), "xrAcquireSwapchainImage")) {
-            return false;
+        if (count == 0) {
+            return 0;
         }
-        XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-        wait.timeout = XR_INFINITE_DURATION;
-        if (!Ok(xrWaitSwapchainImage(chain.handle, &wait), "xrWaitSwapchainImage")) {
-            return false;
-        }
-        const vk::Image target{chain.images[at].image};
-        const auto barrier = [&](vk::ImageLayout from, vk::ImageLayout to, vk::AccessFlags2 before,
-                                 vk::AccessFlags2 after) {
-            const vk::ImageMemoryBarrier2 image{
-                .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-                .srcAccessMask = before,
-                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-                .dstAccessMask = after,
-                .oldLayout = from,
-                .newLayout = to,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = target,
-                .subresourceRange = Range(picture.layers),
-            };
-            copy_commands.pipelineBarrier2(
-                vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &image});
-        };
         (void)copy_commands.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-        barrier(vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal, {},
-                vk::AccessFlagBits2::eTransferWrite);
-        const vk::ImageCopy region{.srcSubresource = Layers(picture.layers),
-                                   .dstSubresource = Layers(picture.layers),
-                                   .extent = {picture.width, picture.height, 1}};
-        if (from_buffer) {
-            const vk::BufferImageCopy whole{.imageSubresource = Layers(1), .imageExtent = {picture.width, picture.height, 1}};
-            copy_commands.copyBufferToImage(from_buffer, target, vk::ImageLayout::eTransferDstOptimal, whole);
-        } else {
-            CmdBuf{copy_commands}.copyImage(vk::Image{picture.image}, vk::ImageLayout::eGeneral, target,
-                                            vk::ImageLayout::eTransferDstOptimal, region);
+        for (size_t i = 0; i < count; ++i) {
+            const Picture& picture = *all[i].picture;
+            const vk::Image target = targets[i];
+            const auto barrier = [&](vk::ImageLayout from, vk::ImageLayout to, vk::AccessFlags2 before,
+                                     vk::AccessFlags2 after) {
+                const vk::ImageMemoryBarrier2 image{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                    .srcAccessMask = before,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                    .dstAccessMask = after,
+                    .oldLayout = from,
+                    .newLayout = to,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = target,
+                    .subresourceRange = Range(picture.layers),
+                };
+                copy_commands.pipelineBarrier2(
+                    vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &image});
+            };
+            barrier(vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal, {},
+                    vk::AccessFlagBits2::eTransferWrite);
+            const vk::ImageCopy region{.srcSubresource = Layers(picture.layers),
+                                       .dstSubresource = Layers(picture.layers),
+                                       .extent = {picture.width, picture.height, 1}};
+            if (all[i].from_buffer) {
+                const vk::BufferImageCopy whole{.imageSubresource = Layers(1), .imageExtent = {picture.width, picture.height, 1}};
+                copy_commands.copyBufferToImage(all[i].from_buffer, target, vk::ImageLayout::eTransferDstOptimal, whole);
+            } else {
+                CmdBuf{copy_commands}.copyImage(vk::Image{picture.image}, vk::ImageLayout::eGeneral, target,
+                                                vk::ImageLayout::eTransferDstOptimal, region);
+            }
+            barrier(vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eColorAttachmentOptimal,
+                    vk::AccessFlagBits2::eTransferWrite,
+                    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
         }
-        barrier(vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eColorAttachmentOptimal,
-                vk::AccessFlagBits2::eTransferWrite,
-                vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
         (void)copy_commands.end();
         const vk::SubmitInfo submit{.commandBufferCount = 1, .pCommandBuffers = &copy_commands};
         const vk::Device device = g_vulkan->GetDevice();
@@ -1762,15 +2079,17 @@ private:
         if (!copied) {
             Log("a copy to the headset failed");
             lost = true; // the device is gone
-            return false;
+            return 0;
         }
         (void)device.resetFences(fence);
-        XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-        if (!Ok(xrReleaseSwapchainImage(chain.handle, &release), "xrReleaseSwapchainImage")) {
-            return false;
+        for (size_t i = 0; i < count; ++i) {
+            XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            if (!Ok(xrReleaseSwapchainImage(all[i].chain->handle, &release), "xrReleaseSwapchainImage")) {
+                return i;
+            }
+            all[i].chain->filled = true;
         }
-        chain.filled = true;
-        return true;
+        return count;
     }
 
     // --- The menus' panel (FEAT-GT7-318) ---
@@ -2084,7 +2403,7 @@ private:
         Probe::Step();
         if (pictures % 1500 == 0) Probe::Print(stderr, "no flash, to compare", 5), Probe::PrintReads(stderr, 60);
         if (Dev("flashall")) { // DIAG-GT7-444: every picture, for flashtrace.py
-            static std::FILE* const all = std::fopen("D:/RyGT-dev/vrtest/flashall.bin", "wb");
+            static std::FILE* const all = std::fopen("flashall.bin", "wb");
             if (all) {
                 const u32 head[2]{pictures, u32(picture.sequence)};
                 std::fwrite(head, sizeof(head), 1, all);
@@ -2104,7 +2423,7 @@ private:
             Events::Print(stderr, "before a flash", 150);
             Probe::Print(stderr, "before a flash", 5);
             Probe::PrintReads(stderr, 60);
-            static std::FILE* const out = std::fopen("D:/RyGT-dev/vrtest/flash.bin", "wb");
+            static std::FILE* const out = std::fopen("flash.bin", "wb");
             if (out) {
                 const u32 head[2]{pictures, odd};
                 std::fwrite(head, sizeof(head), 1, out);
@@ -2175,7 +2494,7 @@ private:
         const double race_second = static_cast<double>(g_run_steps.load()) / std::max(RaceRefreshRate(), 60u);
         const bool due = !with_last && !at.empty() && race_second >= at.front();
         if (due) {
-            Log("a picture at %.2f s of the race", race_second);
+            Log("a picture at %.2f s of the race%s", race_second, !Ab::g_on ? "" : Ab::g_side.load(std::memory_order_relaxed) ? " (new side)" : " (old side)");
             at.erase(at.begin());
         }
 #else
@@ -2295,16 +2614,87 @@ private:
         if (lag_count == 1 || lag > delay + 3 || (n >= 8 && recent + 2 <= delay)) {
             lags[0] = lag;
             lag_count = 1;
+            lower_for = 0;
             delay = recent;
             return;
         }
         std::array<s64, 90> sorted = lags;
         std::sort(sorted.begin(), sorted.begin() + n, std::greater<>());
         const s64 wanted = sorted[std::min<size_t>(n - 1, 2)];
-        if (wanted > delay || (n == lags.size() && wanted < delay)) {
+        if (wanted > delay) {
             delay = wanted;
+            lower_for = 0;
             ++delay_changes;
+        } else if (n == lags.size() && wanted < delay) {
+            // PERF-GT7-876: it rises at once and falls only after this many pictures that would all have kept the lower one.
+            if (++lower_for > (Ab::Side('9') ? DelayKeep() : 0)) {
+                delay = wanted;
+                lower_for = 0;
+                ++delay_changes;
+            }
+        } else {
+            lower_for = 0;
         }
+    }
+    /// SHADGT_VR_DELAY_KEEP=<pictures>, 0: falls as soon as 90 in a row keep the lower one. Near the limit it went up and down about
+    /// every other second, and each change is a jump of a step.
+    static u32 DelayKeep() {
+        static const u32 keep = [] {
+            const char* const env = std::getenv("SHADGT_VR_DELAY_KEEP");
+            return env && *env ? u32(std::min(std::strtoul(env, nullptr, 10), 9000ul)) : 0u;
+        }();
+        return keep;
+    }
+
+    /// PERF-GT7-876 (SHADGT_VR_WAIT_LATE_MS=<0..3>): finished pictures were looked for once, right after xrWaitFrame. One due now that
+    /// was a millisecond late waited for the next refresh. The headset's software leaves room: a copy takes 3 of 11 ms.
+    static double WaitLateMs() {
+        static const double most = [] {
+            const char* const env = std::getenv("SHADGT_VR_WAIT_LATE_MS");
+            return env && *env ? std::clamp(std::strtod(env, nullptr), 0.0, 3.0) : 0.0;
+        }();
+        return most;
+    }
+    void AwaitDue() {
+        if (WaitLateMs() <= 0.0 || !show_eyes || !InOrder() || !EvenMotion() || RacePictureLimit() != 0 || lag_count == 0 || !Ab::Side('6')) {
+            return;
+        }
+        vk::Semaphore timeline;
+        u64 tick = 0;
+        {
+            std::scoped_lock lock{g_pictures_mutex};
+            if (!g_timeline) {
+                return;
+            }
+            const auto [result, done] = g_vulkan->GetDevice().getSemaphoreCounterValue(g_timeline);
+            if (result != vk::Result::eSuccess) {
+                return;
+            }
+            for (const Picture& picture : g_pictures) {
+                if (picture.sequence <= shown || picture.tick == 0 || picture.layers != 2 || picture.views.steps == 0 ||
+                    s64(picture.views.steps) + delay > s64(refresh)) {
+                    continue; // shown, not handed to the card yet, or not due
+                }
+                if (picture.tick <= done) {
+                    return; // there is one to show
+                }
+                tick = tick == 0 ? picture.tick : std::min(tick, picture.tick);
+            }
+            timeline = g_timeline;
+        }
+        if (tick == 0) {
+            return;
+        }
+        if (*std::ranges::max_element(copies_took) > 4.5) { // a wait and a slow copy could miss the refresh
+            ++waits_left_out;
+            return;
+        }
+        const auto from = std::chrono::steady_clock::now();
+        const vk::SemaphoreWaitInfo info{.semaphoreCount = 1, .pSemaphores = &timeline, .pValues = &tick};
+        const bool in_time = g_vulkan->GetDevice().waitSemaphores(&info, u64(WaitLateMs() * 1e6)) == vk::Result::eSuccess;
+        ++waits, waits_won += in_time;
+        waits_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+        // TakePicture looks again and notes its lag as this refresh: the delay does not rise for it.
     }
 
     /// Shows a picture the GPU finished and that was not shown yet: the next one (PERF-GT7-357) or the newest.
@@ -2383,17 +2773,25 @@ private:
         const bool eyes = newest->layers == 2;
         const bool drawn = !eyes && LoadPanel(*newest);
         panel_shown = drawn;
-        if (drawn || Fill(eyes ? eye_chain : flat_chain, *newest)) {
+        const auto copying = std::chrono::steady_clock::now();
+        Picture sharp_picture;
+        sharp_picture.image = newest->sharp;
+        sharp_picture.width = sharp_picture.height = newest->shown.side;
+        sharp_picture.layers = 2;
+        sharp_picture.swapped = newest->swapped;
+        const std::array<Filling, 2> both{{{eyes ? &eye_chain : &flat_chain, newest}, {&sharp_chain, &sharp_picture}}};
+        const size_t wanted_copies = drawn ? 0 : eyes && newest->shown.side != 0 ? 2 : 1;
+        size_t copies = 0;
+        if (wanted_copies == 2 && WaitLateMs() > 0.0 && Ab::Side('6')) { // PERF-GT7-876: the time it waits comes out of this, too
+            copies = Fill(both);
+        } else {
+            while (copies < wanted_copies && Fill({&both[copies], 1}) == 1) ++copies;
+        }
+        if (drawn || copies != 0) {
+            copies_took[copies_at++ % copies_took.size()] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - copying).count();
             sharp_shown = {};
-            if (eyes && newest->shown.side != 0) {
-                Picture sharp;
-                sharp.image = newest->sharp;
-                sharp.width = sharp.height = newest->shown.side;
-                sharp.layers = 2;
-                sharp.swapped = newest->swapped;
-                if (Fill(sharp_chain, sharp)) {
-                    sharp_shown = newest->shown;
-                }
+            if (copies == 2) {
+                sharp_shown = newest->shown;
             }
             show_eyes = eyes;
             const XrFovf& seen = newest->views.fov[0];
@@ -2407,8 +2805,15 @@ private:
             }
             held = 0;
             shown_at = refresh;
+#ifdef RYGT_VR_DEV
+            if (eyes) HudLog::PictureShown(newest->views.picture, refresh, newest->views.steps != 0 ? s64(refresh) - s64(newest->views.steps) - delay : 0);
+#endif
             if (eyes) {
                 eye_views = newest->views;
+                if (eye_views.newest_time != 0) { // PERF-GT7-875: a slow mean, so that the constant part moves unseen
+                    age_count = std::min(age_count + 1, 512u);
+                    usual_age += (std::clamp(double(last_time - eye_views.newest_time) * 1e-6, 0.0, 60.0) - usual_age) / age_count;
+                }
             }
         }
 #ifdef RYGT_VR_DEV
@@ -2429,6 +2834,25 @@ private:
         shown = newest->sequence;
         std::scoped_lock lock{g_pictures_mutex};
         newest->reading = false;
+    }
+
+    /// DIAG-GT7-877, and SHADGT_VR_LOCK_CLOCK: the race's clock is only steered while it makes a tick for each of the headset's refreshes.
+    void KeepPace(s64 delay_was) {
+        g_finish_watch.Take(just_finished);
+        if (!show_eyes) {
+            pace.Clear();
+            return;
+        }
+        pace.Take(just_finished);
+        pace.Judge(refresh, delay_was);
+        if (!Pace::LockWanted()) return;
+        const double ticks = refresh_length * 1e-9 * RaceRefreshRate(); // in one refresh of the headset
+        if (EvenMotion() && InOrder() && RacePictureLimit() == 0 && lag_count != 0 && std::abs(ticks - 1.0) < 0.005 && Ab::Side('0')) {
+            // How long before the look, from a model of this: 2 ms with the delay as it was, 7 with one that is held longer.
+            pace.Steer(delay, DelayKeep() != 0 && Ab::Side('9') ? 7.0 : 2.0);
+        } else {
+            pace.Hold();
+        }
     }
 
     void Frame() {
@@ -2454,11 +2878,6 @@ private:
             Recentre(state.predictedDisplayTime);
         }
         Report();
-        // What the game draws with this shows about two of its frames later.
-        Locate(state.predictedDisplayTime + (show_eyes ? kAhead : 0), state.predictedDisplayTime);
-        if (SmoothInside()) {
-            AwaitPicture();
-        }
         // Refreshes so far, the missed ones too.
         const double period = state.predictedDisplayPeriod > 0 ? double(state.predictedDisplayPeriod) : 1e9 / 90;
         // FIX-GT7-814: a frame counts as one refresh, and one more as soon as the late parts of the frames before it make up a
@@ -2481,17 +2900,47 @@ private:
         }
         refresh += whole;
         last_time = state.predictedDisplayTime;
+        // What the game draws with this shows about two of its frames later.
+        Locate(state.predictedDisplayTime + (show_eyes ? kAhead : 0), state.predictedDisplayTime);
+        NoteWorn(state.predictedDisplayTime);
+        if (SmoothInside()) {
+            AwaitPicture();
+        }
+#ifdef RYGT_VR_DEV
+        SideCount* const side = SideNow();
+        const std::array<u32, 5> moves_were = moves;
+        const u32 delays_were = delay_changes, taken_were = taken, waits_were = waits, won_were = waits_won;
+#endif
+        const s64 delay_was = delay;
+        if (Pace::On() && show_eyes) {
+            if (display_from == 0) display_from = last_time;
+            pace.Look(refresh, whole, Pace::Now(), double(last_time - display_from) * 1e-6, refresh_length * 1e-6);
+        }
+        AwaitDue();
         const auto taking = std::chrono::steady_clock::now();
         TakePicture();
         const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - taking).count();
+        if (Pace::On()) KeepPace(delay_was);
         ++take_count, take_sum += took, take_most = std::max(take_most, took), take_long += took > 6.0;
         if (show_eyes && eye_views.time != 0) {
             const double late = double(state.predictedDisplayTime - eye_views.time) * 1e-6;
             late_sum += late, late_squares += late * late, ++late_count;
+#ifdef RYGT_VR_DEV
+            if (side) side->age += late, side->age_squares += late * late, ++side->ages;
+#endif
         }
+#ifdef RYGT_VR_DEV
+        if (side) {
+            side->passed += whole, ++side->used, side->pictures += taken - taken_were, side->repeats += taken == taken_were, side->delays += delay_changes - delays_were;
+            side->slow += took > 6.0, side->waits += waits - waits_were, side->waits_won += waits_won - won_were;
+            for (size_t i = 0; i < moves.size(); ++i) side->wrong += i != 2 ? moves[i] - moves_were[i] : 0;
+        }
+#endif
 
-        UpdateCounter();
-        UpdateSign(); // FEAT-GT7-468
+        UpdateCard();
+#ifdef RYGT_VR_DEV
+        g_places.Set(Ab::Side('p'));
+#endif
         core_trial.Step(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(), counted,
                         show_eyes);
         Views seen = eye_views;
@@ -2510,9 +2959,8 @@ private:
         XrCompositionLayerProjection stereo{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         std::array<XrCompositionLayerProjectionView, 2> sharp_eyes{};
         XrCompositionLayerProjection sharp{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-        XrCompositionLayerQuad flat{XR_TYPE_COMPOSITION_LAYER_QUAD}, counter{XR_TYPE_COMPOSITION_LAYER_QUAD},
-            sign{XR_TYPE_COMPOSITION_LAYER_QUAD};
-        std::array<const XrCompositionLayerBaseHeader*, 4> layers{};
+        XrCompositionLayerQuad flat{XR_TYPE_COMPOSITION_LAYER_QUAD}, card{XR_TYPE_COMPOSITION_LAYER_QUAD};
+        std::array<const XrCompositionLayerBaseHeader*, 3> layers{};
         u32 layer_count = 0;
         if (state.shouldRender && (show_eyes || panel_drawn) && wide_chain.filled && seen.valid) {
             for (u32 eye = 0; eye < 2; ++eye) {
@@ -2571,27 +3019,16 @@ private:
             flat.size = {2.0f * kPanelHalf, 2.0f * kPanelHalf * float(flat_chain.height) / float(flat_chain.width)};
             layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&flat);
         }
-        if (layer_count != 0 && counter_on && counter_chain.filled && !counter_failed) { // FEAT-GT7-392
-            counter.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
-                                 XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
-            counter.space = head;
-            counter.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-            counter.subImage.swapchain = counter_chain.handle;
-            counter.subImage.imageRect.extent = {s32(counter_chain.width), s32(counter_chain.height)};
-            counter.pose = {{0, 0, 0, 1}, {-0.26f, -0.24f, -1.0f}};
-            counter.size = {0.07f, 0.035f};
-            layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&counter);
-        }
-        if (layer_count != 0 && sign_shown && sign_chain.filled && !sign_failed) { // FEAT-GT7-468
-            sign.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
+        if (layer_count != 0 && card_visible && card_chain.filled && !card_failed && !Dev("nocounter")) {
+            card.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
                               XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
-            sign.space = head;
-            sign.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-            sign.subImage.swapchain = sign_chain.handle;
-            sign.subImage.imageRect.extent = {s32(sign_chain.width), s32(sign_chain.height)};
-            sign.pose = {{0, 0, 0, 1}, {-0.26f, -0.19f, -1.0f}};
-            sign.size = {0.08f, 0.025f};
-            layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&sign);
+            card.space = head;
+            card.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            card.subImage.swapchain = card_chain.handle;
+            card.subImage.imageRect.extent = {s32(card_chain.width), s32(card_chain.height)};
+            card.size = {kCardPixel * float(card_chain.width), kCardPixel * float(card_chain.height)};
+            card.pose = {{0, 0, 0, 1}, {kCardLeft + 0.5f * card.size.width, kCardTop - 0.5f * card.size.height, -1.0f}};
+            layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&card);
         }
         XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
         end.displayTime = state.predictedDisplayTime;
@@ -2654,7 +3091,7 @@ private:
     vk::CommandPool pool, copy_pool;
     vk::CommandBuffer commands, copy_commands;
     vk::Fence fence;
-    Chain eye_chain, flat_chain, sharp_chain, panel_chain, panel_sharp_chain, counter_chain, sign_chain;
+    Chain eye_chain, flat_chain, sharp_chain, panel_chain, panel_sharp_chain, card_chain;
     Drawn panel, panel_wide, panel_sharp;
     bool panel_tried = false, panel_shown = false;
     vk::Sampler panel_sampler;
@@ -2664,6 +3101,12 @@ private:
     Views eye_views;
     bool show_eyes = false, told_views = false, lost = false, wanted = false;
     bool recentre = false, centred = false, home_down = false;
+    // FIX-GT7-896 (NoteWorn): the headset was taken off, and more than 30 cm from the middle; it is on again and comes to rest.
+    bool away = false, far_away = false, settling = false;
+    bool focused = false;                      ///< the session's state, as Poll last heard it
+    XrPosef still_at{{0, 0, 0, 1}, {0, 0, 0}}; ///< the head, since `still_since` (0: not known)
+    XrTime still_since = 0, settles_from = 0, worn_at = 0;
+    XrTime worn_views = 0;                     ///< the time of the last place that was looked at
     u32 failed_frames = 0, frames = 0, taken = 0;
     u64 waiting = 0; ///< refreshes that left a finished picture for the next one (PERF-GT7-357)
     u64 made = 0, made_to = 0; ///< the pictures the GPU finished, shown or not, and the last one counted
@@ -2683,6 +3126,11 @@ private:
     size_t lag_count = 0;
     s64 delay = 0;                ///< refreshes from a picture's steps to showing it
     u32 delay_changes = 0;
+    u32 lower_for = 0;            ///< pictures in a row that a lower delay would have done for (PERF-GT7-876)
+    std::array<double, 3> copies_took{}; ///< ms, the last pictures' copies to the headset
+    size_t copies_at = 0;
+    u32 waits = 0, waits_won = 0, waits_left_out = 0;
+    double waits_ms = 0;
     double take_sum = 0, take_most = 0; ///< ms a refresh spent on taking a picture over
     u32 take_count = 0;
     u32 take_long = 0;                  ///< refreshes that spent over 6
@@ -2691,6 +3139,22 @@ private:
     std::array<u32, 5> moves{};
     double late_sum = 0, late_squares = 0; ///< ms from the time the head was located for to the refresh
     u32 late_count = 0;
+    Pace::Keeper pace; ///< DIAG-GT7-877
+    std::vector<Pace::Finished> just_finished;
+    XrTime display_from = 0;
+    double usual_age = 20; ///< ms before a picture's refresh that the newest place of the head was for (PERF-GT7-875)
+    u32 age_count = 32;
+    double ahead_ms = 0, ahead_most = 0, ahead_lead = 0;
+    u32 ahead_count = 0;
+#ifdef RYGT_VR_DEV
+    HeadsAhead ahead_before;
+    std::array<double, 2> apart_same{}, apart_next{}; ///< mm, degrees
+    u32 apart_count = 0;
+    std::array<std::array<SideCount, 2>, kSideLetters.size()> side_counts{};
+    char side_what = 0;
+    bool side_new = false;
+    u64 side_since = 0;
+#endif
     u64 shown = 0, race_frames = 0;
     std::chrono::steady_clock::time_point since{}, next_request{}, race_seen{},
         reported{};
@@ -2855,6 +3319,23 @@ bool MakeRates(u32 width, u32 height) {
     return true;
 }
 
+/// PERF-GT7-845 (SHADGT_VR_SOFT=<pixel program>,<..>): nothing by itself yet.
+const std::vector<u32>& SoftPrograms() {
+    static const std::vector<u32> programs = [] {
+        std::vector<u32> all;
+        const char* at = std::getenv("SHADGT_VR_SOFT");
+        while (at && *at) {
+            char* end = nullptr;
+            const u32 hash = u32(std::strtoul(at, &end, 16));
+            if (end == at) break;
+            if (hash != 0) all.push_back(hash);
+            at = *end == ',' ? end + 1 : end;
+        }
+        return all;
+    }();
+    return programs;
+}
+
 /// GFX-GT7-712 (SHADGT_VR_RATES): the largest block of pixels that shares one shader run in the wide view: 4 (4x4, as it
 /// was made for one large view), 2 (2x2) or 0 (none). At 1280 pixels its blocks showed: clouds were made of squares.
 /// GFX-GT7-747: 0 unless asked. Only the left eye had it (what is drawn for the right alone goes to passes of one layer, which take
@@ -2887,8 +3368,67 @@ void WriteRates(u8* out, u32 columns, u32 rows, const XrFovf& fov, const XrVecto
     }
 }
 
+// PERF-GT7-845: 2x2 everywhere, for passes of soft things in either view.
+constexpr u32 kSoftSide = 256; // tiles: 4096 pixels
+std::atomic<VkImageView> g_soft_view{};
+void MakeSoftRates(Scheduler& scheduler) {
+    static u32 frames = 0;
+    static VkImageView made{};
+    if (frames > 3 || SoftPrograms().empty() || !g_vulkan->IsShadingRateAttachmentOn()) return;
+    if (frames++ == 3) g_soft_view = made; // recorded and past by now
+    if (frames != 1) return;
+    const VkImageCreateInfo info{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8_UINT,
+        .extent = {kSoftSide, kSoftSide, 1},
+        .mipLevels = 1,
+        .arrayLayers = 2,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+    };
+    const VmaAllocationCreateInfo device_memory{.usage = VMA_MEMORY_USAGE_AUTO};
+    VkImage image{};
+    VmaAllocation memory{};
+    frames = 100; // (in case it fails)
+    if (vmaCreateImage(g_vulkan->GetAllocator(), &info, &device_memory, &image, &memory, nullptr) != VK_SUCCESS) return;
+    const auto [result, view] = g_vulkan->GetDevice().createImageView({.image = vk::Image{image},
+                                                                       .viewType = vk::ImageViewType::e2DArray,
+                                                                       .format = vk::Format::eR8Uint,
+                                                                       .subresourceRange = Range(2)});
+    if (result != vk::Result::eSuccess) return;
+    scheduler.EndRendering();
+    const auto commands = scheduler.CommandBuffer();
+    vk::ImageMemoryBarrier2 barrier{
+        .srcStageMask = vk::PipelineStageFlagBits2::eNone,
+        .srcAccessMask = vk::AccessFlagBits2::eNone,
+        .dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eGeneral,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = vk::Image{image},
+        .subresourceRange = Range(2),
+    };
+    commands.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+    vk::ClearColorValue two{};
+    two.uint32[0] = 0x5; // log2 width << 2 | log2 height
+    commands.clearColorImage(vk::Image{image}, vk::ImageLayout::eGeneral, two, Range(2));
+    barrier.srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer;
+    barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+    barrier.dstStageMask = vk::PipelineStageFlagBits2::eFragmentShadingRateAttachmentKHR;
+    barrier.dstAccessMask = vk::AccessFlagBits2::eFragmentShadingRateAttachmentReadKHR;
+    barrier.oldLayout = vk::ImageLayout::eGeneral;
+    commands.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+    made = static_cast<VkImageView>(view);
+    frames = 1;
+}
+
 /// At a flip: the rates for the next frame.
 void UpdateRates(Scheduler& scheduler, u32 width, u32 height) {
+    MakeSoftRates(scheduler);
     if (!g_vulkan->IsShadingRateAttachmentOn() || !MakeRates(width, height)) {
         return;
     }
@@ -3272,8 +3812,26 @@ bool WantsFoveation() {
     return g_device_ok && Foveation();
 }
 
+bool SoftProgram(u32 hash) {
+    const auto& programs = SoftPrograms();
+    return !programs.empty() && std::ranges::find(programs, hash) != programs.end() && g_soft_view.load(std::memory_order_relaxed) && Ab::Side('u');
+}
+
+bool IsSoftRates(const void* chained) {
+    const auto* const rates = static_cast<const VkRenderingFragmentShadingRateAttachmentInfoKHR*>(chained);
+    return rates && rates->sType == VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR && rates->imageView != VK_NULL_HANDLE &&
+           rates->imageView == g_soft_view.load(std::memory_order_acquire);
+}
+
 std::optional<vk::RenderingFragmentShadingRateAttachmentInfoKHR> PassRates(u32 width, u32 height,
-                                                                           u32 layers, bool depth) {
+                                                                           u32 layers, bool depth, bool soft) {
+    if (const VkImageView view = soft ? g_soft_view.load(std::memory_order_acquire) : VkImageView{}) {
+        return vk::RenderingFragmentShadingRateAttachmentInfoKHR{
+            .imageView = vk::ImageView{view},
+            .imageLayout = vk::ImageLayout::eGeneral,
+            .shadingRateAttachmentTexelSize = {Rates::kTile, Rates::kTile},
+        };
+    }
     const VkImageView view = g_rate_view.load(std::memory_order_acquire);
     if (!view) {
         return std::nullopt;
@@ -3478,7 +4036,10 @@ void SetEffectsRate(u32 rate) {
 void SetEffectsPicture(int steps) {
     if (!g_effects_clock || g_effects_rate == 60) return;
     const int count = std::clamp(steps, 1, 6);
-    g_effects_clock->rates[0] = double(g_effects_rate) / count, g_effects_clock->rates[1] = 2.0 * g_effects_rate / count;
+    // FIX-GT7-901: in stereo the game counts one refresh a picture, however long that was. In the flat seconds before the start it counts the
+    // two it waits for, so the steps must not count again: its smoke and spray ran twice too fast there.
+    const int refreshes = InStereo() ? count : 1;
+    g_effects_clock->rates[0] = double(g_effects_rate) / refreshes, g_effects_clock->rates[1] = 2.0 * g_effects_rate / refreshes;
     g_effects_clock->fixed = static_cast<float>(count) / static_cast<float>(g_effects_rate);
 }
 
@@ -3496,7 +4057,8 @@ void SetRaceRate(u32 rate) {
             FlushInstructionCache(GetCurrentProcess(), g_game + At(at), 4);
         }
     }
-    if (u8* const scale = *reinterpret_cast<u8**>(g_game + At(0x58faaf0))) {
+    // FIX-GT7-895: with it HeadsetUpdate sees to this number in every update, and has the pedals' table made anew.
+    if (u8* const scale = *reinterpret_cast<u8**>(g_game + At(0x58faaf0)); scale && !Gt7RaceRate::HeadsetInstalled()) {
         *reinterpret_cast<float*>(scale + 0x20) = rate / 60.0f;
     }
     SetEffectsRate(Dev("fxfast") ? 60 : rate);
@@ -3717,6 +4279,65 @@ void NoteLap(u8* race) {
     if (lap == last || lap < 0 || lap > 1000) return;
     Log("the player's lap: %d", last = lap);
 }
+
+/// FIX-GT7-895 (RYGT_TEST_STEP_COUNTS=1): once a second, how often the counters of the slipstream and of light damage went on, for
+/// the car where they did most: with each of 90 steps, or with each of 60 ticks (SHADGT_VR_RACE_PHYSICS). In a car's state: +0xf8a
+/// steps to the next point of its path, +0xf89 that point's number (it goes on where the steps are one), +0x113e five timers.
+u8* g_counted_race = nullptr; // of the update that runs
+void CountSteps(int ticks) {
+    static const bool on = [] {
+        const char* const env = std::getenv("RYGT_TEST_STEP_COUNTS");
+        return env && env[0] == '1';
+    }();
+    if (!on || !g_counted_race) return;
+    struct Car {
+        const u8* state = nullptr;
+        std::array<u8, 2> path{};
+        std::array<u16, 5> damage{};
+        u32 path_went = 0;
+        std::array<u32, 5> damage_went{};
+    };
+    static std::array<Car, 64> cars;
+    static u32 steps = 0, ticked = 0;
+    static auto from = std::chrono::steady_clock::now();
+    const auto at = [](const u8* p, u64 where) { return p ? *reinterpret_cast<u8* const*>(p + where) : nullptr; };
+    const bool newer = Is173();
+    const u8* const control = at(g_counted_race, newer ? 0x2568 : 0x2560); // GTVehicle::CarControl, as in gt7_race_rate.inl
+    if (!control || at(control, 0) != g_game + (newer ? 0x5838790 : 0x543dc70)) return;
+    const u8* const list = at(at(control, 0x1c8), 8);
+    const u8* const first = at(list, 0);
+    const s32 count = first ? std::clamp(*reinterpret_cast<const s32*>(list + 8), 0, s32(cars.size())) : 0;
+    for (s32 n = 0; n < count; ++n) {
+        const u8* const state = at(first + u64(n) * (newer ? 0x4f70 : 0x4f60), newer ? 0x4b98 : 0x4b88);
+        Car& car = cars[n];
+        if (!state) {
+            car.state = nullptr;
+            continue;
+        }
+        const Car before = car;
+        std::memcpy(car.path.data(), state + (newer ? 0xf89 : 0xf85), sizeof(car.path));
+        std::memcpy(car.damage.data(), state + (newer ? 0x113e : 0x113a), sizeof(car.damage));
+        if (std::exchange(car.state, state) != state) continue; // another car: nothing to compare with
+        car.path_went += car.path != before.path;
+        for (size_t i = 0; i < car.damage.size(); ++i) car.damage_went[i] += u16(before.damage[i] - car.damage[i]) == 1;
+    }
+    ++steps, ticked += u32(std::max(ticks, 0));
+    const auto now = std::chrono::steady_clock::now();
+    const double seconds = std::chrono::duration<double>(now - from).count();
+    if (seconds < 1.0) return;
+    u32 path = 0, damage = 0, hurt = 0;
+    for (Car& car : cars) {
+        const u32 most = std::ranges::max(car.damage_went);
+        path = std::max(path, car.path_went), damage = std::max(damage, most), hurt += most != 0;
+        car.path_went = 0, car.damage_went = {};
+    }
+    // After a pause the second is longer: nothing was counted in it.
+    if (seconds < 2.0) {
+        Log("step counts: %.1f steps, %.1f ticks a second; slipstream %.1f, damage %.1f (%u cars with some)", steps / seconds,
+            ticked / seconds, path / seconds, damage / seconds, hurt);
+    }
+    steps = ticked = 0, from = now;
+}
 #endif
 
 /// 0x1ee71c0 sets up a frame's steps: their length (+0x10) and number.
@@ -3739,6 +4360,11 @@ void PS4_SYSV_ABI RaceStepsHook(u8* race, int steps) {
 #else
     const int real_steps = steps;
 #endif
+    HudSteady::NoteStep(race); // FIX-GT7-874
+    Pace::NoteStep(g_steps_taken.load(std::memory_order_relaxed) + u64(std::max(real_steps, 0))); // DIAG-GT7-877
+#ifdef RYGT_VR_DEV
+    HudLog::NoteTotal(g_steps_taken.load(std::memory_order_relaxed) + u64(std::max(real_steps, 0)));
+#endif
     g_race_steps(race, steps);
 #ifdef RYGT_VR_DEV
     if (static bool fast = false; g_effects_clock && Dev("fxfast") != fast) { // the effects as before, for a comparison within a run
@@ -3756,6 +4382,10 @@ void PS4_SYSV_ABI RaceStepsHook(u8* race, int steps) {
     if ((wanted ? wanted : 60) != g_race_rate) {
         SetRaceRate(wanted ? wanted : 60);
     }
+    Gt7RaceRate::HeadsetUpdate(race, g_race_rate); // FIX-GT7-895
+#ifdef RYGT_VR_DEV
+    g_counted_race = race;
+#endif
     if (g_race_rate != 60) {
         *reinterpret_cast<float*>(*reinterpret_cast<u8**>(race + (Is173() ? 0x2e8d8 : 0x2e8b8)) + 0x10) = g_step_seconds;
     }
@@ -3767,12 +4397,21 @@ int PS4_SYSV_ABI RaceTicks(u8* session) {
     g_race_runs = session[0x7e1] != 0;
 #endif
     if (g_race_rate == 60) {
+#ifdef RYGT_VR_DEV
+        CountSteps(*reinterpret_cast<int*>(session + 0x7e4));
+#endif
         return *reinterpret_cast<int*>(session + 0x7e4);
     }
     static u32 since = 0, rest = 0; // the time since the last tick, in 1/(60 * rate) s
     since = since % g_race_rate + 60;
     const int ticks = since >= g_race_rate ? 1 : 0;
     since -= ticks * g_race_rate;
+#ifdef RYGT_VR_DEV
+    CountSteps(ticks);
+#endif
+    // FIX-GT7-895: whether the next step gives a tick. The game asks for the ticks near the end of a step: what counts in it (the
+    // referee, contacts, damage) came before, so it has to know now. That holds with several steps in an update too.
+    Gt7RaceRate::HeadsetStep(since + 60 >= g_race_rate, since + 60 > g_race_rate, ticks != 0, since / 60.0f);
     if (session[0x7e1]) {
         *g_since_tick = since * 50 / g_race_rate;
     }
@@ -4062,9 +4701,13 @@ void OpenTracks(u8* game) {
 /// car's level, 0x25755ab does the same sums for many cars; both start from the view's number at +0x34.
 /// GFX-GT7-431: only for the eyes, whose views LeanSideViews marks by that number's lowest bit. Mirrors and the
 /// cars' reflections, too small and blurred to show it, keep the game's models.
-void FinerCars(Native::NearCode& code, u8* game) {
+/// FEAT-GT7-899: 3.4 unless set (as far as on a screen); the launcher's Graphics page has a slider for it.
+float CarDetail() {
     const char* const env = std::getenv("SHADGT_VR_CAR_LOD");
-    const float factor = env && *env ? std::clamp(std::strtof(env, nullptr), 0.5f, 10.0f) : 1.0f;
+    return env && *env ? std::clamp(std::strtof(env, nullptr), 0.5f, 10.0f) : 3.4f;
+}
+void FinerCars(Native::NearCode& code, u8* game) {
+    const float factor = CarDetail();
 #ifndef RYGT_VR_DEV
     if (factor == 1.0f) return;
 #endif
@@ -5104,6 +5747,32 @@ bool MonitorPictureDue() {
         const char* const env = std::getenv("SHADGT_VR_MONITOR_EVERY");
         return env && *env ? std::atoi(env) : 1;
     }();
+#ifdef RYGT_VR_DEV
+    if (static const bool turns = std::getenv("RYGT_TEST_MONITOR") != nullptr; turns && g_running.load(std::memory_order_relaxed) && g_game && g_game[kVrOn] != 0) {
+        // DIAG-GT7-317: 3 s with the monitor's picture, 3 s as asked, the first half second of each not counted
+        using Clock = std::chrono::steady_clock;
+        static const auto begun = Clock::now();
+        static std::array<u64, 2> counted{}, squares{}, stretches{};
+        static u64 now_in = 0, last = 0;
+        const double t = std::chrono::duration<double>(Clock::now() - begun).count();
+        const u64 stretch = static_cast<u64>(t / 3.0);
+        const u32 side = (stretch + 1) / 2 % 2; // with, without, without, with
+        if (stretch != last) {
+            if (last > 4 && now_in > 100) {
+                const u32 was = (last + 1) / 2 % 2;
+                counted[was] += now_in, squares[was] += now_in * now_in, ++stretches[was];
+                if (stretch % 4 == 0 && stretches[0] > 1 && stretches[1] > 1) {
+                    const auto mean = [&](u32 i) { return double(counted[i]) / stretches[i] / 2.5; };
+                    const auto error = [&](u32 i) { const double n = double(stretches[i]), m = double(counted[i]) / n; return std::sqrt(std::max(0.0, double(squares[i]) / n - m * m) / n) / 2.5; };
+                    std::fprintf(stderr, "[monitor] with its picture %.1f/s (+-%.1f), as asked %.1f/s (+-%.1f), %llu stretches\n", mean(0), error(0), mean(1), error(1), (unsigned long long)(stretches[0] + stretches[1]));
+                }
+            }
+            last = stretch, now_in = 0;
+        }
+        if (t - double(stretch) * 3.0 > 0.5) ++now_in;
+        if (side == 0) return true;
+    }
+#endif
     static std::atomic<u32> pictures{};
     if (every == 1 || !g_running.load(std::memory_order_relaxed) || !g_game || g_game[kVrOn] == 0) {
         return true;
@@ -5128,6 +5797,7 @@ void UseCpuHalfButHelpers(DWORD_PTR half) {
         return;
     }
     g_recorder_core.LetGo();
+    g_places.LetGo();
     std::vector<ULONG> ours, others;
     std::vector<std::pair<u32, ULONG>> cores; // of ours: physical core, set
     for (ULONG at = 0; at < bytes;) {
@@ -5145,7 +5815,13 @@ void UseCpuHalfButHelpers(DWORD_PTR half) {
     if (half == 0) {
         ours.clear(), others.clear(), cores.clear(); // no selection
     }
-    if (RecorderCoreMode() != 0 && cores.size() >= 16) {
+    std::map<u32, std::vector<ULONG>, std::greater<>> by_core; // the last core first
+    for (const auto& [core, id] : cores) by_core[core].push_back(id);
+    const bool places = ThreadPlaces::Wanted() && RecorderCoreMode() < 0 && by_core.size() >= 8 && cores.size() >= 16 && others.size() >= 16;
+    if (places) {
+        g_places.game = others, g_places.half = ours;
+    }
+    if (!places && RecorderCoreMode() != 0 && cores.size() >= 16) {
         const u32 last = std::ranges::max(cores).first;
         auto& plan = g_recorder_core;
         plan.all = ours;
@@ -5167,7 +5843,21 @@ void UseCpuHalfButHelpers(DWORD_PTR half) {
                 L"shadGT:GpuSchedPriorityPendingOpsRunner", L"shadGT:AsyncComputeFences", L"shadGT:PresentThread",
                 L"shadGT:VR"};
             PWSTR name = nullptr;
-            if (SUCCEEDED(GetThreadDescription(thread, &name)) && name &&
+            const bool named = SUCCEEDED(GetThreadDescription(thread, &name)) && name;
+            const auto place = !places || !named ? ThreadPlaces::kPlaces.end()
+                                                 : std::ranges::find(ThreadPlaces::kPlaces, std::wstring_view{name}, &ThreadPlaces::Place::name);
+            if (place != ThreadPlaces::kPlaces.end()) {
+                HANDLE own = nullptr;
+                std::vector<ULONG> sets;
+                u32 at = 0;
+                for (const auto& [core, ids] : by_core) {
+                    if (at >= place->first && at < place->first + place->count) sets.insert(sets.end(), ids.begin(), ids.end());
+                    ++at;
+                }
+                if (DuplicateHandle(GetCurrentProcess(), thread, GetCurrentProcess(), &own, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                    g_places.threads.emplace_back(own, std::move(sets));
+                }
+            } else if (named &&
                 std::ranges::find(Helpers, std::wstring_view{name}) != Helpers.end()) {
                 moved += SetThreadSelectedCpuSets(thread, others.empty() ? nullptr : others.data(), ULONG(others.size())) != 0;
             } else if (name && std::wstring_view{name} == L"shadGT:GpuRecorder") {
@@ -5177,7 +5867,10 @@ void UseCpuHalfButHelpers(DWORD_PTR half) {
             LocalFree(name);
             return false;
         });
-    if (half != 0 && RecorderCoreMode() != 0) { // by trial: on at first
+    if (places) {
+        g_places.Set(true);
+        Log("%zu threads of the renderer on cores of their own, the game on the other half", g_places.threads.size());
+    } else if (half != 0 && RecorderCoreMode() != 0) { // by trial: on at first
         g_recorder_core.Set(true);
     }
     Log("CPU half %#llx by CPU sets: %s, %u helper threads %s, the recorder %s", static_cast<unsigned long long>(half),
@@ -5867,6 +6560,51 @@ void LeanShadowsAndProbes(Native::NearCode& code, u8* exe_base, u8* game) {
     }
 }
 
+/// The panels of the display in the car: SHADGT_VR_HUD_STEADY, on unless 0 (FIX-GT7-874, ryty_vr_hud_steady.h) places them with one tick's car and
+/// camera, RYGT_TEST_HUD_LOG=1 or 2 (DIAG-GT7-873, ryty_vr_hud_log.h) tells why one jumps.
+void HookCarPanels(Native::NearCode& code, u8* exe_base) {
+    bool log = false;
+#ifdef RYGT_VR_DEV
+    log = HudLog::Wanted();
+#endif
+    if (!HudSteady::Wanted() && !log) return;
+    if (!Is173()) { // the offsets in the game's objects are 1.73's
+        Log("FIX-GT7-874: the display's panels are only known in GT7 1.73");
+        return;
+    }
+    if (!g_race_steps) { // it tells the snapshots' steps
+        Log("FIX-GT7-874: the race's steps are not hooked: the display's panels stay as they are");
+        return;
+    }
+    // push rbp; mov rbp, rsp; push r15; push r14; push r13; push r12; push rbx: all begin so
+    static constexpr std::array<u8, 13> entry{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41,
+                                              0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+    void* hook = reinterpret_cast<void*>(&HudSteady::UpdateHook);
+#ifdef RYGT_VR_DEV
+    if (log) {
+        const bool light = HudLog::Light();
+        hook = light ? reinterpret_cast<void*>(&HudLog::LightUpdateHook) : reinterpret_cast<void*>(&HudLog::UpdateHook);
+        void* const tick = light ? reinterpret_cast<void*>(&HudLog::LightTickHook) : reinterpret_cast<void*>(&HudLog::TickHook);
+        HudLog::g_tick = reinterpret_cast<HudLog::Tick>(Hook(code, exe_base, 0x1ee7560, entry, tick, "GT7 picture's tick"));
+        if (light) {
+            // mov rax, qword ptr [rsi+8]; test rax, rax
+            static constexpr std::array<u8, 7> car{0x48, 0x8b, 0x46, 0x08, 0x48, 0x85, 0xc0};
+            HudLog::g_car_switch = reinterpret_cast<HudLog::CarSwitch>(
+                Hook(code, exe_base, 0x25343f0, car, reinterpret_cast<void*>(&HudLog::CarSwitchHook), "GT7 car's snapshots"));
+            HudLog::g_frame_info = reinterpret_cast<HudLog::FrameInfo>(
+                Hook(code, exe_base, 0x1eea7f0, entry, reinterpret_cast<void*>(&HudLog::FrameInfoHook), "GT7 picture's info"));
+            HudLog::StartLight();
+        }
+        Log("DIAG-GT7-873: %s log (tick %d, car's switch %d, camera's %d)", light ? "light" : "full", HudLog::g_tick != nullptr,
+            HudLog::g_car_switch != nullptr, HudLog::g_frame_info != nullptr);
+    }
+#endif
+    HudSteady::g_update = reinterpret_cast<HudSteady::Update>(Hook(code, exe_base, 0x36dbd30, entry, hook, "GT7 panels in the car"));
+    HudSteady::g_steps_on = HudSteady::g_update != nullptr;
+    HudSteady::g_on = HudSteady::g_update != nullptr && HudSteady::Wanted();
+    Log("the display's panels: steady %s, log %s", HudSteady::g_on ? "on" : "off", log && HudSteady::g_update ? "on" : "off");
+}
+
 void InstallGamePatches(u8* exe_base) {
     if (!Requested() || !Common::IsGt7()) {
         return;
@@ -5915,6 +6653,7 @@ void InstallGamePatches(u8* exe_base) {
         SkipEmptyReflections(code, game);
         LeanInterface(game);
         HookRaceSteps(code, exe_base, game);
+        HookCarPanels(code, exe_base);
         LeanSideViews(code, game);
         FinerCars(code, game);
         CarCubeRange(code, game);
@@ -5976,6 +6715,10 @@ u32 RaceRefreshRate() {
     return g_race_steps && RytyGt7RaceOnTrack() ? rate : 0;
 }
 
+std::chrono::nanoseconds RaceTickShift(std::chrono::steady_clock::time_point due) {
+    if (!Pace::On() || RaceRefreshRate() == 0) return {};
+    return std::chrono::nanoseconds{s64(Pace::Tick(Pace::Ms(due)) * 1e6)};
+}
 u32 RacePictureLimit() {
     static const bool half = [] {
         const char* const env = std::getenv("SHADGT_VR_HALF_RATE");
@@ -6139,9 +6882,9 @@ void FrameEndRecorded(Rasterizer& rasterizer) {
     for (u32 kind = 0; kind < Early::Kinds; ++kind) frames[kind] += (reads >> kind) & 1;
     frames[Early::Kinds] += held;
     if (number % 600 == 0) {
-        std::fprintf(stderr, "[early] of 600 frames %llu held; new mirrors %llu, gathered %llu, not copied %llu, in place by a dispatch %llu, by a draw %llu, listed %llu; pages due %llu, waited %llu\n",
+        std::fprintf(stderr, "[early] of 600 frames %llu held; new mirrors %llu, gathered %llu, not copied %llu, in place by a dispatch %llu, by a draw %llu, listed %llu, copied late %llu; pages due %llu, waited %llu\n",
                      (unsigned long long)frames[Early::Kinds], (unsigned long long)frames[0], (unsigned long long)frames[1], (unsigned long long)frames[2],
-                     (unsigned long long)frames[3], (unsigned long long)frames[4], (unsigned long long)frames[5], (unsigned long long)Early::g_pages_due, (unsigned long long)Early::g_page_waits);
+                     (unsigned long long)frames[3], (unsigned long long)frames[4], (unsigned long long)frames[5], (unsigned long long)frames[Early::LateCopy], (unsigned long long)Early::g_pages_due, (unsigned long long)Early::g_page_waits);
         frames = {};
         Early::g_pages_due = Early::g_page_waits = 0;
     }
@@ -6356,11 +7099,14 @@ void RecordFrame(NativeRenderer& native, Scheduler& scheduler, vk::Image display
                 }
                 if (g_car_lod) {
                     // "carlow": only the rougher models' borders; "carmix": those, and the full model somewhat.
-                    static const float set = [] { // the setting, when no word says otherwise
-                        const char* const env = std::getenv("SHADGT_VR_CAR_LOD");
-                        return env && *env ? std::clamp(std::strtof(env, nullptr), 0.5f, 10.0f) : 1.0f;
-                    }();
+                    static const float set = CarDetail(); // the setting, when no word says otherwise
                     g_car_lod[0] = Dev("carfine") ? 3.4f : Dev("carmid") ? 2.27f : Dev("carmix") ? 1.7f : Dev("cargame") ? 1.0f : set;
+                    // DIAG-GT7-904 "lodpair": 3.4 and 2.2 in turn, 0.4 s each on the race's clock, for pictures of the same cars with both (SHADGT_VR_SHOOT_AT=8.38,8.78,...).
+                    if (Dev("lodpair")) {
+                        const double second = static_cast<double>(g_run_steps.load()) / std::max(RaceRefreshRate(), 60u);
+                        g_car_lod[0] = u64(second / 0.4) & 1 ? 2.2f : 3.4f;
+                    }
+                    if (Dev("lodside")) g_car_lod[0] = Ab::g_side.load(std::memory_order_relaxed) ? 2.2f : 3.4f; // for a race by turns with the letter -
                     // DIAG-GT7-808 "carsweep": every model of every car in turn, whatever its distance, to collect shaders.
                     if (Dev("carsweep")) {
                         static constexpr std::array<float, 5> turns{0.1f, 0.6f, 2.0f, 6.0f, 100.0f};
@@ -6399,6 +7145,7 @@ void FrameSubmitted(Scheduler& scheduler, u64 tick) {
     if (g_recorded) {
         g_timeline = scheduler.GetWorkSemaphore()->Handle();
         g_recorded->tick = tick;
+        if (Pace::On() && g_recorded->layers == 2 && g_recorded->views.steps != 0) g_finish_watch.Submitted({g_timeline, tick, g_recorded->views.steps});
         g_recorded = nullptr;
     }
 }

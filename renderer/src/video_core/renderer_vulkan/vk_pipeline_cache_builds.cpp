@@ -1,6 +1,7 @@
 // REFACTOR-SGT-308: PipelineCache's pipeline builds, skipped builds and catch-up, moved from vk_pipeline_cache.cpp.
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
+#include "video_core/renderer_vulkan/vk_pipeline_cache_files.h"
 #include "video_core/renderer_vulkan/shader_work.h"
 
 namespace Vulkan {
@@ -108,10 +109,17 @@ void PipelineCache::FinishBuild(PipelineBuild& build) {
       g_pipeline_libraries_only = build.libraries_only; // FEAT-GTS-470
       SCOPE_EXIT { g_pipeline_libraries_only = false; };
       try {
+        const u32 dropped_before = PipelineCacheFiles::detail::DroppedHere();
         build.pipeline = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, build.key, *pipeline_cache, build.infos,
             build.runtime_infos, build.fetch ? &*build.fetch : nullptr, build.modules, build.sdata,
             build.preloading, build.try_whole_binary);
+        // FIX-GT7-911: built, but its refused file went and none was written: not in the record, so the next start builds and writes it.
+        if (PipelineCacheFiles::detail::DroppedHere() != dropped_before && !build.stored_name.empty()) {
+            std::scoped_lock lk{precompiled_mutex};
+            precompiled.erase(build.stored_name);
+            build.stored_name.clear();
+        }
         // The copies were only needed while building; draws use the cached infos.
         build.pipeline->SetStageInfos(build.canonical);
         build.info_copies = {};

@@ -103,6 +103,12 @@ void PipelineCache::LoadRaceSet(std::stop_token stop, u64 session, std::span<con
     BoundedReadCache<u64, StoredListing> listing_reads{32_MB, 128};
     BoundedReadCache<u64, std::vector<u32>> binary_reads{32_MB, 256};
     std::atomic<size_t> absent{0};
+    // PERF-GT7-902 (SHADGT_RACE_PRELOAD_AHEAD=0: off): the shader modules are made by the readers. Before, the installing thread made them with the
+    // lookup lock held, 0.34 ms a pipeline and 2.5 s a race, while the game's drawing threads wanted it: loading took 1.8 s longer.
+    static const bool ahead = EnvU32("SHADGT_RACE_PRELOAD_AHEAD", 1) != 0;
+    std::mutex made_mutex;
+    std::unordered_set<u64> made; // asked for here, once each: a second one would never be taken
+    const size_t late_before = race.modules_late;
     const auto prepare = [&](size_t index) -> std::unique_ptr<PrewarmRecord> {
         if (over()) return {};
         auto record = std::make_unique<PrewarmRecord>();
@@ -159,6 +165,21 @@ void PipelineCache::LoadRaceSet(std::stop_token stop, u64 session, std::span<con
                     if (!IsCompleteSpirv(words)) throw std::runtime_error("incomplete stored SPIR-V");
                     return words;
                 }, [](const auto& words) { return sizeof(words) + words.capacity() * sizeof(u32); });
+            }
+            for (u32 stage = 0; ahead && stage < MaxShaderStages; ++stage) {
+                if (!record->spv[stage]) continue;
+                {
+                    std::scoped_lock lk{made_mutex};
+                    if (!made.insert(key.stage_hashes[stage]).second) continue;
+                }
+                {
+                    std::shared_lock lk{lookup_mutex};
+                    const auto it = program_cache.find(record->pgm[stage]);
+                    if (it != program_cache.end() && (record->perm[stage] >= it->second->modules.size() || !it->second->modules[record->perm[stage]].stored)) {
+                        continue; // there already
+                    }
+                }
+                PrefetchStoredModule(record->pgm[stage], record->perm[stage], *record->spv[stage]);
             }
         } catch (const std::exception&) {
             return {};
@@ -236,10 +257,10 @@ void PipelineCache::LoadRaceSet(std::stop_token stop, u64 session, std::span<con
     LOG_WARNING(Render_Vulkan,
                 "PERF-GT7-810: {}: {} wanted, {} in memory, {} loaded, {} not in the store, {} refused{}; "
                 "{:.0f} ms (queued after {:.0f}), done {:.0f} ms after GAME-002, {}; lookup lock {:.0f} ms, "
-                "longest {:.2f}; {:.2f} ms a load on {} workers",
+                "longest {:.2f}, {} of {} modules made under it; {:.2f} ms a load on {} workers",
                 what, wanted.size(), in_memory, queued, not_stored, refused - std::min(refused, not_stored),
                 complete && !over() ? "" : " (cut short)", Ms(end - start), Ms(installed_at - start), Ms(end - since),
-                RytyRaceRunning() ? "AFTER the race's start" : "before the race's start", Ms(held), Ms(longest),
+                RytyRaceRunning() ? "AFTER the race's start" : "before the race's start", Ms(held), Ms(longest), race.modules_late.load() - late_before, made.size(),
                 queued ? double(race.build_us.load() - build_us) / 1000.0 / double(queued) : 0.0,
                 narrowed ? width_in_play : width);
 }

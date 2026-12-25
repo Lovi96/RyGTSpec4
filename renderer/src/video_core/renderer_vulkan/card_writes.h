@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <utility>
@@ -120,8 +121,12 @@ inline void Note(VAddr address, u64 size, u64 frame) {
         f.writes.clear();
         f.pages.reset();
     }
-    if (!f.writes.empty() && f.writes.back() == std::pair{address, address + size}) return;
-    f.writes.emplace_back(address, address + size);
+    // PERF-GT7-834: each job of GT7's culling writes the same two tables, one after the other. With only the last one looked at
+    // SUGO's 400 jobs a frame put 800 lines here, and CopyAround goes through all of two frames' for each page it copies.
+    const std::pair<VAddr, VAddr> range{address, address + size};
+    const auto recent = f.writes.end() - std::min<std::ptrdiff_t>(std::ptrdiff_t(f.writes.size()), 4);
+    if (std::find(recent, f.writes.end(), range) != f.writes.end()) return;
+    f.writes.push_back(range);
     for (VAddr page = address >> 12; page <= (address + size - 1) >> 12; ++page) f.pages.set(page & 0xffff);
 }
 

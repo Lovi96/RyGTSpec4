@@ -55,7 +55,7 @@ struct RenderState {
     u16 height;
     u16 num_layers;
     u16 num_color_attachments;
-    u16 full_detail{}; ///< GFX-GT7-428: 1: no shading rates for this pass
+    u16 full_detail{}; ///< GFX-GT7-428: 1: no shading rates for this pass; 2: those of soft things (PERF-GT7-845)
     std::array<u16, 3> unused{};
 
     bool operator==(const RenderState& other) const noexcept {
@@ -460,6 +460,14 @@ public:
         return ring.get();
     }
 
+    /// PERF-GT7-832: a ring for the lists of the card's compute queue. PushLane hands over what was recorded there since the
+    /// last time. The command thread runs it between two commands of the main ring as soon as it is past `needs` (a position
+    /// there) and graphics submission `after` went out; at the latest where PushLane was called, its place before.
+    CommandRing* LaneRing() const noexcept {
+        return lane.get();
+    }
+    void PushLane(u64 needs, u64 after);
+
     /// PERF-084: waits until the command thread replayed everything recorded so far.
     void SyncCommandThread();
 
@@ -639,6 +647,8 @@ public:
     /// On the command thread: submits to the graphics queue before the lists held back, but after the one
     /// that signals `wait` (a list waiting for a later one of its own queue would never start).
     vk::Result SubmitBeforeHeld(const vk::SubmitInfo2& submit, u64 wait);
+    /// PERF-GT7-852: the compute lanes' timeline (vk_async_compute.h), once there is one.
+    std::atomic<Semaphore*> lanes_timeline{nullptr};
 
 private:
     friend vk::CommandBuffer ReplayCommandBuffer(Scheduler& scheduler, CmdTarget target);
@@ -672,6 +682,7 @@ private:
     void CommandThread(std::stop_token stoken);
     /// MT-002: replays [start, end) of a worker ring on the command thread.
     void ReplayChunk(CommandRing& worker_ring, u64 start, u64 end);
+    void RunLane(u64 until, bool early, u64 position); ///< PERF-GT7-832, command thread
 
     void PriorityPendingOpsThread(std::stop_token stoken);
 
@@ -695,6 +706,14 @@ private:
     u64 session_id{};
     // PERF-084
     std::unique_ptr<CommandRing> ring;
+    struct LanePart { // PERF-GT7-832
+        u64 from, to, needs, after;
+    };
+    std::unique_ptr<CommandRing> lane;
+    std::array<LanePart, 256> lane_parts{};
+    u64 lane_from{}; ///< Recorder side.
+    alignas(64) std::atomic<u64> lane_pushed{};
+    alignas(64) std::atomic<u64> lane_ran{};
     std::jthread command_thread;
     // PERF-GT7-342; held_mutex is taken before submit_mutex
     std::atomic<u64> hold_depth{0};

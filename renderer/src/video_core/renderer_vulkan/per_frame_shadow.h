@@ -1,6 +1,7 @@
 // PERF-GT7-303: GT7's per-frame memory (draw constants, instance data, dynamic vertices) read from video memory.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -17,10 +18,12 @@
 #include "common/bindless_switch.h"
 #include "common/vr_switch.h"
 #include "common/logging/log.h"
+#include "common/scope_exit.h"
 #include "common/types.h"
 #include "core/memory.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/region_definitions.h"
+#include "ryty_gpu/ryty_vr_ab.h"
 #include "ryty_gpu/ryty_vr_early.h"
 #include "video_core/renderer_vulkan/card_writes.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
@@ -66,6 +69,16 @@ public:
     static constexpr u64 PageBytes = u64{1} << PageBits;
     static constexpr u64 Capacity = u64{192} << 20;
     static constexpr u64 MaxRange = u64{1} << 20;
+    /// PERF-GT7-826: what the card itself writes may be larger. GT7 1.73's SUGO lists 1.15 to 1.3 MB of objects a view; over
+    /// MaxRange these lists stayed in the PC's memory, where the culling wrote them and each vertex read them over PCIe.
+    /// SHADGT_GT7_FRAME_COPY_LARGE=0: as before.
+    static u64 LargestWrite() {
+        static const u64 most = [] {
+            const char* env = std::getenv("SHADGT_GT7_FRAME_COPY_LARGE");
+            return env && env[0] == '0' ? MaxRange : u64{8} << 20;
+        }();
+        return most;
+    }
 
     static int Mode() {
         static const int mode = [] {
@@ -79,6 +92,11 @@ public:
         }();
         return mode;
     }
+
+    /// PERF-GT7-832: compute lists go ahead of the draws recorded before them. Their pages are copied in their own ring, and
+    /// `lane_needs` is how far the main ring has to be: past the last copy it makes of a page they read or write.
+    static inline CommandRing* lane = nullptr;
+    static inline u64 lane_needs = 0;
 
     /// How far past its start an unbounded binding (a scalar-memory pointer, a V# without a size) may read.
     static u64 Reach() {
@@ -104,14 +122,35 @@ public:
     std::optional<std::pair<vk::Buffer, u64>> Read(VAddr address, u64 size, u64 frame) {
         const u64 offset = address - begin;
         if (!Usable(address, size) || !Refresh(offset, size, frame)) return std::nullopt;
+        NoteLane(offset, size);
         if (!RytyVr::Early::g_compute_list) NoteDrawn(offset >> PageBits, (offset + size - 1) >> PageBits, frame);
         if (Page& page = pages[offset >> PageBits]; page.owned && page.kept != frame) KeepForNext(page, offset >> PageBits, frame);
         ++reads;
         return std::pair{buffer.Handle(), offset};
     }
 
+    /// PERF-GT7-826: how much of a binding of `size` bytes a draw may read: all of it, or with no end known the first bytes.
+    u64 Needed(VAddr address, u64 size) const {
+        return size <= MaxRange || OfCard(address, size) ? size : std::min(Reach(), Left(address));
+    }
+
+    bool Is(vk::Buffer other) const {
+        return buffer.Handle() == other;
+    }
+
     std::span<const u8> Mapped() const {
         return buffer.mapped_data;
+    }
+
+    /// PERF-GT7-871: does the game's memory hold the very bytes that are here: copied in this epoch, none the card's?
+    /// (For the recorder, whose the pages are.)
+    bool OnlyGames(u64 offset, u64 size) const {
+        if (size == 0 || offset + size > Capacity) return false;
+        const u64 first = offset >> PageBits, last = (offset + size - 1) >> PageBits;
+        for (u64 page = first; page <= last; ++page) {
+            if (pages[page].owned) return false;
+        }
+        return Fresh(first, last);
     }
 
     /// The bytes left from `address` to the end of the copy.
@@ -124,9 +163,18 @@ public:
         const u64 offset = address - begin;
         if (address < begin || size == 0 || offset >= Capacity) return std::nullopt;
         const u64 last = (std::min(offset + size, Capacity) - 1) >> PageBits;
-        if (Mode() >= 2 && Usable(address, size) && Refresh(offset, size, frame)) {
+        if (Mode() >= 2 && Usable(address, size, true) && Refresh(offset, size, frame, true)) {
+            NoteLane(offset, size);
             // PERF-GT7-769: over what the last frame's draws may still read.
             if (const u64 of = LastDrawn(offset >> PageBits, last, frame)) AwaitDrawn(of, frame);
+            // PERF-GT7-826: one more job of the same list. The game's bytes were compared in this epoch: they need not be read again.
+            // SUGO has some 20 jobs a list, each read all of it: 300 MB a frame.
+            if (std::ranges::any_of(owned, [&](const Owned& o) {
+                    return o.begin == offset && o.end == offset + size && o.frame == frame && o.checked == fresh_epoch;
+                })) {
+                ++writes;
+                return std::pair{buffer.Handle(), offset};
+            }
             // PERF-GT7-818: an older range inside this one says nothing more: its bytes are this write's now. GT7 1.73's SUGO
             // writes the same large ranges again and again, and each was compared for each page.
             std::erase_if(owned, [&](const Owned& o) { return o.begin >= offset && o.end <= offset + size; });
@@ -147,6 +195,7 @@ private:
         u64 frame = ~u64{0};
         u64 refused_until = 0;
         u64 kept = 0; ///< the frame KeepForNext last looked at it in
+        u64 main_at = 0; ///< PERF-GT7-832: the main ring's position after its last copy there
         u32 epoch = 0;
         bool owned = false;
     };
@@ -156,8 +205,25 @@ private:
         bool told = false;
     };
 
-    bool Usable(VAddr address, u64 size) {
-        if (!usable || address < begin || size == 0 || size > MaxRange || address + size > begin + Capacity) return false;
+    /// Does a range the card wrote hold all of this one?
+    bool OfCard(VAddr address, u64 size) const {
+        const u64 offset = address - begin;
+        return size <= LargestWrite() && std::ranges::any_of(owned, [&](const Owned& o) {
+            return o.begin <= offset && o.end >= offset + size;
+        });
+    }
+
+    /// Does the card's work own a part of this one, so that guest memory has the wrong bytes there?
+    bool TouchesCard(VAddr address, u64 size) const {
+        const u64 offset = address - begin;
+        return LargestWrite() > MaxRange && size <= 2 * LargestWrite() && std::ranges::any_of(owned, [&](const Owned& o) {
+            return o.end - o.begin > MaxRange && o.begin < offset + size && o.end > offset;
+        });
+    }
+
+    bool Usable(VAddr address, u64 size, bool write = false) {
+        if (!usable || address < begin || size == 0 || address + size > begin + Capacity) return false;
+        if (size > MaxRange && !(write ? size <= LargestWrite() : TouchesCard(address, size))) return false;
         if (std::this_thread::get_id() != owner) {
             static std::atomic<bool> told{};
             if (!told.exchange(true)) LOG_ERROR(Render_Vulkan, "PERF-GT7-303: asked by a second thread");
@@ -260,7 +326,7 @@ private:
         if (wait) wait_for(scheduler, last_use[of % last_use.size()].second);
     }
 
-    bool Refresh(u64 offset, u64 size, u64 frame) {
+    bool Refresh(u64 offset, u64 size, u64 frame, bool write = false) {
         last_use[frame % last_use.size()] = {frame, gpu.CurrentTick()};
         // Read first: what is copied after it is at least as new as this epoch's.
         const u32 epoch = VideoCore::g_upload_epoch.load(std::memory_order_acquire);
@@ -274,7 +340,10 @@ private:
         for (u64 page = offset >> PageBits; page <= (offset + size - 1) >> PageBits; ++page) {
             Page& at = pages[page];
             if (at.refused_until > frame) return CopyPart(run_from, run_to), false;
-            if (at.epoch == epoch) continue;
+            if (at.epoch == epoch) {
+                if (write && at.frame == ~u64{0}) return CopyPart(run_from, run_to), false; // a read found no memory there
+                continue;
+            }
 #ifdef SHADGT_DIAGNOSTICS
             Poison(page, frame);
 #endif
@@ -297,10 +366,15 @@ private:
                 run_from = run_to = 0;
                 if (!CopyNow(from, to)) {
                     // FIX-GT7-779: an open-ended read runs past the end of the mapped memory: what lies before it is there.
-                    if (page == offset >> PageBits) return false;
+                    // (Not for the card's own writes: their bytes are read for the comparison.)
+                    if (write || page == offset >> PageBits) return false;
                     at.epoch = epoch;
                     break;
                 }
+            } else if (at.owned && std::ranges::any_of(owned, [&](const Owned& o) { // PERF-GT7-826
+                           return o.begin <= from && o.end >= to && o.checked == epoch && o.last + 1 >= frame;
+                       })) {
+                // Inside a range of the card's the game has not written: nothing to copy (a list has 300 such pages).
             } else if (at.owned) {
                 if (!CopyPart(run_from, run_to) || !CopyUnowned(from, to, at, frame)) return false;
                 run_from = run_to = 0;
@@ -336,12 +410,24 @@ private:
                                              reinterpret_cast<const void*>(begin + from), to - from);
     }
 
+    void NoteLane(u64 offset, u64 size) {
+        if (!lane || !RytyVr::Early::g_compute_list) return;
+        for (u64 page = offset >> PageBits; page <= (offset + size - 1) >> PageBits; ++page) {
+            lane_needs = std::max(lane_needs, pages[page].main_at);
+        }
+    }
+
     /// Copied at this point of the command thread's work, or here without it.
     bool CopyPart(u64 from, u64 to) {
         if (from >= to) return true;
         ++parts;
         if (!ring) return CopyNow(from, to);
-        ring->RecordControlHeld([this, from, to](Scheduler&) {
+        CommandRing* const at = lane && RytyVr::Early::g_compute_list ? lane : ring; // PERF-GT7-832
+        SCOPE_EXIT {
+            if (at != ring) return;
+            for (u64 page = from >> PageBits; page <= (to - 1) >> PageBits; ++page) pages[page].main_at = ring->Recorded();
+        };
+        at->RecordControlHeld([this, from, to](Scheduler&) {
             if (!CopyNow(from, to)) {
                 static std::atomic<bool> told{};
                 if (!told.exchange(true)) {
@@ -408,7 +494,7 @@ private:
             auto* words = reinterpret_cast<u32*>(buffer.mapped_data.data() + (p << PageBits));
             const auto fill = [words](Scheduler&) { std::fill_n(words, PageBytes / 4, 0x7fc0deadu); };
             if (ring) {
-                ring->RecordControlHeld(fill);
+                (lane && RytyVr::Early::g_compute_list ? lane : ring)->RecordControlHeld(fill);
             } else {
                 std::fill_n(words, PageBytes / 4, 0x7fc0deadu);
             }
@@ -453,6 +539,134 @@ private:
     std::thread::id owner;
     bool usable = false;
     u64 reads = 0, writes = 0, copies = 0, parts = 0, hashed = 0;
+};
+
+/// PERF-GT7-857 (SHADGT_VR_FRAME_COPIES=1: one, as before): GT7 uses each piece of its per-frame memory again two frames later,
+/// while the card may still draw from the copy of it. The recorder then waited: at Suzuka in rain in every third frame, some 3 ms
+/// each, and the game waited for the recorder. Now three copies take turns, a frame each. What the card writes stays in
+/// the copy it was written to, and who works on it or reads it, in that frame or the next two, goes there. Each copy
+/// looks after its own readers as the one did, so where the turns do not help it waits as before.
+class PerFrameCopies {
+public:
+    static constexpr u32 Most = 3;
+    static u32 Count() {
+        static const u32 count = [] {
+            const char* env = std::getenv("SHADGT_VR_FRAME_COPIES");
+            return env && *env ? std::clamp<u32>(static_cast<u32>(std::atoi(env)), 1, Most) : 1; // off: the waits went (190 to 25 in 600 frames), but Suzuka in rain -1.1 % +-0.7
+        }();
+        return count;
+    }
+
+    template <class Make>
+    explicit PerFrameCopies(VAddr begin_, Make&& make) : begin{begin_} {
+        for (u32 i = 0; i < Count(); ++i) copies[i] = make();
+    }
+
+    /// PERF-GT7-826
+    u64 Needed(VAddr address, u64 size) const {
+        u64 most = 0;
+        for (u32 i = 0; i < Count(); ++i) most = std::max(most, copies[i]->Needed(address, size));
+        return most;
+    }
+
+    u64 Left(VAddr address) const {
+        return copies[0]->Left(address);
+    }
+
+    bool Is(vk::Buffer other) const {
+        for (u32 i = 0; i < Count(); ++i) {
+            if (copies[i]->Is(other)) return true;
+        }
+        return false;
+    }
+
+    std::span<const u8> Mapped() const {
+        return copies[0]->Mapped();
+    }
+
+    /// PERF-GT7-871 (not where copies take turns)
+    bool OnlyGames(u64 offset, u64 size) const {
+        return Count() == 1 && copies[0]->OnlyGames(offset, size);
+    }
+
+    std::optional<std::pair<vk::Buffer, u64>> Read(VAddr address, u64 size, u64 frame) {
+        return copies[Count() == 1 ? 0 : Holder(address - begin, size, frame, 2, 0)]->Read(address, size, frame);
+    }
+
+    std::optional<std::pair<vk::Buffer, u64>> Write(VAddr address, u64 size, u64 frame) {
+        if (Count() == 1) return copies[0]->Write(address, size, frame);
+        const u64 offset = address - begin;
+        // Lists that lie close together may be read as one: a page more on each side.
+        const u32 at = Holder(offset, size, frame, 1, PerFrameShadow::PageBytes);
+        const auto found = copies[at]->Write(address, size, frame);
+        if (!found) return found;
+        for (Written& one : written) {
+            if (one.begin == offset && one.end == offset + size && one.copy == at) {
+                one.frame = frame;
+                Mark(offset, size, frame);
+                return found;
+            }
+        }
+        std::erase_if(written, [&](const Written& one) { return one.frame + 2 < frame || (one.begin >= offset && one.end <= offset + size); });
+        written.push_back({offset, offset + size, frame, at});
+        Mark(offset, size, frame);
+        return found;
+    }
+
+private:
+    struct Written {
+        u64 begin, end, frame;
+        u32 copy;
+    };
+
+    /// The copy with what the card wrote there last, in this frame or one of the `back` before it; else this frame's.
+    u32 Holder(u64 offset, u64 size, u64 frame, u64 back, u64 around) {
+        const u32 turn = RytyVr::Ab::Side('t') ? static_cast<u32>(frame % Count()) : 0;
+        if (offset >= PerFrameShadow::Capacity || size == 0) return turn;
+        const u64 from = offset > around ? offset - around : 0, to = std::min(offset + size + around, PerFrameShadow::Capacity);
+        if (!Marked(from, to, frame)) return turn;
+        const Written* last = nullptr;
+        [[maybe_unused]] bool mixed = false;
+        for (const Written& one : written) {
+            if (one.begin >= to || one.end <= from || one.frame + back < frame) continue;
+            mixed |= last && last->copy != one.copy && last->frame + 1 >= frame && one.frame + 1 >= frame;
+            if (!last || one.frame >= last->frame) last = &one;
+        }
+#ifdef RYGT_VR_DEV
+        if (mixed && back == 2) { // read as one, but written to two copies: one of them has old bytes
+            static u32 told = 0;
+            if (told++ < 40 || told % 1000 == 0) std::fprintf(stderr, "[copies] %u: %llx+%llx is in two copies, frame %llu\n", told, (unsigned long long)offset, (unsigned long long)size, (unsigned long long)frame);
+        }
+#endif
+        return last ? last->copy : turn;
+    }
+
+    using Bits = std::array<u64, (PerFrameShadow::Capacity >> PerFrameShadow::PageBits) / 64>;
+    void Mark(u64 offset, u64 size, u64 frame) {
+        auto& [of, words] = marks[frame % marks.size()];
+        if (of != frame) words.fill(0), of = frame;
+        const u64 last = (std::min(offset + size, PerFrameShadow::Capacity) - 1) >> PerFrameShadow::PageBits;
+        for (u64 page = offset >> PerFrameShadow::PageBits; page <= last; ++page) words[page / 64] |= u64{1} << (page % 64);
+    }
+    /// Most reads end here: the card wrote nothing in their pages lately.
+    bool Marked(u64 from, u64 to, u64 frame) const {
+        const u64 first = from >> PerFrameShadow::PageBits, last = (to - 1) >> PerFrameShadow::PageBits;
+        for (const auto& [of, words] : marks) {
+            if (of + 2 < frame) continue;
+            for (u64 word = first / 64; word <= last / 64; ++word) {
+                u64 bits = words[word];
+                if (word == first / 64) bits &= ~u64{0} << (first % 64);
+                if (word == last / 64) bits &= ~u64{0} >> (63 - last % 64);
+                if (bits) return true;
+            }
+        }
+        return false;
+    }
+
+    const VAddr begin;
+    std::array<PerFrameShadow*, Most> copies{}; ///< never freed: submitted work may still read them when the game quits
+    std::vector<Written> written;
+    std::array<std::pair<u64, Bits>, 3> marks{};
 };
 
 } // namespace Vulkan

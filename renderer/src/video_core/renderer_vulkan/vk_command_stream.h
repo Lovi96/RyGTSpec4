@@ -495,6 +495,28 @@ public:
         return kept;
     }
 
+#ifdef RYGT_VR_DEV
+    /// DIAG-GT7-887: as drawKept, for a draw whose numbers the card reads.
+    struct IndirectNumbers {
+        vk::Buffer buffer;
+        u64 offset;
+        u32 draws, stride;
+    };
+    IndirectNumbers* drawIndexedIndirectKept(const IndirectNumbers& numbers, u64& at) const {
+        if (!ring) {
+            direct.drawIndexedIndirect(numbers.buffer, numbers.offset, numbers.draws, numbers.stride);
+            return nullptr;
+        }
+        at = ring->Recorded();
+        IndirectNumbers* kept = nullptr;
+        Record(CommandRing::Bytes<IndirectNumbers>(1), [&](CommandRing::Extra& extra) {
+            kept = extra.Copy(&numbers, 1);
+            return [kept](vk::CommandBuffer cmd) { cmd.drawIndexedIndirect(kept->buffer, kept->offset, kept->draws, kept->stride); };
+        });
+        return kept;
+    }
+#endif
+
     void drawIndirect(vk::Buffer buffer, vk::DeviceSize offset, u32 draw_count,
                       u32 stride) const {
         Call([=](vk::CommandBuffer cmd) { cmd.drawIndirect(buffer, offset, draw_count, stride); });

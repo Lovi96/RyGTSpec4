@@ -820,6 +820,7 @@ void NativeRenderer::EvictImages() {
             std::erase(list->written.entries, &entry);
             std::erase(list->read.entries, &entry);
             std::erase(list->attach_dirty.entries, &entry);
+            std::erase(list->level_run.entries, &entry);
         }
         entry.stream_epochs = {};
         std::erase(writebacks, &entry);
@@ -859,6 +860,11 @@ void NativeRenderer::EvictImages() {
             // PERF-GT7-755: 50 MB were made and filled from game memory each time the map went on: 4 ms in that picture.
             if (!pressure && !entry.from_cpu && entry.image && !entry.reused.load(std::memory_order_relaxed) &&
                 Native::ImageRegistry::MapTwin(entry.info) && entry.last_use.load(std::memory_order_relaxed) + 1800 >= frame) {
+                return true;
+            }
+            // PERF-GT7-869: the levels drawn into it are nowhere else.
+            if (!pressure && entry.drawn_in_place && entry.from_cpu && entry.image && !entry.reused.load(std::memory_order_relaxed) &&
+                entry.last_use.load(std::memory_order_relaxed) + 1800 >= frame) {
                 return true;
             }
             return kept_textures.contains(&entry) || keep(entry) || keep_new_texture(entry);

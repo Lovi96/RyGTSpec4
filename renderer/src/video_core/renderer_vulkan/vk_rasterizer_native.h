@@ -160,6 +160,8 @@ public:
     /// `indirect` (NAT-161): the draw's counts and offsets are its arguments in memory.
     void Draw(bool is_indexed, u32 index_offset, const IndirectDraw* indirect = nullptr,
               bool world_hud = false);
+    /// PERF-GT7-837: an indexed draw known for the other eye's of the one before; false: nothing was done.
+    bool JoinNext(u32 index_offset);
     void DispatchDirect();
     void DispatchIndirect(VAddr address, u32 offset, u32 size);
     void FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds);
@@ -336,6 +338,14 @@ private:
         u16 layers = 0;
     };
 
+    /// PERF-GT7-867: a level and face of a cube, bound in place of the small picture over its memory.
+    struct CubePart {
+        Native::ImageEntry* entry = nullptr;
+        DrawnRange range{};
+        vk::ImageView view{};
+        s32 stored = -1; ///< its index in DrawBindings::stored (-1: only read)
+    };
+
     /// What a draw renders into (the scheduler's RenderState, in the general layout).
     struct Targets {
         RenderState state{};
@@ -343,6 +353,11 @@ private:
         std::array<vk::Format, 8> color_formats{};
         std::array<DrawnRange, 8> color_ranges{}; ///< FIX-208
         const Native::ImageEntry* depth = nullptr;
+        /// PERF-GT7-869: the target of one level that colors[0], the texture with that level, is drawn in place of.
+        Native::ImageEntry* level = nullptr;
+        // Members never stand behind RYGT_VR_DEV: it is set for some files only, and the class would differ between them.
+        vk::ImageView level_view{}; ///< its own view, where the draw is made a second time to compare (CheckLevel)
+        DrawnRange level_range{};
     };
 
     struct WritebackPlan;
@@ -405,6 +420,7 @@ private:
         bool writes_buffers = false;
         bool failed = false;
         std::shared_ptr<WritebackPlan> region_writeback;
+        bool joins_writeback = false; ///< PERF-GT7-833: no plan made, the open one of its round has all it writes
         /// DIAG-214 (diagnosis): a 144-byte-stride buffer this work reads (GT7's crowd records).
         VAddr diag_records = 0;
         /// Flat data the binder copies into its upload place (SHADGT_FLAT_ON_BINDER=1).
@@ -417,6 +433,7 @@ private:
         std::array<FlatCopy, Shader::MaxStageTypes> flats{};
         u32 num_flats = 0;
         std::array<u8*, Shader::MaxStageTypes> right_eye{}; ///< PERF-GT7-714: where the right eye's flat words go
+        boost::container::static_vector<CubePart, 8> cube_parts; ///< PERF-GT7-867: of `sampled` and `stored`
         /// FEAT-SGT-094: the pixel stage's part of all this, always the first of each list.
         struct Pixel {
             u64 run = 0; ///< SelectedStage::run (0: nothing to keep)
@@ -442,12 +459,13 @@ private:
         u64 upload_bytes = 0;
         u64 max_groups = 0, max_groups_cs = 0; ///< the largest direct dispatch and its program
         u64 max_prims = 0, max_prims_ps = 0;   ///< the largest draw (indices x instances), its PS
-        u32 width = 0, height = 0, layers = 0; ///< FEAT-GT7-300: the last pass's target
+        u32 width = 0, height = 0, layers = 0; ///< the target of that draw; of the last pass where there is none (FEAT-GT7-300)
         u32 opened = 0, closed = 0; ///< PERF-GT7-319: the lines of the barriers before and after it
         std::string note; ///< DIAG-GT7-749: what it held, in order (SHADGT_DIAG_GPU_FRAME=1)
     };
     /// DIAG-GT7-001: a list's timestamps (at its start, after each global barrier, at its end).
     struct GpuTiming {
+        bool compute = false; ///< a list of the compute queue (DIAG-GT7-819)
         vk::QueryPool pool{};
         u32 used = 0;
         u64 tick = 0;
@@ -548,6 +566,7 @@ private:
         vk::Buffer index_buffer{};
         u64 index_offset = 0;
         vk::IndexType index_type = vk::IndexType::eUint32;
+        std::shared_ptr<WritebackPlan> open_writeback; ///< PERF-GT7-833: of the round's jobs so far, still to be recorded
         ImageUses<0> written; ///< since the last barrier
         /// PERF-GT7-043: `foreign` says something else than a dispatch wrote them.
         struct WrittenFlag {
@@ -588,11 +607,22 @@ private:
         /// PERF-GT7-758: the sky cube's faces stored since the barrier before the first of them (0: no such run).
         u32 sky_faces = 0;
         const Native::ImageEntry* sky_cube = nullptr;
+        /// PERF-GT7-867: what a run of jobs of one program read and wrote of cubes since the barrier before the first of
+        /// them (empty: no such run).
+        boost::container::static_vector<CubePart, 48> cube_run;
         u64 resource_recording_serial = 0;
         /// PERF-SGT-447: where the command ring stood right after this list's last full barrier
         /// (~0: none yet in this list). Nothing recorded since: the next one has nothing to order.
         u64 full_barrier_mark = ~u64{0};
         const void* full_barrier_ring = nullptr; ///< the ring that mark is in
+        /// PERF-GT7-860: clears and whole-picture copies recorded one straight after the other since a full barrier: which
+        /// pictures they wrote and read, and where the ring stood after the last. The next one, of other pictures, needs no
+        /// barrier of its own.
+        struct FillRun {
+            boost::container::static_vector<const Native::ImageEntry*, 32> written, read;
+            u64 mark = ~u64{0};
+            const void* ring = nullptr;
+        } fills;
         /// PERF-SGT-448: the last feedback draw's pictures are still in the feedback-loop layout;
         /// fb_restore puts them back in GENERAL (recorded before the ring's next command, unless
         /// the next feedback draw on the same pictures takes them as they are).
@@ -605,6 +635,11 @@ private:
         /// sampled since the last global barrier: what a new pass has to wait for.
         ImageUses<2> attach_dirty;
         ImageUses<1> read;
+        /// PERF-GT7-869: textures that only draws of their levels wrote since the full barrier that began `epoch` of `written`.
+        struct LevelRun {
+            std::vector<const Native::ImageEntry*> entries;
+            u64 epoch = 0;
+        } level_run;
         std::vector<Chunk> chunks;
         u64 chunk_used = 0;
         u64 upload_incarnation = 1;
@@ -814,6 +849,10 @@ private:
     bool ContinueSmallParallelPass(const RenderState& target, u32 reason, bool safe);
     void BeginRendering(const RenderState& state);
     /// DIAG-GTS-451: Diagnostics builds count full barriers by the line that asked for them.
+    /// PERF-GT7-860: the barrier before a clear of `to` or a copy of whole pictures into it, left out where the same list has
+    /// recorded nothing but such work on other pictures since the last. FillRecorded() straight after the commands. True: there was one.
+    bool BarrierForFill(Stream& s, const Native::ImageEntry* to, std::span<const Native::ImageEntry* const> from);
+    static void FillRecorded(Stream& s);
     void GlobalBarrier(std::source_location where = std::source_location::current());
     /// PERF-SGT-447: a full barrier and these image barriers in one command.
     void GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> images,
@@ -1036,6 +1075,7 @@ private:
         bool skipped_listed{};
         u64 region_generation{};
         std::vector<PageMark> marks;
+        std::vector<std::pair<VAddr, u64>> writes; ///< what its jobs write, while held (PERF-GT7-833)
         bool shader{};
     };
     bool PrepareRegionWriteback(WritebackPlan& plan,
@@ -1043,6 +1083,12 @@ private:
     bool PrepareRegionWritebackRange(WritebackPlan& plan,
         std::span<const std::pair<VAddr, u64>> writes, bool shader);
     void RecordRegionSnapshots(const std::shared_ptr<WritebackPlan>& plan);
+    /// PERF-GT7-833: jobs of one round write the same tables: one snapshot before the first, one write-back after the last.
+    void HoldWriteback(Stream& s, DrawBindings& b);
+    bool hold_round = false; ///< the job being bound is one of the culling's
+    bool all_pages_recent = false; ///< PERF-GT7-861 (RYGT_TEST_LIST_WRITEBACK)
+    void CloseWriteback(Stream& s);
+    void CloseHeldWritebacks(); ///< PERF-GT7-833
     void RecordRegionWriteback(const std::shared_ptr<WritebackPlan>& plan);
     void RetainRegionPlan(const std::shared_ptr<WritebackPlan>& plan);
     bool RegionPlanValid(const WritebackPlan& plan) const;
@@ -1077,6 +1123,36 @@ private:
     Region* RegionOver(VAddr address, u64 size);
     /// PERF-SGT-284: GT7's occlusion-pass binding redirected to its video-memory copy (buffer,
     /// offset); a null stage writes the pending pass back to guest memory.
+    /// PERF-GT7-853 (SHADGT_VR_LEND_COUNTERS=0: off): the particles' counters lie in the game's own memory, which its CPU reads them
+    /// from. These jobs count there once or twice for each living particle, each time a trip over the bus: up to 2.5 ms for the
+    /// 17 groups of 8f9bc4ac, and the game waits for the list. In a compute list they count in the card's memory, with a copy
+    /// before and after.
+    struct LentCounters {
+        struct Job {
+            u64 program, size;       ///< of the written buffer
+            u64 counted, counted_size; ///< what it adds to; the rest is the game's
+        };
+        static constexpr std::array<Job, 7> Jobs{{{0x8f9bc4ac, 0x30, 8, 8}, {0x4d1d94cf, 0x30, 8, 8}, {0x7ec96f86, 0x30, 8, 8},
+                                                  {0x67aa3f3c, 0x30, 8, 8}, {0xe91f7a6f, 0x30, 8, 8}, {0x29b93734, 0x30, 8, 8},
+                                                  {0x27914ee1, 0x10, 0, 4}}}; ///< the last one: the rain
+        static const Job* Find(u64 program, u64 size) {
+            for (const Job& job : Jobs) {
+                if (job.program == program && job.size == size) return &job;
+            }
+            return nullptr;
+        }
+        static constexpr u32 Slots = 64; ///< 256 bytes each
+        static constexpr u32 MinGroups = 4; ///< fewer make fewer trips than the copies cost (SUGO in daylight: -2.0 % +-1.0 with one or two groups)
+        const Job* job = nullptr;        ///< of the job being bound
+        std::unique_ptr<Native::Rhi::Buffer> buffer;
+        u32 next = 0;
+        bool lent = false; ///< for the job being bound
+        vk::Buffer guest;
+        u64 guest_offset = 0, offset = 0;
+    } lent_counters;
+    std::optional<std::pair<vk::Buffer, u64>> LendCounters(VAddr base, const LentCounters::Job& job);
+    void FetchCounters(Stream& s);
+    void ReturnCounters(Stream& s);
     std::optional<std::pair<vk::Buffer, u64>> GridScratch(const Shader::Info* stage, VAddr base,
                                                           u64 size);
     /// FIX-GT7-184: no committed page, no region and no picture of the GPU's in the texture's
@@ -1312,6 +1388,27 @@ private:
         u64 used_frame = 0;
         u64 filled = 0; ///< FIX-GT7-778: the last list that copied into it
         std::vector<u64> hashes; ///< FIX-176: guest memory per 64 KB granule when last verified
+        /// PERF-GT7-880: a bit for each page the card was given to read since the mirror was made (then each user looks it up anew). The
+        /// threads that prepare draws set them too. The other pages came in with the slack or the widening (FIX-180, PERF-GTS-388).
+        std::unique_ptr<std::atomic<u64>[]> asked;
+        u32 extra_writes = 0;   ///< frames in a row in which the CPU wrote much again that nobody asked for
+        u64 extra_frame = 0;    ///< the last of them
+        u32 extra_granules = 0; ///< how many granules so far in frame `extra_seen`
+        u64 extra_seen = 0;
+        void Ask(VAddr address, u64 size) {
+            if (!asked || size == 0) return;
+            const u64 first = (address - begin) >> 12, last = (address + size - 1 - begin) >> 12;
+            for (u64 word = first >> 6; word <= last >> 6; ++word) {
+                u64 bits = ~u64{0};
+                if (word == first >> 6) bits &= ~u64{0} << (first & 63);
+                if (word == last >> 6) bits &= ~u64{0} >> (63 - (last & 63));
+                if ((asked[word].load(std::memory_order_relaxed) & bits) != bits) asked[word].fetch_or(bits, std::memory_order_relaxed);
+            }
+        }
+        bool Asked(VAddr page) const {
+            const u64 at = (page - begin) >> 12;
+            return !asked || asked[at >> 6].load(std::memory_order_relaxed) >> (at & 63) & 1;
+        }
     };
     static constexpr u64 MirrorGranule = u64{64} * 1024; ///< FIX-176
     VAddr mirror_verify_cursor = 0;            ///< FIX-176
@@ -1355,6 +1452,12 @@ private:
     OptionalMirrorBudget mirror_promotion_budget{
         OptionalMirrorBudget::FromEnvironment()}; ///< shared across lists of this frame (PERF-GTS-525)
     std::unordered_map<u64, u64> mirror_writes;    ///< granule -> frame the CPU wrote a mirror there
+    std::unordered_map<u64, u64> card_mirror_writes; ///< FIX-GT7-831: granule -> frame the card wrote a mirror there
+    std::unordered_map<u64, u64> narrow_granules; ///< PERF-GT7-880: granule -> frame; no mirror is widened over it
+    static bool NarrowMirrors();
+    bool NarrowOver(VAddr begin, VAddr end) const;
+    VAddr CutSlack(VAddr end, VAddr with_slack) const;
+    bool NarrowMirror(Mirror& mirror, VAddr from, VAddr to, bool again);
     std::unordered_map<u64, u64> dynamic_granules; ///< granule -> frame it was found CPU-written
     /// PERF-GTS-386: granule -> how often a mirror over it was dropped as CPU-written.
     std::unordered_map<u64, u32> dynamic_strikes;
@@ -1373,6 +1476,7 @@ private:
     bool CopiedMirrors() const; // PERF-SGT-265
     void MakePendingMirrors();
     void DropMirrors(VAddr address, u64 size, u32 diagnostic_reason = ~u32{0});
+    void DropMirrorsCardWrites(VAddr address, u64 size); ///< FIX-GT7-831
     void NoteMirrorDiagnostic(u32 reason,u64 requested_begin,u64 requested_end,
                               u64 expanded_begin,u64 expanded_end,u64 generation,
                               u64 granule = ~u64{0},u64 age = ~u64{0});
@@ -1476,7 +1580,7 @@ private:
     /// A copy of the range as it is now (NAT-106 zeros where the CPU can't read).
     std::optional<std::pair<vk::Buffer, u64>> SnapshotRange(VAddr address, u64 size);
     /// PERF-GT7-303: the video-memory copy of GT7's per-frame memory, when on and `address` is in it.
-    PerFrameShadow* FrameShadow(VAddr address);
+    PerFrameCopies* FrameShadow(VAddr address);
     void NoteNotCopied(VAddr address, u64 size);
     void ClearCullCounters(const Shader::Info& stage, u64 program, Stream& s); ///< FIX-GT7-785
     PerFrameShadow* RewrittenShadow(VAddr address); // PERF-GT7-307
@@ -1690,6 +1794,8 @@ private:
     bool RepeatDraw(bool is_indexed, u32 index_offset, const IndirectDraw* indirect);
     /// PERF-GT7-714: puts the draw into the one before, the same for the other eye; false: nothing was done.
     bool JoinDraw(const GraphicsPipeline& pipeline, bool is_indexed, u32 index_offset);
+    /// PERF-GT7-837: this job's draw comes right after `repeated`, nothing it was recorded from changed.
+    bool FollowsRepeated(bool is_indexed, bool indirect);
     bool OcclusionIdle() const;
     struct IndirectBuffers;
     void CheckRepeat(const DrawBindings& b, const IndirectBuffers* arguments);
@@ -1923,6 +2029,11 @@ private:
         static constexpr u32 None = ~0u;
         static constexpr size_t MaxOrder = 32768; ///< draws of a frame whose order is kept
         std::unique_ptr<VertexRecord[]> pool = std::make_unique<VertexRecord[]>(Count);
+        /// PERF-GT7-907: draws no record can be made for (listed memory, read in place): not tried again for a while.
+        struct Refused {
+            u64 mixed = 0, until = 0;
+        };
+        std::array<Refused, 4096> refused{};
         /// The records of the last frame's draws and of this one's so far: tag << 32 | number.
         std::vector<u64> order_last, order_now;
         size_t cursor = 0; ///< the next in order_last
@@ -2335,9 +2446,33 @@ private:
     /// the version of such a whole: that of its newest part.
     static bool WholeSourcesOn();
     static u64 WholeVersion(Native::ImageEntry& source);
+    /// PERF-GT7-867: the cube's level and face over the memory of `part`, the small picture a T# resolved to, ready to be
+    /// bound in its place and noted in b.cube_parts; none: the small picture is bound, as before.
+    std::optional<CubePart> CubePartOf(Native::ImageEntry& part, const AmdGpu::Image& tsharp,
+                                       const Shader::ImageResource& desc, u32 num_bindings, DrawBindings& b);
+    void LeaveCube(Native::ImageEntry& part);
+    /// PERF-GT7-869: a draw into the target of one level of a larger texture goes into that level; where anything does not
+    /// match, `targets` stay as they are.
+    void DrawLevelInPlace(Targets& targets, const DrawBindings& b, u64 program);
+    /// PERF-GT7-870: a draw over all of a corner of its target goes into the texture of just that size at the target's address.
+    /// True: the draw leaves nothing of what was there (in that texture, or in the target where it covers it whole).
+    bool DrawCornerInPlace(Targets& targets, const DrawBindings& b, const AmdGpu::Regs& regs, const Shader::Info* fs);
+#ifdef RYGT_VR_DEV
+    void CheckLevel(const Targets& targets, u64 program);
+    void CheckCubeJob(const ComputePipeline& pipeline, const AmdGpu::Regs& regs, std::span<const CubePart> parts,
+                      u32 x, u32 y, u32 z);
+#endif
+    bool cube_plain = false; ///< the job being bound is CheckCubeJob's second one
 
     void ResolveDraw(const AmdGpu::Regs& regs);
     bool MetaClearDispatch(const Shader::Info& cs);
+    /// PERF-GT7-872: the draw lays spray over the picture, and surely none was drawn: it would leave every pixel out.
+    bool NothingSprayed(const GraphicsPipeline& pipeline, const AmdGpu::Regs& regs);
+    /// PERF-GT7-871: tells the sharp view what the constants of the full-screen step about to be drawn are.
+    void NoteStepConstants(const GraphicsPipeline& pipeline, const DrawBindings& b, const CmdBuf& cmdbuf);
+#ifdef RYGT_VR_DEV
+    void CheckNoSpray(Native::ImageEntry& entry);
+#endif
     void Report();
 
     /// OPT-010: a draw's bindings worked out on the game job thread that recorded it, before
@@ -2784,6 +2919,25 @@ private:
         u64 used;
     };
     std::vector<AsyncRange> async_ranges;
+    /// PERF-GT7-854 (SHADGT_VR_EXACT_USES=0: by the blocks above; SUGO in the headset +3.1 % +-1.0, Suzuka in rain +0.5 % +-0.5): the bytes the graphics work of a frame uses there. GT7 keeps
+    /// such lists twice, one half behind the other, and writes the one it does not draw: a block holds the end of one and
+    /// the start of the other, so the lanes waited for draws of the other half. A use counts until the end of its frame's
+    /// work: a draw may take a binding over from one before without noting it again.
+    struct AsyncUse {
+        VAddr begin, end;
+        u64 frame;
+        u64 used; ///< PERF-GT7-888: the graphics value being recorded when it was last noted
+    };
+    std::vector<AsyncUse> async_uses;
+    std::array<std::pair<u64, u64>, 8> async_use_frames{}; ///< frame, the graphics value being recorded when it was first seen; newest first
+    static bool ExactUses();
+    /// PERF-GT7-888 (SHADGT_VR_USE_LISTS=0: by the frame alone): a use in a list that went out is over when that list is. By the frame alone every use
+    /// of this frame counted as one of the open list: in rain half of the drops' and a third of the culling jobs went with the graphics.
+    static bool UsesByList();
+    void NoteUseFrame();
+    /// The graphics value all work of that frame has or is below (the one being recorded: not over yet).
+    u64 UseTick(u64 of_frame) const;
+    void NoteUse(VAddr begin, VAddr end);
     VAddr async_lowest = ~VAddr{0}, async_highest = 0;
     /// PERF-GT7-766: a bit for each 256 KB block of them (the block's number modulo 4096): most buffers a draw
     /// binds lie between the ranges, and each was compared with all 48.
@@ -2803,6 +2957,12 @@ private:
         }
     }
     void NoteGraphicsUseIn(VAddr address, u64 size);
+#ifdef RYGT_VR_DEV
+    /// DIAG-GT7-890 (RYGT_TEST_USE_CHECK=1): what graphics work really bound, noted where it is bound; AsyncWriteOk asks it too. A lane let through
+    /// although a list not waited for reads those bytes: `[usecheck] MISSED`.
+    /// (No members here: RYGT_VR_DEV is set for some files only, and the class would differ between them.)
+    void CheckUse(VAddr address, u64 size, u64 program);
+#endif
     bool AsyncWriteOk(VAddr address, u64 size, u64& wait);
     bool AsyncPictureOk(const Shader::ImageResource& image, const Shader::Info& cs, u64& wait);
     /// What the graphics list copied from guest memory into regions, until the GPU is past it: the
@@ -2818,6 +2978,42 @@ private:
     AmdGpu::FrameTurns async_turns{2, 16}; ///< PERF-GT7-321: 0 all on the graphics queue, 1 with the lanes
     Stream& BeginAsync();
     void SwapAsync(bool to_async);
+    /// PERF-GT7-835 (SHADGT_REPEAT_JOBS=0: off, =check: recorded in full, and compared): the last job of GT7's culling, for
+    /// the next one if that is the same with other words. Of a round's jobs (100 one after the other at SUGO, 800 a frame)
+    /// only one small buffer differs, which says whose instances. Taken only by the recorder's very next job, with nothing
+    /// recorded and nothing changed that a look-up asks: each would find the same.
+    struct RepeatedJob {
+        const ComputePipeline* pipeline = nullptr; ///< null: nothing to repeat
+        const DrawBindings* bindings = nullptr;
+        u64 job = 0;
+        u32 queue = 0;
+        using Stamps = std::array<u64, 16>;
+        Stamps stamps{};
+        std::vector<u32> flat; ///< its flattened user data
+        u64 rows = 0; ///< a bit for each buffer the direct table holds and no descriptor does
+        struct Check {
+            bool waiting = false;
+            Stamps stamps{};
+            u64 wait = 0;
+            Shader::PushData push{};
+            std::vector<vk::DescriptorBufferInfo> buffers;
+        } check;
+    } repeated_job;
+    u32 direct_rows = 0; ///< buffers BindBuffers left to the direct table (a descriptor says nothing of them)
+    u64 direct_row_bits = 0; ///< which ones, since DispatchDirect cleared it (the last bit: the 64th or a later one)
+    /// SHADGT_REPEAT_JOBS_DIRECT=0: a job that reads a buffer through the direct table is not repeated, as before. In three of
+    /// five races at SUGO the list of objects both programs read lost its mirror on the way, and none was repeated after that.
+    static bool RepeatsDirectRows();
+    static int RepeatedJobs(); ///< 0 off, 1 on, 2 checked
+    static bool RepeatsJobs(u64 program) {
+        return program == 0x5972569e || program == 0x7dd8d7b6;
+    }
+    RepeatedJob::Stamps JobStamps(const Stream& s) const;
+    /// Records the job from the one before; false: nothing was done, the full way it is.
+    bool RepeatJob(const ComputePipeline& pipeline, u32 x, u32 y, u32 z);
+    /// After a job of the compute list was recorded in full. `before`: from before its first look-up.
+    void NoteJob(const ComputePipeline& pipeline, const DrawBindings& b, const RepeatedJob::Stamps& before, u32 rows_before);
+    void CheckRepeatedJob(const DrawBindings& b, bool barrier);
     bool AsyncRangeOk(VAddr address, u64 size, u64& wait);
     bool AsyncShaderOk(const Shader::Info& cs, u64& wait);
     /// Around one dispatch or fill: recorded into the compute list where that is possible.
@@ -3145,7 +3341,27 @@ private:
     struct RecordContext {
         RecordContext();
         ~RecordContext();
-        Stream stream;
+        RecordContext(const RecordContext&) = delete; ///< stream_now points into it
+        RecordContext& operator=(const RecordContext&) = delete;
+        /// PERF-GT7-835: the list work is recorded into, `stream`, and the other one of the graphics' and the compute
+        /// queue's, `async_stream`. SwapAsync exchanged the two member by member, some 7.8 KB each, twice for each job of
+        /// the compute queue; now two pointers. Written as members, as in the rest of the renderer: a property is the call.
+        std::array<Stream, 2> both_streams;
+        Stream* stream_now = &both_streams[0];
+        Stream* stream_aside = &both_streams[1];
+        Stream& StreamNow() {
+            return *stream_now;
+        }
+        const Stream& StreamNow() const {
+            return *stream_now;
+        }
+        Stream& StreamAside() {
+            return *stream_aside;
+        }
+        const Stream& StreamAside() const {
+            return *stream_aside;
+        }
+        __declspec(property(get = StreamNow)) Stream stream;
         /// GT7-UW: the HUD draws over white, recorded in a list of their own that runs right
         /// after the main one (which draws them over black): neither list switches between the
         /// two pictures, so consecutive HUD draws stay in one pass without barriers between them.
@@ -3155,7 +3371,7 @@ private:
         Stream hud_black_stream;
         /// FEAT-GT7-300: the list for the compute queue, swapped with `stream` while it is
         /// recorded (AsyncScope), and its snapshot memo.
-        Stream async_stream;
+        __declspec(property(get = StreamAside)) Stream async_stream;
         std::unique_ptr<SnapshotUploadMemo> async_snapshot_memo;
         std::unique_ptr<SnapshotUploadMemo> snapshot_upload_memo;
         /// FEAT-SGT-022: the per-draw bindings scratch, one slot per draw whose binds the
@@ -3404,6 +3620,9 @@ private:
     Native::RetiredWritebackPlans retired_writeback_plans;
     PipelineOwnerRetirement retired_pipeline_owners;
     std::deque<Chunk> retiring_chunks;
+    /// FIX-GT7-850: of the two below. They had chunk_mutex: the recorder, out of upload memory, waited for the card holding it,
+    /// and the card for the command thread, that one for the binder, which wanted a pool.
+    std::mutex pool_mutex;
     std::vector<vk::DescriptorPool> free_pools;
     std::deque<std::pair<u64, vk::DescriptorPool>> retiring_pools;
     /// PERF-GT7-422: parts of ended lists the binder may still be using (up to its job `seq`), and cleared
@@ -3451,6 +3670,10 @@ private:
     std::atomic<u64> sampler_epoch{1};
     std::chrono::steady_clock::time_point sampler_epoch_start{};
     std::deque<std::pair<u64, std::unique_ptr<VideoCore::Sampler>>> retired_samplers;
+    /// FIX-GT7-839: retired_samplers' own lock, the innermost one: nothing is waited for under it. The binder looks at the
+    /// list (HoldsDroppedSampler) while the recorder waits for the binder with sampler_mutex held (RecycleSamplers): with
+    /// that lock for both, the two waited for each other for good, minutes into a race.
+    std::mutex retired_samplers_mutex;
     /// Samplers dropped in all: binding memos and prepared draws made before a drop are not
     /// used after it.
     std::atomic<u64> samplers_dropped{0};

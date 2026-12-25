@@ -1487,6 +1487,29 @@ namespace RyGT
             return names;
         }
 
+        static void VrDetailChecks() // FEAT-GT7-899
+        {
+            var env = new List<EnvVar> { new EnvVar { Enabled = true, Name = "RYGT_A", Value = "1" }, new EnvVar { Enabled = false, Name = VrDetail.Cars, Value = "2" },
+                                         new EnvVar { Enabled = true, Name = "RYGT_B", Value = "1" } };
+            Check(VrDetail.Read(env, VrDetail.Cars, VrDetail.CarsDefault) == 3.4, "VR car detail: 3.4 while its variable is off");
+            var before = System.Threading.Thread.CurrentThread.CurrentCulture;
+            try
+            {
+                System.Threading.Thread.CurrentThread.CurrentCulture = new System.Globalization.CultureInfo("de-DE");
+                VrDetail.Write(env, VrDetail.Cars, 22 / 10.0);
+                Check(env.Count == 3 && env[1].Name == VrDetail.Cars && env[1].Enabled && env[1].Value == "2.2", "VR car detail: written with a point, in its old place");
+                Check(VrDetail.Read(env, VrDetail.Cars, VrDetail.CarsDefault) == 2.2, "VR car detail: read again");
+                VrDetail.Write(env, VrDetail.Cars, 34 / 10.0);
+                Check(env[1].Value == "3.4", "VR car detail: the default is written out");
+            }
+            finally { System.Threading.Thread.CurrentThread.CurrentCulture = before; }
+            env[1].Value = "abc";
+            Check(VrDetail.Read(env, VrDetail.Cars, VrDetail.CarsDefault) == 3.4, "VR car detail: no number is the default");
+            VrDetail.Write(env, VrDetail.Scenery, 0);
+            Check(env.Count == 4 && env[3].Value == "0.0" && VrDetail.Read(env, VrDetail.Scenery, VrDetail.SceneryDefault) == 0, "VR scenery detail: the game's own");
+            Check(VrDetail.SceneryValues.Length == VrDetail.SceneryNames.Length && VrDetail.SceneryValues[1] == VrDetail.SceneryDefault, "VR scenery detail: names and values go together");
+        }
+
         static void RigChecks(string root) // FEAT-GT7-793
         {
             string data = Folder(root, "rig-appdata"), game = Folder(root, "rig game");
@@ -1725,6 +1748,7 @@ namespace RyGT
                 WheelBindingChecks(root);
                 SimucubeChecks(root);
                 RigChecks(root);
+                VrDetailChecks();
                 AccentChecks();
                 FontChecks();
                 FormChecks(root);

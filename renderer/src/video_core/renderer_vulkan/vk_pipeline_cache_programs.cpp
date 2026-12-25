@@ -456,6 +456,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
             u32 flags = Shader::HasEmptyScopeBeforeElse(params.code) ? 1u : 0u;
             if (Shader::HasSdwaCompareDestination(params.code)) flags |= 32u;
             if (Shader::HasLegacyMad(params.code)) flags |= 16u;
+            if (Shader::HasHighUnsignedCompareConstant(params.code)) flags |= 8192u; // FIX-GT7-830
             return flags;
         }, [&] {
             return std::pair{Shader::HasLaneReads(params.code),

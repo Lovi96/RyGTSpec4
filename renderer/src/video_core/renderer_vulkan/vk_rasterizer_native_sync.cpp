@@ -1,6 +1,9 @@
 // REFACTOR-SGT-308: NativeRenderer's barriers between runs, write versions and source refreshes, moved from vk_rasterizer_native.cpp.
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "video_core/renderer_vulkan/cube_in_place.h"
+#include "video_core/renderer_vulkan/corner_in_place.h"
+#include "video_core/renderer_vulkan/level_in_place.h"
 #include "ryty_gpu/ryty_vr.h"
 #include "ryty_gpu/ryty_vr_ab.h"
 
@@ -366,6 +369,601 @@ bool NativeRenderer::WholeSourcesOn() {
     return on;
 }
 
+void NativeRenderer::LeaveCube(Native::ImageEntry& part) {
+    // PERF-GT7-867: a store goes into the small picture again, all of it: nothing of the cube is copied in before.
+    part.in_place = false;
+    boost::container::small_vector<Native::ImageEntry*, 2> cubes;
+    {
+        std::scoped_lock lock{part.sources_mutex};
+        std::erase_if(part.sources, [&](const Native::SourceLink& link) {
+            if (!link.source->in_place) return false;
+            cubes.push_back(link.source);
+            return true;
+        });
+    }
+    for (auto* cube : cubes) {
+        std::scoped_lock lock{cube->sources_mutex};
+        std::erase(cube->dependents, &part);
+    }
+}
+
+std::optional<NativeRenderer::CubePart> NativeRenderer::CubePartOf(Native::ImageEntry& part, const AmdGpu::Image& tsharp,
+                                                                   const Shader::ImageResource& desc, u32 num_bindings,
+                                                                   DrawBindings& b) {
+    const bool storage = desc.is_written;
+    const auto& info = part.info;
+    const auto no = [&]([[maybe_unused]] const char* why) -> std::optional<CubePart> {
+        if (storage && part.in_place && info.resources == VideoCore::SubresourceExtent{}) LeaveCube(part); // (not a cube itself)
+#ifdef RYGT_VR_DEV
+        if (why) CubeInPlace::Fell(why);
+#endif
+        return std::nullopt;
+    };
+#ifdef RYGT_VR_DEV
+    CubeInPlace::Tell(frame);
+#endif
+    if (!RytyVr::Ab::Side('q')) return no(nullptr);
+    if (!SubVersionsOn() || !PartSyncOn() || WholeSourcesOn() || in_async) return no("switches or the compute queue");
+    if (num_bindings != 1 || desc.is_depth || desc.mip_fallback_mode != Shader::MipStorageFallbackMode::None ||
+        desc.post_op == Shader::SharpFetchPostOp::NativeCubeSampling || b.cube_parts.size() == b.cube_parts.capacity()) {
+        return no("bound in another way");
+    }
+    // Of this format nothing goes back to guest memory (QueueWriteback), so nothing is missed there.
+    const VideoCore::ImageViewInfo asked{tsharp, desc};
+    if (info.pixel_format != vk::Format::eB10G11R11UfloatPack32 || asked.format != info.pixel_format ||
+        info.guest_address >= 0xe000000000ULL) {
+        return no("another format or memory");
+    }
+    if (info.resources != VideoCore::SubresourceExtent{} || info.type != AmdGpu::ImageType::Color2D ||
+        info.num_samples != 1 || info.size.depth != 1 || !(asked.range == VideoCore::SubresourceRange{}) || asked.min_lod != 0 ||
+        tsharp.Address() != info.guest_address || u32(tsharp.width) + 1 != info.size.width ||
+        u32(tsharp.height) + 1 != info.size.height || u32(tsharp.Pitch()) != info.pitch) {
+        return no("not one level and layer");
+    }
+    if (!part.image || part.reused.load(std::memory_order_relaxed) || part.needs_upload.load(std::memory_order_acquire)) {
+        return no("the small picture is new or stale");
+    }
+    Native::ImageEntry* entry = nullptr;
+    u32 mip = 0, layer = 0;
+    if (storage) {
+        if (part.from_cpu) return no("not a target");
+        // The store's ForgetFillHistory gives up targets whose first clear is on its way to the card.
+        if (part.remembered_fill_receipt && !part.remembered_fill_pending &&
+            part.remembered_fill_receipt->live.load(std::memory_order_acquire)) {
+            return no("the small picture's first clear");
+        }
+        u32 cubes = 0;
+        {
+            std::scoped_lock lock{part.sources_mutex};
+            for (auto* whole : part.dependents) {
+                if (whole->reused.load(std::memory_order_relaxed)) continue; // nothing finds it any more
+                entry = whole;
+                ++cubes;
+            }
+        }
+        if (cubes != 1) return no(cubes ? "in several pictures" : "in no cube yet");
+        Native::SourcePlace place{};
+        {
+            std::scoped_lock lock{entry->sources_mutex};
+            for (const auto& link : entry->sources) {
+                if (link.source == &part) place = link.place;
+            }
+        }
+        if (place.mip < 0 || place.layer < 0 || place.src_mip != 0 || place.src_layer != 0 || place.blocks) {
+            return no("no place in the cube");
+        }
+        mip = u32(place.mip), layer = u32(place.layer);
+        // As WrittenSubresources asks: else a store would count for all of the cube.
+        if (entry->info.resources.levels < 2 || entry->info.resources.levels > 16 || entry->info.resources.layers > 64 ||
+            !(vk::ImageUsageFlags{entry->backend_usage} & vk::ImageUsageFlagBits::eStorage)) {
+            return no("a cube of another kind");
+        }
+    } else {
+        // The newest picture drawn or stored there, as CheckAndRefreshSources would copy it in.
+        boost::container::small_vector<Native::SourceLink, 8> links;
+        {
+            std::scoped_lock lock{part.sources_mutex};
+            links.assign(part.sources.begin(), part.sources.end());
+        }
+        u64 newest = 0;
+        Native::SourcePlace place{};
+        for (const auto& link : links) {
+            auto& source = *link.source;
+            if (&source == &part || !source.image || source.reused.load(std::memory_order_relaxed) ||
+                source.write_version.load(std::memory_order_relaxed) == 0) {
+                continue;
+            }
+            const u64 version = SubVersion(source, u32(link.place.src_mip), u32(link.place.src_layer));
+            if (version > newest) newest = version, entry = &source, place = link.place;
+        }
+        u64 own = std::max(part.write_version.load(std::memory_order_relaxed),
+                           part.from_cpu ? part.foreign_clock.load(std::memory_order_relaxed) : u64{0});
+        if (part.rewrite != Native::ImageEntry::Rewrite::None) own = std::max(own, part.rewrite_clock);
+        u64 copied = 0;
+        if (const auto held = held_versions.find(&part); held != held_versions.end()) {
+            if (const auto at = held->second.find(0); at != held->second.end()) copied = at->second;
+        }
+        if (!entry || newest <= own || newest < copied) return no("the small picture is the newest");
+        if (place.mip != 0 || place.layer != 0 || place.src_mip < 0 || place.src_layer < 0 || place.blocks) {
+            return no("no place in the source");
+        }
+        mip = u32(place.src_mip), layer = u32(place.src_layer);
+    }
+    const auto& whole = entry->info;
+    if (!entry->image || whole.pixel_format != info.pixel_format || !whole.PackedOrdersCompatible(info) ||
+        whole.num_samples != 1 || whole.type != AmdGpu::ImageType::Color2D || whole.size.depth != 1) {
+        return no("a cube of another kind");
+    }
+    const auto& made = entry->image->Desc();
+    if (made.dim != Native::Rhi::ImageDim::D2 || made.width != whole.size.width || made.height != whole.size.height ||
+        mip >= std::max<u32>(made.mips, 1) || mip >= whole.resources.levels || layer >= std::max<u32>(made.layers, 1) ||
+        layer >= whole.resources.layers || whole.mips_layout[mip].pitch != info.pitch ||
+        std::max(whole.size.width >> mip, 1u) != info.size.width || std::max(whole.size.height >> mip, 1u) != info.size.height) {
+        return no("another size or pitch");
+    }
+    const auto stale = [&] { return entry->from_cpu && entry->needs_upload.load(std::memory_order_acquire); };
+    if (stale()) return no("the cube is stale");
+    VideoCore::ImageViewInfo view_info = asked;
+    view_info.range.base = {.level = u16(mip), .layer = u16(layer)};
+    const vk::ImageView view = View(*entry, view_info, storage ? ViewUse::Storage : ViewUse::Sampled);
+    if (!view) return no("no view");
+    ApplyRewrite(*entry); // a fill of the cube comes first
+    if (stale()) return no("the cube is stale");
+    if (storage) {
+        // Whatever reads the small picture later gets this level first, by its version (CheckAndRefreshSources). Linked
+        // before the store is noted, which marks it.
+        bool linked;
+        {
+            std::scoped_lock lock{part.sources_mutex};
+            linked = std::ranges::any_of(part.sources, [&](const Native::SourceLink& link) { return link.source == entry; });
+            if (!linked) {
+                part.sources.push_back({entry, {0, 0, info.size.width, info.size.height, s32(mip), s32(layer)}});
+            }
+        }
+        if (!linked) {
+            std::scoped_lock lock{entry->sources_mutex};
+            entry->dependents.push_back(&part);
+        }
+#ifdef RYGT_VR_DEV
+        static std::unordered_map<const Native::ImageEntry*, u32> uploads;
+        const u32 now = entry->total_uploads.load(std::memory_order_relaxed);
+        if (const auto [at, fresh] = uploads.try_emplace(entry, now); at->second != now) {
+            CubeInPlace::g_counts.uploads += entry->in_place;
+            at->second = now;
+        }
+#endif
+        part.in_place = entry->in_place = true;
+        // A fill that waits for the small picture's next use is overwritten by this store.
+        part.rewrite = Native::ImageEntry::Rewrite::None;
+        if (auto claim = registry->ClaimRememberedFill(part); claim.receipt) claim.receipt->Complete();
+    }
+    entry->last_use.store(frame, std::memory_order_relaxed);
+    const CubePart cube{entry, {u16(mip), 1, u16(layer), 1}, view, storage ? s32(b.stored.size()) : -1};
+    b.cube_parts.push_back(cube);
+#ifdef RYGT_VR_DEV
+    ++(storage ? CubeInPlace::g_counts.stored : CubeInPlace::g_counts.read);
+#endif
+    return cube;
+}
+
+void NativeRenderer::DrawLevelInPlace(Targets& targets, const DrawBindings& b, u64 program) {
+    auto* const part = const_cast<Native::ImageEntry*>(targets.colors[0]);
+    const auto& info = part->info;
+    if (part->from_cpu || info.resources.levels != 1) return;
+    // The pictures made of this target, and among them the one it is a level of.
+    boost::container::small_vector<std::pair<Native::ImageEntry*, Native::SourcePlace>, 8> made;
+    {
+        std::scoped_lock lock{part->sources_mutex};
+        for (auto* entry : part->dependents) {
+            if (entry->reused.load(std::memory_order_relaxed)) continue; // nothing finds it any more
+            if (std::ranges::none_of(made, [&](const auto& other) { return other.first == entry; })) made.emplace_back(entry, Native::SourcePlace{});
+        }
+    }
+    Native::ImageEntry* whole = nullptr;
+    Native::SourcePlace place{};
+    bool several = false;
+    for (auto& [entry, at] : made) {
+        {
+            std::scoped_lock lock{entry->sources_mutex};
+            for (const auto& link : entry->sources) {
+                if (link.source == part) at = link.place;
+            }
+        }
+        if (at.mip < 0 || entry->info.resources.levels < 2 || entry->info.pixel_format != info.pixel_format) continue;
+        // A target goes before a texture (jobs store into it), then the one with more levels.
+        const auto rank = [](const Native::ImageEntry& e) { return (e.from_cpu ? 0u : 1000u) + e.info.resources.levels; };
+        if (!whole || rank(*entry) > rank(*whole)) {
+            whole = entry, place = at, several = false;
+        } else {
+            several |= rank(*entry) == rank(*whole);
+        }
+    }
+    if (!whole) return;
+    const auto no = [&]([[maybe_unused]] const char* why) {
+#ifdef RYGT_VR_DEV
+        auto& row = LevelInPlace::RowOf(whole->info.guest_address, whole->info.size.width, whole->info.size.height);
+        ++row.old, row.program = program;
+        if (why) LevelInPlace::Fell(why);
+#endif
+    };
+#ifdef RYGT_VR_DEV
+    LevelInPlace::Tell(frame);
+#endif
+    if (part->level_frame != frame) {
+        part->level_frames = part->level_frame != 0 && frame - part->level_frame <= 8 ? part->level_frames + 1 : 1;
+        part->level_frame = frame;
+    }
+    if (!RytyVr::Ab::Side('m')) return no(nullptr);
+    if (!SubVersionsOn() || !PartSyncOn() || WholeSourcesOn()) return no("switches");
+    if (part->level_frames < 3) return no("not drawn again and again");
+    if (targets.depth) return no("with a depth picture");
+    if (several) return no("a level of several pictures");
+    // Of this format nothing goes back to guest memory (QueueWriteback), so nothing is missed there.
+    if (info.pixel_format != vk::Format::eB10G11R11UfloatPack32 || targets.color_formats[0] != info.pixel_format ||
+        info.guest_address >= 0xe000000000ULL || (info.guest_size > 256_KB && info.guest_size <= 512_KB && !RytyVr::Ab::Side('w'))) {
+        return no("another format or memory");
+    }
+    const DrawnRange own = targets.color_ranges[0];
+    const u32 part_layers = std::max<u32>(info.resources.layers, 1);
+    if (!part->image || part->levels_apart || info.num_samples != 1 || info.type != AmdGpu::ImageType::Color2D || info.size.depth != 1 ||
+        own.mip != 0 || own.mips != 1 || own.layers == 0 || u32(own.layer) + own.layers > part_layers) {
+        return no("the target is of another kind");
+    }
+    // ForgetFillHistory, below, gives up targets whose first clear is on its way to the card.
+    if (part->remembered_fill_receipt && part->remembered_fill_receipt->live.load(std::memory_order_acquire)) {
+        return no("the target's first clear");
+    }
+    if (place.layer < 0 || place.src_mip != 0 || place.src_layer != 0 || place.blocks) return no("no place in the texture");
+    const auto& large = whole->info;
+    const u32 mip = u32(place.mip), layer = u32(place.layer), layers = std::max<u32>(large.resources.layers, 1);
+    if (!whole->image || !large.PackedOrdersCompatible(info) || large.num_samples != 1 || large.type != info.type || large.size.depth != 1 ||
+        large.resources.levels > 16 || layers > 64 ||
+        !(vk::ImageUsageFlags{whole->backend_usage} & vk::ImageUsageFlagBits::eColorAttachment)) {
+        return no("a texture of another kind");
+    }
+    const auto& texels = whole->image->Desc();
+    const auto& target_texels = part->image->Desc();
+    if (texels.dim != Native::Rhi::ImageDim::D2 || texels.width != large.size.width || texels.height != large.size.height ||
+        target_texels.width != info.size.width || target_texels.height != info.size.height || mip >= std::max<u32>(texels.mips, 1) ||
+        mip >= large.resources.levels || layer + part_layers > std::max<u32>(texels.layers, 1) || layer + part_layers > layers ||
+        large.mips_layout[mip].pitch != info.pitch || std::max(large.size.width >> mip, 1u) != info.size.width ||
+        std::max(large.size.height >> mip, 1u) != info.size.height ||
+        (part_layers > 1 && large.mips_layout[mip].size / layers != info.mips_layout[0].size / part_layers)) {
+        return no("another size or pitch");
+    }
+    if (std::ranges::any_of(made, [&](const auto& other) { return other.first != whole && !other.first->from_cpu; })) {
+        return no("in another target too");
+    }
+    bool linked = false, others = false;
+    {
+        std::scoped_lock lock{part->sources_mutex};
+        for (const auto& link : part->sources) {
+            linked |= link.source == whole;
+            others |= link.source != whole && !link.source->reused.load(std::memory_order_relaxed);
+        }
+    }
+    if (others) return no("the target is made of other pictures");
+    // The two programs that make a level of the one above it read just that level; any other may read this one.
+    if (std::ranges::find(b.sampled, part) != b.sampled.end() ||
+        (std::ranges::find(b.sampled, whole) != b.sampled.end() && program != 0x34c21991339649b3 && program != 0x52201d8f)) {
+        return no("read by the same draw");
+    }
+    const auto stale = [&] { return whole->made_frame == frame || (whole->from_cpu && whole->needs_upload.load(std::memory_order_acquire)); };
+    if (stale()) return no("the texture is new or stale");
+    // The same view, of the level.
+    VideoCore::ImageViewInfo view_info{};
+    bool found = false;
+    {
+        std::scoped_lock lock{views_mutex};
+        if (const auto records = views.find(part); records != views.end()) {
+            for (const auto& record : records->second) {
+                if (record.use != ViewUse::Attachment || *record.view != targets.state.color_attachments[0].image_view) continue;
+                view_info = record.info, found = true;
+            }
+        }
+    }
+    if (!found || view_info.format != info.pixel_format || view_info.range.base.level != 0 || view_info.range.base.layer != own.layer ||
+        view_info.range.extent.layers != own.layers || view_info.min_lod != 0) {
+        return no("attached in another way");
+    }
+    view_info.range.base = {.level = u16(mip), .layer = u16(layer + own.layer)};
+    view_info.range.extent.levels = 1;
+    const vk::ImageView view = View(*whole, view_info, ViewUse::Attachment);
+    if (!view) return no("no view");
+    // Whatever reads the target, or is made of it, later gets this level first, by its version (CheckAndRefreshSources).
+    // Linked before the draw is noted, which marks them.
+    part->drawn_in_place = whole->drawn_in_place = true;
+    if (!linked) {
+        {
+            std::scoped_lock lock{part->sources_mutex};
+            part->sources.push_back({whole, {0, 0, info.size.width, info.size.height, place.mip, place.layer}});
+        }
+        part->sources_dirty.store(true, std::memory_order_relaxed);
+        std::scoped_lock lock{whole->sources_mutex};
+        if (std::ranges::find(whole->dependents, part) == whole->dependents.end()) whole->dependents.push_back(part);
+    }
+    for (const auto& [entry, at] : made) {
+        if (entry != whole && at.mip >= 0) Native::ImageRegistry::LinkThrough(*entry, *part, at);
+    }
+    if (part->levels_apart) return no("a picture over it is laid out otherwise");
+    // The draw goes over what the level holds: what was cleared, or drawn into the target, since goes in first.
+    Stream& s = Ctx().stream;
+    const auto commands = s.commands;
+    const auto recorded = s.resource_recording_serial;
+    ApplyRewrite(*whole);
+    if (stale()) return no("the texture is new or stale");
+    RefreshSources(*whole);
+    const auto& run = s.level_run;
+    const auto in_run = [&] { return run.epoch == s.written.epoch && std::ranges::find(run.entries, whole) != run.entries.end(); };
+    // (An attachment written by something else than such draws; two draws into other levels don't wait for each other.)
+    if (s.commands != commands || s.resource_recording_serial != recorded || (s.written.Contains(whole, false) && !in_run())) {
+        GlobalBarrier();
+    }
+    whole->last_use.store(frame, std::memory_order_relaxed);
+#ifdef RYGT_VR_DEV
+    auto& row = LevelInPlace::RowOf(large.guest_address, large.size.width, large.size.height);
+    ++row.drawn, row.program = program;
+    static u64 draws = 0;
+    if (LevelInPlace::Checked() && draws++ % 37 == 0) {
+        // The target gets what the level holds; the draw is made in both, and CheckLevel compares.
+        GlobalBarrier();
+        s.cmd.copyImage(vk::Image{Handle<VkImage_T>(whole->image->NativeHandle())}, vk::ImageLayout::eGeneral,
+                        vk::Image{Handle<VkImage_T>(part->image->NativeHandle())}, vk::ImageLayout::eGeneral,
+                        vk::ImageCopy{
+                            .srcSubresource{.aspectMask = vk::ImageAspectFlagBits::eColor, .mipLevel = mip,
+                                            .baseArrayLayer = layer + own.layer, .layerCount = own.layers},
+                            .dstSubresource{.aspectMask = vk::ImageAspectFlagBits::eColor, .mipLevel = 0, .baseArrayLayer = own.layer,
+                                            .layerCount = own.layers},
+                            .extent = {info.size.width, info.size.height, 1},
+                        });
+        ++s.commands;
+        GlobalBarrier();
+        targets.level_view = targets.state.color_attachments[0].image_view;
+        targets.level_range = own;
+    }
+#endif
+    targets.level = part;
+    targets.colors[0] = whole;
+    targets.color_ranges[0] = {.mip = u16(mip), .mips = 1, .layer = u16(layer + own.layer), .layers = own.layers};
+    targets.state.color_attachments[0].image_view = view;
+    Ctx().pass_kept = false; // the pass that is kept is the target's
+}
+
+bool NativeRenderer::DrawCornerInPlace(Targets& targets, const DrawBindings& b, const AmdGpu::Regs& regs, const Shader::Info* fs) {
+    auto* const part = const_cast<Native::ImageEntry*>(targets.colors[0]);
+    const auto& info = part->info;
+    const u32 width = targets.state.width, height = targets.state.height;
+    // Only the glow's pictures: of this format nothing goes back to guest memory (QueueWriteback). Larger targets of the two programs
+    // are looked at too, as smaller pictures drawn later may lie in their corner.
+    if (part->from_cpu || info.pixel_format != vk::Format::eB10G11R11UfloatPack32 || targets.color_formats[0] != info.pixel_format ||
+        info.guest_address >= 0xe000000000ULL || width == 0 || height == 0) {
+        return false;
+    }
+    const bool all = width == info.size.width && height == info.size.height;
+    if (all ? !part->drawn_in_place : (width > CornerInPlace::MaxSide || height > CornerInPlace::MaxSide)) return false;
+    const auto no = [&]([[maybe_unused]] const char* why) {
+#ifdef RYGT_VR_DEV
+        ++CornerInPlace::g_counts.old;
+        if (why) CornerInPlace::Fell(why);
+#endif
+        return false;
+    };
+#ifdef RYGT_VR_DEV
+    CornerInPlace::Tell(frame);
+#endif
+    if (!RytyVr::Ab::Side('2')) return no(nullptr);
+    if (!SubVersionsOn() || !PartSyncOn() || WholeSourcesOn()) return no("switches");
+    const DrawnRange own = targets.color_ranges[0];
+    if (!part->image || part->levels_apart || info.resources != VideoCore::SubresourceExtent{} || info.num_samples != 1 ||
+        info.type != AmdGpu::ImageType::Color2D || info.size.depth != 1 || targets.depth || own.mip != 0 || own.mips != 1 ||
+        own.layer != 0 || own.layers != 1 || targets.state.color_attachments[0].is_clear) {
+        return no("a target of another kind");
+    }
+    // The draw leaves nothing of what was there: a rectangle over the whole viewport, and that over all of the picture.
+    if (fs->has_discard || (regs.num_indices != 3 && regs.num_indices != 4) || regs.blend_control[0].enable ||
+        (regs.color_target_mask.GetMask(0) & 7u) != 7u) {
+        return no("blended, or not a rectangle");
+    }
+    DynamicState geometry{};
+    auto* const previous = Rasterizer::t_dynamic_state;
+    Rasterizer::t_dynamic_state = &geometry;
+    r.UpdateViewportScissorState();
+    Rasterizer::t_dynamic_state = previous;
+    if (geometry.viewports.empty() || geometry.scissors.empty()) return no("not over all of it");
+    const auto& vp = geometry.viewports[0];
+    const auto& sc = geometry.scissors[0];
+    const auto spans = [](float from, float length, u32 size) {
+        return std::abs(std::min(from, from + length)) < 0.01f && std::abs(std::abs(length) - float(size)) < 0.01f;
+    };
+    if (!spans(vp.x, vp.width, width) || !spans(vp.y, vp.height, height) || sc.offset.x > 0 || sc.offset.y > 0 ||
+        s64(sc.offset.x) + sc.extent.width < width || s64(sc.offset.y) + sc.extent.height < height) {
+        return no("not over all of it");
+    }
+    if (std::ranges::find(b.sampled, part) != b.sampled.end()) return no("read by the same draw");
+    if (all) {
+        // The smaller pictures drawn in place since would be copied into its corner before, only to be drawn over.
+#ifdef RYGT_VR_DEV
+        ++CornerInPlace::g_counts.whole;
+#endif
+        return true;
+    }
+    // ForgetFillHistory (NoteWrites) gives up targets whose first clear is on its way to the card.
+    if (part->remembered_fill_receipt && part->remembered_fill_receipt->live.load(std::memory_order_acquire)) {
+        return no("the target's first clear");
+    }
+    // The texture the next step reads: of just this size at the target's address.
+    boost::container::small_vector<std::pair<Native::ImageEntry*, Native::SourcePlace>, 8> made;
+    {
+        std::scoped_lock lock{part->sources_mutex};
+        for (auto* entry : part->dependents) {
+            if (entry->reused.load(std::memory_order_relaxed)) continue; // nothing finds it any more
+            if (std::ranges::none_of(made, [&](const auto& other) { return other.first == entry; })) made.emplace_back(entry, Native::SourcePlace{});
+        }
+    }
+    Native::ImageEntry* texture = nullptr;
+    bool several = false;
+    for (auto& [entry, at] : made) {
+        {
+            std::scoped_lock lock{entry->sources_mutex};
+            for (const auto& link : entry->sources) {
+                if (link.source == part) at = link.place;
+            }
+        }
+        const auto& small = entry->info;
+        if (!entry->from_cpu || small.guest_address != info.guest_address || small.size.width != width || small.size.height != height ||
+            small.pixel_format != info.pixel_format || small.resources != info.resources) {
+            continue;
+        }
+        if (at.mip != 0 || at.layer != 0 || at.src_mip != 0 || at.src_layer != 0 || at.blocks || at.width != width || at.height != height) continue;
+        several |= texture != nullptr;
+        texture = entry;
+    }
+    if (!texture) return no("no texture of that size yet");
+    if (several) return no("several textures of that size");
+    if (texture->level_frame != frame) {
+        texture->level_frames = texture->level_frame != 0 && frame - texture->level_frame <= 8 ? texture->level_frames + 1 : 1;
+        texture->level_frame = frame;
+    }
+    if (texture->level_frames < 3) return no("not drawn again and again");
+    const auto& small = texture->info;
+    if (!texture->image || small.num_samples != 1 || small.type != info.type || small.size.depth != 1 || small.pitch != info.pitch ||
+        !small.PackedOrdersCompatible(info) || !(vk::ImageUsageFlags{texture->backend_usage} & vk::ImageUsageFlagBits::eColorAttachment)) {
+        return no("a texture of another kind");
+    }
+    const auto& texels = texture->image->Desc();
+    if (texels.dim != Native::Rhi::ImageDim::D2 || texels.width != width || texels.height != height) return no("a texture of another kind");
+    if (texture->made_frame == frame || texture->needs_upload.load(std::memory_order_acquire)) return no("the texture is new or stale");
+    if (std::ranges::find(b.sampled, texture) != b.sampled.end()) return no("read by the same draw");
+    VideoCore::ImageViewInfo view_info{};
+    bool found = false;
+    {
+        std::scoped_lock lock{views_mutex};
+        if (const auto records = views.find(part); records != views.end()) {
+            for (const auto& record : records->second) {
+                if (record.use != ViewUse::Attachment || *record.view != targets.state.color_attachments[0].image_view) continue;
+                view_info = record.info, found = true;
+            }
+        }
+    }
+    if (!found || view_info.format != info.pixel_format || !(view_info.range == VideoCore::SubresourceRange{}) || view_info.min_lod != 0) {
+        return no("attached in another way");
+    }
+    const vk::ImageView view = View(*texture, view_info, ViewUse::Attachment);
+    if (!view) return no("no view");
+    // Whatever reads the target, or is made of it, takes this corner in first, by its version. Linked before the draw is noted.
+    part->drawn_in_place = texture->drawn_in_place = true;
+    bool linked = false;
+    {
+        std::scoped_lock lock{part->sources_mutex};
+        linked = std::ranges::any_of(part->sources, [&](const Native::SourceLink& link) { return link.source == texture; });
+        if (!linked) part->sources.push_back({texture, {0, 0, width, height}});
+    }
+    if (!linked) {
+        std::scoped_lock lock{texture->sources_mutex};
+        if (std::ranges::find(texture->dependents, part) == texture->dependents.end()) texture->dependents.push_back(part);
+    }
+    for (const auto& [entry, at] : made) {
+        if (entry != texture && at.mip >= 0) Native::ImageRegistry::LinkThrough(*entry, *part, at);
+    }
+    if (part->levels_apart) return no("a picture over it is laid out otherwise");
+    // A fill that waits for the texture's next use is drawn over whole.
+    texture->rewrite = Native::ImageEntry::Rewrite::None;
+    if (auto claim = registry->ClaimRememberedFill(*texture); claim.receipt) claim.receipt->Complete();
+    Stream& s = Ctx().stream;
+    const auto& run = s.level_run;
+    if (s.written.Contains(texture, false) && (run.epoch != s.written.epoch || std::ranges::find(run.entries, texture) == run.entries.end())) {
+        GlobalBarrier(); // an attachment written by something else than such draws
+    }
+    texture->last_use.store(frame, std::memory_order_relaxed);
+#ifdef RYGT_VR_DEV
+    ++CornerInPlace::g_counts.drawn;
+    static u64 draws = 0;
+    if (LevelInPlace::Checked() && draws++ % 37 == 0) { // made in the target too, over what it holds now: a texel left out would differ
+        targets.level_view = targets.state.color_attachments[0].image_view;
+        targets.level_range = own;
+    }
+#endif
+    targets.level = part;
+    targets.colors[0] = texture;
+    targets.state.color_attachments[0].image_view = view;
+    Ctx().pass_kept = false; // the pass that is kept is the target's
+    return true;
+}
+
+#ifdef RYGT_VR_DEV
+void NativeRenderer::CheckLevel(const Targets& targets, u64 program) {
+    struct Check {
+        std::unique_ptr<Native::Rhi::Buffer> texels; ///< the texture's level, then the target
+        u64 half = 0, tick = 0, frame = 0, program = 0;
+        VAddr whole = 0;
+        DrawnRange range{};
+        u32 width = 0;
+    };
+    static std::vector<Check> waiting; // the recorder's
+    static u64 same = 0, wrong = 0, blank = 0;
+    const u64 done = r.scheduler.GetWorkSemaphore()->KnownGpuTick();
+    std::erase_if(waiting, [&](const Check& check) {
+        if (check.tick > done) return false;
+        check.texels->Invalidate(0, check.half * 2);
+        const u8* const bytes = check.texels->Mapped();
+        u64 differ = 0, first = 0, lit = 0;
+        for (u64 at = 0; at < check.half; at += 4) {
+            u32 got, wanted;
+            std::memcpy(&got, bytes + at, 4);
+            std::memcpy(&wanted, bytes + check.half + at, 4);
+            lit += wanted != 0;
+            if (got != wanted && differ++ == 0) first = at / 4;
+        }
+        blank += lit == 0;
+        ++(differ ? wrong : same);
+        if (differ && wrong <= 100) {
+            std::fprintf(stderr, "[level] DIFFERS: frame %llu, ps %llx, texture %llx level %u layers %u+%u: %llu of %llu texels, first %llu "
+                         "(%u a row)\n", (unsigned long long)check.frame, (unsigned long long)check.program, (unsigned long long)check.whole,
+                         u32(check.range.mip), u32(check.range.layer), u32(check.range.layers), (unsigned long long)differ,
+                         (unsigned long long)(check.half / 4), (unsigned long long)first, check.width);
+        }
+        if (static u64 told = 0; same + wrong >= told + 100) {
+            told = same + wrong;
+            std::fprintf(stderr, "[level] check: %llu draws the same (%llu of all compared were black), %llu differ\n", (unsigned long long)same,
+                         (unsigned long long)blank, (unsigned long long)wrong);
+        }
+        return true;
+    });
+    if (waiting.size() >= 16) return;
+    const auto& whole = targets.colors[0]->info;
+    const u32 width = std::max(whole.size.width >> targets.color_ranges[0].mip, 1u); // (of PERF-GT7-870's target only the corner)
+    const u32 height = std::max(whole.size.height >> targets.color_ranges[0].mip, 1u);
+    const u64 half = u64(width) * height * 4 * targets.level_range.layers;
+    Check check{.half = half, .frame = frame, .program = program, .whole = whole.guest_address,
+                .range = targets.color_ranges[0], .width = width};
+    check.texels = device->CreateBuffer({.size = half * 2,
+                                         .usage = Native::Rhi::BufferUsageTransferDst | Native::Rhi::BufferUsageStorage,
+                                         .memory = Native::Rhi::MemoryKind::Readback,
+                                         .name = "level check"});
+    if (!check.texels || !check.texels->Mapped()) return;
+    const vk::Buffer buffer{Handle<VkBuffer_T>(check.texels->NativeHandle())};
+    const auto region = [&](const DrawnRange& range, u64 offset) {
+        return vk::BufferImageCopy{
+            .bufferOffset = offset,
+            .imageSubresource{.aspectMask = vk::ImageAspectFlagBits::eColor, .mipLevel = range.mip, .baseArrayLayer = range.layer,
+                              .layerCount = range.layers},
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {width, height, 1},
+        };
+    };
+    Stream& s = Ctx().stream;
+    GlobalBarrier();
+    s.cmd.copyImageToBuffer(vk::Image{Handle<VkImage_T>(targets.colors[0]->image->NativeHandle())}, vk::ImageLayout::eGeneral, buffer,
+                            region(targets.color_ranges[0], 0));
+    s.cmd.copyImageToBuffer(vk::Image{Handle<VkImage_T>(targets.level->image->NativeHandle())}, vk::ImageLayout::eGeneral, buffer,
+                            region(targets.level_range, half));
+    ++s.commands;
+    GlobalBarrier();
+    check.tick = r.scheduler.CurrentTick() + 1;
+    waiting.push_back(std::move(check));
+}
+#endif
+
 u64 NativeRenderer::WholeVersion(Native::ImageEntry& source) {
     // FIX-207: a target made of targets (its mips drawn as targets of their own) holds a picture
     // as new as the newest of them.
@@ -578,6 +1176,31 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
     if (picks.empty()) {
         return;
     }
+#ifdef RYGT_VR_DEV
+    if (texture.in_place) { // PERF-GT7-867
+        for (const auto& pick : picks) {
+            auto& c = CubeInPlace::g_counts;
+            ++(texture.info.resources.levels <= 1 ? c.back : pick.place.mip == 0 ? c.tops : c.levels);
+        }
+    }
+    if (CornerInPlace::On()) { // PERF-GT7-870
+        for (const auto& pick : picks) {
+            const auto& from = *pick.source;
+            const bool out = from.drawn_in_place && from.from_cpu && from.info.resources.levels <= 1;
+            CornerInPlace::g_counts.back += out;
+            CornerInPlace::g_counts.less += out && from.info.size.width < std::max(texture.info.size.width >> pick.place.mip, 1u);
+            CornerInPlace::g_counts.copies += texture.drawn_in_place && texture.from_cpu && texture.info.resources.levels <= 1;
+        }
+    }
+    if (texture.drawn_in_place) { // PERF-GT7-869
+        for (const auto& pick : picks) {
+            if (texture.info.resources.levels <= 1 && pick.source->info.resources.levels <= 1) continue; // (870's)
+            const auto& whole = texture.info.resources.levels > 1 ? texture.info : pick.source->info;
+            auto& row = LevelInPlace::RowOf(whole.guest_address, whole.size.width, whole.size.height);
+            ++(texture.info.resources.levels > 1 ? row.into : row.back);
+        }
+    }
+#endif
     Stream& s = Begin();
     for (const auto& pick : picks) {
         ApplyRewrite(*pick.source); // NAT-122
@@ -585,7 +1208,9 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
     const Native::ImageEntry* const self = &texture;
     // The texture's own upload goes first (PERF-109: it too).
     PrepareImages(std::span<const Native::ImageEntry* const>{&self, 1});
-    GlobalBarrier();  // the sources' pictures are written
+    boost::container::small_vector<const Native::ImageEntry*, 16> from;
+    for (const auto& pick : picks) from.push_back(pick.source);
+    BarrierForFill(s, &texture, from); // the sources' pictures are written
     const vk::Image dst{Handle<VkImage_T>(texture.image->NativeHandle())};
     for (const auto& pick : picks) {
         const auto& place = pick.place;
@@ -696,6 +1321,7 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
                         place.mip, place.layer);
         }
     }
+    FillRecorded(s);
     s.written.Add(&texture, s.hud); // read after the next barrier
     if (traced) {
         std::string what;
@@ -888,7 +1514,7 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
     }();
     Native::ImageEntry* twin;
     const u64 generation_now = registry->Generation();
-    if (remembered && RytyVr::Ab::Side('r') && generation_now != 0 && entry.twin_generation == generation_now) {
+    if (remembered && generation_now != 0 && entry.twin_generation == generation_now) {
         twin = entry.twin_seen;
     } else {
         u32 candidates = 0;
@@ -1034,6 +1660,8 @@ void NativeRenderer::SyncPartFromWholes(Native::ImageEntry& part, const DrawnRan
                 !eligible(*dependent)) {
                 continue;
             }
+            // PERF-GT7-869: a level's own target is made of the texture its level is drawn into, not the other way round.
+            if (dependent->drawn_in_place && part.info.resources.levels > 1 && dependent->info.resources.levels <= 1) continue;
             std::scoped_lock lock{dependent->sources_mutex};
             for (const auto& link : dependent->sources) {
                 if (link.source == &part) {
@@ -1306,7 +1934,7 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, b
     }
 #endif
     Stream& s = Ctx().stream;
-    const auto note = [&](const Native::ImageEntry* entry, const DrawnRange* range = nullptr) {
+    const auto note = [&](const Native::ImageEntry* entry, const DrawnRange* range = nullptr, bool part = false) {
         if (range && range->mips != 0) {
             WrittenRange(entry, *range); // FIX-208: only the mips and layers drawn
         } else {
@@ -1317,7 +1945,7 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, b
             dump_entries.push_back(entry); // NAT-116
         }
         // PERF-SGT-466
-        if (s.written.Add(entry, s.hud)) {
+        if (s.written.Add(entry, s.hud) && !part) {
             registry->ForgetFillHistory(entry->info.guest_address, entry->info.guest_size, entry);
         }
     };
@@ -1365,6 +1993,15 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, b
         if (!depth_only_read) attached(targets->depth);
         for (size_t cb = 0; cb < targets->colors.size(); ++cb) {
             const auto* entry = targets->colors[cb];
+            if (targets->level) {
+                // PERF-GT7-869: this level only, as for PERF-GT7-867's below. Nothing of it goes back to guest memory.
+                auto& run = s.level_run;
+                if (run.epoch != s.written.epoch) run.entries.clear(), run.epoch = s.written.epoch;
+                if (!s.written.Contains(entry, s.hud)) run.entries.push_back(entry);
+                note(entry, &targets->color_ranges[cb], true);
+                registry->ForgetFillHistory(targets->level->info.guest_address, targets->level->info.guest_size, entry);
+                break;
+            }
             note(entry, &targets->color_ranges[cb]);
             if (entry && entry->info.num_samples == 1) {
                 const u64 size = entry->info.guest_size;
@@ -1421,9 +2058,20 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b, b
             }
         }
         if (!depth_only_read) note(targets->depth); // PERF-GT7-426: attached for reading, nothing stored
-        KeepPass(*targets, !each_draw && !depth_only_read); // FEAT-SGT-089 (only a pass whose writes were all noted)
+        KeepPass(*targets, !each_draw && !depth_only_read && !targets->level); // FEAT-SGT-089 (only a pass whose writes were all noted)
     }
-    for (const auto* entry : b.stored) {
+    for (size_t i = 0; i < b.stored.size(); ++i) {
+        const auto* entry = b.stored[i];
+        const auto part = std::ranges::find(b.cube_parts, s32(i), &CubePart::stored);
+        if (part != b.cube_parts.end()) {
+            // PERF-GT7-867: this level and face only. Over the whole cube the fills forgotten would take the picture its
+            // faces are drawn into along (ForgetFillHistory). Neither it nor the small picture goes back to guest memory.
+            note(entry, &part->range, true);
+            const auto& level = entry->info.mips_layout[part->range.mip];
+            const u64 face = level.size / std::max<u32>(entry->info.resources.layers, 1);
+            registry->ForgetFillHistory(entry->info.guest_address + level.offset + face * part->range.layer, face, entry);
+            continue;
+        }
         note(entry);
         // FIX-GTS-006: the photo is a color target; stored images keep the 256 KB limit.
         if (entry->info.guest_size <= std::min<u64>(writeback_size(*entry), 256_KB) &&

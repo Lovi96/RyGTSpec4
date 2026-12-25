@@ -8,7 +8,7 @@ static int PS4_SYSV_ABI read0(int, u8* d) { u16 v = u16(g_steer); memcpy(d + 0x6
 static void send(int level, bool stop = false) { const int v = level + 0x8000; u8 r[9]{0x30, u8(stop ? 3 : 1), 8, u8(v), u8(v >> 8), 0, 0, 1}; OutputHook(0x10, 0x30, u64(r), 8); }
 int main() {
     SetEnvironmentVariableA("SDL_JOYSTICK_WHEEL_DEVICES", nullptr);
-    _putenv("RYGT_WHEEL_DRY=1"); _putenv("RYGT_WHEEL_TRACE=D:/RyGT-dev/vrtest/wheel-unit.bin");
+    _putenv("RYGT_WHEEL_DRY=1"); _putenv("RYGT_WHEEL_TRACE=wheel-unit.bin");
     timeBeginPeriod(1);
     Start(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     char v[64]{}; GetEnvironmentVariableA("SDL_JOYSTICK_WHEEL_DEVICES", v, 64); printf("named to SDL2: '%s'\n", v);

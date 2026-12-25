@@ -14,6 +14,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
@@ -23,6 +24,8 @@
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
+
+#include "video_core/buffer_cache/import_hold.h"
 
 namespace {
 
@@ -132,7 +135,73 @@ void* PatchImport(HMODULE module, const char* name, void* replacement) {
     return nullptr;
 }
 
+// FIX-GT7-905: reads by Windows into the game's memory while a piece of it is handed to the graphics card (import_hold.h). fread of
+// the runtime hands large reads to ReadFile with the game's own address, sceNetRecv the same to recv; both had no second try, and a
+// failed fread ends the game.
+decltype(&ReadFile) g_original_read = nullptr;
+BOOL WINAPI RetriedReadFile(HANDLE file, LPVOID buffer, DWORD size, LPDWORD done, LPOVERLAPPED overlapped) {
+    BOOL result = FALSE;
+    DWORD error = 0;
+    VideoCore::ImportHold::Retried(buffer, size, [&] {
+        result = g_original_read(file, buffer, size, done, overlapped);
+        error = GetLastError();
+        return !result && !overlapped && (error == ERROR_NOACCESS || error == ERROR_INVALID_USER_BUFFER); // Windows has both for it
+    });
+    SetLastError(error);
+    return result;
+}
+constexpr int AccessFault = 10014; // WSAEFAULT
+using RecvFn = int(WINAPI*)(UINT_PTR, char*, int, int);
+using RecvFromFn = int(WINAPI*)(UINT_PTR, char*, int, int, void*, int*);
+template <int Module>
+struct Socket {
+    static inline RecvFn recv = nullptr;
+    static inline RecvFromFn recvfrom = nullptr;
+    static int WINAPI Recv(UINT_PTR socket, char* buffer, int size, int flags) {
+        int result = -1;
+        DWORD error = 0;
+        VideoCore::ImportHold::Retried(buffer, static_cast<size_t>(std::max(size, 0)), [&] {
+            result = recv(socket, buffer, size, flags);
+            error = GetLastError();
+            return result < 0 && error == AccessFault;
+        });
+        SetLastError(error);
+        return result;
+    }
+    static int WINAPI RecvFrom(UINT_PTR socket, char* buffer, int size, int flags, void* from, int* length) {
+        int result = -1;
+        DWORD error = 0;
+        VideoCore::ImportHold::Retried(buffer, static_cast<size_t>(std::max(size, 0)), [&] {
+            result = recvfrom(socket, buffer, size, flags, from, length);
+            error = GetLastError();
+            return result < 0 && error == AccessFault;
+        });
+        SetLastError(error);
+        return result;
+    }
+    static int Install(const char* name) {
+        const HMODULE module = GetModuleHandleA(name);
+        const HMODULE system = GetModuleHandleA("ws2_32.dll");
+        if (!module || !system || recv) return 0;
+        recv = reinterpret_cast<RecvFn>(reinterpret_cast<void*>(GetProcAddress(system, "recv")));
+        recvfrom = reinterpret_cast<RecvFromFn>(reinterpret_cast<void*>(GetProcAddress(system, "recvfrom")));
+        if (!recv || !recvfrom) return 0;
+        return (PatchImport(module, "recv", reinterpret_cast<void*>(&Recv)) ? 1 : 0) + (PatchImport(module, "recvfrom", reinterpret_cast<void*>(&RecvFrom)) ? 1 : 0);
+    }
+};
+
 } // namespace
+
+void InstallReadRetry() {
+    if (!VideoCore::ImportHold::On() || g_original_read) return;
+    if (const HMODULE runtime = GetModuleHandleA("ucrtbase.dll")) {
+        g_original_read = &ReadFile; // set before the runtime can call the new one
+        if (void* const old = PatchImport(runtime, "ReadFile", reinterpret_cast<void*>(&RetriedReadFile))) g_original_read = reinterpret_cast<decltype(&ReadFile)>(old);
+        else std::fprintf(stderr, "[patch] FIX-GT7-905: the runtime's ReadFile was not found\n");
+    }
+    const int sockets = Socket<0>::Install("libSceNet.prx") + Socket<1>::Install("libkernel.prx");
+    std::fprintf(stderr, "[patch] FIX-GT7-905: reads into the game's memory are repeated when it is being handed to the card (%d socket calls)\n", sockets);
+}
 
 void InstallFileShareDelete() {
     if (const char* env = std::getenv("SHADGT_FILE_SHARE_DELETE"); env && env[0] == '0') {

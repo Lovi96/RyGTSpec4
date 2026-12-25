@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "ryty_vr_ab.h"
 
 namespace Vulkan::RytyVr {
 
@@ -62,7 +63,7 @@ inline bool HiddenNow(u64 hash) {
             std::fclose(file);
         }
         unsigned first = ~0u, last = 0;
-        if (const char* at = std::strstr(text, "hide=")) std::sscanf(at, "hide=%x-%x", &first, &last);
+        if (const char* at = std::strstr(text, "hide=")) if (std::sscanf(at, "hide=%x-%x", &first, &last) == 1) last = first; // (one alone is itself)
         range = u64{first} << 32 | last;
     }
     const u64 r = range.load(std::memory_order_relaxed);
@@ -74,7 +75,7 @@ inline bool LeaveProgramOut(char kind, u64 hash, u64 frame, bool scene = false) 
     static const std::vector<u64> pixel = ProgramList("SHADGT_VR_DEV_SKIP_PS");
     static const std::vector<u64> compute = ProgramList("SHADGT_VR_DEV_SKIP_CS");
     static const bool tell = std::getenv("SHADGT_VR_DEV_TELL_PROGRAMS") != nullptr;
-    if (kind == 'p' && HiddenNow(hash)) return true;
+    if (kind == 'p' && (HiddenNow(hash) || (hash != 0 && u32(hash) == Ab::Hidden()))) return true;
     if (const s32 bit = g_code_bit.load(std::memory_order_relaxed); scene && bit >= 0 && ProgramCode(hash) >> bit & 1) return true;
     const std::vector<u64>& list = kind == 'c' ? compute : pixel;
     const bool out = !list.empty() && std::ranges::find(list, hash) != list.end();

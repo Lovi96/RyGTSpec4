@@ -11,6 +11,7 @@
 #include "common/game_title.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
+#include "ryty_gpu/ryty_vr_ab.h"
 #include "ryty_gpu/ryty_vr_times.h"
 #include "video_core/renderer_vulkan/second_queue.h"
 #include "video_core/renderer_vulkan/gpu_markers.h"
@@ -31,6 +32,14 @@ char AsyncCompute::Asked() {
                    : '0';
     }();
     return asked;
+}
+
+bool AsyncCompute::DropsWaits() {
+    static const bool on = [] {
+        const char* const env = std::getenv("SHADGT_VR_DROP_WAITS");
+        return !(env && env[0] == '0');
+    }();
+    return on;
 }
 
 AsyncCompute::AsyncCompute(const Instance& instance_, Semaphore& graphics_)
@@ -62,9 +71,21 @@ u64 AsyncCompute::Submit(CommandRing& ring, const vk::CommandBuffer* slot,
     }
     ring.RecordControl([this, slot, graphics_handle, wait, side, side_wait, value](Scheduler& scheduler) {
         RYVR_TIME('y', value);
+        // PERF-GT7-852 (SHADGT_VR_DROP_WAITS=0: off): work already done is not waited for. Such a list took 0.7 to 1.3 ms at rainy
+        // Suzuka, one without a wait 0.2: the driver takes another way. Its first barrier makes visible what that work wrote.
+        u64 open_wait = wait;
+        if (wait != 0) {
+            if (!graphics.IsFree(wait)) graphics.Refresh();
+            if (graphics.IsFree(wait)) {
+                RYVR_TIME('e', value << 1);
+                if (DropsWaits() && RytyVr::Ab::Side('d')) open_wait = 0;
+            } else {
+                RYVR_TIME('e', value << 1 | 1);
+            }
+        }
         std::array<vk::SemaphoreSubmitInfo, 2> before{};
         u32 waits = 0;
-        for (const auto& [semaphore, until] : {std::pair{graphics_handle, wait}, std::pair{side, side_wait}}) {
+        for (const auto& [semaphore, until] : {std::pair{graphics_handle, open_wait}, std::pair{side, side_wait}}) {
             if (until != 0) {
                 before[waits++] = {.semaphore = semaphore, .value = until, .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
             }

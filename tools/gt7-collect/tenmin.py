@@ -1,6 +1,6 @@
 """tenmin.py: one line on the collecting races, for the 10-minute updates"""
 import re, time, os
-os.chdir(r'D:\RyGT-dev\tour'); L = [l for l in open('cur.txt').read().split('\n') if l]
+os.chdir(r'C:\gt7-collect\tour'); L = [l for l in open('cur.txt').read().split('\n') if l]
 t = open('round.log', errors='ignore').read(); rows = t.strip().split('\n')
 ok = re.findall(r'^(\S+) (r-\S+) car \d+: (\d+) new cars \((\d+) left\); race: (\d+) compiled.*?(\d+) draws left out', t, re.M)
 bad = sorted(set(re.findall(r'(r-\S+): NO RACE', t)) - {o[1] for o in ok})

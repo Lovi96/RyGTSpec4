@@ -62,6 +62,110 @@ void PipelineCache::WarmComputePipelines(std::stop_token stop) {
     LOG_INFO(Render_Vulkan, "PERF-GT7-037: warmed {} of {} compute recipes", warmed, files.size());
 }
 
+// FIX-GT7-897: see vk_driver_base_guard.h. The recipes say how to make the pipelines before the game
+// asks for any; they are made without the heap, so with bindless on (GT7 on a monitor) there is
+// nothing to ask, and the generation base.txt names is used.
+void PipelineCache::CheckDriverBase() {
+    if (!Common::IsGt7() || instance.GetVendorID() != 0x10de || instance.IsPipelineBinarySupported() ||
+        !PipelineCacheFiles::On(instance)) {
+        return;
+    }
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_CACHE_BASE_GUARD");
+        return !(env && env[0] == '0');
+    }();
+    const auto& folder = PipelineCacheFiles::detail::Folder(instance);
+    if (folder.empty()) return;
+    const auto start = std::chrono::steady_clock::now();
+    auto* const pack = PipelineCacheFiles::detail::Pack(instance);
+    const auto path = folder / "base.txt";
+    DriverBase::Contents contents;
+    {
+        std::ifstream in{path, std::ios::binary};
+        const std::string text{std::istreambuf_iterator<char>{in}, {}};
+        if (auto read = DriverBase::Decode(text)) {
+            contents = std::move(*read);
+        } else {
+            // None yet, or damaged: the files' names still tell.
+            contents.current = contents.newest = PipelineCacheFiles::detail::NewestGeneration(pack);
+        }
+    }
+    auto& generation = PipelineCacheFiles::detail::Generation();
+    generation = contents.current;
+    if (!on) {
+        LOG_WARNING(Render_Vulkan, "[cache] FIX-GT7-897: not checked (SHADGT_CACHE_BASE_GUARD=0), generation {}",
+                    contents.current);
+        return;
+    }
+
+    const auto dir = WarmComputeDir();
+    std::vector<std::string> recipes;
+    for (const auto& file : ListComputeWarmRecipes(
+             dir, fmt::format("-{:#018x}", ComputePipeline::RecipePolicy(instance, profile)))) {
+        recipes.push_back(file.filename().string());
+    }
+    std::ranges::reverse(recipes); // the smallest first: a refused one is compiled
+    const u32 was = contents.current;
+    const std::string before = DriverBase::Encode(contents);
+    std::unordered_set<u64> made;
+    u32 taken = 0, refused = 0;
+    const auto ask = [&](u32 of_generation, const std::string& recipe, u64& holds) {
+        auto answer = DriverBase::Answer::None;
+        ComputePipeline::WarmFromRecipe(
+            instance, profile, *pipeline_cache, dir / recipe, {},
+            [&](const vk::ComputePipelineCreateInfo& info) {
+                answer = PipelineCacheFiles::Ask(instance, instance.GetDevice(), info, of_generation, holds, made);
+            });
+        taken += answer == DriverBase::Answer::Taken;
+        refused += answer == DriverBase::Answer::Refused;
+        return answer;
+    };
+    const auto verdict = DriverBase::Judge(contents, recipes, ask);
+
+    const char* said = "too little to go by, as before";
+    const char* kept = nullptr; // why a loss is left as it is
+    const bool writable = pack && pack->Writable();
+    if (verdict == DriverBase::Verdict::Good) {
+        said = "the driver takes the stored pipelines";
+    } else if (verdict == DriverBase::Verdict::Back) {
+        said = "the driver takes an earlier generation's pipelines again";
+    } else if (verdict == DriverBase::Verdict::Gone) {
+        said = "the driver takes none of the stored pipelines any more (NVIDIA's own cache was emptied): "
+               "all are built once more, the older files stay";
+        // The files of GT7's 216,787 pipelines take about 11 GB.
+        std::error_code error;
+        const auto space = std::filesystem::space(folder, error);
+        if (!writable) {
+            kept = "another copy of the game writes the store";
+        } else if (error || space.available < (u64{20} << 30)) {
+            kept = "the new files need 20 GB free on the store's disk";
+        } else {
+            DriverBase::BeginGeneration(contents);
+        }
+    }
+    // A new generation only with its number on the disk: it would be begun again at every start.
+    if (const std::string after = DriverBase::Encode(contents); after != before && writable &&
+        !PipelineCacheFiles::detail::WriteWhole(path, reinterpret_cast<const u8*>(after.data()), after.size())) {
+        LOG_WARNING(Render_Vulkan, "[cache] FIX-GT7-897: {} not written", path.string());
+        if (verdict == DriverBase::Verdict::Gone && !kept) {
+            contents.current = was;
+            kept = "base.txt can't be written";
+        }
+    }
+    if (kept) {
+        said = "the driver takes none of the stored pipelines any more, but nothing is built anew; the files stay "
+               "as they are and the next start checks again";
+        PipelineCacheFiles::detail::KeepRefused() = true;
+    }
+    generation = contents.current;
+    if (contents.current != was && verdict == DriverBase::Verdict::Gone) {
+        SetPrecompileReason("NVIDIA's shader cache was emptied: all shaders are built once more");
+    }
+    LOG_WARNING(Render_Vulkan, "[cache] FIX-GT7-897: {}{}{}{}; {} taken, {} refused, generation {} (was {}), {:.0f} ms",
+                said, kept ? " (" : "", kept ? kept : "", kept ? ")" : "", taken, refused, contents.current, was,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+}
+
 // A pause the destructor can cut short (the thread is joined with the cache).
 static void SleepUnlessStopped(std::stop_token stop, std::chrono::milliseconds total) {
     using namespace std::chrono_literals;

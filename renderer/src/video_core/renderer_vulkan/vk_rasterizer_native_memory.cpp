@@ -249,6 +249,10 @@ bool NativeRenderer::InlineWrite(VAddr address, std::span<const u8> data) {
     if (!found) {
         return false;
     }
+    NoteGpuWrite(frame, address, data.size()); // PERF-GT7-885: a page is no longer taken as a whole, so what follows would copy the old bytes
+    DropGathers(address, data.size());
+    NoteGraphicsUse(address, data.size()); // PERF-GT7-888
+    AsyncWaitsFor(r.scheduler.CurrentTick());
     Stream& s = Begin();
     WriteAfterSide(address, data.size()); // PERF-SGT-496
     WritebacksBefore(address, data.size()); // PERF-GT7-044
@@ -383,6 +387,9 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
     const size_t mirrors_before = mirrors.size();
     DropMirrors(address, size, mirror_reason); // NAT-150
     dropped += u32(mirrors_before - mirrors.size());
+    if (!narrow_granules.empty()) { // PERF-GT7-880: something else may be mapped there next
+        std::erase_if(narrow_granules, [&](const auto& one) { return one.first << 16 < address + size && (one.first + 1) << 16 > address; });
+    }
     {
         std::scoped_lock pending_lock{region_dirty_mutex}; // FIX-173
         // PERF-SGT-334: these tables are keyed by page (or 64 KB chunk) addresses, so the keys

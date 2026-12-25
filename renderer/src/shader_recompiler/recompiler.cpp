@@ -266,6 +266,23 @@ bool HasLegacyMad(std::span<const u32> code) {
     return false;
 }
 
+bool HasHighUnsignedCompareConstant(std::span<const u32> code) {
+    using namespace Gcn;
+    GcnCodeSlice slice(code.data(), code.data() + code.size());
+    GcnDecodeContext decoder;
+    while (!slice.atEnd()) {
+        const GcnInst inst = decoder.decodeInstruction(slice);
+        if (inst.opcode >= Opcode::S_CMPK_EQ_U32 && inst.opcode <= Opcode::S_CMPK_LE_U32 &&
+            inst.control.sopk.simm < 0) {
+            return true;
+        }
+        if (inst.opcode == Opcode::S_ENDPGM) {
+            break;
+        }
+    }
+    return false;
+}
+
 bool HasSdwaCompareDestination(std::span<const u32> code) {
     using namespace Gcn;
     GcnCodeSlice slice(code.data(), code.data() + code.size());
@@ -325,7 +342,7 @@ bool HasEmptyScopeBeforeElse(std::span<const u32> code) {
 // had more than 694 instances; one with 4096 or more, 4194304 indices or some 16.8 million in all now has none.
 // SHADGT_LIMIT_DRAW_COUNTS=<n>: the limit, 0 = none.
 static void LimitDrawCounts(IR::Program& program, const Info& info) {
-    if (info.pgm_hash != 0x542d1c1c || !Common::IsGt7()) return;
+    if ((info.pgm_hash != 0x542d1c1c && info.pgm_hash != 0x850c97f9) || !Common::IsGt7()) return;
     static const u32 limit = [] {
         const char* env = std::getenv("SHADGT_LIMIT_DRAW_COUNTS");
         return env && *env ? std::min(static_cast<u32>(std::strtoul(env, nullptr, 0)), 65536u) : 4096u;
@@ -346,6 +363,54 @@ static void LimitDrawCounts(IR::Program& program, const Info& info) {
                                                 ir.CompositeExtract(data, 2), ir.CompositeExtract(data, 3)));
         }
     }
+}
+
+// FIX-GT7-894: GT7's cs 0x850c97f9 copies a list whose length it reads from memory, in two loops with barriers in them. Lengths of
+// some 96 were seen; with anything else in that place (a float, say) it goes round for millions of turns and the card is lost, as
+// at SUGO on 2026-12-23 with a half-finished build. A list of more than 4096 counts as empty now. SHADGT_LOOP_LIMITS=0: off.
+static void LimitListCounts(IR::Program& program, const Info& info) {
+    if (info.pgm_hash != 0x850c97f9 || !Common::IsGt7()) return;
+    if (const char* env = std::getenv("SHADGT_LOOP_LIMITS"); env && env[0] == '0') return;
+    const auto is = [](const IR::Value& value, const IR::Inst* inst) { return !value.IsImmediate() && value.Inst() == inst; };
+    IR::Inst* count = nullptr;
+    for (IR::Block* block : program.blocks) {
+        for (IR::Inst& inst : *block) {
+            if (inst.GetOpcode() != IR::Opcode::SLessThan32 || inst.Arg(0).IsImmediate() || inst.Arg(1).IsImmediate()) continue;
+            if (inst.Arg(0).Inst()->GetOpcode() != IR::Opcode::Phi) continue;
+            IR::Inst* const bound = inst.Arg(1).Inst();
+            if (count && count != bound) { // two different ones: not the program this was written for
+                LOG_WARNING(Render_Recompiler, "FIX-GT7-894: 0x850c97f9 looks different, its loops keep their counts");
+                return;
+            }
+            count = bound;
+        }
+    }
+    for (IR::Block* block : program.blocks) {
+        for (auto it = block->begin(); count && it != block->end(); ++it) {
+            if (&*it != count) continue;
+            ++it;
+            while (it != block->end() && it->GetOpcode() == IR::Opcode::Phi) ++it; // nothing goes between them
+            IR::IREmitter ir{*block, it};
+            IR::U32 length{IR::Value{count}};
+#ifdef RYGT_VR_DEV
+            if (std::getenv("RYGT_TEST_LIST_COUNT")) length = ir.Imm32(0x3f800000u); // what a float there would do
+#endif
+            const IR::U32 limited{ir.Select(ir.ILessThan(length, ir.Imm32(4097u), false), length, ir.Imm32(0u))};
+            u32 uses = 0;
+            for (IR::Block* other : program.blocks) {
+                for (IR::Inst& inst : *other) {
+                    const IR::Opcode op = inst.GetOpcode();
+                    if (op != IR::Opcode::SLessThan32 && op != IR::Opcode::SGreaterThan32 && op != IR::Opcode::UGreaterThan32) continue;
+                    for (size_t arg = 0; arg < 2; ++arg) {
+                        if (is(inst.Arg(arg), count)) inst.SetArg(arg, limited), ++uses;
+                    }
+                }
+            }
+            LOG_WARNING(Render_Recompiler, "FIX-GT7-894: 0x850c97f9: {} comparisons with a limited count", uses);
+            return;
+        }
+    }
+    LOG_WARNING(Render_Recompiler, "FIX-GT7-894: 0x850c97f9: no count found");
 }
 
 #ifndef NDEBUG
@@ -563,6 +628,7 @@ IR::Program TranslateProgramBack(FrontendHandle state) {
     Shader::Optimization::LowerWave64BallotPass(program, runtime_info, profile);
     Shader::Optimization::LowerHardwareIntrinsics(program);
     LimitDrawCounts(program, info);
+    LimitListCounts(program, info);
     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
     Shader::Optimization::DeadCodeEliminationPass(program);
  #ifndef NDEBUG

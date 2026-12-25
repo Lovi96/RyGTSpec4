@@ -39,6 +39,7 @@
 #include "imgui/friends_layer.h"
 #include "imgui/invitation_prompt_layer.h"
 #include "imgui/shadnet_notifications_layer.h"
+#include "video_core/buffer_cache/import_hold.h"
 
 namespace {
 
@@ -1086,6 +1087,7 @@ void AddressSpace::Protect(VAddr virtual_addr, u64 size, MemoryPermission perms)
     // next, so protect each committed region of the range on its own. When the range is known to
     // be mapped, try it whole and then in 16 KB pieces (Ryty's view size) before asking Windows
     // where each region ends.
+    const VideoCore::ImportHold::Watching import_hold{virtual_addr, virtual_addr + size}; // FIX-GT7-905
     Vulkan::SnapshotLease::ProtectionTransition protection_transition{virtual_addr, size};
     if (const auto clamp = Vulkan::SnapshotLease::published_clamped_protection.load(
             std::memory_order_acquire)) {

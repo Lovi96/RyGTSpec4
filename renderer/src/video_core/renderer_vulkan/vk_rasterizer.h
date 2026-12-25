@@ -373,6 +373,8 @@ public:
     /// registers are the last draw job's but for user data. ~0: not in a draw job.
     static bool RepeatsDraws();
     static bool ChecksRepeats();
+    static bool RepeatsLetters(); ///< PERF-GT7-879
+    static bool RepeatsHulls();
     /// FIX-GT7-763 (recorder's thread): called once the command thread has done all that is recorded so far
     /// and the card the compute lists among it (FIX-GT7-764).
     void AfterReplay(void (*call)(u64), u64 number);
@@ -392,6 +394,11 @@ public:
     }
 
     void Draw(bool is_indexed, u32 index_offset = 0, bool world_hud = false);
+#ifdef RYTY_GPU
+    /// PERF-GT7-837: an indexed draw the command thread knows for the other eye's of the one before, into that
+    /// one's command; false: nothing was done, Draw it is.
+    bool JoinNext(u32 index_offset);
+#endif
     void DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 size, u32 max_count,
                       VAddr count_address, u16 vertex_sgpr_offset, u16 instance_sgpr_offset);
 

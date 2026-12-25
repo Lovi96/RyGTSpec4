@@ -15,7 +15,7 @@
 //
 // RYGT_WHEEL_SMOOTH=0: off, libScePad's own handling.
 // DIAG-GT7-450: RYGT_WHEEL_TRACE=<file>: every report, wheel read and force played, with its time (Record).
-// DIAG-GT7-450: RYGT_WHEEL_FAKE=<file>: a driver for tests (Fake).
+// DIAG-GT7-450: RYGT_WHEEL_FAKE=<file>: a driver for tests (Fake). FIX-GT7-895: RYGT_TEST_BRAKE_STEP=1: its brake jumps.
 // DIAG-GT7-450: RYGT_WHEEL_DRY=1: no force can reach a wheel: every effect made in this process is a stand-in that only records.
 // Once that is proven to hold, the wheel's name is given to SDL2, so the whole path can be tested with nobody at the wheel.
 
@@ -135,6 +135,8 @@ int PS4_SYSV_ABI OutputHook(u64 handle, u64 id, u64 report, u64 length) {
 
 /// The file holds "<gas 0-1> <brake 0-1> <degrees> <seconds a swing takes> <degrees to hold>" and is read again twice a second;
 /// the wheel goes to a new swing over a second. An empty file: nobody drives.
+/// FIX-GT7-895 (RYGT_TEST_BRAKE_STEP=1): the brake jumps to its new value at once, so that a recording shows how fast the game lets
+/// it go; smoothed over 0.3 s like the others it is always slower than that.
 void Fake(u8* data) {
     static const char* const path = std::getenv("RYGT_WHEEL_FAKE");
     if (!path || !*path) return;
@@ -156,6 +158,8 @@ void Fake(u8* data) {
     last = now;
     if (!there) return;
     for (int i = 0; i < 5; ++i) have[i] += (want[i] - have[i]) * (1.0f - std::exp(-dt / 0.3f));
+    static const bool brake_jumps = Set("RYGT_TEST_BRAKE_STEP");
+    if (brake_jumps) have[1] = want[1];
     phase += dt / std::max(have[3], 0.1f);
     const float degrees = have[4] + have[2] * float(std::sin(phase * 6.283185307));
     const auto pedal = [](float v) { return u16(0xffff - u32(3276.0f + std::clamp(v, 0.0f, 1.0f) * 62259.0f)); };

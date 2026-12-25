@@ -28,6 +28,15 @@ bool NativeRenderer::PolledFrameTexture(VAddr address, u64 size) {
 /// FIX-194: written ranges up to this size have their recently CPU-written pages written back.
 constexpr u64 MaxRegionWriteback = 4_MB;
 
+/// FIX-GT7-862 (SHADGT_PERFRAME_LOOK_AGAIN=0: as before)
+static bool PerFrameLooksAgain() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_PERFRAME_LOOK_AGAIN");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
 void NativeRenderer::NotePerFrameRange(VAddr address, u64 size) {
     // The unbounded reads end where the per-frame memory does: one that starts in it and ends past
     // its end shows how far it goes now.
@@ -54,6 +63,24 @@ void NativeRenderer::NotePerFrameRange(VAddr address, u64 size) {
             const VAddr next = r.memory->MappedAreaEnd(mapped, limit + 1);
             if (next <= mapped) break;
             mapped = next;
+        }
+#ifdef RYGT_VR_DEV
+        if (static const char* const hole = std::getenv("RYGT_TEST_PERFRAME_HOLE"); hole) { // FIX-GT7-862: as if not mapped yet, for so many frames
+            static const u64 until = frame + std::strtoull(hole, nullptr, 10);
+            if (frame < until) mapped = end;
+        }
+#endif
+        // FIX-GT7-862: the game maps it in blocks of 2 MB on several threads. What it asks for may lie in a block that came before
+        // the one in front of it. It belongs to this memory all the same: a region made there grew over its neighbours, half of the
+        // culling's tables were in it (150 pages back a job, half the pictures, one start of a hundred at SUGO), and when the end
+        // was known at last, what was written went to the per-frame copy while reads still took the region.
+        if (address >= mapped && PerFrameLooksAgain()) {
+            for (VAddr next = address; next <= limit;) {
+                next = r.memory->MappedAreaEnd(next, limit + 1);
+                if (next <= mapped) break;
+                mapped = next;
+            }
+            mapped = std::min(mapped, limit);
         }
         if (mapped > end && mapped <= limit && address < mapped) {
             g_per_frame_end.store(mapped, std::memory_order_relaxed);
@@ -100,6 +127,19 @@ void NativeRenderer::NotePerFrameRegion(const Region& region) {
     // next work binds anything. A region reaching out of the per-frame memory stays (its bytes
     // outside it exist only there).
     const VAddr begin = PerFrameListed().first;
+    // FIX-GT7-862: one that reaches past the end known so far shows that the memory goes on, if it does.
+    if (begin != 0 && region.begin >= begin && region.end > PerFrameEnd() && PerFrameLooksAgain()) {
+        NotePerFrameRange(region.end - 1, 1);
+    }
+#ifdef RYGT_VR_DEV
+    if (static u32 told = 0; begin != 0 && region.end > begin && region.begin < PerFrameEnd() && told < 400) { // FIX-GT7-862
+        if (++told % 20 == 1) {
+            std::fprintf(stderr, "[per-frame] region %llx-%llx, memory %llx-%llx, frame %llu, due %d\n", (unsigned long long)region.begin,
+                         (unsigned long long)region.end, (unsigned long long)begin, (unsigned long long)PerFrameEnd(), (unsigned long long)frame,
+                         int(per_frame_drop_due));
+        }
+    }
+#endif
     if (begin != 0 && region.begin >= begin && region.end <= PerFrameEnd()) {
         per_frame_drop_due = true;
     }
@@ -255,16 +295,17 @@ static void WaitForTick(Scheduler& scheduler, u64 tick) { // FIX-GT7-459
     scheduler.Wait(tick);
 }
 
-PerFrameShadow* NativeRenderer::FrameShadow(VAddr address) {
+PerFrameCopies* NativeRenderer::FrameShadow(VAddr address) {
     if (PerFrameShadow::Mode() == 0) return nullptr;
     const VAddr begin = PerFrameListed().first;
     if (begin == 0 || address < begin || address >= PerFrameEnd()) return nullptr;
     // Never freed: submitted work may still read it when the game quits.
-    static PerFrameShadow* const shadow = [&] {
+    static PerFrameCopies* const shadow = [&] {
         const char* env = std::getenv("SHADGT_GT7_FRAME_COPY_THREAD"); // PERF-GT7-304, 0: the recorder copies
-        auto* const made = new PerFrameShadow(r.instance, begin,
-                                              env && env[0] == '0' ? nullptr : r.scheduler.CommandThreadRing(),
-                                              r.scheduler, *r.scheduler.GetWorkSemaphore(), WaitForTick);
+        auto* const made = new PerFrameCopies(begin, [&] {
+            return new PerFrameShadow(r.instance, begin, env && env[0] == '0' ? nullptr : r.scheduler.CommandThreadRing(), r.scheduler,
+                                      *r.scheduler.GetWorkSemaphore(), WaitForTick);
+        });
         static Semaphore* const gpu = r.scheduler.GetWorkSemaphore(); // DIAG-GT7-460
         CardWrites::g_done_tick = [] { // a lost device may say that all is done, or more
             const u64 done = gpu->KnownGpuTick();
@@ -643,7 +684,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
                 Ctx().last_bound = Bound::InPlace;
                 if (!write && !in_async) RytyVr::Early::Note(RytyVr::Early::Listed);
                 if (write) {
-                    DropMirrors(address, size); // NAT-150: the GPU writes guest memory there
+                    DropMirrorsCardWrites(address, size); // NAT-150: the GPU writes guest memory there
                 } else if (!mirror) {
                     Ctx().memo_kind = MemoKind::InPlace; // OPT-003
                 }
@@ -727,7 +768,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
     }
     Ctx().last_bound = Bound::InPlace;
     if (write) {
-        DropMirrors(address, size); // NAT-150: the GPU writes guest memory there
+        DropMirrorsCardWrites(address, size); // NAT-150: the GPU writes guest memory there
     }
     if (auto* direct = r.buffer_cache.GetDirectMemory();
         direct && direct->EnsureImported(address, size)) {

@@ -673,7 +673,12 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     selected.vertices.number = 0; // PERF-SGT-491
     std::unique_lock lk{pipeline_cache.LookupMutex()};
     refreshed = {};
-    if (repeats && same_key && last_selection.pipeline && RepeatSelection(selected, other_textures)) { // PERF-GT7-384
+    bool again = repeats && same_key && last_selection.pipeline && RepeatSelection(selected, other_textures); // PERF-GT7-384
+    if (again && regs.stage_enable.hs_en) { // PERF-GT7-879: the constants a hull shader is made for lie in memory, looked at below
+        again = false;
+        other_textures = true;
+    }
+    if (again) {
         selected.repeats = true;
         if (ChecksRepeats()) {
             static u64 checked = 0, wrong = 0;
@@ -746,8 +751,9 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     selected.other_textures = other_textures && selected.pipeline && selected.pipeline == pipeline_before; // PERF-GT7-389
     selected.other_pictures = true; // PERF-GT7-768: the tables were read again since they were compared
     last_selection.pipeline = nullptr;
-    if (RepeatsDraws() && selected.pipeline && !quad_list && !regs.stage_enable.hs_en &&
-        !regs.stage_enable.gs_en) { // PERF-GT7-384
+    if (RepeatsDraws() && selected.pipeline && !quad_list &&
+        (!regs.stage_enable.hs_en || (!indirect && RepeatsHulls())) &&
+        (!regs.stage_enable.gs_en || (!indirect && RepeatsLetters()))) { // PERF-GT7-384
         const auto& stages = selected.pipeline->CanonicalStages();
         for (u32 stage = 0; stage < Shader::MaxStageTypes; ++stage) {
             last_selection.rules[stage] = nullptr;

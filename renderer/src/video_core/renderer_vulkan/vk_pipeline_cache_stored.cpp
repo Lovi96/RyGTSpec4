@@ -126,7 +126,7 @@ PipelineCache::StoredListing PipelineCache::ReadStoredListing(u64 pgm_hash,
         return hashes;
     }();
     // FIX-GT7-460: the store's copy may be from before the limit; it is small and translated once a session.
-    if (std::ranges::find(retranslate, pgm_hash) != retranslate.end() || (pgm_hash == 0x542d1c1c && Common::IsGt7())) {
+    if (std::ranges::find(retranslate, pgm_hash) != retranslate.end() || ((pgm_hash == 0x542d1c1c || pgm_hash == 0x850c97f9) && Common::IsGt7())) {
         return listing;
     }
     u32 missing = 0;

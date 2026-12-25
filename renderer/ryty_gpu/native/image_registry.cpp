@@ -38,6 +38,7 @@ bool RytyWideScene(); // WIDE-001 (ryty_game_patch.cpp)
 #include <deque>
 #include <functional>
 #include <thread>
+#include <boost/container/small_vector.hpp>
 #include <xxhash.h>
 #include "common/thread.h"
 
@@ -1143,6 +1144,50 @@ void ImageRegistry::UnindexEntry(ImageEntry& entry) {
     }
 }
 
+void ImageRegistry::LinkThrough(ImageEntry& made, ImageEntry& part, const SourcePlace& place) {
+    if (!part.drawn_in_place) return;
+    if (place.blocks) {
+        part.levels_apart = true;
+        return;
+    }
+    boost::container::small_vector<SourceLink, 2> wholes;
+    {
+        std::scoped_lock lock{part.sources_mutex};
+        for (const auto& link : part.sources) {
+            if (link.source != &made && link.source->drawn_in_place) wholes.push_back(link);
+        }
+    }
+    for (const SourceLink& in : wholes) {
+        ImageEntry* const whole = in.source;
+        const SourcePlace& at = in.place;
+        const SourcePlace through{place.mip, place.layer, place.width, place.height, at.src_mip + place.src_mip, at.src_layer + place.src_layer};
+        // Where that texture has more layers to give than the target, they have to lie in memory as those of `made` do.
+        const auto layers = [](const ImageEntry& entry, s32 from) { return s32(std::max<u32>(entry.info.resources.layers, 1)) - from; };
+        const auto stride = [](const ImageEntry& entry, s32 mip) {
+            return entry.info.mips_layout[mip].size / std::max<u32>(entry.info.resources.layers, 1);
+        };
+        const s32 room = layers(made, place.layer);
+        if (std::min(layers(*whole, through.src_layer), room) > std::min(layers(part, place.src_layer), room) &&
+            stride(*whole, through.src_mip) != stride(made, place.mip)) {
+            part.levels_apart = true;
+            continue;
+        }
+        {
+            std::scoped_lock lock{made.sources_mutex};
+            if (std::ranges::any_of(made.sources, [&](const SourceLink& link) {
+                    return link.source == whole && link.place.mip == through.mip && link.place.layer == through.layer &&
+                           link.place.src_mip == through.src_mip && link.place.src_layer == through.src_layer;
+                })) {
+                continue;
+            }
+            made.sources.push_back({whole, through});
+        }
+        made.sources_dirty.store(true, std::memory_order_relaxed);
+        std::scoped_lock lock{whole->sources_mutex};
+        if (std::ranges::find(whole->dependents, &made) == whole->dependents.end()) whole->dependents.push_back(&made);
+    }
+}
+
 void ImageRegistry::LinkTarget(ImageEntry& target) {
     // NAT-104: textures made before this target over its memory may be made of it.
     const VAddr begin = target.info.guest_address;
@@ -1204,8 +1249,11 @@ void ImageRegistry::LinkTarget(ImageEntry& target) {
                 whole->sources.push_back({part, place});
             }
             whole->sources_dirty.store(true, std::memory_order_relaxed);
-            std::scoped_lock part_lock{part->sources_mutex};
-            part->dependents.push_back(whole);
+            {
+                std::scoped_lock part_lock{part->sources_mutex};
+                part->dependents.push_back(whole);
+            }
+            LinkThrough(*whole, *part, place); // PERF-GT7-869
             if (++stats.target_parts <= 600) {
                 LOG_INFO(Render_Vulkan, "FIX-197: target {:#x} {}x{} (fmt {}) is mip {} layer {} "
                          "of target {:#x} {}x{} mips {} layers {} (fmt {})",
@@ -1298,8 +1346,11 @@ void ImageRegistry::LinkTexture(ImageEntry& texture) {
                     texture.sources.push_back({&other, place});
                 }
                 texture.sources_dirty.store(true, std::memory_order_relaxed);
-                std::scoped_lock target_lock{other.sources_mutex};
-                other.dependents.push_back(&texture);
+                {
+                    std::scoped_lock target_lock{other.sources_mutex};
+                    other.dependents.push_back(&texture);
+                }
+                LinkThrough(texture, other, place); // PERF-GT7-869
                 return;
             }
 #ifndef NDEBUG

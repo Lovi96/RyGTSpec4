@@ -17,6 +17,9 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
 #include <vector>
 #include <fmt/ranges.h>
 
@@ -513,6 +516,40 @@ bool WindowOutputsHdr10(const Frontend::WindowSDL& window) {
 #endif
 }
 
+/// FIX-GT7-898 (SHADGT_DRIVER_CACHE_DIR=<folder>, or that folder as the only line of driver-cache.txt beside the stored shaders; SHADGT_DRIVER_CACHE_DIR=0:
+/// off): NVIDIA's driver keeps its own cache of shaders there, not under %LOCALAPPDATA%\\NVIDIA. It takes our stored pipelines only while the cache they were
+/// made beside is still there (PERF-GT7-865), and in the usual place a full disk or a cleaning tool empties it. Known from a test (617.42): the driver obeys
+/// __GL_SHADER_DISK_CACHE_PATH, and it begins anew when the files in the folder were copied there. So a store and its folder stay together, where they were made.
+static void UseOwnDriverCache() {
+#ifdef _WIN32
+    if (!Common::IsGt7()) return;
+    std::string folder;
+    if (const char* const env = std::getenv("SHADGT_DRIVER_CACHE_DIR"); env && *env) {
+        if (env[0] == '0' && env[1] == 0) return;
+        folder = env;
+    } else if (std::ifstream file{Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / "driver-cache.txt"}) {
+        std::getline(file, folder);
+        while (!folder.empty() && (folder.back() == '\r' || folder.back() == ' ')) folder.pop_back();
+    }
+    if (folder.empty()) return;
+    if (GetModuleHandleW(L"nvoglv64.dll") != nullptr) { // the OpenXR runtime or a layer had it loaded: it has read its settings
+        LOG_WARNING(Render_Vulkan, "FIX-GT7-898: the driver is loaded already, its cache stays in the usual place");
+        return;
+    }
+    const std::filesystem::path path{reinterpret_cast<const char8_t*>(folder.c_str())};
+    std::error_code ec;
+    std::filesystem::create_directories(path, ec);
+    if (ec) {
+        LOG_WARNING(Render_Vulkan, "FIX-GT7-898: {} can't be used: {}", folder, ec.message());
+        return;
+    }
+    SetEnvironmentVariableW(L"__GL_SHADER_DISK_CACHE", L"1");
+    SetEnvironmentVariableW(L"__GL_SHADER_DISK_CACHE_PATH", path.c_str());
+    SetEnvironmentVariableW(L"__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", L"1");
+    LOG_WARNING(Render_Vulkan, "FIX-GT7-898: the driver's own cache is kept in {}", folder);
+#endif
+}
+
 vk::UniqueInstance CreateInstance(const Frontend::WindowSDL& window, bool enable_validation,
                                   bool enable_crash_diagnostic, s32 physical_device_index,
                                   std::string_view device_uuid) {
@@ -546,6 +583,7 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
     setenv("VK_DRIVER_FILES", icd_path.c_str(), true);
 #endif
 
+    UseOwnDriverCache();
     static vk::detail::DynamicLoader dl;
 #ifdef RYTY_GPU
     // ryGT: with DLSS frame generation on, Streamline's interposer stands in for vulkan-1.dll.

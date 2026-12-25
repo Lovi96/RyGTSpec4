@@ -136,15 +136,19 @@ void Rasterizer::NoteAsyncWait(VAddr address) {
     if (!native || native->AsyncQueueNow() == 0) {
         return;
     }
-    std::scoped_lock lk{deferred_fences_mutex};
-    for (const VAddr start : {address, address - sizeof(u32)}) {
-        if (const auto it = graphics_fence_ticks.find(start); it != graphics_fence_ticks.end()) {
-            native->AsyncWaitsFor(it->second.second);
-        }
-        if (const auto it = pending_fence_side.find(start); it != pending_fence_side.end()) { // PERF-SGT-496
-            native->AsyncAfterSide(it->second.value);
+    u64 side = 0;
+    {
+        std::scoped_lock lk{deferred_fences_mutex};
+        for (const VAddr start : {address, address - sizeof(u32)}) {
+            if (const auto it = graphics_fence_ticks.find(start); it != graphics_fence_ticks.end()) {
+                native->AsyncWaitsFor(it->second.second);
+            }
+            if (const auto it = pending_fence_side.find(start); it != pending_fence_side.end()) { // PERF-SGT-496
+                side = std::max(side, it->second.value);
+            }
         }
     }
+    if (side != 0) native->AsyncAfterSide(side); // not under that lock: it may send a list out (FIX-GT7-891)
 #endif
 }
 
