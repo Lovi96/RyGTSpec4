@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // FEAT-GT7-317 (SHADGT_RACE_RATE): the arithmetic of a GT7 race with 30 to 240 pictures a second instead of
-// the game's own 60, each of which shows a race step of its own. The hooks that need it are in
-// gt7_race_rate.inl; nothing here knows the game, so tests/test_gt7_race_clock.cpp runs all of it.
+// the game's own 60, each of which shows a race step of its own, and of GT Sport's (FEAT-GTS-536). The hooks that
+// need it are in race_rate_frames.inl and the games' own files beside it; nothing here knows a game, so
+// tests/test_gt7_race_clock.cpp runs all of it.
 
 #pragma once
 

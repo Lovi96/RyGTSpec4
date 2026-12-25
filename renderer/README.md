@@ -92,6 +92,14 @@ which the RyGT launcher sets from GT7's options (and its Advanced page, per game
   races stay at 60, and `SHADGT_FPS_LOCK` does not hold such a race. A diagnostics build compares it
   with the game's own 60 in one race: `SHADGT_DIAG_RACE_RATE=20` lets them take turns of 20 s and
   logs the race clock, pictures and steps per second of each.
+- Race rate in GT Sport (FEAT-GTS-536, the same `SHADGT_RACE_RATE` and `SHADGT_DIAG_RACE_RATE`, the
+  launcher's Race frame rate above 60; experimental, GT Sport 1.69): as in GT7, whose predecessor it is,
+  and with the same limits. Its pictures come about the same way (`race_rate_frames.inl`), and the
+  driveline, contacts, the turn away from a wall, the rate a slide begins with, the pedals of buttons
+  and sticks, counters, lap times, replays and ghosts are corrected as there. Where GT7 asks how many
+  steps 1/60 s has, GT Sport takes a step for 1.001/60 s in some sixty places of its physics; those get
+  the length of the race's steps. The computer's drivers and the race's rules (positions, laps, flags,
+  penalties) count in steps throughout and keep to 60 a second, once with each tick of the race's clock.
 
 ## Build
 
