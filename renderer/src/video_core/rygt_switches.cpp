@@ -804,6 +804,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_GT7_NO_SPECTATORS|flag|Rendering workarounds|off|1 = on; the Graphics page's Spectators sets it|GT7: tracks load without the crowds in the stands and along the track, which cost CPU and GPU time (FEAT-GT7-322).",
     "RYGTSW1|SHADGT_DEBUG_SETTINGS|flag|Runtime|off|1 (first char) = on|GT7 1.73: shows the game's Settings > Debug tab (tickets, cars...) as 1.71's former Debug Settings patch did; in-race debug menus stay hidden.",
     "RYGTSW1|SHADGT_GT7_SKIP_INTRO|flag|Runtime|on|0 = off|GT7 1.73: skips the PlayStation Studios clip and the opening movie, and a new save skips the first-start Music Rally (FEAT-GT7-311).",
+    "RYGTSW1|SHADGT_GT7_SKIP_GRID_SHOWCASE|flag|Runtime|on|0 = off|GT7: any button skips the cameras that show the grid before a Power Pack race (FEAT-GT7-341).",
     "RYGTSW1|SHADGT_DEBUG_MENU|flag|Runtime|on|0 = off|Keeps the quick-menu Debug Menu button and the Replays 'Export this Video' entry (GTS-013/016). 0 hides them.",
     "RYGTSW1|SHADGT_DECALS|flag|Runtime|on|0 = off|Copies custom decals from the decals folder next to the exe into the game's decal cache (GTS-006). 0 turns it off.",
     "RYGTSW1|SHADGT_FAST_CIPHER|flag|Runtime|on|0 = off; GT7 only, applied when the code bytes match and the self-test passes|GT7: faster AVX2/SSE decryption of game files, cutting load times (PERF-GT7-113). 0 uses the game's own code.",
