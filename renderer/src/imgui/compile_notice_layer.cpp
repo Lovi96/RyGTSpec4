@@ -38,7 +38,7 @@ bool Enabled() {
     return on;
 }
 
-// FEAT-GT7-340: GT4's menu tunes made so far, and all of them; libSceAjm.prx, which makes them, tells.
+// FEAT-GT7-340: GT4's tunes made so far, and all of them; libSceAjm.prx, which makes them, tells.
 std::atomic<u32> g_music_done{0}, g_music_total{0};
 
 class CompileNoticeUI final : public ImGui::Layer {
@@ -117,7 +117,7 @@ void CompileNoticeUI::Draw() {
     }
     char text[96];
     if (!compiling && !pack) {
-        std::snprintf(text, sizeof(text), "Converting GT4's menu music  %u / %u", music_done, music_total);
+        std::snprintf(text, sizeof(text), "Converting GT4's music  %u / %u", music_done, music_total);
     } else if (!compiling) {
         std::snprintf(text, sizeof(text), "Compiling shader pack  %u / %u",
                       Vulkan::CompilePack::g_done.load(std::memory_order_relaxed),
