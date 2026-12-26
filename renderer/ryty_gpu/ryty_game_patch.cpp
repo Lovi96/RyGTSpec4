@@ -6053,6 +6053,7 @@ std::atomic<bool> g_gt7_race_hook_installed{false};
 std::atomic<u64> g_gt7_org_race_ms{0};
 std::atomic<u64> g_gt7_org_race_calls{0}; // FEAT-GT7-300
 std::atomic<bool> g_gt7_race_on_track{false}; // FEAT-GT7-300: GAME-006's race, pauses included
+std::atomic<bool> g_gt7_race_before_start{false}; // FIX-GT7-339
 
 // GAME-006: the race runs, from its start countdown (3-2-1, or a rolling start's start) to its
 // finish: the time the player drives. Both games keep it in the race's context P (the race
@@ -6421,6 +6422,8 @@ void PS4_SYSV_ABI Gt7OrgRaceHook(void* self) {
         const bool running = open && (t.requested != 0 || t.started != 0) && t.type != 3 && !paused;
         g_gt7_race_on_track.store(open && (t.requested != 0 || t.started != 0) && t.type != 3,
                                   std::memory_order_relaxed);
+        // FIX-GT7-339: phase 2 is a finished race, whose other cars may still be on their last lap.
+        g_gt7_race_before_start.store(!t.requested && !t.started && t.phase != 2, std::memory_order_relaxed);
         g_gt7_race_paused.store(open && paused && t.type != 3 && (t.requested || t.started),
                                 std::memory_order_relaxed);
         g_gt7_offline_race.store(open && (t.requested || t.started) && t.type != 3 && !online,
@@ -10891,6 +10894,11 @@ u64 RytyGt7RaceFrames() {
 // race module's last frame (RytyGt7RaceFrames).
 bool RytyGt7RaceOnTrack() {
     return g_gt7_race_on_track.load(std::memory_order_relaxed);
+}
+// FIX-GT7-339: a race's session is there, its countdown is not (the loading, the showing of the grid). False too where
+// no hook reads the race's state.
+bool RytyGt7RaceBeforeStart() {
+    return RytyRaceStartSignal() && g_gt7_race_before_start.load(std::memory_order_relaxed);
 }
 bool RytyGt7RaceHookInstalled() {
     return g_gt7_race_hook_installed.load(std::memory_order_relaxed);

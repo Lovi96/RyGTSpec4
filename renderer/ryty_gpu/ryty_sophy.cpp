@@ -40,6 +40,10 @@
 #include "ryty_gpu/ryty_sophy.h"
 #include "ryty_gpu/ryty_vr_places.h"
 
+namespace Vulkan {
+bool RytyGt7RaceBeforeStart(); // FIX-GT7-339, ryty_game_patch.cpp
+}
+
 namespace RytySophy {
 namespace {
 
@@ -401,6 +405,7 @@ struct Racing {
     bool asked_for_race = false;
     bool driving = false;        // command entries are in use
     std::vector<int> driven;     // the cars whose entries are in use
+    std::vector<int> named;      // the cars whose names are marked
     double last_frame = 0.0, since_decision = 0.0, last_answer = 0.0;
     float last_position[3] = {};
     bool told_no_track = false;
@@ -459,12 +464,18 @@ void MarkName(int car, bool on) {
     }
 }
 
+void SignName(int car) {
+    MarkName(car, true);
+    if (std::find(r.named.begin(), r.named.end(), car) == r.named.end()) r.named.push_back(car);
+}
+
 // Gives the cars back to the game's own drivers.
 void Release() {
+    for (int car : r.named) MarkName(car, false);
+    r.named.clear();
     if (!r.driving) return;
     r.driving = false;
     g_driven_count.store(0, std::memory_order_relaxed);
-    for (int car : r.driven) MarkName(car, false);
     if (!Readable(r.records, kCommandsOn + 1)) return;
     for (int car : r.driven) {
         ClearEntry(r.records, car);
@@ -589,6 +600,18 @@ void OnFrame() {
     if (!ready) return;
 
     const u8* states = reinterpret_cast<const u8*>(records + kStates);
+    // FIX-GT7-339: before the countdown the cars are the game's, as on the PS5. She was given them as soon as the race was
+    // loaded, and revved and steered them on the grid while the cameras still showed it. The names have her sign already.
+    if (Vulkan::RytyGt7RaceBeforeStart()) {
+        if (r.driving) Release(); // the race was started again
+        r.since_decision += passed;
+        if (r.since_decision < kDecision || player < 0) return;
+        r.since_decision = 0.0;
+        for (int c = 0; c < kMaxCars; ++c) {
+            if (c != player && states[kStatesHead + kStateStride * c + kStateThere]) SignName(c);
+        }
+        return;
+    }
     if (answer) {
         // Sophy's commands: the entry's command with "from outside" set, kept until the next one.
         for (size_t i = 0; i < answer_drive.size(); ++i) {
@@ -603,7 +626,7 @@ void OnFrame() {
             entry[kEntryKeep] = 1;
             entry[kEntryPending] = 1;
             if (std::find(r.driven.begin(), r.driven.end(), car) == r.driven.end()) r.driven.push_back(car);
-            MarkName(car, true); // again with every answer: a restart of the race writes the names anew
+            SignName(car); // again with every answer: a restart of the race writes the names anew
         }
         *reinterpret_cast<u8*>(records + kCommandsOn) = 1;
         g_driven_count.store(int(r.driven.size()), std::memory_order_relaxed);
