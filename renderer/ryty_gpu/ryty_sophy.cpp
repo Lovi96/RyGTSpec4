@@ -392,6 +392,7 @@ struct Racing {
     bool told_no_track = false;
     double number_asked = 0.0;   // FIX-GT7-466: since when the track's number is waited for
     bool specs_there = false;    // the cars' data was filled with the cars in place
+    bool told_bad = false;       // FIX-GT7-340
 };
 Racing r;
 
@@ -445,6 +446,36 @@ void MarkName(int car, bool on) {
     }
 }
 
+// FIX-GT7-340: neither infinite nor "not a number". By its bits, whatever the compiler assumes about floats.
+bool Finite(const u8* value) {
+    u32 bits;
+    std::memcpy(&bits, value, sizeof(bits));
+    return (bits & 0x7f800000u) != 0x7f800000u;
+}
+
+// FIX-GT7-340: one line a race on which value of which car went bad, from what the game's records say now.
+void TellBad(int car, const u8* command, const u8* states) {
+    if (r.told_bad) return;
+    r.told_bad = true;
+    float c[3];
+    std::memcpy(c, command, sizeof(c));
+    std::fprintf(stderr, "[sophy] FIX-GT7-340: car %d got no valid command (%g %g %g), the game drives it. Bad values (car:field):", car,
+                 c[0], c[1], c[2]);
+    // The fields of a state that are floats and that she reads.
+    constexpr struct { u64 from, to; } kFloats[]{{0x0, 0xac}, {0xb8, 0xbc}, {0x134, 0x174}, {0x180, 0x194}, {0x1a4, 0x1f4}};
+    int told = 0;
+    for (int i = 0; i < kMaxCars; ++i) {
+        const u8* state = states + kStatesHead + kStateStride * i;
+        if (!state[kStateThere]) continue;
+        for (const auto& range : kFloats) {
+            for (u64 at = range.from; at < range.to; at += 4) {
+                if (!Finite(state + at) && told++ < 24) std::fprintf(stderr, " %d:%llx", i, static_cast<unsigned long long>(at));
+            }
+        }
+    }
+    std::fprintf(stderr, " (%d in all)\n", told);
+}
+
 void SignName(int car) {
     MarkName(car, true);
     if (std::find(r.named.begin(), r.named.end(), car) == r.named.end()) r.named.push_back(car);
@@ -475,6 +506,7 @@ void NewRace(u64 race, u64 course, u64 records) {
     r.told_no_track = false;
     r.number_asked = 0.0;
     r.specs_there = false;
+    r.told_bad = false;
     r.since_decision = 0.0;
     std::lock_guard lock(g.mutex);
     ++g.race_id;
@@ -601,6 +633,17 @@ void OnFrame() {
             u8* entry = reinterpret_cast<u8*>(records + kEntries + car * kEntryStride);
             u8 command[kCommandSize];
             std::memcpy(command, commands + kCommandSize * i, kCommandSize);
+            // FIX-GT7-340: one car with a bad value in its data can spoil the commands of all. The game takes them as they
+            // are; such a car goes back to its own driver until she has a valid one again.
+            if (!Finite(command) || !Finite(command + 4) || !Finite(command + 8)) {
+                TellBad(car, command, states);
+                if (std::erase(r.driven, car)) {
+                    ClearEntry(records, car);
+                    *reinterpret_cast<u8*>(records + kActive + car * kEntryStride + kActiveOn) = 0;
+                }
+                MarkName(car, false);
+                continue;
+            }
             command[0x1d] = 1;
             std::memcpy(entry + kEntryCommand, command, kCommandSize);
             std::memset(entry + kEntryLife, 0, 4);
