@@ -199,8 +199,8 @@ int rygt_ndebug_probe(void) { return 0; }
     # FEAT-GTS-280: ryty-feel-test, the launcher's HD rumble Test buttons, packaged in tools\.
     $rendererTools = [ordered]@{ ryty_feel_test='ryty-feel-test.exe' }
     # Test build: one of the two libraries that changed, by TEST_LIBRARY.
-    $target, $file = if ($env:TEST_LIBRARY -eq 'ajm') { 'ryty_ajm','libSceAjm.prx' } else { 'ryty_gpu','libSceVideoOut.prx' }
-    Invoke-Checked 'cmake' @('--build',"$source/Build/ci",'--target',$target,'--parallel','2')
+    $library, $file = if ($env:TEST_LIBRARY -eq 'ajm') { 'ryty_ajm','libSceAjm.prx' } else { 'ryty_gpu','libSceVideoOut.prx' }
+    Invoke-Checked 'cmake' @('--build',"$source/Build/ci",'--target',$library,'--parallel','2')
     Get-ChildItem "$source/Build/ci" -Recurse -Filter $file | Copy-Item -Destination $out
     return
     Invoke-Checked 'cmake' (@('--build',"$source/Build/ci",'--target','ryty_gpu') + @($rendererLibraries.Keys) + @($rendererTools.Keys) + @('--parallel','2'))
