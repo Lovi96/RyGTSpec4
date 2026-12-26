@@ -169,12 +169,17 @@ void At9Encoder::Analyse(Channel& c, const double* x0, const double* x1) {
         folded[half - 1 - i] = -t.window[255 - i] * x1[i] - t.window[i] * x1[255 - i];
     }
     Dct4(folded, c.spectrum);
+    for (double& x : c.spectrum) x *= 2.0 / kFrame;
+    Weigh(c);
+}
+
+void At9Encoder::Weigh(Channel& c) {
+    const Tables& t = Get();
     double energy[kUnits];
     for (int u = 0; u < kUnits; ++u) {
         double peak = 0;
         energy[u] = 0;
         for (int k = QuantUnitToCoeffIndex[u]; k < QuantUnitToCoeffIndex[u + 1]; ++k) {
-            c.spectrum[k] *= 2.0 / kFrame;
             peak = std::max(peak, std::fabs(c.spectrum[k]));
             energy[u] += c.spectrum[k] * c.spectrum[k];
         }
@@ -353,7 +358,6 @@ void At9Encoder::Encode(std::span<const std::int16_t> pcm, std::span<std::uint8_
 
         Choice best{1, 0, 31, 31, 31, 0};
         double best_cost = 1e300;
-        int best_bits = 0;
         int gradient[kUnits + 1];
         const auto precision = [&](const Channel& c, const Choice& g, int u) {
             int p = c.sf[u] - gradient[u];
@@ -373,11 +377,11 @@ void At9Encoder::Encode(std::span<const std::int16_t> pcm, std::span<std::uint8_
                 gradient[u] = g.start_value + (values < 0 ? -rise : rise);
             }
         };
-        const int head = 1 + 1 + (f == 0 ? 4 + 4 + 1 : 0) + 2 + 4 + 2 + 1 + channels[0].sf_bits + channels[1].sf_bits;
+        const auto head = [&] { return 1 + 1 + (f == 0 ? 4 + 4 + 1 : 0) + 2 + 4 + 2 + 1 + channels[0].sf_bits + channels[1].sf_bits; };
         // Gives the frame's bits, or -1 when a unit would need the second, finer layer.
         const auto measure = [&](const Choice& g, double* cost) {
             make(g);
-            int bits = head + (g.mode ? 10 : 22);
+            int bits = head() + (g.mode ? 10 : 22);
             double sum = 0;
             for (int ch = 0; ch < 2; ++ch) {
                 Channel& c = channels[ch];
@@ -418,15 +422,26 @@ void At9Encoder::Encode(std::span<const std::int16_t> pcm, std::span<std::uint8_
                 if (wider_bits < 0 || wider_bits > budget) break;
                 if (wider_cost < cost) g = wider, cost = wider_cost, bits = wider_bits;
             }
-            if (cost < best_cost) best = g, best_cost = cost, best_bits = bits;
+            if (cost < best_cost) best = g, best_cost = cost;
         };
-        for (int mode = 1; mode <= 3; ++mode) {
-            for (int start : {0, 6, 12, 16, 20, 24, 28, 31}) consider({mode, start, 31, 0, 31, 0});
+        // Even the coarsest steps cost something for each coefficient. In the rare frame where that is too
+        // much, the highest units go until the rest fits.
+        for (int kept = kUnits; kept >= 0; kept -= 2) {
+            if (kept < kUnits) {
+                for (int ch = 0; ch < 2; ++ch) {
+                    std::fill(channels[ch].spectrum + QuantUnitToCoeffIndex[kept], channels[ch].spectrum + kFrame, 0.0);
+                    Weigh(channels[ch]);
+                    ScaleFactorCode(channels[ch], ch, &channels[0], f == 0, before[ch]);
+                }
+            }
+            for (int mode = 1; mode <= 3; ++mode) {
+                for (int start : {0, 6, 12, 16, 20, 24, 28, 31}) consider({mode, start, 31, 0, 31, 0});
+            }
+            for (int end_value : {6, 8, 10, 12, 14, 16, 18, 20, 23, 26}) {
+                for (int start : {0, 8, 16}) consider({0, start, kUnits, 0, end_value, 0});
+            }
+            if (best_cost < 1e300) break;
         }
-        for (int end_value : {6, 8, 10, 12, 14, 16, 18, 20, 23, 26}) {
-            for (int start : {0, 8, 16}) consider({0, start, kUnits, 0, end_value, 0});
-        }
-        static_cast<void>(best_bits);
 
         make(best);
         w.Put(f != 0, 1);
@@ -489,6 +504,9 @@ void At9Encoder::Encode(std::span<const std::int16_t> pcm, std::span<std::uint8_
         }
         w.Align();
     }
+    // What the last frame leaves over is bytes of 1: the console's decoder gives up on a stream with
+    // anything else there.
+    std::fill(out.begin() + static_cast<std::ptrdiff_t>(std::min(w.At() / 8, out.size())), out.end(), std::uint8_t{1});
 }
 
 } // namespace Gt4Music

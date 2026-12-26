@@ -38,6 +38,7 @@ private:
     struct Choice;
 
     void Analyse(Channel& channel, const double* previous, const double* current);
+    void Weigh(Channel& channel);
     void ScaleFactorCode(Channel& channel, int index, const Channel* first, bool first_frame, const int* before);
     void UnitCost(Channel& channel, int unit, int precision);
 
