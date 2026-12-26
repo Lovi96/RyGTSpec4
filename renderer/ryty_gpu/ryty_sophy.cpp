@@ -40,6 +40,10 @@
 #include "ryty_gpu/ryty_sophy.h"
 #include "ryty_gpu/ryty_vr_places.h"
 
+namespace Vulkan {
+bool RytyGt7RaceBeforeStart(); // FIX-GT7-339, ryty_game_patch.cpp
+}
+
 namespace RytySophy {
 namespace {
 
@@ -84,6 +88,7 @@ u8* g_base = nullptr;
 FrameFn g_frame_original = nullptr;
 std::string g_ps5;
 bool g_all_tracks = false;
+bool g_official_only = true; // FEAT-GT7-333
 bool g_sign = true; // FEAT-GT7-467
 std::atomic<int> g_driven_count{0}; // FEAT-GT7-468: for the sign in the headset
 std::FILE* g_log = nullptr;
@@ -175,6 +180,43 @@ CourseNumbers ReadCourseNumbers(u64 race) {
     if (n.a <= 0 || n.a > 100000) n.a = -1;
     if (n.b <= 0 || n.b > 100000) n.b = -1;
     return n;
+}
+
+// FEAT-GT7-333: layouts of Sophy's training that Polyphony never lets her race on, neither in GT7's custom and
+// world races nor in the Power Pack. On High Speed Ring reversed her cars weave and spin.
+bool TrainedButNotOffered(int course) {
+    switch (course) {
+    case 451:  // Tokyo Expressway, East Counterclockwise
+    case 601:  // Dragon Trail, Seaside reversed
+    case 747:  // Deep Forest reversed
+    case 837:  // Fuji, Short Course
+    case 853:  // Dragon Trail, Gardens reversed
+    case 898:  // Autopolis, Shortcut Course
+    case 1034: // Trial Mountain reversed
+    case 1069: // High Speed Ring reversed
+    case 1328: // Eiger Nordwand reversed
+    case 1339: // Nuerburgring Endurance reversed
+        return true;
+    default:
+        return false;
+    }
+}
+
+// FIX-GT7-338: layouts of the Power Pack's Sophy races that are not in the list of her training. She drives them on the PS5.
+bool InPowerPackOnly(int course) {
+    switch (course) {
+    case 4:    // Daytona, Tri-Oval
+    case 122:  // Willow Springs, Big Willow
+    case 351:  // Tokyo Expressway, Central Clockwise
+    case 453:  // Sardegna, Windmills
+    case 599:  // Sardegna, Windmills reversed
+    case 1292: // Grand Valley, Highway 1
+    case 1299: // Grand Valley, South
+    case 1309: // Lake Louise, Long Track
+        return true;
+    default:
+        return false;
+    }
 }
 
 // The race's track: a centre line and two edges, each point with its distance along the track.
@@ -292,13 +334,23 @@ DWORD WINAPI Thread(void*) {
                 }
                 std::fprintf(stderr, "[sophy] FEAT-GT7-464: the PS5 program and the network are loaded (%.2f s)\n", Seconds() - t);
             }
-            if (!g_all_tracks && !core.Knows(track.course) && !core.Knows(track.course_other)) {
+            // The second number can be another one (15 on Tokyo's 351), so it only counts here when the first is missing.
+            const bool power_pack = InPowerPackOnly(track.course >= 0 ? track.course : track.course_other);
+            if (!g_all_tracks && !power_pack && !core.Knows(track.course) && !core.Knows(track.course_other)) {
                 if (track.course < 0 && track.course_other < 0) {
                     std::fprintf(stderr, "[sophy] FIX-GT7-466: this race's track number could not be read: the game's own drivers\n");
                 } else {
                     std::fprintf(stderr, "[sophy] FEAT-GT7-464: Sophy was not trained on this track (number %d or %d): the game's own drivers\n",
                                  track.course, track.course_other);
                 }
+                std::lock_guard lock(g.mutex);
+                g.race_failed = true;
+                continue;
+            }
+            if (!g_all_tracks && g_official_only &&
+                (TrainedButNotOffered(track.course) || TrainedButNotOffered(track.course_other))) {
+                std::fprintf(stderr, "[sophy] FEAT-GT7-333: GT7 does not offer Sophy on this track (number %d or %d): the game's own drivers\n",
+                             track.course, track.course_other);
                 std::lock_guard lock(g.mutex);
                 g.race_failed = true;
                 continue;
@@ -353,11 +405,13 @@ struct Racing {
     bool asked_for_race = false;
     bool driving = false;        // command entries are in use
     std::vector<int> driven;     // the cars whose entries are in use
+    std::vector<int> named;      // the cars whose names are marked
     double last_frame = 0.0, since_decision = 0.0, last_answer = 0.0;
     float last_position[3] = {};
     bool told_no_track = false;
     double number_asked = 0.0;   // FIX-GT7-466: since when the track's number is waited for
     bool specs_there = false;    // the cars' data was filled with the cars in place
+    bool told_bad = false;       // FIX-GT7-340
 };
 Racing r;
 
@@ -411,12 +465,48 @@ void MarkName(int car, bool on) {
     }
 }
 
+// FIX-GT7-340: neither infinite nor "not a number". By its bits, whatever the compiler assumes about floats.
+bool Finite(const u8* value) {
+    u32 bits;
+    std::memcpy(&bits, value, sizeof(bits));
+    return (bits & 0x7f800000u) != 0x7f800000u;
+}
+
+// FIX-GT7-340: one line a race on which value of which car went bad, from what the game's records say now.
+void TellBad(int car, const u8* command, const u8* states) {
+    if (r.told_bad) return;
+    r.told_bad = true;
+    float c[3];
+    std::memcpy(c, command, sizeof(c));
+    std::fprintf(stderr, "[sophy] FIX-GT7-340: car %d got no valid command (%g %g %g), the game drives it. Bad values (car:field):", car,
+                 c[0], c[1], c[2]);
+    // The fields of a state that are floats and that she reads.
+    constexpr struct { u64 from, to; } kFloats[]{{0x0, 0xac}, {0xb8, 0xbc}, {0x134, 0x174}, {0x180, 0x194}, {0x1a4, 0x1f4}};
+    int told = 0;
+    for (int i = 0; i < kMaxCars; ++i) {
+        const u8* state = states + kStatesHead + kStateStride * i;
+        if (!state[kStateThere]) continue;
+        for (const auto& range : kFloats) {
+            for (u64 at = range.from; at < range.to; at += 4) {
+                if (!Finite(state + at) && told++ < 24) std::fprintf(stderr, " %d:%llx", i, static_cast<unsigned long long>(at));
+            }
+        }
+    }
+    std::fprintf(stderr, " (%d in all)\n", told);
+}
+
+void SignName(int car) {
+    MarkName(car, true);
+    if (std::find(r.named.begin(), r.named.end(), car) == r.named.end()) r.named.push_back(car);
+}
+
 // Gives the cars back to the game's own drivers.
 void Release() {
+    for (int car : r.named) MarkName(car, false);
+    r.named.clear();
     if (!r.driving) return;
     r.driving = false;
     g_driven_count.store(0, std::memory_order_relaxed);
-    for (int car : r.driven) MarkName(car, false);
     if (!Readable(r.records, kCommandsOn + 1)) return;
     for (int car : r.driven) {
         ClearEntry(r.records, car);
@@ -435,6 +525,7 @@ void NewRace(u64 race, u64 course, u64 records) {
     r.told_no_track = false;
     r.number_asked = 0.0;
     r.specs_there = false;
+    r.told_bad = false;
     r.since_decision = 0.0;
     std::lock_guard lock(g.mutex);
     ++g.race_id;
@@ -541,6 +632,18 @@ void OnFrame() {
     if (!ready) return;
 
     const u8* states = reinterpret_cast<const u8*>(records + kStates);
+    // FIX-GT7-339: before the countdown the cars are the game's, as on the PS5. She was given them as soon as the race was
+    // loaded, and revved and steered them on the grid while the cameras still showed it. The names have her sign already.
+    if (Vulkan::RytyGt7RaceBeforeStart()) {
+        if (r.driving) Release(); // the race was started again
+        r.since_decision += passed;
+        if (r.since_decision < kDecision || player < 0) return;
+        r.since_decision = 0.0;
+        for (int c = 0; c < kMaxCars; ++c) {
+            if (c != player && states[kStatesHead + kStateStride * c + kStateThere]) SignName(c);
+        }
+        return;
+    }
     if (answer) {
         // Sophy's commands: the entry's command with "from outside" set, kept until the next one.
         for (size_t i = 0; i < answer_drive.size(); ++i) {
@@ -549,13 +652,24 @@ void OnFrame() {
             u8* entry = reinterpret_cast<u8*>(records + kEntries + car * kEntryStride);
             u8 command[kCommandSize];
             std::memcpy(command, commands + kCommandSize * i, kCommandSize);
+            // FIX-GT7-340: one car with a bad value in its data can spoil the commands of all. The game takes them as they
+            // are; such a car goes back to its own driver until she has a valid one again.
+            if (!Finite(command) || !Finite(command + 4) || !Finite(command + 8)) {
+                TellBad(car, command, states);
+                if (std::erase(r.driven, car)) {
+                    ClearEntry(records, car);
+                    *reinterpret_cast<u8*>(records + kActive + car * kEntryStride + kActiveOn) = 0;
+                }
+                MarkName(car, false);
+                continue;
+            }
             command[0x1d] = 1;
             std::memcpy(entry + kEntryCommand, command, kCommandSize);
             std::memset(entry + kEntryLife, 0, 4);
             entry[kEntryKeep] = 1;
             entry[kEntryPending] = 1;
             if (std::find(r.driven.begin(), r.driven.end(), car) == r.driven.end()) r.driven.push_back(car);
-            MarkName(car, true); // again with every answer: a restart of the race writes the names anew
+            SignName(car); // again with every answer: a restart of the race writes the names anew
         }
         *reinterpret_cast<u8*>(records + kCommandsOn) = 1;
         g_driven_count.store(int(r.driven.size()), std::memory_order_relaxed);
@@ -626,6 +740,7 @@ void Install(u8* exe_base) {
     g_base = exe_base;
     g_ps5 = ps5;
     if (const char* all = std::getenv("SHADGT_GT7_SOPHY_ALL_TRACKS")) g_all_tracks = all[0] == '1' && !all[1];
+    if (const char* official = std::getenv("SHADGT_GT7_SOPHY_OFFICIAL_TRACKS")) g_official_only = !(official[0] == '0' && !official[1]);
     if (const char* sign = std::getenv("SHADGT_GT7_SOPHY_SIGN")) g_sign = !(sign[0] == '0' && !sign[1]);
     const auto matches = [&](u64 va, const auto& bytes) {
         return Readable(Game(va), sizeof(bytes)) && std::memcmp(reinterpret_cast<const void*>(Game(va)), bytes, sizeof(bytes)) == 0;

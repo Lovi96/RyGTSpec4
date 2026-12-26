@@ -3544,6 +3544,20 @@ const ArcadeSite kPrepareTourSites[] = {
     {"gt7/menu/system/projects.swift", "Finalize", 35, 1, 2, 0, MakeTourSceneRelease, 0, 0, 12, 3, 9, 38},
 };
 
+// FEAT-GT7-341: any button skips the cameras that show the grid before a race (the Power Pack's).
+// GridIntroductionRootEvent.onKeyPress ends them on F1 in the game's debug build only:
+//   <here> if (GetVersionBuild() == "debug" && keyEvent.keysym == 65470) { <skip> }
+// The jump added goes past that check. The skip stays the game's own, with its exception for
+// introductions of the type RollingLong. SHADGT_GT7_SKIP_GRID_SHOWCASE=0 turns it off.
+void MakeGridSkip(AdhocCode& code, const ArcadeSite& site) {
+    code.JumpToOriginal(13, site.after);
+}
+
+const ArcadeSite kGridSkipSites[] = {
+    {"gt7/menu/component/race_common/events/GridIntroductionRootEvent.swift", "onKeyPress", 105, 10, 6, 57,
+     MakeGridSkip, 0, 67, 0, 0, 0},
+};
+
 // Copies a script file, changing the symbol indices and jumps that the added code moves.
 class ArcadeScriptPatch {
 public:
@@ -3824,11 +3838,12 @@ struct ScriptCopy {
     bool loaded;
 };
 bool g_arcade_memory = false;
+bool g_grid_skip = false; // FEAT-GT7-341
 bool g_prepare_tour = false; // FEAT-SGT-127: on once its load hooks are in (InstallPrepareTour)
 std::vector<ScriptCopy> g_script_copies;
 
 bool AnyScriptPatch() {
-    return g_arcade_memory || g_prepare_tour;
+    return g_arcade_memory || g_grid_skip || g_prepare_tour;
 }
 
 void PS4_SYSV_ABI MakeScriptStreamHook(void** out, void* in, void* iv) {
@@ -3886,6 +3901,16 @@ u64 ReadScriptCopy(ScriptCopy& copy, u8* to, u64 size) {
                 data.swap(changed);
             } else if (patch.Placed() != 0) {
                 std::fprintf(stderr, "[patch] FIX-GT7-060: Arcade's scripts differ, not applied\n");
+            }
+        }
+        if (g_grid_skip) {
+            ArcadeScriptPatch patch{data, kGridSkipSites};
+            std::vector<u8> changed;
+            if (patch.Run(changed)) {
+                std::fprintf(stderr, "[patch] FEAT-GT7-341 any button skips the grid's introduction\n");
+                data.swap(changed);
+            } else if (patch.Seen()) {
+                std::fprintf(stderr, "[patch] FEAT-GT7-341: the grid introduction's script differs, not applied\n");
             }
         }
         if (g_prepare_tour) {
@@ -3958,6 +3983,8 @@ void InstallGt7ScriptDump(u8* base) {
         return;
     }
     g_arcade_memory = !(memory && memory[0] == '0');
+    const char* grid_skip = std::getenv("SHADGT_GT7_SKIP_GRID_SHOWCASE"); // FEAT-GT7-341
+    g_grid_skip = !(grid_skip && grid_skip[0] == '0');
     // FEAT-SGT-127: wanted with the preparation's capture; InstallPrepareTour keeps it only if its
     // load hooks go in. FEAT-SGT-322: SHADGT_PREPARE_SHADERS=auto, the hooks and the script's code go
     // in too, and the store decides later whether the tour runs (kPrepareOffFile).
@@ -3985,6 +4012,7 @@ void InstallGt7ScriptDump(u8* base) {
     if (!stubs) {
         std::fprintf(stderr, "[patch] DIAG-GT7-043: no memory near the game's code for the hooks\n");
         g_arcade_memory = false;
+        g_grid_skip = false;
         g_prepare_tour = false;
         return;
     }
@@ -6053,6 +6081,7 @@ std::atomic<bool> g_gt7_race_hook_installed{false};
 std::atomic<u64> g_gt7_org_race_ms{0};
 std::atomic<u64> g_gt7_org_race_calls{0}; // FEAT-GT7-300
 std::atomic<bool> g_gt7_race_on_track{false}; // FEAT-GT7-300: GAME-006's race, pauses included
+std::atomic<bool> g_gt7_race_before_start{false}; // FIX-GT7-339
 
 // GAME-006: the race runs, from its start countdown (3-2-1, or a rolling start's start) to its
 // finish: the time the player drives. Both games keep it in the race's context P (the race
@@ -6421,6 +6450,8 @@ void PS4_SYSV_ABI Gt7OrgRaceHook(void* self) {
         const bool running = open && (t.requested != 0 || t.started != 0) && t.type != 3 && !paused;
         g_gt7_race_on_track.store(open && (t.requested != 0 || t.started != 0) && t.type != 3,
                                   std::memory_order_relaxed);
+        // FIX-GT7-339: phase 2 is a finished race, whose other cars may still be on their last lap.
+        g_gt7_race_before_start.store(!t.requested && !t.started && t.phase != 2, std::memory_order_relaxed);
         g_gt7_race_paused.store(open && paused && t.type != 3 && (t.requested || t.started),
                                 std::memory_order_relaxed);
         g_gt7_offline_race.store(open && (t.requested || t.started) && t.type != 3 && !online,
@@ -8494,6 +8525,51 @@ void InstallGt7NoSpectators(u8* base) {
         }
     }
     std::fprintf(stderr, "[patch] GT7 no spectators: unsupported executable, not applied\n");
+}
+
+// FIX-GT7-334: GT7 1.73's rivals keep their light further away. A car within 30 m mirrors the live
+// surroundings; one beyond takes a light picture made for that part of the track (eboot 0x22c0f1d,
+// for each car). On some tracks those pictures are black in RyGT, and every such car was black
+// wherever the sun did not reach it (Autopolis). FIX-GT7-337 keeps those pictures, so the limit is the
+// game's unless asked for: then the two places that load it read our number instead (the game's own
+// is a global a constructor sets later).
+// SHADGT_GT7_CAR_LIGHT_RANGE=<metres>: 30 (the default, the game's) to 1000.
+void InstallGt7CarLightRange(u8* base) {
+    if (!Common::IsGt7()) return;
+    float metres = 30.0f;
+    if (const char* env = std::getenv("SHADGT_GT7_CAR_LIGHT_RANGE"); env && *env) {
+        metres = std::strtof(env, nullptr);
+    }
+    if (!(metres > 30.0f)) return;
+    metres = std::min(metres, 1000.0f);
+    // vmovss xmm0, [limit]; vmovss xmm1, [rbp - 0x218]; vmulss xmm0, xmm0, xmm0
+    const std::vector<u8> test{0xc5, 0xfa, 0x10, 0x05, 0x13, 0xb9, 0x5b, 0x04, 0xc5, 0xfa,
+                               0x10, 0x8d, 0xe8, 0xfd, 0xff, 0xff, 0xc5, 0xfa, 0x59, 0xc0};
+    // vmovss xmm0, [limit]; vmovss [r15 + 0x4ef8], xmm0
+    const std::vector<u8> store{0xc5, 0xfa, 0x10, 0x05, 0x32, 0xb8, 0x5b, 0x04, 0xc4,
+                                0xc1, 0x7a, 0x11, 0x87, 0xf8, 0x4e, 0x00, 0x00};
+    constexpr u32 kTest = 0x22d0f1d, kStore = 0x22d0ffe; // 1.73 only
+    const auto matches = [base](u32 rva, const std::vector<u8>& bytes) {
+        return ReadableRange(base + rva, bytes.size()) &&
+               std::memcmp(base + rva, bytes.data(), bytes.size()) == 0;
+    };
+    if (!matches(kTest, test) || !matches(kStore, store)) {
+        std::fprintf(stderr, "[patch] FIX-GT7-334 car light range: unsupported executable, not applied\n");
+        return;
+    }
+    Native::NearCode near_code{base};
+    u8* const value = near_code.Alloc(16);
+    if (!value || std::abs(value - (base + kTest)) > INT32_MAX - 4096) return;
+    std::memcpy(value, &metres, sizeof(metres));
+    const auto reading_ours = [&](u32 rva, std::vector<u8> bytes) {
+        const s32 distance = static_cast<s32>(value - (base + rva + 8)); // from the load's end
+        std::memcpy(bytes.data() + 4, &distance, sizeof(distance));
+        return bytes;
+    };
+    if (Apply(base, Patch{kTest, test, reading_ours(kTest, test), "FIX-GT7-334 car light range"}) &&
+        Apply(base, Patch{kStore, store, reading_ours(kStore, store), "FIX-GT7-334 car light range (kept)"})) {
+        std::fprintf(stderr, "[patch] FIX-GT7-334: cars use the live surroundings up to %g m\n", metres);
+    }
 }
 
 // PERF-GT7-113: GT7's file cipher. The game decrypts what it reads (ChaCha20: 20 rounds, a 32-bit
@@ -10726,6 +10802,7 @@ void RytyApplyGamePatches() {
     InstallDebugSettingsTab(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallGt7SkipIntro(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallGt7NoSpectators(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
+    InstallGt7CarLightRange(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallExperimentalSceneViewport(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMenuSnapshotSessionGuard(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallIdleKeyboardClose(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
@@ -10845,6 +10922,11 @@ u64 RytyGt7RaceFrames() {
 // race module's last frame (RytyGt7RaceFrames).
 bool RytyGt7RaceOnTrack() {
     return g_gt7_race_on_track.load(std::memory_order_relaxed);
+}
+// FIX-GT7-339: a race's session is there, its countdown is not (the loading, the showing of the grid). False too where
+// no hook reads the race's state.
+bool RytyGt7RaceBeforeStart() {
+    return RytyRaceStartSignal() && g_gt7_race_before_start.load(std::memory_order_relaxed);
 }
 bool RytyGt7RaceHookInstalled() {
     return g_gt7_race_hook_installed.load(std::memory_order_relaxed);

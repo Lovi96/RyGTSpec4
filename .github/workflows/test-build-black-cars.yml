@@ -1,0 +1,45 @@
+# Test build, not for upstream: the Sophy test build + FIX-GT7-334 (car light range) + DIAG-GT7-335, renderer only.
+name: Black cars test build
+on:
+  push:
+    branches: [gt7-173-black-cars-test]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [Renderer]
+    steps:
+      - name: Support long paths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.401'
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./ci/setup-hosted-windows.ps1
+          & ./ci/build-windows.ps1 -Target ${{ matrix.target }}
+      # The empty file keeps the common root at artifacts/, so each part unpacks into its own folder.
+      - name: Keep the folder layout
+        shell: pwsh
+        run: New-Item -ItemType File -Force artifacts/${{ matrix.target }}.txt | Out-Null
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: part-${{ matrix.target }}
+          path: artifacts/**
+          if-no-files-found: error
+          retention-days: 7
