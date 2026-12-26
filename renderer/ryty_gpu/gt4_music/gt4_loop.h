@@ -28,6 +28,9 @@ FinishedTune FinishTune(Music music);
 /// Where the loop ends in the CD's track, in seconds; 0 when this is not one of the menu tunes.
 double CdLoopEnd(int track);
 
+/// How long the CD's track is, in seconds; 0 when this is not one of the menu tunes.
+double CdSeconds(int track);
+
 /// Whether the CD's track is over before its loop is, so that the last bars have to come from the notes.
 bool NeedsNotes(int track);
 

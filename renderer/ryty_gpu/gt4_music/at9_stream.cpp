@@ -81,10 +81,10 @@ bool Fits(const Framing& framing, std::span<const std::uint8_t> data, std::uint6
     const std::size_t size = kSuperframeBytes[framing.format];
     std::uint64_t at = framing.start;
     if (at < offset) at += (offset - at + size - 1) / size * size;
-    for (; at < offset + data.size(); at += size) {
-        if (!StartsSuperframe(data[at - offset])) return false;
-    }
-    return true;
+    // Quiet music has few bands or none, so only the two 0 bits are sure.
+    std::size_t good = 0, all = 0;
+    for (; at < offset + data.size(); at += size, ++all) good += (data[at - offset] & 0xc0) == 0;
+    return good * 4 >= all * 3;
 }
 
 std::vector<std::uint8_t> EncodeSong(std::span<const std::int16_t> pcm, std::size_t format) {
