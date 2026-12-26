@@ -1,8 +1,8 @@
-# Test build, not for upstream: the installed renderer (gt7-173-black-cars-test) + FIX-GT7-338, renderer only.
-name: Sophy Power Pack layouts test build
+# Test build, not for upstream: the installed renderer + FIX-GT7-338, 339, 340, renderer only.
+name: Sophy start and command check test build
 on:
   push:
-    branches: [gt7-sophy-power-pack-layouts-test]
+    branches: [gt7-sophy-start-test]
   workflow_dispatch:
 permissions:
   contents: read
@@ -43,13 +43,3 @@ jobs:
           path: artifacts/**
           if-no-files-found: error
           retention-days: 7
-  launcher-tests:
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: gt7-sophy-power-pack-layouts
-          persist-credentials: false
-      - name: Launcher tests on the pull request's branch
-        shell: cmd
-        run: loader\test-launcher.cmd %RUNNER_TEMP%\out
