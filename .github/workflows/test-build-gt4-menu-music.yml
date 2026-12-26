@@ -1,9 +1,8 @@
-# Test build, not for upstream: RyGT development + FEAT-RT-174 (DualSense speaker) + FIX-GT7-330
-# (Play keeps a modded GT7 1.73 executable), as the complete Release package.
-name: Dev + DualSense speaker + modded exe test build
+# Test build, not for upstream: db5b3a06 (the user's installed build) + FEAT-GT7-340, libSceAjm.prx only.
+name: GT4 menu music test build
 on:
   push:
-    branches: [rygt-dev-speaker-modded-exe]
+    branches: [gt7-gt4-menu-music-test]
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [Launcher, Renderer, Runtime, Tools]
+        target: [Renderer]
     steps:
       - name: Support long paths
         run: git config --global core.longpaths true
@@ -44,30 +43,13 @@ jobs:
           path: artifacts/**
           if-no-files-found: error
           retention-days: 7
-  package:
-    needs: build
-    runs-on: ubuntu-24.04
+  launcher-tests:
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: gt7-gt4-menu-music
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: part-*
-          path: artifacts
-          merge-multiple: true
-      - name: Assemble and validate the Release package
-        env:
-          CI_COMMIT_SHA: ${{ github.sha }}
-          CI_PIPELINE_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          CI_CHANNEL: ci
-        run: |
-          python3 ci/package.py
-          rm dist/*.zip dist/*.sha256 dist/CI-PACKAGES.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: RyGT-dev-speaker-modded-exe
-          path: dist/RyGT-ci-*/**
-          if-no-files-found: error
-          include-hidden-files: true
-          retention-days: 30
+      - name: Launcher tests on the pull request's branch
+        shell: cmd
+        run: loader\test-launcher.cmd %RUNNER_TEMP%\out

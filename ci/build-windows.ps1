@@ -198,6 +198,10 @@ int rygt_ndebug_probe(void) { return 0; }
         ryty_zlib='libSceZlib.prx'; ryty_discmap='libSceDiscMap.prx'; ryty_screenshot='libSceScreenShot.prx'; ryty_np='libSceNpAuth.prx' }
     # FEAT-GTS-280: ryty-feel-test, the launcher's HD rumble Test buttons, packaged in tools\.
     $rendererTools = [ordered]@{ ryty_feel_test='ryty-feel-test.exe' }
+    # Test build: the one library that changed.
+    Invoke-Checked 'cmake' @('--build',"$source/Build/ci",'--target','ryty_ajm','--parallel','4')
+    Get-ChildItem "$source/Build/ci" -Recurse -Filter libSceAjm.prx | Copy-Item -Destination $out
+    return
     Invoke-Checked 'cmake' (@('--build',"$source/Build/ci",'--target','ryty_gpu') + @($rendererLibraries.Keys) + @($rendererTools.Keys) + @('--parallel','2'))
     foreach ($library in @($rendererLibraries.Values) + @($rendererTools.Values)) {
         $built = @(Get-ChildItem "$source/Build/ci" -Recurse -Filter $library)
