@@ -338,11 +338,23 @@ ryty_add_library(ryty_ngs2 libSceNgs2
 ryty_add_library(ryty_ajm libSceAjm
     EXPORT_SOURCES core/libraries/ajm/ajm.cpp
     SOURCES ${AJM_LIB}
+        # FEAT-GT7-340: GT4's menu music in GT7 (here for ATRAC9; GT7 loads this library at its start)
+        ryty_gpu/gt4_music/at9_encoder.cpp
+        ryty_gpu/gt4_music/at9_stream.cpp
+        ryty_gpu/gt4_music/gt4_song.cpp
+        ryty_gpu/gt4_music/gt7_menu_music.cpp
+        ryty_gpu/gt4_music/resample.cpp
+        ryty_gpu/gt4_music/sound_file.cpp
+        ryty_gpu/native/entry_hook.cpp
     HLE_HEADER core/libraries/ajm/ajm.h
     HLE_REGISTER Libraries::Ajm::RegisterLib
     LOG shadgt_ajm.log
 )
 target_link_libraries(ryty_ajm PRIVATE LibAtrac9 fdk-aac FFmpeg::ffmpeg minimp3)
+target_compile_definitions(ryty_ajm PRIVATE RYTY_GT4_MUSIC=1)
+if (WIN32)
+    target_link_libraries(ryty_ajm PRIVATE mfplat mfreadwrite mfuuid ole32)
+endif()
 
 # shadGT's Audio3d (the SDL-backend version), mixing into Ryty's AudioOut ports.
 ryty_add_library(ryty_audio3d libSceAudio3d

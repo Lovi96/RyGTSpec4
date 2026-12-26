@@ -2928,6 +2928,7 @@ namespace RyGT
                 boxes[i].Leave += delegate { CommitPaths(game); };
             }
             if (game == GameKind.GT7) AddSophyFolder(files, ready);
+            if (game == GameKind.GT7) AddGt4Music(files, ready);
             if (game == GameKind.GT7 && ready)
             {
                 // FEAT-GT7-315: which edition and update the selected folders hold, and what can be selected.
@@ -2991,32 +2992,90 @@ namespace RyGT
             return "All three files are there: Sophy drives the computer cars on the tracks it knows.";
         }
 
-        void AddSophyFolder(TableLayoutPanel files, bool ready)
+        /// A row for a folder that one of GT7's variables names, saved when it changes. Returns the line that
+        /// says what is in the folder, for the caller to put below its own hint.
+        Label AddFolderVariable(TableLayoutPanel files, bool ready, string label, string name, Func<string, string> describe)
         {
-            var settings = SettingsOf(GameKind.GT7);
-            EnvVar saved = settings.Env.Find(e => e.Name == SophyFolderName);
+            EnvVar saved = SettingsOf(GameKind.GT7).Env.Find(e => e.Name == name);
             var state = Hint("");
             TextBox box = null;
             Action commit = delegate
             {
                 if (box == null || box.IsDisposed) return;
                 string folder = box.Text.Trim();
-                state.Text = SophyFolderState(folder);
+                state.Text = describe(folder);
                 var s = SettingsOf(GameKind.GT7);
-                EnvVar entry = s.Env.Find(e => e.Name == SophyFolderName);
+                EnvVar entry = s.Env.Find(e => e.Name == name);
                 string before = entry != null && entry.Enabled ? entry.Value : "";
                 if (folder == before) return;
                 if (folder.Length == 0) s.Env.Remove(entry);
                 else if (entry != null) { entry.Value = folder; entry.Enabled = true; }
-                else s.Env.Add(new EnvVar { Enabled = true, Name = SophyFolderName, Value = folder });
+                else s.Env.Add(new EnvVar { Enabled = true, Name = name, Value = folder });
                 try { s.Save(); } catch { }
             };
-            box = AddRow(files, "Sophy AI folder (optional)", saved != null && saved.Enabled ? saved.Value : "", commit);
+            box = AddRow(files, label, saved != null && saved.Enabled ? saved.Value : "", commit);
             box.Enabled = ready;
             box.Leave += delegate { commit(); };
+            state.Text = describe(box.Text.Trim());
+            return state;
+        }
+
+        /// FEAT-GT7-340: GT4's menu music in GT7's menus, from the player's own copy: the Advanced page's
+        /// SHADGT_GT7_GT4_MUSIC_DIR and SHADGT_GT7_GT4_CD_DIR entries.
+        const string Gt4MusicName = "SHADGT_GT7_GT4_MUSIC_DIR", Gt4CdName = "SHADGT_GT7_GT4_CD_DIR";
+
+        /// The places in a GT4 copy where the renderer library looks first (it also searches four levels down).
+        internal static string Gt4MusicState(string folder)
+        {
+            if (folder.Length == 0) return "Empty: GT7's own menu music plays.";
+            foreach (string below in new[] { "", "us", @"music\us", @"extracted\music\us" })
+            {
+                try
+                {
+                    string music = Path.Combine(folder, below);
+                    if (File.Exists(Path.Combine(music, "map.sqt")) && File.Exists(Path.Combine(music, "map.ins")))
+                        return "GT4's menu music is there. The first start prepares it for a few minutes; until then GT7's own plays.";
+                }
+                catch { }
+            }
+            return "music\\us\\map.sqt was not found in this folder.";
+        }
+
+        internal static string Gt4CdState(string folder)
+        {
+            if (folder.Length == 0) return "Empty: every tune comes from the GT4 folder.";
+            int tracks = 0;
+            try
+            {
+                foreach (string file in Directory.GetFiles(folder, "*", SearchOption.AllDirectories))
+                {
+                    string type = Path.GetExtension(file).ToLowerInvariant();
+                    int number = 0;
+                    foreach (char c in Path.GetFileName(file)) { if (c < '0' || c > '9' || number > 99) break; number = number * 10 + c - '0'; }
+                    if (number >= 9 && number <= 17 && (type == ".flac" || type == ".wav" || type == ".m4a" || type == ".mp3")) ++tracks;
+                }
+            }
+            catch { }
+            return tracks > 0 ? "Menu tracks of the CD found (9 to 17): GT7 plays these recordings of them."
+                              : "No tracks 9 to 17 found. Their file names must begin with the track number, as in \"10. Hypnosis.flac\".";
+        }
+
+        void AddGt4Music(TableLayoutPanel files, bool ready)
+        {
+            Label state = AddFolderVariable(files, ready, "GT4 music folder (optional)", Gt4MusicName, Gt4MusicState);
+            files.Controls.Add(Hint("Gran Turismo 4's menu music in GT7's menus, from your own PS2 copy: the folder with the files extracted from GT4.VOL."));
+            files.Controls.Add(state);
+            Label cd = AddFolderVariable(files, ready, "GT4 soundtrack CD (optional)", Gt4CdName, Gt4CdState);
+            files.Controls.Add(Hint("Nine of those tunes are on the first disc of the official GT4 soundtrack: a folder with your own FLAC, WAV or MP3 files of it."));
+            files.Controls.Add(cd);
+        }
+
+        void AddSophyFolder(TableLayoutPanel files, bool ready)
+        {
+            var settings = SettingsOf(GameKind.GT7);
+            Label state = AddFolderVariable(files, ready, "Sophy AI folder (optional)", SophyFolderName, SophyFolderState);
             files.Controls.Add(Hint("Gran Turismo Sophy from your own PS5 copy of GT7 1.71: a folder with eboot.bin, " +
                                     "contents\\0\\8\\PMRUT and contents\\9\\M\\6JKA3 (laid out as in the PS5 game)."));
-            state.Text = SophyFolderState(box.Text.Trim());
             files.Controls.Add(state);
             var official = new ToggleRow { Name = "SophyOfficialTracks", Text = "Sophy only on official layouts",
                                            Checked = SophyOfficialOnly(settings.Env), Enabled = ready, NoLine = true };
