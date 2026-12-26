@@ -3020,21 +3020,21 @@ namespace RyGT
             return state;
         }
 
-        /// FEAT-GT7-340: GT4's menu music in GT7's menus, from the player's own copy: the Advanced page's
+        /// FEAT-GT7-340: GT4's music in GT7's menus and races, from the player's own copy: the Advanced page's
         /// SHADGT_GT7_GT4_MUSIC_DIR and SHADGT_GT7_GT4_CD_DIR entries.
         const string Gt4MusicName = "SHADGT_GT7_GT4_MUSIC_DIR", Gt4CdName = "SHADGT_GT7_GT4_CD_DIR";
 
         /// The places in a GT4 copy where the renderer library looks first (it also searches four levels down).
         internal static string Gt4MusicState(string folder)
         {
-            if (folder.Length == 0) return "Empty: GT7's own menu music plays.";
+            if (folder.Length == 0) return "Empty: GT7's own music plays.";
             foreach (string below in new[] { "", "us", @"music\us", @"extracted\music\us" })
             {
                 try
                 {
                     string music = Path.Combine(folder, below);
                     if (File.Exists(Path.Combine(music, "map.sqt")) && File.Exists(Path.Combine(music, "map.ins")))
-                        return "GT4's menu music is there. The first start prepares it for a few minutes; until then GT7's own plays.";
+                        return "GT4's music is there. The first start converts it for some minutes; until then GT7's own plays.";
                 }
                 catch { }
             }
@@ -3050,23 +3050,21 @@ namespace RyGT
                 foreach (string file in Directory.GetFiles(folder, "*", SearchOption.AllDirectories))
                 {
                     string type = Path.GetExtension(file).ToLowerInvariant();
-                    int number = 0;
-                    foreach (char c in Path.GetFileName(file)) { if (c < '0' || c > '9' || number > 99) break; number = number * 10 + c - '0'; }
-                    if (number >= 9 && number <= 17 && (type == ".flac" || type == ".wav" || type == ".m4a" || type == ".mp3")) ++tracks;
+                    if ((type == ".flac" || type == ".wav" || type == ".m4a" || type == ".mp3")) ++tracks;
                 }
             }
             catch { }
-            return tracks > 0 ? "Menu tracks of the CD found (9 to 17): GT7 plays these recordings of them."
-                              : "No tracks 9 to 17 found. Their file names must begin with the track number, as in \"10. Hypnosis.flac\".";
+            return tracks > 0 ? "Sound files found. RyGT knows tracks 9 to 17 by their title, their number or their length; GT7 plays these recordings."
+                              : "No FLAC, WAV, M4A or MP3 files found in this folder.";
         }
 
         void AddGt4Music(TableLayoutPanel files, bool ready)
         {
             Label state = AddFolderVariable(files, ready, "GT4 music folder (optional)", Gt4MusicName, Gt4MusicState);
-            files.Controls.Add(Hint("Gran Turismo 4's menu music in GT7's menus, from your own PS2 copy: the folder with the files extracted from GT4.VOL."));
+            files.Controls.Add(Hint("Gran Turismo 4's music in GT7's menus and races, from your own PS2 copy: the folder with the files extracted from GT4.VOL."));
             files.Controls.Add(state);
             Label cd = AddFolderVariable(files, ready, "GT4 soundtrack CD (optional)", Gt4CdName, Gt4CdState);
-            files.Controls.Add(Hint("Nine of those tunes are on the first disc of the official GT4 soundtrack: a folder with your own FLAC, WAV or MP3 files of it."));
+            files.Controls.Add(Hint("Nine of those tunes are on the first disc of the official GT4 soundtrack: a folder with your own FLAC, WAV, M4A or MP3 files of it."));
             files.Controls.Add(cd);
         }
 
