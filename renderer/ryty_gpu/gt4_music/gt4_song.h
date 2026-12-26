@@ -20,12 +20,21 @@ using Pcm = std::vector<std::int16_t>;
 /// How many tunes an .sqt file holds; 0 when it is none.
 std::size_t SongCount(std::span<const std::uint8_t> sqt);
 
-/// Plays one tune: its beginning and its loop, the loop again when that is still short, and then a
-/// fade. Empty when the files are not what they should be.
-Pcm RenderSong(std::span<const std::uint8_t> sqt, std::span<const std::uint8_t> ins, std::size_t song);
+/// Interleaved stereo at 48 kHz, and the seconds between which it goes round (0 to 0: it does not).
+struct Music {
+    std::vector<float> stereo;
+    double loop_start = 0, loop_end = 0;
+};
 
-/// Brings a track to the common loudness, rounding off what would be too loud.
+/// Where a tune's loop ends, in seconds; 0 when it has none.
+double SongLoopEnd(std::span<const std::uint8_t> sqt, std::size_t song);
+
+/// Plays one tune: its beginning, its loop, and a little of the second time round. Empty when the files
+/// are not what they should be.
+Music RenderSong(std::span<const std::uint8_t> sqt, std::span<const std::uint8_t> ins, std::size_t song);
+
+/// Brings a track to the common loudness, its peaks held down.
 void Level(std::vector<float>& stereo);
-Pcm ToPcm(std::vector<float> stereo);
+Pcm ToPcm(const std::vector<float>& stereo);
 
 } // namespace Gt4Music

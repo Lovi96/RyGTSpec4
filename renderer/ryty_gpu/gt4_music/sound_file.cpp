@@ -58,7 +58,7 @@ std::vector<float> Read(const std::filesystem::path& path, unsigned& rate) {
 
 } // namespace
 
-Pcm ReadSoundFile(const std::filesystem::path& path) {
+std::vector<float> ReadSoundFile(const std::filesystem::path& path) {
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     std::vector<float> stereo;
     unsigned rate = 0;
@@ -67,7 +67,7 @@ Pcm ReadSoundFile(const std::filesystem::path& path) {
         MFShutdown();
     }
     if (SUCCEEDED(com)) CoUninitialize();
-    return stereo.empty() ? Pcm{} : ToPcm(To48k(stereo, rate));
+    return stereo.empty() ? stereo : To48k(stereo, rate);
 }
 
 } // namespace Gt4Music

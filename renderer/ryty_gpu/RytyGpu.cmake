@@ -336,6 +336,7 @@ ryty_add_library(ryty_ajm libSceAjm
         # FEAT-GT7-340: GT4's menu music in GT7 (here for ATRAC9; GT7 loads this library at its start)
         ryty_gpu/gt4_music/at9_encoder.cpp
         ryty_gpu/gt4_music/at9_stream.cpp
+        ryty_gpu/gt4_music/gt4_loop.cpp
         ryty_gpu/gt4_music/gt4_song.cpp
         ryty_gpu/gt4_music/gt7_menu_music.cpp
         ryty_gpu/gt4_music/resample.cpp

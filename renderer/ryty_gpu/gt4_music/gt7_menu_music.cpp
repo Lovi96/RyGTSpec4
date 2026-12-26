@@ -9,10 +9,15 @@
 // format: ATRAC9 has superframes of a fixed size, so a place in the file is a place in the music. The
 // game decodes, mixes and fades it as its own.
 //
-// The tunes are made once, by two threads in the background, and kept in user\gt4_music (some 200 MB).
-// Until a tune is there, GT7's own songs play in its place.
+// GT4's tunes go round, and a song of GT7 can too: its description in memory has a place for a loop. It
+// gets GT4's marks when the game is about to play the song. The song's name and artist, for the label the
+// game shows, are changed as the game reads its list of music.
+//
+// The tunes are made once, by two threads in the background, and kept in user\gt4_music (some 250 MB).
+// Until a tune is there, GT7's own songs play in its place, and the renderer tells how far it is.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cstddef>
@@ -25,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -34,6 +40,7 @@
 #include "common/path_util.h"
 #include "common/types.h"
 #include "ryty_gpu/gt4_music/at9_stream.h"
+#include "ryty_gpu/gt4_music/gt4_loop.h"
 #include "ryty_gpu/gt4_music/gt4_song.h"
 #include "ryty_gpu/gt4_music/gt7_menu_music.h"
 #include "ryty_gpu/gt4_music/sound_file.h"
@@ -47,34 +54,36 @@ namespace fs = std::filesystem;
 
 // ---- What plays where. Change it here. ----
 
-/// GT4's menu tunes: the file in its music\us folder, which of the file's tunes, and the track of the
-/// first official soundtrack CD with the same music (0: none).
+/// GT4's menu tunes: the file in its music\us folder, which of the file's tunes, the track of the first
+/// official soundtrack CD with the same music (0: none), and its name: the CD's, or GT4's menu.
 struct Tune {
     const char* file;
     unsigned index;
     int cd;
+    const char* title;
 };
 enum TuneId : u8 { Map1, Map2, Map3, Map4, Map5, HomeTune, GtAutoTune, LicenseTune, MissionTune, HallTune, PowerSpeed, ReplayTheater, ArcadeTune, Race1, Race2, Race3, Race4, Race5, TuneCount };
 constexpr Tune kTunes[TuneCount] = {
-    {"map", 0, 10},     // Hypnosis
-    {"map", 1, 9},      // The Motorious Zone
-    {"map", 2, 0},
-    {"map", 3, 11},     // An Old Bassman
-    {"map", 4, 0},
-    {"home", 0, 14},    // Be At Home
-    {"gtauto", 0, 13},  // Don't Kick Yourself
-    {"license", 0, 0},
-    {"mission", 0, 12}, // Mission Impossible
-    {"hall", 0, 0},
-    {"powerspeed", 0, 0},
-    {"replaytheater", 0, 0},
-    {"arcade", 0, 17},  // Light Velocity Ver.II
-    {"race", 0, 15},    // From The East To The West
-    {"race", 1, 0},
-    {"race", 2, 16},    // Endless Journey Ver.I
-    {"race", 3, 0},
-    {"race", 4, 0},
+    {"map", 0, 10, "Hypnosis"},
+    {"map", 1, 9, "The Motorious Zone"},
+    {"map", 2, 0, "World Map 3"},
+    {"map", 3, 11, "An Old Bassman"},
+    {"map", 4, 0, "World Map 5"},
+    {"home", 0, 14, "Be At Home"},
+    {"gtauto", 0, 13, "Don't Kick Yourself"},
+    {"license", 0, 0, "License Center"},
+    {"mission", 0, 12, "Mission Impossible"},
+    {"hall", 0, 0, "Hall"},
+    {"powerspeed", 0, 0, "Power & Speed"},
+    {"replaytheater", 0, 0, "Replay Theater"},
+    {"arcade", 0, 17, "Light Velocity Ver.II"},
+    {"race", 0, 15, "From The East To The West"},
+    {"race", 1, 0, "Race Events 2"},
+    {"race", 2, 16, "Endless Journey Ver.I"},
+    {"race", 3, 0, "Race Events 4"},
+    {"race", 4, 0, "Race Events 5"},
 };
+constexpr const char* kArtist = "Gran Turismo 4";
 
 /// GT7's menus and the tunes they play. The songs of a menu take turns with its tunes.
 enum Menu : u8 { Home, GtAuto, License, Mission, Cafe, Circuits, Scapes, Online, Map, Dealers, Courses, MenuCount };
@@ -98,27 +107,38 @@ struct Song {
     Menu menu;
     const char* name;
     u64 bytes;
+    double seconds;
 };
 constexpr Song kSongs[] = {
-#define SONG(menu, name, bytes) {menu, name, bytes},
+#define SONG(menu, name, bytes, seconds) {menu, name, bytes, seconds},
 #include "ryty_gpu/gt4_music/gt7_menu_songs.inc"
 #undef SONG
 };
 
 constexpr std::size_t kFadeSuperframes = 234; // 5 seconds
-constexpr int kMade = 2;                      // counts up when the tunes are made differently
+constexpr int kMade = 3;                      // counts up when the tunes are made differently
 
 fs::path g_notes;                    // GT4's music folder
 std::map<int, fs::path> g_cd;        // the CD's tracks
 fs::path g_store;                    // where the made tunes are kept
 std::atomic<bool> g_ready[TuneCount][kFormats.size()];
 std::string g_file[TuneCount][kFormats.size()]; // names in g_store
+double g_loop_end[TuneCount];                   // in seconds; 0: the tune has no loop
+bool g_from_cd[TuneCount];
+u32 g_tunes = 0;            // how many of GT4's tunes the player has
+std::atomic<u32> g_done{0}; // and how many of them are made
+
+/// Behind the audio of a made tune: where it goes round (samples; both 0: it does not).
+struct Loop {
+    char mark[4]{'L', 'O', 'O', 'P'};
+    u32 start = 0, end = 0;
+};
 
 struct Playing {
     std::ifstream file;
     Framing framing;
     u64 tune_superframes = 0, end = 0; // end: superframes until the song is over
-    std::vector<u8> faded;
+    std::vector<u8> faded; // empty: the song goes round
     std::mutex mutex;
 
     bool Read(u64 first, std::span<u8> out) {
@@ -138,6 +158,7 @@ struct Playing {
 
 std::mutex g_mutex;
 std::map<std::string, std::shared_ptr<Playing>, std::less<>> g_playing; // null: GT7's own is heard
+std::set<const Song*> g_looped;                                         // the songs that have GT4's marks
 
 fs::path Folder(const wchar_t* name) {
     const wchar_t* value = _wgetenv(name);
@@ -184,16 +205,36 @@ std::vector<u8> ReadFile(const fs::path& path) {
     return {std::istreambuf_iterator<char>{file}, {}};
 }
 
-// The file on the CD, or the notes; empty when the player has neither.
-std::vector<fs::path> Sources(TuneId id) {
-    const Tune& tune = kTunes[id];
-    if (tune.cd) {
-        if (const auto it = g_cd.find(tune.cd); it != g_cd.end()) return {it->second};
+// What a tune is made from: the file on the CD, the notes and their sounds, or, where the CD's track is over
+// too early, all three; empty when the player has neither.
+struct Sources {
+    fs::path cd, notes, sounds;
+
+    std::vector<fs::path> Files() const {
+        std::vector<fs::path> files;
+        for (const fs::path* path : {&cd, &notes, &sounds}) {
+            if (!path->empty()) files.push_back(*path);
+        }
+        return files;
     }
+};
+
+Sources SourcesOf(TuneId id) {
+    const Tune& tune = kTunes[id];
+    Sources sources;
+    if (tune.cd) {
+        if (const auto it = g_cd.find(tune.cd); it != g_cd.end()) sources.cd = it->second;
+    }
+    if (!sources.cd.empty() && !NeedsNotes(tune.cd)) return sources;
     std::error_code error;
     const fs::path notes = g_notes / (std::string{tune.file} + ".sqt"), sounds = g_notes / (std::string{tune.file} + ".ins");
-    if (g_notes.empty() || !fs::exists(notes, error) || !fs::exists(sounds, error)) return {};
-    return {notes, sounds};
+    if (!g_notes.empty() && fs::exists(notes, error) && fs::exists(sounds, error)) sources.notes = notes, sources.sounds = sounds;
+    return sources;
+}
+
+double LoopEndOf(TuneId id, const Sources& sources) {
+    if (!sources.cd.empty()) return NeedsNotes(kTunes[id].cd) && sources.notes.empty() ? 0 : CdLoopEnd(kTunes[id].cd);
+    return SongLoopEnd(ReadFile(sources.notes), kTunes[id].index);
 }
 
 std::string StoreName(TuneId id, std::size_t format, const std::vector<fs::path>& sources) {
@@ -211,25 +252,43 @@ std::string StoreName(TuneId id, std::size_t format, const std::vector<fs::path>
     return name;
 }
 
+// Has the renderer show how many tunes are made, in the corner where it tells of the shaders it compiles.
+void ShowProgress() {
+    using Notice = void (*)(u32, u32);
+    const HMODULE renderer = GetModuleHandleA("libSceVideoOut.prx");
+    if (const auto notice = renderer ? reinterpret_cast<Notice>(GetProcAddress(renderer, "RygtMusicNotice")) : nullptr) {
+        notice(g_done, g_tunes);
+    }
+}
+
 void Make(TuneId id) {
-    const std::vector<fs::path> sources = Sources(id);
+    const Sources sources = SourcesOf(id);
+    const Tune& tune = kTunes[id];
     std::error_code error;
-    Pcm pcm;
+    FinishedTune made;
     for (std::size_t format = 0; format < kFormats.size(); ++format) {
         const fs::path path = g_store / g_file[id][format];
         if (g_ready[id][format]) continue;
-        if (pcm.empty()) {
-            pcm = sources.size() == 1 ? ReadSoundFile(sources[0]) : RenderSong(ReadFile(sources[0]), ReadFile(sources[1]), kTunes[id].index);
-            if (pcm.empty()) {
-                std::fprintf(stderr, "[gt4 music] %s: cannot be read\n", sources[0].filename().string().c_str());
+        ShowProgress(); // each time: the renderer is loaded after this library
+        if (made.pcm.empty()) {
+            Music notes, music;
+            if (!sources.notes.empty()) notes = RenderSong(ReadFile(sources.notes), ReadFile(sources.sounds), tune.index);
+            if (!sources.cd.empty()) music = LoopCdTrack(tune.cd, ReadSoundFile(sources.cd), notes.stereo.empty() ? nullptr : &notes);
+            else music = std::move(notes);
+            if (music.stereo.empty()) {
+                std::fprintf(stderr, "[gt4 music] %s %u: cannot be read\n", tune.file, tune.index + 1);
                 return;
             }
+            made = FinishTune(std::move(music));
         }
-        const std::vector<u8> made = EncodeSong(pcm, format);
+        const std::vector<u8> audio = EncodeSong(made.pcm, format);
+        Loop loop;
+        loop.start = static_cast<u32>(made.loop_start), loop.end = static_cast<u32>(made.loop_end);
         fs::path unfinished = path;
         unfinished += ".part";
         std::ofstream file{unfinished, std::ios::binary | std::ios::trunc};
-        file.write(reinterpret_cast<const char*>(made.data()), static_cast<std::streamsize>(made.size()));
+        file.write(reinterpret_cast<const char*>(audio.data()), static_cast<std::streamsize>(audio.size()));
+        file.write(reinterpret_cast<const char*>(&loop), sizeof(loop));
         file.close();
         if (file) fs::rename(unfinished, path, error);
         if (!file || error) {
@@ -245,11 +304,14 @@ void MakeAll() {
     static std::atomic<int> next{0};
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     for (int id; (id = next++) < TuneCount;) {
+        if (g_file[id][0].empty()) continue;
         try {
-            if (!Sources(static_cast<TuneId>(id)).empty()) Make(static_cast<TuneId>(id));
+            Make(static_cast<TuneId>(id));
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[gt4 music] %s: %s\n", kTunes[id].file, e.what());
         }
+        ++g_done;
+        ShowProgress();
     }
 }
 
@@ -276,6 +338,11 @@ std::optional<TuneId> TuneOf(const Song& song) {
     if (there.empty()) return std::nullopt;
     std::size_t place = 0;
     for (const Song* s = &song; s != kSongs && s[-1].menu == song.menu; --s) ++place;
+    // One that is too short for its tune's loop takes the next tune.
+    for (std::size_t i = 0; i < there.size(); ++i) {
+        const TuneId id = there[(place + i) % there.size()];
+        if (g_loop_end[id] + 1 < song.seconds) return id;
+    }
     return there[place % there.size()];
 }
 
@@ -291,9 +358,10 @@ std::shared_ptr<Playing> Start(const Song& song, const Framing& framing) {
     playing->file.open(path, std::ios::binary);
     if (error || !playing->tune_superframes || !playing->file) return nullptr;
     playing->end = song.bytes / size;
-    playing->faded = FadedEnd(framing.format, playing->end, kFadeSuperframes, [&](u64 first, std::span<u8> out) { return playing->Read(first, out); });
-    std::fprintf(stderr, "[gt4 music] %s: %s %u (format %zu, audio at %#llx)\n", song.name, kTunes[*id].file, kTunes[*id].index + 1, framing.format,
-                 static_cast<unsigned long long>(framing.start));
+    const bool looped = g_looped.contains(&song);
+    if (!looped) playing->faded = FadedEnd(framing.format, playing->end, kFadeSuperframes, [&](u64 first, std::span<u8> out) { return playing->Read(first, out); });
+    std::fprintf(stderr, "[gt4 music] %s: %s %u (format %zu, audio at %#llx%s)\n", song.name, kTunes[*id].file, kTunes[*id].index + 1, framing.format,
+                 static_cast<unsigned long long>(framing.start), looped ? ", goes round" : "");
     return playing;
 }
 
@@ -383,24 +451,115 @@ s64 PS4_SYSV_ABI Handle(void* context, FileEvent* event, void* c, void* d) {
     return result;
 }
 
+// ---- The loop ----
+
+// Writes the marks of the song's tune into its description, or takes them out while there is no tune.
+void SetLoop(u8* description) {
+    constexpr u32 kSndz = 0x5a444e53, kWave = 0x44564157, kRequest = 0x44514552, kGoesRound = 0x20000;
+    const auto word = [&](std::size_t at) -> u32& { return *reinterpret_cast<u32*>(description + at); };
+    if (word(0) != kSndz || word(4) < 0x100 || word(4) > 0x4000) return;
+    const char* name = reinterpret_cast<const char*>(description + 0x20);
+    const std::string_view text{name, strnlen(name, 0x50)};
+    const auto song = std::find_if(std::begin(kSongs), std::end(kSongs), [&](const Song& s) { return text == s.name; });
+    if (song == std::end(kSongs)) return;
+    std::size_t wave = 0, request = 0;
+    for (std::size_t at = 0x80; at + 0x40 <= word(4); at += 4) {
+        if (word(at) == kWave && !wave) wave = at;
+        if (word(at) == kRequest && !request) request = at;
+    }
+    // One wave of 48 kHz: rate, samples, format, loop from, loop to, bytes.
+    if (!wave || !request || word(wave + 8) != 1 || word(request + 8) != 1 || word(wave + 0x20) != 48000 || word(wave + 0x34) != song->bytes) return;
+    const u32 samples = word(wave + 0x24);
+    std::size_t format = 0;
+    while (format < kFormats.size() && word(wave + 0x28) != (u32{kFormats[format][0]} << 24 | kFormats[format][1] << 16 | kFormats[format][2] << 8 | kFormats[format][3])) ++format;
+    if (format == kFormats.size()) return;
+
+    const std::lock_guard lock{g_mutex};
+    Loop loop;
+    if (const auto id = TuneOf(*song); id && g_ready[*id][format]) {
+        std::ifstream file{g_store / g_file[*id][format], std::ios::binary};
+        file.seekg(-static_cast<std::streamoff>(sizeof(loop)), std::ios::end);
+        Loop read;
+        if (file.read(reinterpret_cast<char*>(&read), sizeof(read)) && !std::memcmp(read.mark, loop.mark, sizeof(loop.mark)) && read.start < read.end && read.end + 4 * kSuperframeSamples < samples) loop = read;
+    }
+    if (loop.end) {
+        word(wave + 0x2c) = loop.start, word(wave + 0x30) = loop.end - 1, word(request + 0xc) |= kGoesRound;
+        g_looped.insert(&*song);
+    } else if (g_looped.erase(&*song)) {
+        word(wave + 0x2c) = word(wave + 0x30) = 0, word(request + 0xc) &= ~kGoesRound;
+    }
+}
+
+struct SoundToLoad {
+    u64 unused[2];
+    u8* description;
+};
+using Load = s64(PS4_SYSV_ABI*)(SoundToLoad*, void*, void*, void*);
+Load g_load;
+
+s64 PS4_SYSV_ABI HandleLoad(SoundToLoad* sound, void* b, void* c, void* d) {
+    if (sound && sound->description) {
+        try {
+            SetLoop(sound->description);
+        } catch (const std::exception&) {
+        }
+    }
+    return g_load(sound, b, c, d);
+}
+
+// ---- The label ----
+
+// The game's strings are 40 bytes; it has a function to give one its text.
+struct MusicEntry {
+    u64 number;
+    u64 id[5], title[5], artist[5];
+};
+static_assert(offsetof(MusicEntry, title) == 0x30 && offsetof(MusicEntry, artist) == 0x58);
+using SetText = void*(PS4_SYSV_ABI*)(void* string, const char* text, u64 length);
+using ReadEntry = s64(PS4_SYSV_ABI*)(MusicEntry*, const char** at, u32 version, void*);
+SetText g_set_text;
+ReadEntry g_read_entry;
+
+s64 PS4_SYSV_ABI HandleReadEntry(MusicEntry* entry, const char** at, u32 version, void* d) {
+    const char* id = *at + (version >= 6 ? 2 : 0);
+    const s64 result = g_read_entry(entry, at, version, d);
+    try {
+        const auto song = std::find_if(std::begin(kSongs), std::end(kSongs), [&](const Song& s) { return !std::strcmp(id, s.name); });
+        if (song == std::end(kSongs)) return result;
+        if (const auto tune = TuneOf(*song)) {
+            const std::string title = std::string{kTunes[*tune].title} + (g_from_cd[*tune] ? " (CD)" : " (PS2)");
+            g_set_text(entry->title, title.c_str(), title.size());
+            g_set_text(entry->artist, kArtist, std::strlen(kArtist));
+        }
+    } catch (const std::exception&) {
+    }
+    return result;
+}
+
 } // namespace
 
 void Install() {
     const fs::path gt4 = Folder(L"SHADGT_GT7_GT4_MUSIC_DIR"), cd = Folder(L"SHADGT_GT7_GT4_CD_DIR");
     if (gt4.empty() && cd.empty()) return;
 
-    // push rbp; mov rbp, rsp; push r15; push r14; ...: 1.73, 1.71
-    static constexpr u8 kCode[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x28};
+    // The game's functions in 1.73 and 1.71; all begin with push rbp; mov rbp, rsp; push r15 (6 bytes).
+    struct Place {
+        std::array<u64, 2> rva;
+        std::array<u8, 20> code;
+    };
+    static constexpr Place kReader{{0x256da10, 0x280fbd0}, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x28, 0x4c, 0x8b, 0x2d}};
+    static constexpr Place kLoad{{0x284ba80, 0x2af0870}, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x08, 0x01, 0x00, 0x00}};
+    static constexpr Place kReadEntry{{0x2574e80, 0x28170d0}, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x28, 0x4c, 0x8b, 0x2e}};
     u8* const base = reinterpret_cast<u8*>(GetModuleHandleW(nullptr));
-    u64 place = 0;
-    for (const u64 rva : {0x256da10, 0x280fbd0}) {
-        MEMORY_BASIC_INFORMATION info{};
-        if (VirtualQuery(base + rva, &info, sizeof(info)) && info.State == MEM_COMMIT && !std::memcmp(base + rva, kCode, sizeof(kCode))) {
-            place = rva;
-            break;
+    const auto find = [&](const Place& place) -> u64 {
+        for (const u64 rva : place.rva) {
+            MEMORY_BASIC_INFORMATION info{};
+            if (VirtualQuery(base + rva, &info, sizeof(info)) && info.State == MEM_COMMIT && !std::memcmp(base + rva, place.code.data(), place.code.size())) return rva;
         }
-    }
-    if (!place) return; // another game
+        return 0;
+    };
+    const u64 reader = find(kReader), load = find(kLoad), read_entry = find(kReadEntry);
+    if (!reader) return; // another game
 
     try {
         std::error_code error;
@@ -411,12 +570,15 @@ void Install() {
         std::vector<std::string> wanted;
         int tunes = 0, ready = 0;
         for (int id = 0; id < TuneCount; ++id) {
-            const auto sources = Sources(static_cast<TuneId>(id));
-            if (sources.empty()) continue;
+            const Sources sources = SourcesOf(static_cast<TuneId>(id));
+            const std::vector<fs::path> files = sources.Files();
+            if (files.empty()) continue;
             ++tunes;
+            g_from_cd[id] = !sources.cd.empty();
+            g_loop_end[id] = LoopEndOf(static_cast<TuneId>(id), sources);
             bool all = true;
             for (std::size_t format = 0; format < kFormats.size(); ++format) {
-                g_file[id][format] = StoreName(static_cast<TuneId>(id), format, sources);
+                g_file[id][format] = StoreName(static_cast<TuneId>(id), format, files);
                 wanted.push_back(g_file[id][format]);
                 const bool there = fs::exists(g_store / g_file[id][format], error);
                 g_ready[id][format] = there;
@@ -435,8 +597,20 @@ void Install() {
             }
         }
         static Native::NearCode code{base};
-        g_original = reinterpret_cast<Handler>(Native::HookEntry(code, base, place - Native::kEbootToExe, std::span{kCode}.first(6), reinterpret_cast<void*>(&Handle), "GT4 menu music"));
+        const auto hook = [&](const Place& place, u64 rva, void* function, const char* name) {
+            return Native::HookEntry(code, base, rva - Native::kEbootToExe, std::span{place.code}.first(6), function, name);
+        };
+        g_original = reinterpret_cast<Handler>(hook(kReader, reader, reinterpret_cast<void*>(&Handle), "GT4 menu music"));
+        if (g_original && load) g_load = reinterpret_cast<Load>(hook(kLoad, load, reinterpret_cast<void*>(&HandleLoad), "GT4 menu music's loops"));
+        // The function that gives a string its text is called with the song's id first.
+        if (constexpr u64 kCall = 0x69; g_original && read_entry && base[read_entry + kCall] == 0xe8) {
+            s32 distance;
+            std::memcpy(&distance, base + read_entry + kCall + 1, sizeof(distance));
+            g_set_text = reinterpret_cast<SetText>(base + read_entry + kCall + 5 + distance);
+            g_read_entry = reinterpret_cast<ReadEntry>(hook(kReadEntry, read_entry, reinterpret_cast<void*>(&HandleReadEntry), "GT4 menu music's names"));
+        }
         if (!g_original || ready == tunes) return;
+        g_tunes = static_cast<u32>(tunes);
         for (int i = 0; i < 2; ++i) std::thread{MakeAll}.detach();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[gt4 music] off: %s\n", e.what());

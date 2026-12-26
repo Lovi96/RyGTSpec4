@@ -38,6 +38,9 @@ bool Enabled() {
     return on;
 }
 
+// FEAT-GT7-340: GT4's menu tunes made so far, and all of them; libSceAjm.prx, which makes them, tells.
+std::atomic<u32> g_music_done{0}, g_music_total{0};
+
 class CompileNoticeUI final : public ImGui::Layer {
 public:
     void Draw() override;
@@ -95,7 +98,10 @@ void CompileNoticeUI::Draw() {
     const bool stalled = Stalled(now); // always: it keeps the frame count current
     const bool compiling = Showing(now); // FIX-SGT-411
     on_last_frame.store(compiling, std::memory_order_relaxed);
-    if (!compiling && !pack) {
+    const u32 music_done = g_music_done.load(std::memory_order_relaxed);
+    const u32 music_total = g_music_total.load(std::memory_order_relaxed);
+    const bool music = Enabled() && music_done < music_total;
+    if (!compiling && !pack && !music) {
         return;
     }
     const double stalled_s =
@@ -110,7 +116,9 @@ void CompileNoticeUI::Draw() {
         std::snprintf(seconds, sizeof(seconds), "  %.0f s", stalled_s);
     }
     char text[96];
-    if (!compiling) {
+    if (!compiling && !pack) {
+        std::snprintf(text, sizeof(text), "Converting GT4's menu music  %u / %u", music_done, music_total);
+    } else if (!compiling) {
         std::snprintf(text, sizeof(text), "Compiling shader pack  %u / %u",
                       Vulkan::CompilePack::g_done.load(std::memory_order_relaxed),
                       Vulkan::CompilePack::g_total.load(std::memory_order_relaxed));
@@ -159,3 +167,10 @@ void Unregister() {
 }
 
 } // namespace ImGui::CompileNotice
+
+#ifdef _WIN32
+extern "C" __declspec(dllexport) void RygtMusicNotice(u32 done, u32 total) {
+    ImGui::CompileNotice::g_music_done.store(done, std::memory_order_relaxed);
+    ImGui::CompileNotice::g_music_total.store(total, std::memory_order_relaxed);
+}
+#endif
