@@ -141,8 +141,8 @@ public:
             Program program;
             const auto head = Read<std::array<std::uint8_t, 8>>(ins, p);
             program.volume = head[1], program.pan = head[2], program.bend = head[4];
-            const bool kit = head[0] == 0xff; // one sample for each key
-            const int tones = kit ? head[7] - head[6] + 1 : head[0] + 1;
+            const bool kit = head[0] == 0xff; // one sample for each key; else the number of tones, bit 7 a flag
+            const int tones = kit ? head[7] - head[6] + 1 : (head[0] & 0x7f) + 1;
             for (int j = 0; j < tones; ++j) {
                 const auto t = Read<std::array<std::uint8_t, 16>>(ins, p + 8 + 16 * j);
                 if (std::all_of(t.begin(), t.end(), [](std::uint8_t b) { return b == 0xff; })) continue;
@@ -151,7 +151,7 @@ public:
                 tone.root = t[2], tone.fine = static_cast<std::int8_t>(t[3]);
                 tone.offset = (std::size_t{t[5]} << 16 | t[7] << 8 | t[6]) * 16;
                 tone.adsr1 = static_cast<std::uint16_t>(t[8] | t[9] << 8), tone.adsr2 = static_cast<std::uint16_t>(t[10] | t[11] << 8);
-                tone.pan = t[12], tone.volume = t[13], tone.bend = t[14];
+                tone.volume = t[12], tone.pan = t[13], tone.bend = t[14];
                 program.tones.push_back(tone);
             }
             m_programs[i] = std::move(program);
@@ -309,7 +309,7 @@ Pcm RenderSong(Bytes sqt, Bytes ins, std::size_t song) try {
             const auto& moves = bends[n.channel];
             auto move = std::lower_bound(moves.begin(), moves.end(), n.from, [](const auto& m, double t) { return m.first < t; });
             const double gain = n.velocity / 127.0 * n.volume / 127.0 * n.expression / 127.0 * program->volume / 127.0 * tone.volume / 127.0;
-            const int pan = std::clamp(n.pan + program->pan - 64 + (tone.pan < 128 ? tone.pan - 64 : 0), 0, 127);
+            const int pan = std::clamp(n.pan + program->pan - 64 + tone.pan - 64, 0, 127);
             const float left = static_cast<float>(gain * std::cos(pan / 127.0 * std::numbers::pi / 2));
             const float right = static_cast<float>(gain * std::sin(pan / 127.0 * std::numbers::pi / 2));
 

@@ -106,7 +106,7 @@ constexpr Song kSongs[] = {
 };
 
 constexpr std::size_t kFadeSuperframes = 234; // 5 seconds
-constexpr int kMade = 1;                      // counts up when the tunes are made differently
+constexpr int kMade = 2;                      // counts up when the tunes are made differently
 
 fs::path g_notes;                    // GT4's music folder
 std::map<int, fs::path> g_cd;        // the CD's tracks
