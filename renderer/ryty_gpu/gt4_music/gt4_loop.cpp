@@ -20,14 +20,14 @@ constexpr double kRate = 48000;
 // GT4's marks on the CD, in seconds, and the CD's fade, which is sin(pi / 2 * (end - t) / length) ^ power.
 // Measured: after its loop a track plays the same music again under the fade, or, where the fade is over
 // before that, against the notes.
-struct CdTrack {
+struct CdMarks {
     int track;
     double length;
     double loop_start;
     double loop_samples; // of the CD, 44100 a second
     double fade_end, fade_length, fade_power;
 };
-constexpr CdTrack kCdTracks[] = {
+constexpr CdMarks kCdTracks[] = {
     {9, 110.97, 19.568, 3386884, 108.20, 15.4, 2.51},
     {10, 109.11, 0.966, 4657070, 106.63, 13.9, 3.12},
     {11, 138.12, 0.474, 6157974, 135.30, 20.9, 2.58},
@@ -43,22 +43,22 @@ constexpr double kJoin = 0.25;       // from the end of the loop into its beginn
 constexpr double kIntoNotes = 2;     // from the CD into the notes
 constexpr double kQuietest = 0.0631; // -24 dB: what the fade has left is used down to here
 
-const CdTrack* Find(int track) {
-    const auto it = std::find_if(std::begin(kCdTracks), std::end(kCdTracks), [&](const CdTrack& c) { return c.track == track; });
+const CdMarks* Find(int track) {
+    const auto it = std::find_if(std::begin(kCdTracks), std::end(kCdTracks), [&](const CdMarks& c) { return c.track == track; });
     return it == std::end(kCdTracks) ? nullptr : it;
 }
 
-double LoopEnd(const CdTrack& c) {
+double LoopEnd(const CdMarks& c) {
     return c.loop_start + c.loop_samples / 44100;
 }
 
-double Fade(const CdTrack& c, double seconds) {
+double Fade(const CdMarks& c, double seconds) {
     const double part = std::clamp((c.fade_end - seconds) / c.fade_length, 0.0, 1.0);
     return std::pow(std::sin(std::numbers::pi / 2 * part), c.fade_power);
 }
 
 // Until when the track can be used.
-double UsableEnd(const CdTrack& c) {
+double UsableEnd(const CdMarks& c) {
     return c.fade_end - c.fade_length * 2 / std::numbers::pi * std::asin(std::pow(kQuietest, 1 / c.fade_power));
 }
 
@@ -135,18 +135,23 @@ void MatchTone(std::vector<float>& notes, const std::vector<float>& cd, double f
 
 } // namespace
 
+double CdSeconds(int track) {
+    const CdMarks* c = Find(track);
+    return c ? c->length : 0;
+}
+
 double CdLoopEnd(int track) {
-    const CdTrack* c = Find(track);
+    const CdMarks* c = Find(track);
     return c ? LoopEnd(*c) : 0;
 }
 
 bool NeedsNotes(int track) {
-    const CdTrack* c = Find(track);
+    const CdMarks* c = Find(track);
     return c && LoopEnd(*c) + kJoin > UsableEnd(*c);
 }
 
 Music LoopCdTrack(int track, std::vector<float> stereo, const Music* notes) {
-    const CdTrack* c = Find(track);
+    const CdMarks* c = Find(track);
     Music music{std::move(stereo)};
     std::vector<float>& cd = music.stereo;
     const bool fill = NeedsNotes(track);
