@@ -19,8 +19,10 @@ namespace {
 using Bytes = std::span<const std::uint8_t>;
 constexpr double kRate = 48000.0;
 constexpr double kChipRate = 44100.0; // a sample's own rate at its root note
-constexpr double kFade = 7.0;
+constexpr double kMore = 3.0; // of the second time round
 constexpr double kLongest = 600.0;
+constexpr double kLoudness = 0.27; // about -11 dB
+constexpr float kPeak = 0.89f;     // -1 dB: the encoder adds a little
 
 struct OutOfRange {};
 
@@ -37,11 +39,11 @@ struct Event {
     std::uint8_t status, a, b;
 };
 
-// The notes in playing order, the loop unrolled.
+// The notes in playing order.
 struct Sequence {
     std::vector<Event> events;
-    double end = 0;  // where the fade is over
-    bool fades = false;
+    double end = 0;
+    double loop_start = 0, loop_end = 0;
 };
 
 Sequence ReadSequence(Bytes song) {
@@ -89,26 +91,16 @@ Sequence ReadSequence(Bytes song) {
         s.end = seconds + 3;
         return s;
     }
-    const double length = *loop_end - *loop_start;
+    // A little of the second time round, for what still sounds from the first.
+    s.loop_start = *loop_start, s.loop_end = *loop_end;
     s.events.assign(events.begin(), events.begin() + loop_last);
-    double end = *loop_end;
-    // Once more in full when the tune is short, and once more under the fade.
-    while (end + kFade < 150 && end < 2 * length + *loop_start) {
-        for (std::size_t i = loop_first; i < loop_last; ++i) {
-            Event e = events[i];
-            e.seconds += end - *loop_start;
-            s.events.push_back(e);
-        }
-        end += length;
-    }
     for (std::size_t i = loop_first; i < loop_last; ++i) {
         Event e = events[i];
-        e.seconds += end - *loop_start;
-        if (e.seconds > end + kFade) break;
+        e.seconds += *loop_end - *loop_start;
+        if (e.seconds > *loop_end + kMore) break;
         s.events.push_back(e);
     }
-    s.end = end + kFade;
-    s.fades = true;
+    s.end = *loop_end + kMore;
     return s;
 }
 
@@ -255,7 +247,15 @@ std::size_t SongCount(Bytes sqt) {
     return last < 256 && 8 + 4 * (std::size_t{last} + 1) <= sqt.size() ? last + 1 : 0;
 }
 
-Pcm RenderSong(Bytes sqt, Bytes ins, std::size_t song) try {
+double SongLoopEnd(Bytes sqt, std::size_t song) try {
+    if (song >= SongCount(sqt)) return 0;
+    const std::size_t start = Read<std::uint32_t>(sqt, 8 + 4 * song);
+    return start < sqt.size() ? ReadSequence(sqt.subspan(start)).loop_end : 0;
+} catch (const OutOfRange&) {
+    return 0;
+}
+
+Music RenderSong(Bytes sqt, Bytes ins, std::size_t song) try {
     if (song >= SongCount(sqt)) return {};
     const std::size_t start = Read<std::uint32_t>(sqt, 8 + 4 * song);
     if (start >= sqt.size()) return {};
@@ -342,14 +342,7 @@ Pcm RenderSong(Bytes sqt, Bytes ins, std::size_t song) try {
             }
         }
     }
-    if (sequence.fades) {
-        const auto fade = static_cast<std::size_t>(kFade * kRate);
-        for (std::size_t i = 0; i < fade; ++i) {
-            const float g = static_cast<float>(i) / static_cast<float>(fade);
-            for (std::size_t ch = 0; ch < 2; ++ch) mix[2 * (total - 1 - i) + ch] *= g * g;
-        }
-    }
-    return ToPcm(std::move(mix));
+    return {std::move(mix), sequence.loop_start, sequence.loop_end};
 } catch (const OutOfRange&) {
     return {};
 }
@@ -369,17 +362,26 @@ void Level(std::vector<float>& stereo) {
     double mean = 0;
     for (const double p : power) mean += p / static_cast<double>(power.size());
     if (mean <= 0) return;
-    const auto gain = static_cast<float>(0.15 / std::sqrt(mean)); // about -16 dB
-    for (float& x : stereo) {
-        x *= gain;
-        if (std::fabs(x) > 0.75f) x = std::copysign(0.75f + 0.25f * std::tanh((std::fabs(x) - 0.75f) * 4), x);
+    const auto gain = static_cast<float>(kLoudness / std::sqrt(mean));
+    for (float& x : stereo) x *= gain;
+
+    // A limiter: turns down in time for each peak, and comes back slowly.
+    const std::size_t frames = stereo.size() / 2;
+    constexpr std::size_t kAhead = 240; // 5 ms
+    std::vector<float> least(frames, 1.0f);
+    for (std::size_t i = 0; i < frames; ++i) {
+        const float peak = std::max(std::fabs(stereo[2 * i]), std::fabs(stereo[2 * i + 1]));
+        if (peak > kPeak) least[i] = kPeak / peak;
     }
+    // Back in 200 ms, then forth: down by a straight line that is at the peak's level when it comes.
+    for (std::size_t i = 1; i < frames; ++i) least[i] = std::min(least[i], least[i - 1] + (1 - least[i - 1]) / 9600);
+    for (std::size_t i = frames; i-- > 1;) least[i - 1] = std::min(least[i - 1], least[i] + 1.0f / kAhead);
+    for (std::size_t i = 0; i < frames; ++i) stereo[2 * i] *= least[i], stereo[2 * i + 1] *= least[i];
 }
 
-Pcm ToPcm(std::vector<float> stereo) {
-    Level(stereo);
+Pcm ToPcm(const std::vector<float>& stereo) {
     Pcm pcm(stereo.size());
-    for (std::size_t i = 0; i < pcm.size(); ++i) pcm[i] = static_cast<std::int16_t>(std::lrint(stereo[i] * 32767.0f));
+    for (std::size_t i = 0; i < pcm.size(); ++i) pcm[i] = static_cast<std::int16_t>(std::lrint(std::clamp(stereo[i], -1.0f, 1.0f) * 32767.0f));
     return pcm;
 }
 
