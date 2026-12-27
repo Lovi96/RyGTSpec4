@@ -16,11 +16,11 @@ struct Picture {
     std::vector<u8> pixels;
 };
 
-/// GT4's map has 4:3 and GT7's menus 16:9: the map is in the middle of the picture, from kLeft on.
-constexpr u32 kMapWidth = 1440, kMapHeight = 1080, kWidth = 1920, kLeft = (kWidth - kMapWidth) / 2;
+constexpr u32 kWidth = 1920, kHeight = 1080;
 
-/// The map of GT4's GT Mode, from the bytes of its projects\gtmode\<region>\TopRoot.gpb, with its sides
-/// continued to 16:9. Throws std::runtime_error for any other file.
+/// The map of GT4's GT Mode, from the bytes of its projects\gtmode\<region>\TopRoot.gpb. The map has 4:3
+/// and GT7's menus 16:9: it is enlarged to their width, and loses as much at the top as at the bottom.
+/// Throws std::runtime_error for any other file.
 Picture ReadMap(std::span<const u8> file);
 
 } // namespace Gt4Map
