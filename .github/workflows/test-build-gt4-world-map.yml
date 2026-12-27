@@ -1,8 +1,8 @@
-# Test build, not for upstream: the Sophy start test build + FEAT-GT7-340, libSceAjm.prx and libSceVideoOut.prx.
+# Test build, not for upstream: the GT4 world map test build + FEAT-GT7-346, libSceAjm.prx.
 name: GT4 menu music test build
 on:
   push:
-    branches: [gt7-gt4-menu-music-test]
+    branches: [gt7-gt4-world-map-test]
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        library: [ajm, videoout]
+        library: [ajm]
     steps:
       - name: Support long paths
         run: git config --global core.longpaths true
@@ -45,13 +45,3 @@ jobs:
           path: artifacts/**
           if-no-files-found: error
           retention-days: 7
-  launcher-tests:
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: gt7-gt4-menu-music
-          persist-credentials: false
-      - name: Launcher tests on the pull request's branch
-        shell: cmd
-        run: loader\test-launcher.cmd %RUNNER_TEMP%\out
