@@ -75,7 +75,7 @@ constexpr float kIcon = 64; // the icons' width and height
 
 /// The picture's name in the game's files, and on the disk below download0. Counts up when it is made differently:
 /// the game must not find an older one.
-constexpr char kPicture[] = "/APP_DATA/gt4_world_map_1.png";
+constexpr char kPicture[] = "/APP_DATA/gt4_world_map_2.png";
 
 /// The game's string.
 struct Text {
@@ -98,7 +98,7 @@ template <typename T>
 T& At(Widget* widget, u64 place) {
     return *reinterpret_cast<T*>(reinterpret_cast<u8*>(widget) + place);
 }
-constexpr u64 kName = 0x28, kParent = 0xa0, kPicturePath = 0x470, kPictureShown = 0x4d8;
+constexpr u64 kName = 0x28, kParent = 0xa0, kPicturePath = 0x470, kPictureFrom = 0x498, kPictureWanted = 0x4c8, kPictureShown = 0x4d8;
 
 std::string_view NameOf(Widget* widget) {
     const Text* const name = At<const Text*>(widget, kName);
@@ -113,6 +113,7 @@ Draw g_draw_scene, g_draw_picture;
 OwnPicture g_own_picture;
 SetPicture g_set_picture;
 SetPlace g_set_place;
+u32 g_waited;               // frames until the picture was there
 std::atomic<bool> g_world;  // the world map's scene is being drawn
 std::atomic<bool> g_flat; // GT4's map covers the scene that is being drawn
 
@@ -131,9 +132,18 @@ void PS4_SYSV_ABI HandleDrawScene(Widget* widget, void* context) {
             text.size = text.room = sizeof(kPicture) - 1;
             return text;
         }();
+        // Where the game looks for it: a file, not its archives of pictures; and loaded beside the game, not at once.
+        At<u8>(widget, kPictureFrom) = 1;
+        At<u8>(widget, kPictureFrom + 1) = 0;
         g_set_picture(widget, &path, 1);
+        g_waited = 0;
     }
     const bool flat = At<void*>(widget, kPictureShown) != nullptr;
+    // For the log: whether it came, once each time the world map is loaded.
+    if (constexpr u32 kPatience = 1800; g_waited <= kPatience && (flat || g_waited++ == kPatience)) {
+        std::fprintf(stderr, "[gt4 map] %s\n", flat ? "shown" : At<void*>(widget, kPictureWanted) ? "the game has not loaded the picture" : "the game does not find the picture");
+        g_waited = kPatience + 1;
+    }
     g_flat = flat;
     g_world = true;
     g_draw_scene(widget, context);
@@ -201,10 +211,14 @@ void MakePicture(const fs::path& from, const std::vector<fs::path>& folders) {
             std::ifstream in{from, std::ios::binary};
             const std::vector<u8> bytes{std::istreambuf_iterator<char>{in}, {}};
             const Picture picture = ReadMap(bytes);
+            // With an alpha channel, like the game's own.
+            std::vector<u8> pixels;
+            pixels.reserve(picture.pixels.size() / 3 * 4);
+            for (std::size_t i = 0; i < picture.pixels.size(); i += 3) pixels.insert(pixels.end(), {picture.pixels[i], picture.pixels[i + 1], picture.pixels[i + 2], 0xff});
             const auto write = [](void* out, void* data, int size) {
                 static_cast<std::vector<u8>*>(out)->insert(static_cast<std::vector<u8>*>(out)->end(), static_cast<u8*>(data), static_cast<u8*>(data) + size);
             };
-            if (!stbi_write_png_to_func(write, &png, picture.width, picture.height, 3, picture.pixels.data(), picture.width * 3)) throw std::runtime_error{"the picture could not be made"};
+            if (!stbi_write_png_to_func(write, &png, picture.width, picture.height, 4, pixels.data(), picture.width * 4)) throw std::runtime_error{"the picture could not be made"};
         }
         fs::path part = file;
         part += ".part";
@@ -213,6 +227,11 @@ void MakePicture(const fs::path& from, const std::vector<fs::path>& folders) {
         out.close();
         if (!out) throw std::runtime_error{"the picture could not be saved"};
         fs::rename(part, file);
+        // Those made by an earlier version.
+        for (fs::directory_iterator it{folder, error}, end; !error && it != end; it.increment(error)) {
+            std::error_code ignored;
+            if (it->path().filename().string().starts_with("gt4_world_map_") && it->path() != file) fs::remove(it->path(), ignored);
+        }
     }
 }
 
