@@ -58,9 +58,9 @@ double Fade(const CdMarks& c, double seconds) {
     return std::pow(std::sin(std::numbers::pi / 2 * part), c.fade_power);
 }
 
-// Until when the track can be used.
-double UsableEnd(const CdMarks& c) {
-    return c.fade_end - c.fade_length * 2 / std::numbers::pi * std::asin(std::pow(kQuietest, 1 / c.fade_power));
+// Until when the track can be used: down to what the fade has left of it.
+double UsableEnd(const CdMarks& c, double quietest = kQuietest) {
+    return c.fade_end - c.fade_length * 2 / std::numbers::pi * std::asin(std::pow(quietest, 1 / c.fade_power));
 }
 
 constexpr std::size_t kWindow = 2048;
@@ -134,6 +134,79 @@ void MatchTone(std::vector<float>& notes, const std::vector<float>& cd, double f
     notes = std::move(out);
 }
 
+// A loop for music whose own is not known, or not all there: the last seconds before `end` are looked for
+// earlier in it, and there it goes back to. The farthest place that is about as good as the best.
+void FindLoop(Music& music, double end) {
+    constexpr double kLook = 6, kShortest = 25; // seconds
+    constexpr std::size_t kHop = 480, kParts = 9;
+    const std::vector<float>& x = music.stereo;
+    end = std::min(end, static_cast<double>(x.size()) / 2 / kRate) - kJoin;
+    const auto pieces = static_cast<std::size_t>(std::max(end, 0.0) * kRate) / kHop;
+    const auto look = static_cast<std::size_t>(kLook * kRate) / kHop, shortest = static_cast<std::size_t>(kShortest * kRate) / kHop;
+    if (pieces < look + shortest + 100) return;
+
+    // How loud each part of the sound is, a hundred times a second, against its own average.
+    std::vector<std::array<float, kParts>> sound(pieces);
+    std::array<double, kParts> average{};
+    for (std::size_t i = 0; i < pieces; ++i) {
+        const Spectrum piece = Piece(x, i * kHop);
+        std::array<double, kParts> power{};
+        for (std::size_t k = 1; k < kWindow; ++k) power[Band(k) * kParts / kBands] += std::norm(piece[k]);
+        for (std::size_t b = 0; b < kParts; ++b) {
+            sound[i][b] = static_cast<float>(std::log(power[b] + 1e-3));
+            average[b] += sound[i][b] / static_cast<double>(pieces);
+        }
+    }
+    for (auto& piece : sound) {
+        for (std::size_t b = 0; b < kParts; ++b) piece[b] -= static_cast<float>(average[b]);
+    }
+    std::vector<double> alike(pieces - look + 1, -1);
+    double best = -1;
+    for (std::size_t back = shortest; back + look <= pieces; ++back) {
+        double ab = 0, aa = 0, bb = 0;
+        for (std::size_t i = pieces - look; i < pieces; ++i) {
+            for (std::size_t b = 0; b < kParts; ++b) {
+                const double u = sound[i][b], v = sound[i - back][b];
+                ab += u * v, aa += u * u, bb += v * v;
+            }
+        }
+        best = std::max(best, alike[back] = ab / std::sqrt(aa * bb + 1e-9));
+    }
+    std::size_t back = alike.size() - 1;
+    while (alike[back] < best - 0.02) --back;
+    while (back > shortest && alike[back - 1] > alike[back]) --back;
+
+    // To the sample.
+    const auto to = static_cast<std::size_t>(end * kRate);
+    const auto mono = [&](std::size_t i) { return static_cast<double>(x[2 * i]) + x[2 * i + 1]; };
+    const std::size_t count = static_cast<std::size_t>(2 * kRate);
+    double most = -1e30;
+    std::size_t lag = back * kHop;
+    for (std::size_t l = back * kHop - kHop; l <= back * kHop + kHop && l + count <= to; ++l) {
+        double sum = 0;
+        for (std::size_t i = to - count; i < to; i += 3) sum += mono(i) * mono(i - l);
+        if (sum > most) most = sum, lag = l;
+    }
+    music.loop_end = static_cast<double>(to) / kRate, music.loop_start = static_cast<double>(to - lag) / kRate;
+}
+
+// Where the music is still as loud as the most of it: before a fade and the silence behind it.
+double BeforeFade(const std::vector<float>& stereo) {
+    constexpr std::size_t kSecond = 48000 * 2;
+    std::vector<double> loud;
+    for (std::size_t at = 0; at + kSecond <= stereo.size(); at += kSecond) {
+        double sum = 1e-9;
+        for (std::size_t i = at; i < at + kSecond; ++i) sum += static_cast<double>(stereo[i]) * stereo[i];
+        loud.push_back(sum);
+    }
+    if (loud.empty()) return 0;
+    std::vector<double> sorted = loud;
+    std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(sorted.size() / 2), sorted.end());
+    std::size_t end = loud.size();
+    while (end && loud[end - 1] < sorted[sorted.size() / 2] / 2) --end;
+    return static_cast<double>(end);
+}
+
 } // namespace
 
 double CdSeconds(int track) {
@@ -156,8 +229,17 @@ Music LoopCdTrack(int track, std::vector<float> stereo, const Music* notes) {
     Music music{std::move(stereo)};
     std::vector<float>& cd = music.stereo;
     const bool fill = NeedsNotes(track);
-    if (!c || std::fabs(static_cast<double>(cd.size()) / 2 / kRate - c->length) > 1) return music; // another edition
-    if (fill && (!notes || notes->loop_end <= 0)) return music;
+    if (!c || std::fabs(static_cast<double>(cd.size()) / 2 / kRate - c->length) > 1) { // another edition
+        FindLoop(music, BeforeFade(cd));
+        return music;
+    }
+    if (fill && (!notes || notes->loop_end <= 0)) {
+        const double end = UsableEnd(*c, 0.25);
+        cd.resize(std::min(cd.size(), 2 * static_cast<std::size_t>(end * kRate)));
+        for (std::size_t i = 0; i < cd.size(); ++i) cd[i] /= static_cast<float>(Fade(*c, static_cast<double>(i / 2) / kRate));
+        FindLoop(music, end);
+        return music;
+    }
 
     const double usable = UsableEnd(*c);
     const auto frames = static_cast<std::size_t>((LoopEnd(*c) + kJoin) * kRate) + 2;

@@ -3062,21 +3062,30 @@ namespace RyGT
             return "No GT4 music found here. Choose the folder with the files unpacked from GT4.VOL; it has the folders music and bgm in it.";
         }
 
-        internal static string Gt4CdState(string folder)
+        /// How many music files are in the folder, or, once the game was started with it, which songs RyGT found:
+        /// the renderer library writes that to `list`, first in one line, then the two folders.
+        internal static string Gt4FilesState(string folder, string list)
         {
-            if (folder.Length == 0) return "Empty: every tune comes from the GT4 folder.";
-            int tracks = 0;
+            if (folder.Length == 0) return "Empty: GT4's music comes from the GT4 folder alone.";
+            int songs = 0;
             try
             {
                 foreach (string file in Directory.GetFiles(folder, "*", SearchOption.AllDirectories))
                 {
                     string type = Path.GetExtension(file).ToLowerInvariant();
-                    if ((type == ".flac" || type == ".wav" || type == ".m4a" || type == ".mp3")) ++tracks;
+                    if (type == ".flac" || type == ".wav" || type == ".m4a" || type == ".mp3") ++songs;
                 }
             }
             catch { }
-            return tracks > 0 ? "Sound files found. RyGT knows tracks 9 to 17 by their title, their number or their length; GT7 plays these recordings."
-                              : "No FLAC, WAV, M4A or MP3 files found in this folder.";
+            if (songs == 0) return "No FLAC, WAV, M4A or MP3 files found in this folder.";
+            try
+            {
+                string[] lines = File.ReadAllLines(list);
+                if (lines.Length > 2 && string.Equals(lines[2].TrimEnd('\\'), folder.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                    return "At the last start RyGT found " + lines[0] + ". Which ones: user\\gt4_music\\found.txt.";
+            }
+            catch { }
+            return songs + (songs == 1 ? " music file." : " music files.") + " RyGT picks out GT4's songs when the game starts; what is missing stays GT7's own music.";
         }
 
         void AddGt4Music(TableLayoutPanel files, bool ready)
@@ -3084,8 +3093,9 @@ namespace RyGT
             Label state = AddFolderVariable(files, ready, "GT4 music folder (optional)", Gt4MusicName, Gt4MusicState);
             files.Controls.Add(Hint("Gran Turismo 4's music in GT7's menus and races, from your own PS2 copy. GT4 keeps it packed in the file GT4.VOL on its disc: unpack that file (for example with GT4FS), then choose the folder you unpacked it to. RyGT finds the music in it."));
             files.Controls.Add(state);
-            Label cd = AddFolderVariable(files, ready, "GT4 soundtrack CD (optional)", Gt4CdName, Gt4CdState);
-            files.Controls.Add(Hint("Nine of those tunes are on the first disc of the official GT4 soundtrack: a folder with your own FLAC, WAV, M4A or MP3 files of it."));
+            string list = ready ? Path.Combine(this.state.RootOf(GameKind.GT7), "user", "gt4_music", "found.txt") : "";
+            Label cd = AddFolderVariable(files, ready, "GT4 songs as music files (optional)", Gt4CdName, folder => Gt4FilesState(folder, list));
+            files.Controls.Add(Hint("A folder with your own FLAC, WAV, M4A or MP3 files of GT4's menu and race songs, also without a PS2 copy. RyGT knows them by the artist and title in their tags or names, and goes by the CD's track numbers and lengths too."));
             files.Controls.Add(cd);
         }
 

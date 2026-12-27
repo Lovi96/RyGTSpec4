@@ -42,11 +42,11 @@
 #include "common/path_util.h"
 #include "common/types.h"
 #include "ryty_gpu/gt4_music/at9_stream.h"
-#include "ryty_gpu/gt4_music/cd_tracks.h"
 #include "ryty_gpu/gt4_music/gt4_loop.h"
 #include "ryty_gpu/gt4_music/gt4_race_songs.h"
 #include "ryty_gpu/gt4_music/gt4_song.h"
 #include "ryty_gpu/gt4_music/gt7_menu_music.h"
+#include "ryty_gpu/gt4_music/music_files.h"
 #include "ryty_gpu/gt4_music/sound_file.h"
 #include "ryty_gpu/native/entry_hook.h"
 
@@ -61,34 +61,36 @@ namespace fs = std::filesystem;
 /// GT4's menu tunes: the file in its music\us folder, which of the file's tunes, the track of the first
 /// official soundtrack CD with the same music (0: none), its name (the CD's, or GT4's menu), and its loudness
 /// in LUFS. That is the median of GT7's own songs in the same menu, measured in 1.73. Only the cafe and the course
-/// lists, which are quieter in GT7 (-12.7 and -14.8), are as loud as the map here.
+/// lists, which are quieter in GT7 (-12.7 and -14.8), are as loud as the map here. Last, what a file with it may
+/// be called (see WantedSong).
 struct Tune {
     const char* file;
     unsigned index;
     int cd;
     const char* title;
     double lufs;
+    const char* names;
 };
 enum TuneId : u8 { Map1, Map2, Map3, Map4, Map5, HomeTune, GtAutoTune, LicenseTune, MissionTune, HallTune, PowerSpeed, ReplayTheater, ArcadeTune, Race1, Race2, Race3, Race4, Race5, TuneCount, kMostTunes = 200 }; // from TuneCount on: g_race
 constexpr Tune kTunes[TuneCount] = {
-    {"map", 0, 10, "Hypnosis", -11.7},
-    {"map", 1, 9, "The Motorious Zone", -11.7},
-    {"map", 2, 0, "World Map 3", -11.7},
-    {"map", 3, 11, "An Old Bassman", -11.7},
-    {"map", 4, 0, "World Map 5", -11.7},
-    {"home", 0, 14, "Be At Home", -11.4},
-    {"gtauto", 0, 13, "Don't Kick Yourself", -11.6},
-    {"license", 0, 0, "License Center", -10.6},
-    {"mission", 0, 12, "Mission Impossible", -10.1},
-    {"hall", 0, 0, "Hall", -11.7},
-    {"powerspeed", 0, 0, "Power & Speed", -10.9},
-    {"replaytheater", 0, 0, "Replay Theater", -11.2},
-    {"arcade", 0, 17, "Light Velocity Ver.II", -10.3},
-    {"race", 0, 15, "From The East To The West", -11.7},
-    {"race", 1, 0, "Race Events 2", -11.7},
-    {"race", 2, 16, "Endless Journey Ver.I", -11.7},
-    {"race", 3, 0, "Race Events 4", -11.7},
-    {"race", 4, 0, "Race Events 5", -11.7},
+    {"map", 0, 10, "Hypnosis", -11.7, "hypnosis|worldmap1"},
+    {"map", 1, 9, "The Motorious Zone", -11.7, "themotoriouszone|worldmap2"},
+    {"map", 2, 0, "World Map 3", -11.7, "worldmap3"},
+    {"map", 3, 11, "An Old Bassman", -11.7, "anoldbassman|worldmap4"},
+    {"map", 4, 0, "World Map 5", -11.7, "worldmap5"},
+    {"home", 0, 14, "Be At Home", -11.4, "beathome|home"},
+    {"gtauto", 0, 13, "Don't Kick Yourself", -11.6, "dontkickyourself|gtauto"},
+    {"license", 0, 0, "License Center", -10.6, "licensecenter|licencecenter|licencecentre|license"},
+    {"mission", 0, 12, "Mission Impossible", -10.1, "missionimpossible|mission"},
+    {"hall", 0, 0, "Hall", -11.7, "hall"},
+    {"powerspeed", 0, 0, "Power & Speed", -10.9, "powerandspeed|powerspeed"},
+    {"replaytheater", 0, 0, "Replay Theater", -11.2, "replaytheater|replaytheatre"},
+    {"arcade", 0, 17, "Light Velocity Ver.II", -10.3, "lightvelocityverii|lightvelocityver2|arcade"},
+    {"race", 0, 15, "From The East To The West", -11.7, "fromtheeasttothewest|raceevents1"},
+    {"race", 1, 0, "Race Events 2", -11.7, "raceevents2"},
+    {"race", 2, 16, "Endless Journey Ver.I", -11.7, "endlessjourneyveri|endlessjourneyver1|raceevents3"},
+    {"race", 3, 0, "Race Events 4", -11.7, "raceevents4"},
+    {"race", 4, 0, "Race Events 5", -11.7, "raceevents5"},
 };
 constexpr double kRaceLufs = -8.8; // the median of GT7's race songs
 constexpr const char* kArtist = "Gran Turismo 4";
@@ -135,7 +137,7 @@ constexpr std::size_t kFadeSuperframes = 234; // 5 seconds
 constexpr int kMade = 4;                      // counts up when the tunes are made differently
 
 fs::path g_notes;                    // GT4's music folder
-std::map<int, fs::path> g_cd;        // the CD's tracks
+std::optional<FoundSong> g_own[TuneCount]; // the player's music files with the menu tunes
 fs::path g_store;                    // where the made tunes are kept
 std::vector<RaceSong> g_race;        // GT4's race songs: the tunes from TuneCount on
 std::map<const Song*, TuneId> g_race_tunes; // which of them GT7's race songs become
@@ -223,12 +225,42 @@ fs::path FindRaceFolder(const fs::path& root) {
     return {};
 }
 
-std::vector<CdTrack> CdTracks() {
-    std::vector<CdTrack> tracks;
-    for (const Tune& tune : kTunes) {
-        if (tune.cd) tracks.push_back({tune.cd, tune.title, CdSeconds(tune.cd)});
+// GT4's songs as they are looked for in the player's music files.
+constexpr struct {
+    const char *title, *artist, *genre;
+    WantedSong wanted;
+} kRaceSongs[] = {
+#define RACE(title, artist, genre, titles, artists, versions, only_version) {title, artist, genre, {titles, artists, versions, only_version}},
+#include "ryty_gpu/gt4_music/gt4_race_songs.inc"
+#undef RACE
+};
+
+std::string Letters(std::string_view text) {
+    std::string letters;
+    for (const char c : text) {
+        if (std::isalnum(static_cast<unsigned char>(c))) letters += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
-    return tracks;
+    return letters;
+}
+
+// Finds the menu tunes and, but for those of the PS2 copy, the race songs.
+void FindOwnFiles(const fs::path& folder) {
+    std::vector<WantedSong> wanted;
+    for (const Tune& tune : kTunes) wanted.push_back({tune.names, "", "", false, tune.cd, tune.cd ? CdSeconds(tune.cd) : 0});
+    for (const auto& song : kRaceSongs) wanted.push_back(song.wanted);
+    std::vector<std::optional<FoundSong>> found = FindSongs(folder, wanted);
+    for (int id = 0; id < TuneCount; ++id) g_own[id] = std::move(found[id]);
+    const std::size_t ps2 = g_race.size();
+    for (std::size_t i = 0; i < std::size(kRaceSongs); ++i) {
+        const auto& song = kRaceSongs[i];
+        auto& own = found[TuneCount + i];
+        if (!own || std::any_of(g_race.begin(), g_race.begin() + static_cast<std::ptrdiff_t>(ps2), [&](const RaceSong& race) { return Letters(race.title) == Letters(song.title); })) continue;
+        // Without the remix it is not that version.
+        std::string title = song.title;
+        if (*song.wanted.versions && !own->version) title.resize(title.rfind('('));
+        while (title.ends_with(' ')) title.pop_back();
+        g_race.push_back({std::move(own->file), std::move(title), song.artist, song.genre, own->seconds > 0 ? own->seconds : 200, true});
+    }
 }
 
 std::vector<u8> ReadFile(const fs::path& path) {
@@ -251,15 +283,15 @@ struct Sources {
 };
 
 std::string NameOf(int id) {
-    return id < TuneCount ? std::string{kTunes[id].file} + std::to_string(kTunes[id].index + 1) : g_race[id - TuneCount].file.stem().string();
+    if (id < TuneCount) return std::string{kTunes[id].file} + std::to_string(kTunes[id].index + 1);
+    const RaceSong& song = g_race[id - TuneCount];
+    return song.own_file ? Letters(song.title) : song.file.stem().string();
 }
 
 Sources SourcesOf(TuneId id) {
     const Tune& tune = kTunes[id];
     Sources sources;
-    if (tune.cd) {
-        if (const auto it = g_cd.find(tune.cd); it != g_cd.end()) sources.cd = it->second;
-    }
+    if (g_own[id]) sources.cd = g_own[id]->file;
     if (!sources.cd.empty() && !NeedsNotes(tune.cd)) return sources;
     std::error_code error;
     const fs::path notes = g_notes / (std::string{tune.file} + ".sqt"), sounds = g_notes / (std::string{tune.file} + ".ins");
@@ -268,7 +300,11 @@ Sources SourcesOf(TuneId id) {
 }
 
 double LoopEndOf(TuneId id, const Sources& sources) {
-    if (!sources.cd.empty()) return NeedsNotes(kTunes[id].cd) && sources.notes.empty() ? 0 : CdLoopEnd(kTunes[id].cd);
+    if (!sources.cd.empty()) {
+        const int track = kTunes[id].cd;
+        const bool known = track && std::abs(g_own[id]->seconds - CdSeconds(track)) < 1 && !(NeedsNotes(track) && sources.notes.empty());
+        return known ? CdLoopEnd(track) : g_own[id]->seconds; // or somewhat before: see FindLoop
+    }
     return SongLoopEnd(ReadFile(sources.notes), kTunes[id].index);
 }
 
@@ -276,6 +312,7 @@ std::string StoreName(TuneId id, std::size_t format, const std::vector<fs::path>
     u64 hash = 1469598103934665603ull;
     const auto add = [&](u64 value) { hash = (hash ^ value) * 1099511628211ull; };
     add(kMade);
+    if (id < TuneCount && NeedsNotes(kTunes[id].cd) && sources.size() == 1) add(1); // since it goes round without the notes too
     for (const fs::path& path : sources) {
         std::error_code error;
         add(fs::file_size(path, error));
@@ -285,6 +322,29 @@ std::string StoreName(TuneId id, std::size_t format, const std::vector<fs::path>
     char name[64];
     std::snprintf(name, sizeof(name), "%.24s-%zu-%016llx.at9", NameOf(id).c_str(), format, static_cast<unsigned long long>(hash));
     return name;
+}
+
+// Tells the launcher, and who wants to know, what was found where.
+void WriteFound(const fs::path& gt4, const fs::path& own, int menu_tunes) {
+    std::ofstream file{g_store / "found.txt", std::ios::binary | std::ios::trunc};
+    const auto text = [](const fs::path& path) {
+        const std::u8string name = path.u8string();
+        return std::string{name.begin(), name.end()};
+    };
+    file << menu_tunes << " of GT4's " << static_cast<int>(TuneCount) << " menu tunes and " << g_race.size() << " of its " << std::size(kRaceSongs) << " race songs\r\n"
+         << text(gt4) << "\r\n" << text(own) << "\r\n\r\nMenus\r\n";
+    for (int id = 0; id < TuneCount; ++id) {
+        const bool there = !g_file[id][0].empty();
+        file << "  " << kTunes[id].title << ": " << (g_own[id] ? text(g_own[id]->file.filename()) : there ? "PS2 copy" : "not found, GT7's own music plays") << "\r\n";
+    }
+    file << "\r\nRaces\r\n";
+    for (const RaceSong& song : g_race) file << "  " << song.artist << " - " << song.title << ": " << (song.own_file ? text(song.file.filename()) : "PS2 copy") << "\r\n";
+    if (g_race.size() >= std::size(kRaceSongs)) return;
+    file << "\r\nRace songs that were not found\r\n";
+    for (const auto& song : kRaceSongs) {
+        const auto same = [&](const RaceSong& race) { return Letters(race.artist) == Letters(song.artist) && Letters(song.title).starts_with(Letters(race.title)); };
+        if (std::none_of(g_race.begin(), g_race.end(), same)) file << "  " << song.artist << " - " << song.title << "\r\n";
+    }
 }
 
 // Has the renderer show how many tunes are made, in the corner where it tells of the shaders it compiles.
@@ -299,7 +359,8 @@ void ShowProgress() {
 FinishedTune MakeTune(TuneId id) {
     Music notes, music;
     if (id >= TuneCount) {
-        music.stereo = ReadAds(g_race[id - TuneCount].file);
+        const RaceSong& song = g_race[id - TuneCount];
+        music.stereo = song.own_file ? ReadSoundFile(song.file) : ReadAds(song.file);
     } else {
         const Sources sources = SourcesOf(id);
         const Tune& tune = kTunes[id];
@@ -399,17 +460,12 @@ std::optional<TuneId> TuneOf(const Song& song) {
 
 // Gives each of GT7's race songs one of GT4's. The few that both games have stay themselves. For the others
 // the longest of the one goes with the longest of the other, so that nearly all fit; one that does not is
-// faded out. GT7 has more songs, so some of GT4's get two.
+// faded out. GT7 has more songs, so some of GT4's get two; when the player has only a few of GT4's, the other
+// places stay GT7's own.
 void ShareRaceSongs() {
-    const auto plain = [](std::string_view text) {
-        std::string letters;
-        for (const char c : text) {
-            if (std::isalnum(static_cast<unsigned char>(c))) letters += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        }
-        return letters;
-    };
     std::vector<const Song*> songs;
     std::vector<int> tunes;
+    bool few = false;
     for (int i = 0; i < static_cast<int>(g_race.size()); ++i) tunes.push_back(i);
     for (const Song& song : kSongs) {
         if (song.menu != Races) continue;
@@ -417,7 +473,7 @@ void ShareRaceSongs() {
         for (const std::string_view start : {"GT4_Race_", "Ando_"}) {
             if (name.starts_with(start)) name.remove_prefix(start.size());
         }
-        const auto same = name.size() == std::strlen(song.name) ? tunes.end() : std::find_if(tunes.begin(), tunes.end(), [&](int i) { return plain(g_race[i].title) == plain(name); });
+        const auto same = name.size() == std::strlen(song.name) ? tunes.end() : std::find_if(tunes.begin(), tunes.end(), [&](int i) { return Letters(g_race[i].title) == Letters(name); });
         if (same == tunes.end()) {
             songs.push_back(&song);
         } else {
@@ -427,11 +483,13 @@ void ShareRaceSongs() {
     }
     if (tunes.empty()) return;
     if (tunes.size() > songs.size()) tunes.resize(songs.size());
+    if (tunes.size() * 2 < songs.size()) few = true;
     std::stable_sort(songs.begin(), songs.end(), [](const Song* a, const Song* b) { return a->seconds > b->seconds; });
     std::stable_sort(tunes.begin(), tunes.end(), [](int a, int b) { return g_race[a].seconds > g_race[b].seconds; });
     std::vector<int> times(g_race.size());
     for (std::size_t i = 0; i < songs.size(); ++i) {
         int tune = i < tunes.size() ? tunes[i] : -1;
+        if (tune < 0 && few) break;
         if (tune < 0) {
             // The shorter ones that are left get the longest that fits and was not given twice yet.
             for (const int t : tunes) {
@@ -641,7 +699,7 @@ s64 PS4_SYSV_ABI HandleReadEntry(MusicEntry* entry, const char** at, u32 version
         if (song == std::end(kSongs)) return result;
         if (const auto tune = TuneOf(*song)) {
             const RaceSong* race = *tune >= TuneCount ? &g_race[*tune - TuneCount] : nullptr;
-            const std::string title = (race ? race->title : std::string{kTunes[*tune].title}) + (!race && g_from_cd[*tune] ? " (CD)" : " (PS2)");
+            const std::string title = (race ? race->title : std::string{kTunes[*tune].title}) + (race ? race->own_file ? " (file)" : " (PS2)" : !g_from_cd[*tune] ? " (PS2)" : kTunes[*tune].cd ? " (CD)" : " (file)");
             const std::string artist = race && !race->artist.empty() ? race->artist : kArtist;
             g_set_text(entry->title, title.c_str(), title.size());
             g_set_text(entry->artist, artist.c_str(), artist.size());
@@ -745,11 +803,11 @@ void Install() {
     try {
         std::error_code error;
         g_notes = FindNotes(gt4);
-        g_cd = FindCdTracks(cd, CdTracks());
         g_store = Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "gt4_music";
         fs::create_directories(g_store, error);
         const fs::path race_folder = FindRaceFolder(gt4);
         if (!race_folder.empty()) g_race = FindRaceSongs(race_folder);
+        FindOwnFiles(cd);
         if (g_race.size() > kMostTunes - TuneCount) g_race.resize(kMostTunes - TuneCount);
         ShareRaceSongs();
         std::vector<std::string> wanted;
@@ -788,7 +846,8 @@ void Install() {
             }
             ready += all;
         }
-        std::fprintf(stderr, "[gt4 music] %d of GT4's %d menu tunes and %d race songs found, %d made already; %zu CD tracks\n", menu_tunes, static_cast<int>(TuneCount), tunes - menu_tunes, ready, g_cd.size());
+        std::fprintf(stderr, "[gt4 music] %d of GT4's %d menu tunes and %d race songs found, %d made already\n", menu_tunes, static_cast<int>(TuneCount), tunes - menu_tunes, ready);
+        WriteFound(gt4, cd, menu_tunes);
         if (!tunes) return;
         // Tunes made from other files.
         for (fs::directory_iterator it{g_store, error}, end; !error && it != end; it.increment(error)) {

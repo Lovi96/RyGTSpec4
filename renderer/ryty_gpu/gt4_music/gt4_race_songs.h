@@ -16,6 +16,7 @@ struct RaceSong {
     std::filesystem::path file;
     std::string title, artist, genre;
     double seconds = 0;
+    bool own_file = false; // not of the PS2 copy, but one of the player's music files
 };
 
 /// The race songs in a folder, in the order of their numbers.

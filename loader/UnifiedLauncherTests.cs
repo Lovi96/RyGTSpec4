@@ -1609,6 +1609,16 @@ namespace RyGT
                 Check(LoaderForm.Gt4MusicState(menus).StartsWith("Found GT4's menu and race music"), "GT4 music: race music beside the chosen menu folder");
                 Directory.Delete(races, true);
                 Check(LoaderForm.Gt4MusicState(menus).StartsWith("Found GT4's menu music, but not"), "GT4 music: menu music only");
+
+                string songs = Path.Combine(root, "songs"), list = Path.Combine(root, "found.txt");
+                Directory.CreateDirectory(songs);
+                Check(LoaderForm.Gt4FilesState("", list).StartsWith("Empty"), "GT4 music files: no folder");
+                Check(LoaderForm.Gt4FilesState(songs, list).StartsWith("No FLAC"), "GT4 music files: an empty folder");
+                File.WriteAllText(Path.Combine(songs, "Van Halen - Panama.mp3"), "");
+                Check(LoaderForm.Gt4FilesState(songs, list).StartsWith("1 music file."), "GT4 music files: counted before the first start");
+                File.WriteAllLines(list, new[] { "9 of GT4's 18 menu tunes and 43 of its 50 race songs", "", songs + "\\" });
+                Check(LoaderForm.Gt4FilesState(songs, list).Contains("found 9 of GT4's 18 menu tunes and 43"), "GT4 music files: what the last start found");
+                Check(LoaderForm.Gt4FilesState(root, list).StartsWith("1 music file."), "GT4 music files: not what another folder had");
             }
             finally { try { Directory.Delete(root, true); } catch { } }
         }
