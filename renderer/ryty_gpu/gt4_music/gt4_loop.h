@@ -35,7 +35,8 @@ double CdSeconds(int track);
 bool NeedsNotes(int track);
 
 /// The CD's track up to the end of the loop, the fade taken back. `notes` is the same tune from the
-/// notes, for a track that needs it. Without a loop when it cannot be closed.
+/// notes, for a track that needs it. Without them, and for another edition or another recording of a menu tune
+/// (track 0), it goes back from before its fade to an earlier place that sounds the same.
 Music LoopCdTrack(int track, std::vector<float> stereo, const Music* notes);
 
 } // namespace Gt4Music

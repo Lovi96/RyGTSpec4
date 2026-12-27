@@ -1,8 +1,8 @@
-# Test build, not for upstream: the GT4 world map test build + FEAT-GT7-346, libSceAjm.prx.
-name: GT4 menu music test build
+# Test build, not for upstream: the GT4 world map test build (A) + FEAT-GT7-347, libSceAjm.prx.
+name: GT4 music files test build
 on:
   push:
-    branches: [gt7-gt4-world-map-test]
+    branches: [gt7-gt4-music-files-test]
   workflow_dispatch:
 permissions:
   contents: read
@@ -45,3 +45,13 @@ jobs:
           path: artifacts/**
           if-no-files-found: error
           retention-days: 7
+  launcher-tests:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: gt7-gt4-music-files
+          persist-credentials: false
+      - name: Launcher tests on the pull request's branch
+        shell: cmd
+        run: loader\test-launcher.cmd %RUNNER_TEMP%\out
