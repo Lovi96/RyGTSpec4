@@ -79,10 +79,9 @@ void DrawTile(std::span<const u8> tile, Picture& picture, u32 left, u32 top) {
 }
 
 // A line of `out_count` pixels made of the whole line of `in_count`, both `step` apart, with Catmull-Rom's curve.
-// The part of it that is wanted begins at `first`.
-void Enlarge(const float* in, u32 in_count, float* out, u32 out_count, u32 first, u32 wanted, std::size_t step) {
-    for (u32 i = 0; i < wanted; ++i) {
-        const float place = (static_cast<float>(first + i) + 0.5f) * static_cast<float>(in_count) / static_cast<float>(out_count) - 0.5f;
+void Enlarge(const float* in, u32 in_count, float* out, u32 out_count, std::size_t step) {
+    for (u32 i = 0; i < out_count; ++i) {
+        const float place = (static_cast<float>(i) + 0.5f) * static_cast<float>(in_count) / static_cast<float>(out_count) - 0.5f;
         const float whole = std::floor(place), t = place - whole;
         const float weights[4] = {((-0.5f * t + 1) * t - 0.5f) * t, (1.5f * t - 2.5f) * t * t + 1, ((-1.5f * t + 2) * t + 0.5f) * t, (0.5f * t - 0.5f) * t * t};
         float sum = 0;
@@ -107,10 +106,9 @@ Picture ReadMap(std::span<const u8> file) {
     const std::vector<float> small(map.pixels.begin(), map.pixels.end());
     std::vector<float> wide(std::size_t{kWidth} * map.height * 3), tall(std::size_t{kWidth} * kHeight * 3);
     for (u32 y = 0; y < map.height; ++y) {
-        for (u32 c = 0; c < 3; ++c) Enlarge(&small[std::size_t{y} * map.width * 3 + c], map.width, &wide[std::size_t{y} * kWidth * 3 + c], kWidth, 0, kWidth, 3);
+        for (u32 c = 0; c < 3; ++c) Enlarge(&small[std::size_t{y} * map.width * 3 + c], map.width, &wide[std::size_t{y} * kWidth * 3 + c], kWidth, 3);
     }
-    const u32 height = map.height * kWidth / map.width;
-    for (u32 x = 0; x < kWidth * 3; ++x) Enlarge(&wide[x], map.height, &tall[x], height, (height - kHeight) / 2, kHeight, kWidth * 3);
+    for (u32 x = 0; x < kWidth * 3; ++x) Enlarge(&wide[x], map.height, &tall[x], kHeight, kWidth * 3);
     Picture picture{kWidth, kHeight, std::vector<u8>(tall.size())};
     std::transform(tall.begin(), tall.end(), picture.pixels.begin(), [](float value) { return static_cast<u8>(std::clamp(value + 0.5f, 0.0f, 255.0f)); });
     return picture;
