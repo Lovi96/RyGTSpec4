@@ -341,6 +341,7 @@ ryty_add_library(ryty_ajm libSceAjm
         ryty_gpu/gt4_music/gt4_race_songs.cpp
         ryty_gpu/gt4_music/gt4_song.cpp
         ryty_gpu/gt4_music/gt7_menu_music.cpp
+        ryty_gpu/gt4_music/loudness.cpp
         ryty_gpu/gt4_music/resample.cpp
         ryty_gpu/gt4_music/sound_file.cpp
         ryty_gpu/native/entry_hook.cpp

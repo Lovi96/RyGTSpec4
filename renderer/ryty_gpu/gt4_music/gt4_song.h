@@ -33,8 +33,6 @@ double SongLoopEnd(std::span<const std::uint8_t> sqt, std::size_t song);
 /// are not what they should be.
 Music RenderSong(std::span<const std::uint8_t> sqt, std::span<const std::uint8_t> ins, std::size_t song);
 
-/// Brings a track to the common loudness, its peaks held down.
-void Level(std::vector<float>& stereo);
 Pcm ToPcm(const std::vector<float>& stereo);
 
 } // namespace Gt4Music

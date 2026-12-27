@@ -59,34 +59,38 @@ namespace fs = std::filesystem;
 // ---- What plays where. Change it here. ----
 
 /// GT4's menu tunes: the file in its music\us folder, which of the file's tunes, the track of the first
-/// official soundtrack CD with the same music (0: none), and its name: the CD's, or GT4's menu.
+/// official soundtrack CD with the same music (0: none), its name (the CD's, or GT4's menu), and its loudness
+/// in LUFS. That is the median of GT7's own songs in the same menu, measured in 1.73. Only the cafe and the course
+/// lists, which are quieter in GT7 (-12.7 and -14.8), are as loud as the map here.
 struct Tune {
     const char* file;
     unsigned index;
     int cd;
     const char* title;
+    double lufs;
 };
 enum TuneId : u8 { Map1, Map2, Map3, Map4, Map5, HomeTune, GtAutoTune, LicenseTune, MissionTune, HallTune, PowerSpeed, ReplayTheater, ArcadeTune, Race1, Race2, Race3, Race4, Race5, TuneCount, kMostTunes = 200 }; // from TuneCount on: g_race
 constexpr Tune kTunes[TuneCount] = {
-    {"map", 0, 10, "Hypnosis"},
-    {"map", 1, 9, "The Motorious Zone"},
-    {"map", 2, 0, "World Map 3"},
-    {"map", 3, 11, "An Old Bassman"},
-    {"map", 4, 0, "World Map 5"},
-    {"home", 0, 14, "Be At Home"},
-    {"gtauto", 0, 13, "Don't Kick Yourself"},
-    {"license", 0, 0, "License Center"},
-    {"mission", 0, 12, "Mission Impossible"},
-    {"hall", 0, 0, "Hall"},
-    {"powerspeed", 0, 0, "Power & Speed"},
-    {"replaytheater", 0, 0, "Replay Theater"},
-    {"arcade", 0, 17, "Light Velocity Ver.II"},
-    {"race", 0, 15, "From The East To The West"},
-    {"race", 1, 0, "Race Events 2"},
-    {"race", 2, 16, "Endless Journey Ver.I"},
-    {"race", 3, 0, "Race Events 4"},
-    {"race", 4, 0, "Race Events 5"},
+    {"map", 0, 10, "Hypnosis", -11.7},
+    {"map", 1, 9, "The Motorious Zone", -11.7},
+    {"map", 2, 0, "World Map 3", -11.7},
+    {"map", 3, 11, "An Old Bassman", -11.7},
+    {"map", 4, 0, "World Map 5", -11.7},
+    {"home", 0, 14, "Be At Home", -11.4},
+    {"gtauto", 0, 13, "Don't Kick Yourself", -11.6},
+    {"license", 0, 0, "License Center", -10.6},
+    {"mission", 0, 12, "Mission Impossible", -10.1},
+    {"hall", 0, 0, "Hall", -11.7},
+    {"powerspeed", 0, 0, "Power & Speed", -10.9},
+    {"replaytheater", 0, 0, "Replay Theater", -11.2},
+    {"arcade", 0, 17, "Light Velocity Ver.II", -10.3},
+    {"race", 0, 15, "From The East To The West", -11.7},
+    {"race", 1, 0, "Race Events 2", -11.7},
+    {"race", 2, 16, "Endless Journey Ver.I", -11.7},
+    {"race", 3, 0, "Race Events 4", -11.7},
+    {"race", 4, 0, "Race Events 5", -11.7},
 };
+constexpr double kRaceLufs = -8.8; // the median of GT7's race songs
 constexpr const char* kArtist = "Gran Turismo 4";
 constexpr const char* kGenre = "Lounge"; // one that GT7 has a name for; see GenreOf
 
@@ -128,7 +132,7 @@ std::size_t FormatOf(const Song& song) {
 }
 
 constexpr std::size_t kFadeSuperframes = 234; // 5 seconds
-constexpr int kMade = 3;                      // counts up when the tunes are made differently
+constexpr int kMade = 4;                      // counts up when the tunes are made differently
 
 fs::path g_notes;                    // GT4's music folder
 std::map<int, fs::path> g_cd;        // the CD's tracks
@@ -303,7 +307,7 @@ FinishedTune MakeTune(TuneId id) {
         if (!sources.cd.empty()) music = LoopCdTrack(tune.cd, ReadSoundFile(sources.cd), notes.stereo.empty() ? nullptr : &notes);
         else music = std::move(notes);
     }
-    return music.stereo.empty() ? FinishedTune{} : FinishTune(std::move(music));
+    return music.stereo.empty() ? FinishedTune{} : FinishTune(std::move(music), id < TuneCount ? kTunes[id].lufs : kRaceLufs);
 }
 
 void Make(TuneId id) {
