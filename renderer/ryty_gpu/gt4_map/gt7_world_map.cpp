@@ -8,12 +8,8 @@
 // its picture widget, so MapFace can hold a picture too and has none. It gets GT4's map, made once and kept
 // where the game finds it, and draws it as pictures are drawn, after the island: over it, and under the
 // places' icons, which are widgets of their own behind it in the list. Until the picture is loaded, and
-// where anything is not as expected, GT7's own map is seen.
-//
-// The island's view moves with the chosen place and the icons follow it. On the flat map each stays at one
-// spot, where GT4 has the like.
+// where anything is not as expected, GT7's own map is seen. The icons stay where GT7 puts them.
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -46,36 +42,9 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// ---- Where the places are, in pixels of GT4's map. Change it here. ----
-
-struct Place {
-    std::string_view name; // GT7's
-    float x, y;            // the icon's middle
-};
-constexpr Place kPlaces[] = {
-    {"home", 639, 573},            // GT4: Home
-    {"license", 540, 697},         // License Center
-    {"mission", 436, 854},         // Driving Missions
-    {"gt_auto", 356, 644},         // GT Auto
-    {"tuning_shop", 530, 962},     // Tuner Village
-    {"delivery_dealer", 1003, 477}, // Used Car Showroom
-    {"brand_central", 831, 346},   // the German dealers
-    {"gt_league", 870, 969},       // Legend Cars: the Australian dealers
-    {"scapes", 117, 199},          // Photo Travel
-    {"discover", 961, 832},        // Showcase: Replay Theater
-    {"quest", 747, 750},           // the cafe: Beginner Hall
-    {"courses", 105, 631},         // World Circuits: Real Circuits
-    {"multi_play", 187, 463},      // American Hall
-    {"sport", 1278, 785},          // Professional Hall
-    {"special_events", 1233, 218}, // Power Pack: Power & Speed
-};
-constexpr float kIcon = 64; // the icons' width and height
-
-// -------------------------------------------
-
 /// The picture's name in the game's files, and on the disk below download0. Counts up when it is made differently:
 /// the game must not find an older one.
-constexpr char kPicture[] = "/APP_DATA/gt4_world_map_2.png";
+constexpr char kPicture[] = "/APP_DATA/gt4_world_map_3.png";
 
 /// The game's string.
 struct Text {
@@ -107,15 +76,12 @@ std::string_view NameOf(Widget* widget) {
 
 using Draw = void(PS4_SYSV_ABI*)(Widget*, void* context);
 using SetPicture = void(PS4_SYSV_ABI*)(Widget*, const Text* path, u32 again);
-using SetPlace = void(PS4_SYSV_ABI*)(Widget*, float* x, float* y, float* width, float* height);
 using OwnPicture = void**(PS4_SYSV_ABI*)(void** out, Widget*);
 Draw g_draw_scene, g_draw_picture;
 OwnPicture g_own_picture;
 SetPicture g_set_picture;
-SetPlace g_set_place;
-u32 g_waited;               // frames until the picture was there
-std::atomic<bool> g_world;  // the world map's scene is being drawn
-std::atomic<bool> g_flat; // GT4's map covers the scene that is being drawn
+u32 g_waited;              // frames until the picture was there
+std::atomic<bool> g_world; // the world map's scene is being drawn
 
 bool IsWorldMap(Widget* widget) {
     if (NameOf(widget) != "MapFace") return false;
@@ -144,10 +110,9 @@ void PS4_SYSV_ABI HandleDrawScene(Widget* widget, void* context) {
         std::fprintf(stderr, "[gt4 map] %s\n", flat ? "shown" : At<void*>(widget, kPictureWanted) ? "the game has not loaded the picture" : "the game does not find the picture");
         g_waited = kPatience + 1;
     }
-    g_flat = flat;
     g_world = true;
     g_draw_scene(widget, context);
-    g_world = g_flat = false;
+    g_world = false;
     if (flat) g_draw_picture(widget, context);
 }
 
@@ -156,19 +121,6 @@ void** PS4_SYSV_ABI HandleOwnPicture(void** out, Widget* widget) {
     if (!g_world) return g_own_picture(out, widget);
     *out = nullptr;
     return out;
-}
-
-// The scene view puts each place's icon where the place is in its picture.
-void PS4_SYSV_ABI HandleSetPlace(Widget* widget, float* x, float* y, float* width, float* height) {
-    if (g_flat) {
-        const std::string_view name = NameOf(widget);
-        const auto place = std::find_if(std::begin(kPlaces), std::end(kPlaces), [&](const Place& p) { return p.name == name; });
-        if (place != std::end(kPlaces)) {
-            *x = kLeft + place->x - kIcon / 2;
-            *y = place->y - kIcon / 2;
-        }
-    }
-    g_set_place(widget, x, y, width, height);
 }
 
 // GT4's file with the map: in the folder of GT4's files or, if that is one of the music folders, beside it.
@@ -258,11 +210,9 @@ void Install() {
     if (!on || std::strcmp(on, "1") || !gt4 || !*gt4) return;
 
     // GT7 1.73.
-    constexpr u64 kDrawScene = 0xc2b0e0, kOwnPictureCall = 0xc2b18a, kOwnPicture = 0x1691ce0, kPlaceCall = 0xc2c783, kSetPlace = 0x174ef30, kDrawPicture = 0x168bed0, kSetPicture = 0x1694150;
+    constexpr u64 kDrawScene = 0xc2b0e0, kOwnPictureCall = 0xc2b18a, kOwnPicture = 0x1691ce0, kDrawPicture = 0x168bed0, kSetPicture = 0x1694150;
     constexpr std::array<u8, 20> kDrawSceneCode{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0xe8, 0x02, 0x00, 0x00};
     constexpr std::array<u8, 5> kOwnPictureCallCode{0xe8, 0x51, 0x6b, 0xa6, 0x00};
-    constexpr std::array<u8, 5> kPlaceCallCode{0xe8, 0xa8, 0x27, 0xb2, 0x00};
-    constexpr std::array<u8, 17> kSetPlaceCode{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x28};
     constexpr std::array<u8, 20> kDrawPictureCode{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x58, 0x4c, 0x8b, 0x25};
     constexpr std::array<u8, 20> kSetPictureCode{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x38, 0x4c, 0x8b, 0x25};
     u8* const base = reinterpret_cast<u8*>(GetModuleHandleW(nullptr));
@@ -270,7 +220,7 @@ void Install() {
         MEMORY_BASIC_INFORMATION info{};
         return VirtualQuery(base + rva, &info, sizeof(info)) && info.State == MEM_COMMIT && !std::memcmp(base + rva, code.data(), code.size());
     };
-    if (!is(kDrawScene, kDrawSceneCode) || !is(kOwnPictureCall, kOwnPictureCallCode) || !is(kPlaceCall, kPlaceCallCode) || !is(kSetPlace, kSetPlaceCode) || !is(kDrawPicture, kDrawPictureCode) || !is(kSetPicture, kSetPictureCode)) {
+    if (!is(kDrawScene, kDrawSceneCode) || !is(kOwnPictureCall, kOwnPictureCallCode) || !is(kDrawPicture, kDrawPictureCode) || !is(kSetPicture, kSetPictureCode)) {
         std::fprintf(stderr, "[gt4 map] off: not GT7 1.73\n");
         return;
     }
@@ -283,11 +233,9 @@ void Install() {
 
         g_draw_picture = reinterpret_cast<Draw>(base + kDrawPicture);
         g_set_picture = reinterpret_cast<SetPicture>(base + kSetPicture);
-        g_set_place = reinterpret_cast<SetPlace>(base + kSetPlace);
         g_own_picture = reinterpret_cast<OwnPicture>(base + kOwnPicture);
         static Native::NearCode code{base};
         Redirect(code, base + kOwnPictureCall, reinterpret_cast<const void*>(&HandleOwnPicture));
-        Redirect(code, base + kPlaceCall, reinterpret_cast<const void*>(&HandleSetPlace));
         g_draw_scene = reinterpret_cast<Draw>(Native::HookEntry(code, base, kDrawScene - Native::kEbootToExe, std::span{kDrawSceneCode}.first(6), reinterpret_cast<void*>(&HandleDrawScene), "GT4's map"));
         if (g_draw_scene) std::fprintf(stderr, "[gt4 map] on\n");
     } catch (const std::exception& e) {

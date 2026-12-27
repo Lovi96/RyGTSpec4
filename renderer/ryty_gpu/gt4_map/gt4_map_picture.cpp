@@ -7,7 +7,7 @@
 // PS2 copies to its video memory: here the pixels, a byte each, and their 256 colours.
 
 #include <algorithm>
-#include <array>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -78,48 +78,18 @@ void DrawTile(std::span<const u8> tile, Picture& picture, u32 left, u32 top) {
     }
 }
 
-// The mean of `radius` pixels to both sides, along a line of `count` pixels that are `step` bytes apart.
-void Blur(u8* line, std::size_t count, std::size_t step, int radius, std::vector<u8>& copy) {
-    copy.resize(count);
-    for (std::size_t i = 0; i < count; ++i) copy[i] = line[i * step];
-    const int last = static_cast<int>(count) - 1;
-    const auto at = [&](int i) { return static_cast<int>(copy[std::clamp(i, 0, last)]); };
-    int sum = 0;
-    for (int i = -radius; i <= radius; ++i) sum += at(i);
-    for (int i = 0; i <= last; ++i) {
-        line[i * step] = static_cast<u8>((sum + radius) / (2 * radius + 1));
-        sum += at(i + radius + 1) - at(i - radius);
-    }
-}
-
-// Beside the map: the map mirrored at its edges and blurred. The map's outermost pixels fade into it.
-void DrawSides(Picture& picture) {
-    const auto pixel = [](Picture& p, u32 x, u32 y) { return &p.pixels[(y * p.width + x) * 3]; };
-    Picture sides = picture;
-    for (u32 y = 0; y < kMapHeight; ++y) {
-        for (u32 x = 0; x < kLeft; ++x) {
-            std::copy_n(pixel(picture, 2 * kLeft - 1 - x, y), 3, pixel(sides, x, y));
-            std::copy_n(pixel(picture, kLeft + kMapWidth - 1 - x, y), 3, pixel(sides, kLeft + kMapWidth + x, y));
+// A line of `out_count` pixels made of the whole line of `in_count`, both `step` apart, with Catmull-Rom's curve.
+// The part of it that is wanted begins at `first`.
+void Enlarge(const float* in, u32 in_count, float* out, u32 out_count, u32 first, u32 wanted, std::size_t step) {
+    for (u32 i = 0; i < wanted; ++i) {
+        const float place = (static_cast<float>(first + i) + 0.5f) * static_cast<float>(in_count) / static_cast<float>(out_count) - 0.5f;
+        const float whole = std::floor(place), t = place - whole;
+        const float weights[4] = {((-0.5f * t + 1) * t - 0.5f) * t, (1.5f * t - 2.5f) * t * t + 1, ((-1.5f * t + 2) * t + 0.5f) * t, (0.5f * t - 0.5f) * t * t};
+        float sum = 0;
+        for (int k = 0; k < 4; ++k) {
+            sum += weights[k] * in[static_cast<std::size_t>(std::clamp(static_cast<int>(whole) - 1 + k, 0, static_cast<int>(in_count) - 1)) * step];
         }
-    }
-    constexpr int kRadius = 24;
-    std::vector<u8> copy;
-    for (int pass = 0; pass < 3; ++pass) {
-        for (u32 c = 0; c < 3; ++c) {
-            for (u32 y = 0; y < kMapHeight; ++y) Blur(pixel(sides, 0, y) + c, kWidth, 3, kRadius, copy);
-            for (u32 x = 0; x < kWidth; ++x) Blur(pixel(sides, x, 0) + c, kMapHeight, kWidth * 3, kRadius, copy);
-        }
-    }
-    constexpr u32 kFade = 48;
-    for (u32 y = 0; y < kMapHeight; ++y) {
-        for (u32 x = 0; x < kLeft + kFade; ++x) {
-            const u32 map = x < kLeft ? 0 : x - kLeft + 1; // how much of the map, of kFade
-            for (const u32 at : {x, kWidth - 1 - x}) {
-                u8* const out = pixel(picture, at, y);
-                const u8* const side = pixel(sides, at, y);
-                for (u32 c = 0; c < 3; ++c) out[c] = static_cast<u8>((out[c] * map + side[c] * (kFade - map) + kFade / 2) / kFade);
-            }
-        }
+        out[i * step] = sum;
     }
 }
 
@@ -127,12 +97,22 @@ void DrawSides(Picture& picture) {
 
 Picture ReadMap(std::span<const u8> file) {
     if (std::memcmp(Part(file, 0, 4).data(), "gpb2", 4)) throw std::runtime_error{"it is no file of GT4's menus"};
-    Picture picture{kWidth, kMapHeight, std::vector<u8>(std::size_t{kWidth} * kMapHeight * 3)};
+    Picture map{kColumns * kTileWidth, kRows * kTileHeight, {}};
+    map.pixels.resize(std::size_t{map.width} * map.height * 3);
     for (u32 i = 0; i < kColumns * kRows; ++i) {
         const auto tile = Find(file, "image/gtmode/map/2005map" + std::to_string(i + 1) + ".png");
-        DrawTile(tile, picture, kLeft + i % kColumns * kTileWidth, i / kColumns * kTileHeight);
+        DrawTile(tile, map, i % kColumns * kTileWidth, i / kColumns * kTileHeight);
     }
-    DrawSides(picture);
+
+    const std::vector<float> small(map.pixels.begin(), map.pixels.end());
+    std::vector<float> wide(std::size_t{kWidth} * map.height * 3), tall(std::size_t{kWidth} * kHeight * 3);
+    for (u32 y = 0; y < map.height; ++y) {
+        for (u32 c = 0; c < 3; ++c) Enlarge(&small[std::size_t{y} * map.width * 3 + c], map.width, &wide[std::size_t{y} * kWidth * 3 + c], kWidth, 0, kWidth, 3);
+    }
+    const u32 height = map.height * kWidth / map.width;
+    for (u32 x = 0; x < kWidth * 3; ++x) Enlarge(&wide[x], map.height, &tall[x], height, (height - kHeight) / 2, kHeight, kWidth * 3);
+    Picture picture{kWidth, kHeight, std::vector<u8>(tall.size())};
+    std::transform(tall.begin(), tall.end(), picture.pixels.begin(), [](float value) { return static_cast<u8>(std::clamp(value + 0.5f, 0.0f, 255.0f)); });
     return picture;
 }
 
