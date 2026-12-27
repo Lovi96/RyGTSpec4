@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "ryty_gpu/gt4_music/gt4_loop.h"
+#include "ryty_gpu/gt4_music/loudness.h"
 
 namespace Gt4Music {
 
@@ -186,11 +187,11 @@ Music LoopCdTrack(int track, std::vector<float> stereo, const Music* notes) {
     return music;
 }
 
-FinishedTune FinishTune(Music music) {
+FinishedTune FinishTune(Music music, double lufs) {
     std::vector<float>& x = music.stereo;
     const auto start = static_cast<std::size_t>(std::lround(music.loop_start * kRate)), end = static_cast<std::size_t>(std::lround(music.loop_end * kRate));
     const auto join = static_cast<std::size_t>(kJoin * kRate), fade = static_cast<std::size_t>(5 * kRate);
-    Level(x);
+    Level(x, lufs);
     if (end <= start + 2 * join || 2 * (end + join) > x.size()) return {ToPcm(x)};
 
     // Over the join the second time round becomes the first: from there on they are the same.

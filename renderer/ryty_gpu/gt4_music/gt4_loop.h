@@ -22,8 +22,8 @@ struct FinishedTune {
     std::size_t loop_start = 0, loop_end = 0;
 };
 
-/// Closes the loop and brings the tune to the common loudness.
-FinishedTune FinishTune(Music music);
+/// Closes the loop and brings the tune to a loudness.
+FinishedTune FinishTune(Music music, double lufs);
 
 /// Where the loop ends in the CD's track, in seconds; 0 when this is not one of the menu tunes.
 double CdLoopEnd(int track);

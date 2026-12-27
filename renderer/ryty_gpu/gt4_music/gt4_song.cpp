@@ -21,8 +21,6 @@ constexpr double kRate = 48000.0;
 constexpr double kChipRate = 44100.0; // a sample's own rate at its root note
 constexpr double kMore = 3.0; // of the second time round
 constexpr double kLongest = 600.0;
-constexpr double kLoudness = 0.27; // about -11 dB
-constexpr float kPeak = 0.89f;     // -1 dB: the encoder adds a little
 
 struct OutOfRange {};
 
@@ -345,38 +343,6 @@ Music RenderSong(Bytes sqt, Bytes ins, std::size_t song) try {
     return {std::move(mix), sequence.loop_start, sequence.loop_end};
 } catch (const OutOfRange&) {
     return {};
-}
-
-void Level(std::vector<float>& stereo) {
-    // The mean of the louder half of the track's half seconds, so silence and quiet bars do not count.
-    constexpr std::size_t kBlock = 48000;
-    std::vector<double> power;
-    for (std::size_t i = 0; i + kBlock <= stereo.size(); i += kBlock) {
-        double sum = 0;
-        for (std::size_t j = i; j < i + kBlock; ++j) sum += double{stereo[j]} * stereo[j];
-        power.push_back(sum / kBlock);
-    }
-    if (power.empty()) return;
-    std::sort(power.begin(), power.end(), std::greater<>{});
-    power.resize((power.size() + 1) / 2);
-    double mean = 0;
-    for (const double p : power) mean += p / static_cast<double>(power.size());
-    if (mean <= 0) return;
-    const auto gain = static_cast<float>(kLoudness / std::sqrt(mean));
-    for (float& x : stereo) x *= gain;
-
-    // A limiter: turns down in time for each peak, and comes back slowly.
-    const std::size_t frames = stereo.size() / 2;
-    constexpr std::size_t kAhead = 240; // 5 ms
-    std::vector<float> least(frames, 1.0f);
-    for (std::size_t i = 0; i < frames; ++i) {
-        const float peak = std::max(std::fabs(stereo[2 * i]), std::fabs(stereo[2 * i + 1]));
-        if (peak > kPeak) least[i] = kPeak / peak;
-    }
-    // Back in 200 ms, then forth: down by a straight line that is at the peak's level when it comes.
-    for (std::size_t i = 1; i < frames; ++i) least[i] = std::min(least[i], least[i - 1] + (1 - least[i - 1]) / 9600);
-    for (std::size_t i = frames; i-- > 1;) least[i - 1] = std::min(least[i - 1], least[i] + 1.0f / kAhead);
-    for (std::size_t i = 0; i < frames; ++i) stereo[2 * i] *= least[i], stereo[2 * i + 1] *= least[i];
 }
 
 Pcm ToPcm(const std::vector<float>& stereo) {
