@@ -3024,21 +3024,42 @@ namespace RyGT
         /// SHADGT_GT7_GT4_MUSIC_DIR and SHADGT_GT7_GT4_CD_DIR entries.
         const string Gt4MusicName = "SHADGT_GT7_GT4_MUSIC_DIR", Gt4CdName = "SHADGT_GT7_GT4_CD_DIR";
 
-        /// The places in a GT4 copy where the renderer library looks first (it also searches four levels down).
+        /// What the renderer library will find in the folder. It searches four levels down as well, so any folder
+        /// above the unpacked files will do.
         internal static string Gt4MusicState(string folder)
         {
             if (folder.Length == 0) return "Empty: GT7's own music plays.";
-            foreach (string below in new[] { "", "us", @"music\us", @"extracted\music\us" })
+            if (!Directory.Exists(folder)) return "This folder does not exist: GT7's own music plays.";
+            bool menus = false, races = false, packed = false;
+            var level = new List<string> { folder };
+            for (int depth = 0, seen = 0; depth <= 5 && !(menus && races); ++depth)
             {
-                try
+                var below = new List<string>();
+                foreach (string at in level)
                 {
-                    string music = Path.Combine(folder, below);
-                    if (File.Exists(Path.Combine(music, "map.sqt")) && File.Exists(Path.Combine(music, "map.ins")))
-                        return "GT4's music is there. The first start converts it for some minutes; until then GT7's own plays.";
+                    if (++seen > 5000) break;
+                    try
+                    {
+                        if (File.Exists(Path.Combine(at, "map.sqt")) && File.Exists(Path.Combine(at, "map.ins")))
+                        {
+                            menus = true;
+                            string beside = Path.Combine(at, "..", "..", "bgm", new DirectoryInfo(at).Name);
+                            races |= Directory.Exists(beside) && Directory.GetFiles(beside, "race_*.ads").Length > 0;
+                        }
+                        races |= Directory.GetFiles(at, "race_*.ads").Length > 0;
+                        packed |= File.Exists(Path.Combine(at, "GT4.VOL")) || Directory.GetFiles(at, "*.iso").Length > 0;
+                        below.AddRange(Directory.GetDirectories(at));
+                    }
+                    catch { }
                 }
-                catch { }
+                level = below;
             }
-            return "music\\us\\map.sqt was not found in this folder.";
+            const string First = " The first start converts it for some minutes; until then GT7's own plays.";
+            if (menus && races) return "Found GT4's menu and race music." + First;
+            if (menus) return "Found GT4's menu music, but not its race music (bgm\\us): races keep GT7's own." + First;
+            if (races) return "Found GT4's race music, but not its menu music (music\\us): menus keep GT7's own." + First;
+            if (packed) return "This is the game disc, still packed. Unpack its GT4.VOL first, for example with GT4FS, then choose the folder with the unpacked files.";
+            return "No GT4 music found here. Choose the folder with the files unpacked from GT4.VOL; it has the folders music and bgm in it.";
         }
 
         internal static string Gt4CdState(string folder)
@@ -3061,7 +3082,7 @@ namespace RyGT
         void AddGt4Music(TableLayoutPanel files, bool ready)
         {
             Label state = AddFolderVariable(files, ready, "GT4 music folder (optional)", Gt4MusicName, Gt4MusicState);
-            files.Controls.Add(Hint("Gran Turismo 4's music in GT7's menus and races, from your own PS2 copy: the folder with the files extracted from GT4.VOL."));
+            files.Controls.Add(Hint("Gran Turismo 4's music in GT7's menus and races, from your own PS2 copy. GT4 keeps it packed in the file GT4.VOL on its disc: unpack that file (for example with GT4FS), then choose the folder you unpacked it to. RyGT finds the music in it."));
             files.Controls.Add(state);
             Label cd = AddFolderVariable(files, ready, "GT4 soundtrack CD (optional)", Gt4CdName, Gt4CdState);
             files.Controls.Add(Hint("Nine of those tunes are on the first disc of the official GT4 soundtrack: a folder with your own FLAC, WAV, M4A or MP3 files of it."));

@@ -1586,6 +1586,33 @@ namespace RyGT
             return names;
         }
 
+        static void Gt4MusicChecks() // FEAT-GT7-340
+        {
+            string root = Path.Combine(Path.GetTempPath(), "rygt-gt4-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(root);
+                Check(LoaderForm.Gt4MusicState("").StartsWith("Empty"), "GT4 music: no folder");
+                Check(LoaderForm.Gt4MusicState(Path.Combine(root, "none")).Contains("does not exist"), "GT4 music: a missing folder");
+                Check(LoaderForm.Gt4MusicState(root).StartsWith("No GT4 music"), "GT4 music: an empty folder");
+                File.WriteAllText(Path.Combine(root, "GT4.VOL"), "");
+                Check(LoaderForm.Gt4MusicState(root).Contains("still packed"), "GT4 music: the packed disc is named");
+                string races = Path.Combine(root, "disc", "extracted", "bgm", "us");
+                Directory.CreateDirectory(races);
+                File.WriteAllText(Path.Combine(races, "race_01.ads"), "");
+                Check(LoaderForm.Gt4MusicState(root).StartsWith("Found GT4's race music, but not"), "GT4 music: race music only");
+                string menus = Path.Combine(root, "disc", "extracted", "music", "us");
+                Directory.CreateDirectory(menus);
+                File.WriteAllText(Path.Combine(menus, "map.sqt"), "");
+                File.WriteAllText(Path.Combine(menus, "map.ins"), "");
+                Check(LoaderForm.Gt4MusicState(root).StartsWith("Found GT4's menu and race music"), "GT4 music: found below the chosen folder");
+                Check(LoaderForm.Gt4MusicState(menus).StartsWith("Found GT4's menu and race music"), "GT4 music: race music beside the chosen menu folder");
+                Directory.Delete(races, true);
+                Check(LoaderForm.Gt4MusicState(menus).StartsWith("Found GT4's menu music, but not"), "GT4 music: menu music only");
+            }
+            finally { try { Directory.Delete(root, true); } catch { } }
+        }
+
         static void SophyTrackChecks() // FEAT-GT7-333
         {
             const string name = "SHADGT_GT7_SOPHY_OFFICIAL_TRACKS";
@@ -1920,6 +1947,7 @@ namespace RyGT
                 RigChecks(root);
                 VrDetailChecks();
                 SophyTrackChecks();
+                Gt4MusicChecks();
                 AccentChecks();
                 FontChecks();
                 FormChecks(root);
