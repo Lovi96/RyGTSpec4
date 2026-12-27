@@ -1,8 +1,8 @@
-# Test build, not for upstream: the installed renderer + FIX-GT7-338, 339, 340, renderer only.
-name: Sophy start and command check test build
+# Test build, not for upstream: the Sophy start test build + FIX-GT7-343, renderer only.
+name: Trophy cup flash test build
 on:
   push:
-    branches: [gt7-sophy-start-test]
+    branches: [gt7-trophy-cup-flash-test]
   workflow_dispatch:
 permissions:
   contents: read
