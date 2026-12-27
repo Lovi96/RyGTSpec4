@@ -1,0 +1,18 @@
+# Not for upstream.
+name: GT4 launcher check
+on:
+  push:
+    branches: [gt7-gt4-launcher-check]
+permissions:
+  contents: read
+jobs:
+  launcher-tests:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: gt7-gt4-menu-music
+          persist-credentials: false
+      - name: Launcher tests on the pull request's branch
+        shell: cmd
+        run: loader\test-launcher.cmd %RUNNER_TEMP%\out
