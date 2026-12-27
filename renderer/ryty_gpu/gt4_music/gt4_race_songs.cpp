@@ -37,10 +37,10 @@ bool Understood(const Header& header) {
 }
 
 struct Text {
-    std::string title, artist;
+    std::string title, artist, genre;
 };
 
-// The titles and artists in ads.inf, by the songs' file names.
+// The titles, artists and genres in ads.inf, by the songs' file names.
 std::map<std::string, Text> ReadList(const fs::path& path) {
     std::ifstream file{path, std::ios::binary};
     const Bytes data{std::istreambuf_iterator<char>{file}, {}};
@@ -63,7 +63,7 @@ std::map<std::string, Text> ReadList(const fs::path& path) {
         const std::size_t at = first + i * 24;
         std::string name = text(word(at + 4));
         std::transform(name.begin(), name.end(), name.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; });
-        if (name.ends_with(".ads")) list[name] = {text(word(at + 8)), text(word(at + 12))};
+        if (name.ends_with(".ads")) list[name] = {text(word(at + 8)), text(word(at + 12)), text(word(at + 16))};
     }
     return list;
 }
@@ -98,7 +98,7 @@ std::vector<RaceSong> FindRaceSongs(const fs::path& folder) {
         RaceSong song;
         song.file = it->path();
         song.title = known == list.end() || known->second.title.empty() ? name.substr(0, name.size() - 4) : known->second.title;
-        song.artist = known == list.end() ? std::string{} : known->second.artist;
+        if (known != list.end()) song.artist = known->second.artist, song.genre = known->second.genre;
         song.seconds = static_cast<double>(header.bytes) / 2 / kFrameBytes * kFrameSamples / header.rate;
         if (song.seconds > 30) songs.push_back(std::move(song));
     }

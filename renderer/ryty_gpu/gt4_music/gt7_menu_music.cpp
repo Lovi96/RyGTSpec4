@@ -35,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <windows.h>
 
@@ -87,6 +88,7 @@ constexpr Tune kTunes[TuneCount] = {
     {"race", 4, 0, "Race Events 5"},
 };
 constexpr const char* kArtist = "Gran Turismo 4";
+constexpr const char* kGenre = "Lounge"; // one that GT7 has a name for; see GenreOf
 
 /// GT7's menus and the tunes they play. The songs of a menu take turns with its tunes.
 enum Menu : u8 { Home, GtAuto, License, Mission, Cafe, Circuits, Scapes, Online, Map, Dealers, Courses, Races, MenuCount };
@@ -645,6 +647,71 @@ s64 PS4_SYSV_ABI HandleReadEntry(MusicEntry* entry, const char** at, u32 version
     return result;
 }
 
+// ---- The list of music in the Showcase ----
+
+// GT7 has many more songs than GT4, so the same tune stands for several of them. The Showcase lists all
+// of GT7's songs of the menus or of the races; there each tune is wanted once, with its own length.
+struct ListedSong {
+    u32 number;
+    const char *id, *file, *title, *artist, *genre;
+    u32 milliseconds;
+    bool shareable, hidden;
+};
+static_assert(sizeof(ListedSong) == 0x38 && offsetof(ListedSong, genre) == 0x28 && offsetof(ListedSong, milliseconds) == 0x30);
+struct SongList {
+    u64 unused;
+    ListedSong *begin, *end, *room;
+};
+using ListSongs = SongList*(PS4_SYSV_ABI*)(SongList*, void* library, u32 scene, void*);
+ListSongs g_list_songs;
+
+// The genre of a race song as GT7 calls it.
+const char* GenreOf(std::string_view genre) {
+    constexpr std::pair<std::string_view, const char*> kGenres[] = {
+        {"Rock", "Rock"}, {"Fusion", "Rock"}, {"Techno", "Electronic"}, {"Breakbeat", "Electronic"}, {"Funk", "Funk"}, {"Hip Hop", "HipHop"}, {"Classical", "Classic"}};
+    for (const auto& [start, name] : kGenres) {
+        if (genre.starts_with(start)) return name;
+    }
+    return nullptr;
+}
+
+// How long a tune is heard until it is over, or comes round for the first time.
+double SecondsOf(TuneId tune, const Song& song) {
+    if (tune >= TuneCount) return std::min(g_race[tune - TuneCount].seconds, song.seconds);
+    if (g_loop_end[tune] > 0) return g_loop_end[tune];
+    return g_from_cd[tune] ? CdSeconds(kTunes[tune].cd) : song.seconds;
+}
+
+SongList* PS4_SYSV_ABI HandleListSongs(SongList* list, void* library, u32 scene, void* d) {
+    SongList* const result = g_list_songs(list, library, scene, d);
+    try {
+        // Of the songs that are the same tune the longest stays, which has room for all of it.
+        std::map<TuneId, std::pair<const Song*, ListedSong>> tunes;
+        const auto tune_of = [](const ListedSong& listed) -> std::pair<const Song*, std::optional<TuneId>> {
+            const auto song = std::find_if(std::begin(kSongs), std::end(kSongs), [&](const Song& s) { return !std::strcmp(listed.id, s.name); });
+            if (song == std::end(kSongs)) return {};
+            return {&*song, TuneOf(*song)};
+        };
+        for (const ListedSong* at = list->begin; at != list->end; ++at) {
+            const auto [song, tune] = tune_of(*at);
+            if (!tune) continue;
+            const auto [it, first] = tunes.try_emplace(*tune, song, *at);
+            if (!first && song->seconds > it->second.first->seconds) it->second = {song, *at};
+        }
+        list->end = std::remove_if(list->begin, list->end, [&](ListedSong& listed) {
+            const auto [song, tune] = tune_of(listed);
+            if (!tune) return false;
+            if (song != tunes.at(*tune).first) return true;
+            listed.milliseconds = static_cast<u32>(SecondsOf(*tune, *song) * 1000);
+            const char* genre = *tune < TuneCount ? kGenre : GenreOf(g_race[*tune - TuneCount].genre);
+            if (genre) listed.genre = genre;
+            return false;
+        });
+    } catch (const std::exception&) {
+    }
+    return result;
+}
+
 } // namespace
 
 void Install() {
@@ -659,6 +726,7 @@ void Install() {
     static constexpr Place kReader{{0x256da10, 0x280fbd0}, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x28, 0x4c, 0x8b, 0x2d}};
     static constexpr Place kLoad{{0x284ba80, 0x2af0870}, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x08, 0x01, 0x00, 0x00}};
     static constexpr Place kReadEntry{{0x2574e80, 0x28170d0}, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x28, 0x4c, 0x8b, 0x2e}};
+    static constexpr Place kListSongs{{0x2576e80, 0x28190b0}, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x78, 0x4c, 0x8b, 0x35}};
     u8* const base = reinterpret_cast<u8*>(GetModuleHandleW(nullptr));
     const auto find = [&](const Place& place) -> u64 {
         for (const u64 rva : place.rva) {
@@ -667,7 +735,7 @@ void Install() {
         }
         return 0;
     };
-    const u64 reader = find(kReader), load = find(kLoad), read_entry = find(kReadEntry);
+    const u64 reader = find(kReader), load = find(kLoad), read_entry = find(kReadEntry), list_songs = find(kListSongs);
     if (!reader) return; // another game
 
     try {
@@ -738,6 +806,7 @@ void Install() {
             std::memcpy(&distance, base + read_entry + kCall + 1, sizeof(distance));
             g_set_text = reinterpret_cast<SetText>(base + read_entry + kCall + 5 + distance);
             g_read_entry = reinterpret_cast<ReadEntry>(hook(kReadEntry, read_entry, reinterpret_cast<void*>(&HandleReadEntry), "GT4 menu music's names"));
+            if (g_read_entry && list_songs) g_list_songs = reinterpret_cast<ListSongs>(hook(kListSongs, list_songs, reinterpret_cast<void*>(&HandleListSongs), "GT4 menu music's list"));
         }
         if (!g_original || ready == tunes) return;
         g_tunes = static_cast<u32>(tunes);
