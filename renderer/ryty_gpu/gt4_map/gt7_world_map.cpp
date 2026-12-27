@@ -11,7 +11,7 @@
 // where anything is not as expected, GT7's own map is seen.
 //
 // The island's view moves with the chosen place and the icons follow it. On the flat map each stays at one
-// spot, where GT4 has the like, and shows its name, which GT7 shows of the chosen place only.
+// spot, where GT4 has the like.
 
 #include <algorithm>
 #include <array>
@@ -98,19 +98,11 @@ template <typename T>
 T& At(Widget* widget, u64 place) {
     return *reinterpret_cast<T*>(reinterpret_cast<u8*>(widget) + place);
 }
-constexpr u64 kName = 0x28, kParent = 0xa0, kVisible = 0x240, kChildren = 0x320, kPicturePath = 0x470, kPictureShown = 0x4d8;
+constexpr u64 kName = 0x28, kParent = 0xa0, kPicturePath = 0x470, kPictureShown = 0x4d8;
 
 std::string_view NameOf(Widget* widget) {
     const Text* const name = At<const Text*>(widget, kName);
     return name ? name->View() : std::string_view{};
-}
-
-Widget* Child(Widget* widget, std::string_view name) {
-    if (!widget) return nullptr;
-    for (Widget **at = At<Widget**>(widget, kChildren), **end = At<Widget**>(widget, kChildren + 8); at != end; ++at) {
-        if (*at && NameOf(*at) == name) return *at;
-    }
-    return nullptr;
 }
 
 using Draw = void(PS4_SYSV_ABI*)(Widget*, void* context);
@@ -164,8 +156,6 @@ void PS4_SYSV_ABI HandleSetPlace(Widget* widget, float* x, float* y, float* widt
         if (place != std::end(kPlaces)) {
             *x = kLeft + place->x - kIcon / 2;
             *y = place->y - kIcon / 2;
-            // Bit 30 is what the game's scripts set as "visible".
-            if (Widget* const title = Child(Child(widget, "Icon"), "Title")) std::atomic_ref{At<u64>(title, kVisible)}.fetch_or(u64{1} << 30);
         }
     }
     g_set_place(widget, x, y, width, height);
