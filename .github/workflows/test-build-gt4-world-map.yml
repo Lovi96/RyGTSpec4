@@ -2,7 +2,7 @@
 name: GT4 music files test build
 on:
   push:
-    branches: [gt7-gt4-music-files-test]
+    branches: [gt7-gt4-world-map-test, gt7-gt4-world-map-all-names-test]
   workflow_dispatch:
 permissions:
   contents: read
