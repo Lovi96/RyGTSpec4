@@ -76,7 +76,7 @@ constexpr u64 kEntryCommand = 0x24, kEntryPending = 0x48, kEntryLife = 0x4c, kEn
 // In a car's state.
 constexpr u64 kStatePosition = 0, kStateSpeed = 0x9c, kStateGear = 0xb0, kStateDistance = 0xb8,
               kStateEdges = 0x13c, kStateControls = 0x164, kStateOff = 0x2a4, kStateHitCar = 0x2b2,
-              kStateHitWall = 0x2b3, kStateThere = 0x2c2;
+              kStateHitWall = 0x2b3, kStatePit = 0x2b9, kStateThere = 0x2c2;
 
 constexpr double kDecision = 0.1; // Sophy decides ten times a second, as in the PS5 game
 
@@ -650,6 +650,16 @@ void OnFrame() {
             const int car = answer_drive[i];
             if (car == player) continue;
             u8* entry = reinterpret_cast<u8*>(records + kEntries + car * kEntryStride);
+            // FIX-GT7-339: a car in the pits is the game's too (0: on the track, 4: parked in practice or qualifying). She
+            // held the throttle of the parked ones down and turned their wheels until the game sent them out.
+            if (states[kStatesHead + kStateStride * car + kStatePit] != 0) {
+                if (std::erase(r.driven, car)) {
+                    ClearEntry(records, car);
+                    *reinterpret_cast<u8*>(records + kActive + car * kEntryStride + kActiveOn) = 0;
+                }
+                SignName(car);
+                continue;
+            }
             u8 command[kCommandSize];
             std::memcpy(command, commands + kCommandSize * i, kCommandSize);
             // FIX-GT7-340: one car with a bad value in its data can spoil the commands of all. The game takes them as they
