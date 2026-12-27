@@ -21,6 +21,9 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -46,6 +49,7 @@
 #include "ryty_gpu/gt4_music/gt4_loop.h"
 #include "ryty_gpu/gt4_music/gt4_race_songs.h"
 #include "ryty_gpu/gt4_music/gt4_song.h"
+#include "ryty_gpu/gt4_music/gt7_loudness.h"
 #include "ryty_gpu/gt4_music/gt7_menu_music.h"
 #include "ryty_gpu/gt4_music/sound_file.h"
 #include "ryty_gpu/native/entry_hook.h"
@@ -536,8 +540,104 @@ constexpr u32 kRead = 0x29000200;
 using Handler = s64(PS4_SYSV_ABI*)(void*, FileEvent*, void*, void*);
 Handler g_original;
 
+// ---- Test build: how loud GT7's own songs are ----
+
+// While the game reads its music, this reads all of its songs too, on the game's own thread and a little
+// at a time; other threads measure them. The result is user\gt4_music\gt7-loudness.txt.
+struct Heard {
+    const Song* song;
+    std::vector<u8> bytes;
+};
+bool g_measure = false;
+std::mutex g_measure_mutex, g_heard_mutex;
+std::condition_variable g_heard_ready;
+std::deque<Heard> g_heard;
+u32 g_measured = 0;
+
+void MeasureSongs() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    while (true) {
+        Heard heard;
+        {
+            std::unique_lock lock{g_heard_mutex};
+            g_heard_ready.wait(lock, [] { return !g_heard.empty(); });
+            heard = std::move(g_heard.front());
+            g_heard.pop_front();
+        }
+        char line[256];
+        const auto start = std::span{heard.bytes}.first(std::min<std::size_t>(heard.bytes.size(), 0x40000));
+        auto framing = start.empty() ? std::nullopt : FindFraming(start, 0);
+        if (const Framing usual{FormatOf(*heard.song), 0}; !framing && !start.empty() && Fits(usual, start, 0)) framing = usual;
+        if (framing) {
+            const Loudness l = MeasureSong(std::span{heard.bytes}.subspan(framing->start), framing->format);
+            std::snprintf(line, sizeof(line), "%d %s %zu %.2f %.2f %.2f %.1f %d", static_cast<int>(heard.song->menu), heard.song->name, framing->format, l.lufs, l.loud_half, l.peak, l.seconds, l.errors);
+        } else {
+            std::snprintf(line, sizeof(line), "%d %s not measured (%zu bytes)", static_cast<int>(heard.song->menu), heard.song->name, heard.bytes.size());
+        }
+        const std::lock_guard lock{g_heard_mutex};
+        std::ofstream file{g_store / "gt7-loudness.txt", std::ios::app};
+        file << line << '\n';
+        if (++g_measured == std::size(kSongs)) file << "done\n";
+        const HMODULE renderer = GetModuleHandleA("libSceVideoOut.prx");
+        if (const auto notice = renderer ? reinterpret_cast<void (*)(u32, u32)>(GetProcAddress(renderer, "RygtMusicNotice")) : nullptr) notice(g_measured, static_cast<u32>(std::size(kSongs)));
+    }
+}
+
+void ReadSongsToMeasure(void* context, const char* played, void* c, void* d) {
+    static std::size_t next = 0;
+    static Heard heard;
+    static std::string name;
+    static decltype(FileEvent::file) opened = nullptr;
+    static std::remove_pointer_t<decltype(FileEvent::file)> file;
+    constexpr u32 kOpen = 0x29000000, kClose = 0x29000100, kPiece = 0x40000;
+    static u8* const buffer = static_cast<u8*>(VirtualAlloc(nullptr, kPiece, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    const std::unique_lock lock{g_measure_mutex, std::try_to_lock};
+    if (!lock || !buffer) return;
+    const std::string_view path{played};
+    const auto send = [&](u32 type, u64 offset, u32 size) {
+        FileEvent event{0, type, &file, offset, size, size ? buffer : nullptr};
+        return static_cast<s32>(g_original(context, &event, c, d));
+    };
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    while (next < std::size(kSongs) && std::chrono::steady_clock::now() < until) {
+        const Song& song = kSongs[next];
+        if (!opened) {
+            {
+                const std::lock_guard queue{g_heard_mutex};
+                if (g_heard.size() >= 16) return;
+            }
+            heard = {&song, {}};
+            name = std::string{path.substr(0, path.rfind('/') + 1)} + song.name + ".szd2";
+            file = {name.c_str(), {}, nullptr};
+            if (send(kOpen, 0, 0) == 0) opened = &file;
+        }
+        bool over = !opened;
+        if (opened) {
+            const u32 size = static_cast<u32>(std::min<u64>(kPiece, song.bytes - heard.bytes.size()));
+            if (send(kRead, heard.bytes.size(), size) == 0) heard.bytes.insert(heard.bytes.end(), buffer, buffer + size);
+            else over = true;
+            over = over || heard.bytes.size() >= song.bytes;
+        }
+        if (!over) continue;
+        if (opened) send(kClose, 0, 0);
+        opened = nullptr;
+        ++next;
+        {
+            const std::lock_guard queue{g_heard_mutex};
+            g_heard.push_back(std::move(heard));
+        }
+        g_heard_ready.notify_one();
+    }
+}
+
 s64 PS4_SYSV_ABI Handle(void* context, FileEvent* event, void* c, void* d) {
     const s64 result = g_original(context, event, c, d);
+    if (g_measure && static_cast<s32>(result) == 0 && event->type == kRead && event->file && event->file->name && FindSong(event->file->name)) {
+        try {
+            ReadSongsToMeasure(context, event->file->name, c, d);
+        } catch (const std::exception&) {
+        }
+    }
     if (static_cast<s32>(result) == 0 && event->type == kRead && event->file && event->file->name) {
         try {
             AfterRead(event->file->name, {event->buffer, event->size}, event->offset);
@@ -807,6 +907,10 @@ void Install() {
             g_set_text = reinterpret_cast<SetText>(base + read_entry + kCall + 5 + distance);
             g_read_entry = reinterpret_cast<ReadEntry>(hook(kReadEntry, read_entry, reinterpret_cast<void*>(&HandleReadEntry), "GT4 menu music's names"));
             if (g_read_entry && list_songs) g_list_songs = reinterpret_cast<ListSongs>(hook(kListSongs, list_songs, reinterpret_cast<void*>(&HandleListSongs), "GT4 menu music's list"));
+        }
+        if (g_original && !fs::exists(g_store / "gt7-loudness.txt", error)) {
+            g_measure = true;
+            for (int i = 0; i < 6; ++i) std::thread{MeasureSongs}.detach();
         }
         if (!g_original || ready == tunes) return;
         g_tunes = static_cast<u32>(tunes);
