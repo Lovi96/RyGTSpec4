@@ -14,7 +14,7 @@ namespace Gt4Music {
 
 struct RaceSong {
     std::filesystem::path file;
-    std::string title, artist;
+    std::string title, artist, genre;
     double seconds = 0;
 };
 
