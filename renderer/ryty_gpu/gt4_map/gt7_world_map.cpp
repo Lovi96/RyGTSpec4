@@ -105,6 +105,14 @@ std::string_view NameOf(Widget* widget) {
     return name ? name->View() : std::string_view{};
 }
 
+Widget* Child(Widget* widget, std::string_view name) {
+    if (!widget) return nullptr;
+    for (Widget **at = At<Widget**>(widget, 0x320), **end = At<Widget**>(widget, 0x328); at != end; ++at) {
+        if (*at && NameOf(*at) == name) return *at;
+    }
+    return nullptr;
+}
+
 using Draw = void(PS4_SYSV_ABI*)(Widget*, void* context);
 using SetPicture = void(PS4_SYSV_ABI*)(Widget*, const Text* path, u32 again);
 using SetPlace = void(PS4_SYSV_ABI*)(Widget*, float* x, float* y, float* width, float* height);
@@ -166,6 +174,8 @@ void PS4_SYSV_ABI HandleSetPlace(Widget* widget, float* x, float* y, float* widt
         if (place != std::end(kPlaces)) {
             *x = kLeft + place->x - kIcon / 2;
             *y = place->y - kIcon / 2;
+            // Bit 30 is what the game's scripts set as "visible".
+            if (Widget* const title = Child(Child(widget, "Icon"), "Title")) std::atomic_ref{At<u64>(title, 0x240)}.fetch_or(u64{1} << 30);
         }
     }
     g_set_place(widget, x, y, width, height);
