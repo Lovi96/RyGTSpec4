@@ -349,6 +349,9 @@ ryty_add_library(ryty_ajm libSceAjm
         ryty_gpu/gt4_music/loudness.cpp
         ryty_gpu/gt4_music/resample.cpp
         ryty_gpu/gt4_music/sound_file.cpp
+        # FEAT-GT7-346: GT4's map as GT7's world map
+        ryty_gpu/gt4_map/gt4_map_picture.cpp
+        ryty_gpu/gt4_map/gt7_world_map.cpp
         ryty_gpu/native/entry_hook.cpp
     HLE_HEADER core/libraries/ajm/ajm.h
     HLE_REGISTER Libraries::Ajm::RegisterLib

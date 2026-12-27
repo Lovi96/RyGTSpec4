@@ -6,6 +6,7 @@
 #include RYTY_HLE_HEADER
 #ifdef RYTY_GT4_MUSIC
 #include <windows.h>
+#include "ryty_gpu/gt4_map/gt7_world_map.h"
 #include "ryty_gpu/gt4_music/gt7_menu_music.h"
 #endif
 
@@ -17,9 +18,12 @@ void Ryty::RytyLibraryInitialize() {
 }
 
 #ifdef RYTY_GT4_MUSIC
-// FEAT-GT7-340: a hook in the game's code, so before the game runs and not at its first call in here.
+// FEAT-GT7-340, FEAT-GT7-346: hooks in the game's code, so before the game runs and not at its first call in here.
 extern "C" BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
-    if (reason == DLL_PROCESS_ATTACH) Gt4Music::Install();
+    if (reason == DLL_PROCESS_ATTACH) {
+        Gt4Music::Install();
+        Gt4Map::Install();
+    }
     return TRUE;
 }
 #endif
