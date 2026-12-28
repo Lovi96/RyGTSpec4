@@ -55,13 +55,22 @@ struct Version {
     u64 engine;     // [[this]] is the game's main object
     u64 engine_race, engine_service, engine_frame_list, engine_drivers; // in the main object
     u64 engine_speed; // there: how many race steps of 1/60 s a frame makes (float), 8 in fast forward
+    // FIX-GT7-350: how the game runs a frame's race steps.
+    u64 steps;             // void (main object, int): sets how many
+    u64 tasks_begin;       // void (tasks, 0, 1)
+    u64 tasks_run;         // void (tasks*, float seconds): makes them
+    u64 engine_tasks;      // the tasks, in the main object
+    u64 step_scale;        // [this] + 0x20: how many steps 1/60 s has, 1 but for FEAT-GT7-317 (float)
 };
-constexpr Version k171{0x2364960, 0x1c9f110, 0x1f4b890, 0x6355c48, 0x2558, 0x2e7a0, 0x9c3a8, 0x364e8, 0x99834};
+constexpr Version k171{0x2364960, 0x1c9f110, 0x1f4b890, 0x6355c48, 0x2558, 0x2e7a0, 0x9c3a8, 0x364e8, 0x99834, 0x1ee71c0, 0x3049220, 0x3047f00, 0x2eaa8, 0x58faaf0};
 // FEAT-GT7-821: the bytes below and all other offsets in this file are the same in 1.73.
-constexpr Version k173{0x208a190, 0x1ab7aa0, 0x1d4cbf0, 0x6810688, 0x2560, 0x2e7c0, 0x9c5e8, 0x369e8, 0x99a74};
+constexpr Version k173{0x208a190, 0x1ab7aa0, 0x1d4cbf0, 0x6810688, 0x2560, 0x2e7c0, 0x9c5e8, 0x369e8, 0x99a74, 0x1d03630, 0x31697d0, 0x31684f0, 0x2eac8, 0x5cfe620};
 const Version* g_version = &k171; // set by Install, before anything reads it
 constexpr u8 kFrameBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
 constexpr u8 kFillBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec};
+constexpr u8 kStepsBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec};
+constexpr u8 kTasksBeginBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x28};
+constexpr u8 kTasksRunBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x78};
 constexpr u8 kPlayerCarBytes[] = {0x55, 0x48, 0x89, 0xe5, 0xb8, 0xff, 0xff, 0xff, 0xff, 0x85, 0xff, 0x7e, 0x2a, 0x48, 0x8b, 0x8e};
 // In the records object ([[engine + engine_service] + 8]).
 constexpr u64 kSpecs = 0x470, kSpecsSize = kSpecSize * kMaxCars + kMaxCars; // the cars' data
@@ -84,10 +93,15 @@ constexpr float kDecisionSteps = 6.0f; // which is every six race steps
 
 using FrameFn = u64 PS4_SYSV_ABI (*)(u64, u64, u64, u64, u64, u64, __m128, __m128, __m128, __m128, __m128, __m128, __m128, __m128);
 using FillFn = void PS4_SYSV_ABI (*)(u64, u64, u64, float);
+using StepsFn = void PS4_SYSV_ABI (*)(u64, s32);
+using TasksBeginFn = void PS4_SYSV_ABI (*)(u64, u64, u32);
+using TasksRunFn = void PS4_SYSV_ABI (*)(u64, float);
 using PlayerCarFn = s32 PS4_SYSV_ABI (*)(s32, u64);
 
 u8* g_base = nullptr;
 FrameFn g_frame_original = nullptr;
+StepsFn g_steps_original = nullptr; // FIX-GT7-350
+double g_steps_time = 0.0;          // the seconds of the race that its last steps took
 std::string g_ps5;
 bool g_all_tracks = false;
 bool g_official_only = true; // FEAT-GT7-333
@@ -624,13 +638,13 @@ void OnFrame() {
     double passed = std::clamp(now - r.last_frame, 1.0 / 500.0, 0.1);
     r.last_frame = now;
     // FIX-GT7-350: fast forward (practice and qualifying) makes eight race steps a frame. Ten decisions a real second
-    // were one in 0.8 s of the race there: her cars hit the walls and shuffled. Now a frame makes the six steps of one
-    // decision, and the game waits for that decision, so she drives as she does at normal speed.
+    // were one in 0.8 s of the race there: her cars hit the walls and shuffled. Now they go by the race's time, this
+    // comes after every six steps (StepsHook), and the game waits for her, so she drives as she does at normal speed.
     float* const speed = reinterpret_cast<float*>(engine + g_version->engine_speed);
     const bool fast = r.driving && *speed > 1.0f;
     if (fast) {
-        *speed = std::min(*speed, kDecisionSteps);
-        passed = *speed / 60.0;
+        if (!g_steps_original) *speed = std::min(*speed, kDecisionSteps); // then a frame makes six at most
+        passed = g_steps_original ? std::max(g_steps_time, 1.0 / 500.0) : *speed / 60.0;
     }
     // The records, as the PS5 game fills them every frame.
     const auto player_car = reinterpret_cast<PlayerCarFn>(Game(g_version->player_car));
@@ -746,6 +760,41 @@ void OnFrame() {
     Command(records, player, now, g.answer_drive, g.commands);
 }
 
+// FIX-GT7-350: the steps of a fast-forwarded frame, cut where a decision of Sophy's is due. OnFrame runs once more
+// after the last of them, on this same thread. The game itself makes steps in a loop like this one when it looks for a
+// place in a replay. Their number follows the time that passed, so a lower frame rate does not slow the race down.
+void PS4_SYSV_ABI StepsHook(u64 engine, s32 steps) {
+    static double last = 0.0, owed = 0.0;
+    static int since = 0; // steps since the last decision
+    const float speed = At<float>(engine + g_version->engine_speed);
+    if (!r.driving || !(speed > 1.0f)) {
+        last = 0.0;
+        since = 0;
+        g_steps_original(engine, steps);
+        return;
+    }
+    const u64 scale_at = Ptr(Game(g_version->step_scale));
+    const float scale = scale_at ? std::clamp(At<float>(scale_at + 0x20), 0.25f, 8.0f) : 1.0f;
+    const int decision = std::max(1, static_cast<int>(std::lround(kDecisionSteps * scale)));
+    const double now = Seconds();
+    owed = last == 0.0 ? steps : owed + std::min(now - last, 0.05) * 60.0 * scale * speed; // full speed down to 20 fps
+    last = now;
+    int left = static_cast<int>(owed);
+    owed -= left;
+    const u64 tasks = engine + g_version->engine_tasks;
+    for (;;) {
+        const int due = std::min(left, decision - since);
+        g_steps_original(engine, due);
+        g_steps_time = due * kDecision / decision;
+        since = (since + due) % decision;
+        left -= due;
+        if (left == 0) return; // the game makes these itself
+        reinterpret_cast<TasksBeginFn>(Game(g_version->tasks_begin))(At<u64>(tasks), 0, 1);
+        reinterpret_cast<TasksRunFn>(Game(g_version->tasks_run))(tasks, 1.0f / 60.0f);
+        OnFrame();
+    }
+}
+
 u64 PS4_SYSV_ABI FrameHook(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, __m128 x0, __m128 x1, __m128 x2, __m128 x3,
                            __m128 x4, __m128 x5, __m128 x6, __m128 x7) {
     const u64 result = g_frame_original(a, b, c, d, e, f, x0, x1, x2, x3, x4, x5, x6, x7);
@@ -797,6 +846,12 @@ void Install(u8* exe_base) {
     g_frame_original = reinterpret_cast<FrameFn>(
         Native::HookEntry(code, exe_base, g_version->frame, kFrameBytes, reinterpret_cast<void*>(&FrameHook),
                           "FEAT-GT7-464 race frame"));
+    if (g_frame_original && matches(g_version->steps, kStepsBytes) &&
+        matches(g_version->tasks_begin, kTasksBeginBytes) && matches(g_version->tasks_run, kTasksRunBytes)) {
+        g_steps_original = reinterpret_cast<StepsFn>(
+            Native::HookEntry(code, exe_base, g_version->steps, kFrameBytes, reinterpret_cast<void*>(&StepsHook),
+                              "FIX-GT7-350 race steps"));
+    }
     if (g_frame_original) std::fprintf(stderr, "[sophy] FEAT-GT7-464: Sophy will drive the computer cars (PS5 game in %s)\n", ps5);
 }
 

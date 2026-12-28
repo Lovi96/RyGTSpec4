@@ -1,8 +1,8 @@
 # Test build, not for upstream: RyGT development + the user's open GT7 fixes, renderer only.
-name: Latest development test build
+name: Fast forward 8x test build
 on:
   push:
-    branches: [gt7-latest-development-test]
+    branches: [gt7-fast-forward-8x-test]
   workflow_dispatch:
 permissions:
   contents: read
