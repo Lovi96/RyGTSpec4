@@ -5,6 +5,7 @@ log and the existing documentation.
 
 ## Unreleased
 
+* FIX-GT7-343: RyGT's bronze trophy picture no longer covers every third picture of the game, seen now and then until the game was started again. The thread that loads the trophy pictures and the one that shows the game's pictures took descriptor sets from the same Vulkan pool without a lock; when both did so at once they could get the same set, and one of the three frames then showed the cup.
 * FIX-SGT-515: a crash when a game closes the on-screen keyboard, seen in GT7 after a name for a race preset or a livery was typed. The keyboard's panel was deleted at once while the present thread could still have it on its list of things to draw. The panel is now kept and only emptied.
 * FEAT-GT7-341: any button skips the cameras that show the grid before a Power Pack race. GT7 has this skip itself, but only on F1 in its debug build. Introductions the game marks as long rolling ones still play in full, as the game's own skip leaves them out. `SHADGT_GT7_SKIP_GRID_SHOWCASE=0` turns it off.
 * FIX-GT7-338: Sophy drives on every layout of the Power Pack's races. Eight of them are not in the list of her training, so the game's own drivers raced there: Tokyo Expressway Central Clockwise, Grand Valley Highway 1 and South, Daytona Tri-Oval, Willow Springs Big Willow, Sardegna Windmills (both directions) and Lake Louise Long Track. `SHADGT_GT7_SOPHY_ALL_TRACKS=1` is no longer needed for them.

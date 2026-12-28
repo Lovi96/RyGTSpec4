@@ -56,6 +56,8 @@ struct VkData {
     const InitInfo init_info;
     vk::DeviceSize buffer_memory_alignment = 256;
     vk::PipelineCreateFlags pipeline_create_flags{};
+    // FIX-GT7-343: the texture manager's thread and the presenter both take sets from the pool.
+    std::mutex descriptor_pool_mutex;
     vk::DescriptorPool descriptor_pool{};
     vk::DescriptorSetLayout descriptor_set_layout{};
     vk::PipelineLayout pipeline_layout{};
@@ -301,6 +303,7 @@ ImTextureID AddTexture(vk::ImageView image_view, vk::ImageLayout image_layout,
             .descriptorSetCount = 1,
             .pSetLayouts = &bd->descriptor_set_layout,
         };
+        std::unique_lock lk(bd->descriptor_pool_mutex);
         descriptor_set = CheckVkResult(v.device.allocateDescriptorSets(alloc_info)).front();
     }
 
@@ -490,7 +493,10 @@ void RemoveTexture(ImTextureID texture) {
     IM_ASSERT(texture != nullptr);
     VkData* bd = GetBackendData();
     const InitInfo& v = bd->init_info;
-    CheckVkErr(v.device.freeDescriptorSets(bd->descriptor_pool, {texture->descriptor_set}));
+    {
+        std::unique_lock lk(bd->descriptor_pool_mutex);
+        CheckVkErr(v.device.freeDescriptorSets(bd->descriptor_pool, {texture->descriptor_set}));
+    }
     delete texture;
 }
 
