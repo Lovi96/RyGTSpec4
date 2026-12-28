@@ -54,10 +54,11 @@ struct Version {
     u64 player_car; // int (int, void*): the index of the player's car
     u64 engine;     // [[this]] is the game's main object
     u64 engine_race, engine_service, engine_frame_list, engine_drivers; // in the main object
+    u64 engine_speed; // there: how many race steps of 1/60 s a frame makes (float), 8 in fast forward
 };
-constexpr Version k171{0x2364960, 0x1c9f110, 0x1f4b890, 0x6355c48, 0x2558, 0x2e7a0, 0x9c3a8, 0x364e8};
+constexpr Version k171{0x2364960, 0x1c9f110, 0x1f4b890, 0x6355c48, 0x2558, 0x2e7a0, 0x9c3a8, 0x364e8, 0x99834};
 // FEAT-GT7-821: the bytes below and all other offsets in this file are the same in 1.73.
-constexpr Version k173{0x208a190, 0x1ab7aa0, 0x1d4cbf0, 0x6810688, 0x2560, 0x2e7c0, 0x9c5e8, 0x369e8};
+constexpr Version k173{0x208a190, 0x1ab7aa0, 0x1d4cbf0, 0x6810688, 0x2560, 0x2e7c0, 0x9c5e8, 0x369e8, 0x99a74};
 const Version* g_version = &k171; // set by Install, before anything reads it
 constexpr u8 kFrameBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
 constexpr u8 kFillBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec};
@@ -79,6 +80,7 @@ constexpr u64 kStatePosition = 0, kStateSpeed = 0x9c, kStateGear = 0xb0, kStateD
               kStateHitWall = 0x2b3, kStatePit = 0x2b9, kStateThere = 0x2c2;
 
 constexpr double kDecision = 0.1; // Sophy decides ten times a second, as in the PS5 game
+constexpr float kDecisionSteps = 6.0f; // which is every six race steps
 
 using FrameFn = u64 PS4_SYSV_ABI (*)(u64, u64, u64, u64, u64, u64, __m128, __m128, __m128, __m128, __m128, __m128, __m128, __m128);
 using FillFn = void PS4_SYSV_ABI (*)(u64, u64, u64, float);
@@ -256,6 +258,7 @@ bool ReadTrack(u64 course, Track& track) {
 struct Shared {
     std::mutex mutex;
     std::condition_variable wake;
+    std::condition_variable done; // FIX-GT7-350: a step is over
     // to the thread
     bool race_waiting = false, step_waiting = false;
     Track track;
@@ -389,6 +392,7 @@ DWORD WINAPI Thread(void*) {
             g.answer_race = race_id;
             g.answer = true;
         }
+        g.done.notify_one();
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[sophy] FEAT-GT7-464: Sophy is off: %s\n", e.what());
             std::lock_guard lock(g.mutex);
@@ -532,6 +536,51 @@ void NewRace(u64 race, u64 course, u64 records) {
     g.race_ready = g.race_failed = g.answer = g.race_waiting = g.step_waiting = false;
 }
 
+// Gives the cars the commands of one decision.
+void Command(u64 records, int player, double now, const std::vector<int>& answer_drive, const u8* commands) {
+    const u8* states = reinterpret_cast<const u8*>(records + kStates);
+    // Sophy's commands: the entry's command with "from outside" set, kept until the next one.
+    for (size_t i = 0; i < answer_drive.size(); ++i) {
+        const int car = answer_drive[i];
+        if (car == player) continue;
+        u8* entry = reinterpret_cast<u8*>(records + kEntries + car * kEntryStride);
+        // FIX-GT7-339: a car in the pits is the game's too (0: on the track, 4: parked in practice or qualifying). She
+        // held the throttle of the parked ones down and turned their wheels until the game sent them out.
+        if (states[kStatesHead + kStateStride * car + kStatePit] != 0) {
+            if (std::erase(r.driven, car)) {
+                ClearEntry(records, car);
+                *reinterpret_cast<u8*>(records + kActive + car * kEntryStride + kActiveOn) = 0;
+            }
+            SignName(car);
+            continue;
+        }
+        u8 command[kCommandSize];
+        std::memcpy(command, commands + kCommandSize * i, kCommandSize);
+        // FIX-GT7-340: one car with a bad value in its data can spoil the commands of all. The game takes them as they
+        // are; such a car goes back to its own driver until she has a valid one again.
+        if (!Finite(command) || !Finite(command + 4) || !Finite(command + 8)) {
+            TellBad(car, command, states);
+            if (std::erase(r.driven, car)) {
+                ClearEntry(records, car);
+                *reinterpret_cast<u8*>(records + kActive + car * kEntryStride + kActiveOn) = 0;
+            }
+            MarkName(car, false);
+            continue;
+        }
+        command[0x1d] = 1;
+        std::memcpy(entry + kEntryCommand, command, kCommandSize);
+        std::memset(entry + kEntryLife, 0, 4);
+        entry[kEntryKeep] = 1;
+        entry[kEntryPending] = 1;
+        if (std::find(r.driven.begin(), r.driven.end(), car) == r.driven.end()) r.driven.push_back(car);
+        SignName(car); // again with every answer: a restart of the race writes the names anew
+    }
+    *reinterpret_cast<u8*>(records + kCommandsOn) = 1;
+    g_driven_count.store(int(r.driven.size()), std::memory_order_relaxed);
+    r.driving = true;
+    r.last_answer = now;
+}
+
 void OnFrame() {
     // The game's objects. Any of them may be missing or half made outside a race.
     const u64 engine = Ptr(Ptr(Game(g_version->engine)));
@@ -572,8 +621,17 @@ void OnFrame() {
         return;
     }
     const double now = Seconds();
-    const double passed = std::clamp(now - r.last_frame, 1.0 / 500.0, 0.1);
+    double passed = std::clamp(now - r.last_frame, 1.0 / 500.0, 0.1);
     r.last_frame = now;
+    // FIX-GT7-350: fast forward (practice and qualifying) makes eight race steps a frame. Ten decisions a real second
+    // were one in 0.8 s of the race there: her cars hit the walls and shuffled. Now a frame makes the six steps of one
+    // decision, and the game waits for that decision, so she drives as she does at normal speed.
+    float* const speed = reinterpret_cast<float*>(engine + g_version->engine_speed);
+    const bool fast = r.driving && *speed > 1.0f;
+    if (fast) {
+        *speed = std::min(*speed, kDecisionSteps);
+        passed = *speed / 60.0;
+    }
     // The records, as the PS5 game fills them every frame.
     const auto player_car = reinterpret_cast<PlayerCarFn>(Game(g_version->player_car));
     const s32 player = player_car(At<s32>(grid + 0xd0), At<u64>(race + 0x540));
@@ -645,46 +703,7 @@ void OnFrame() {
         return;
     }
     if (answer) {
-        // Sophy's commands: the entry's command with "from outside" set, kept until the next one.
-        for (size_t i = 0; i < answer_drive.size(); ++i) {
-            const int car = answer_drive[i];
-            if (car == player) continue;
-            u8* entry = reinterpret_cast<u8*>(records + kEntries + car * kEntryStride);
-            // FIX-GT7-339: a car in the pits is the game's too (0: on the track, 4: parked in practice or qualifying). She
-            // held the throttle of the parked ones down and turned their wheels until the game sent them out.
-            if (states[kStatesHead + kStateStride * car + kStatePit] != 0) {
-                if (std::erase(r.driven, car)) {
-                    ClearEntry(records, car);
-                    *reinterpret_cast<u8*>(records + kActive + car * kEntryStride + kActiveOn) = 0;
-                }
-                SignName(car);
-                continue;
-            }
-            u8 command[kCommandSize];
-            std::memcpy(command, commands + kCommandSize * i, kCommandSize);
-            // FIX-GT7-340: one car with a bad value in its data can spoil the commands of all. The game takes them as they
-            // are; such a car goes back to its own driver until she has a valid one again.
-            if (!Finite(command) || !Finite(command + 4) || !Finite(command + 8)) {
-                TellBad(car, command, states);
-                if (std::erase(r.driven, car)) {
-                    ClearEntry(records, car);
-                    *reinterpret_cast<u8*>(records + kActive + car * kEntryStride + kActiveOn) = 0;
-                }
-                MarkName(car, false);
-                continue;
-            }
-            command[0x1d] = 1;
-            std::memcpy(entry + kEntryCommand, command, kCommandSize);
-            std::memset(entry + kEntryLife, 0, 4);
-            entry[kEntryKeep] = 1;
-            entry[kEntryPending] = 1;
-            if (std::find(r.driven.begin(), r.driven.end(), car) == r.driven.end()) r.driven.push_back(car);
-            SignName(car); // again with every answer: a restart of the race writes the names anew
-        }
-        *reinterpret_cast<u8*>(records + kCommandsOn) = 1;
-        g_driven_count.store(int(r.driven.size()), std::memory_order_relaxed);
-        r.driving = true;
-        r.last_answer = now;
+        Command(records, player, now, answer_drive, commands);
     } else if (r.driving && now - r.last_answer > 0.5) {
         Release(); // Sophy fell silent: better the game's driver than an old command
     }
@@ -713,13 +732,18 @@ void OnFrame() {
         NewRace(race, course, records);
         return;
     }
-    std::lock_guard lock(g.mutex);
+    std::unique_lock lock(g.mutex);
     std::memcpy(g.states.data(), states, kStatesSize);
     std::memcpy(g.specs.data(), reinterpret_cast<const void*>(records + kSpecs), kSpecsSize);
     g.cars = cars;
     g.drive = std::move(drive);
     g.step_waiting = true;
     g.wake.notify_one();
+    if (!fast) return;
+    // Some milliseconds; an answer that takes longer is used in a later frame, as at normal speed.
+    if (!g.done.wait_for(lock, std::chrono::milliseconds(50), [] { return g.answer || g.race_failed; }) || !g.answer) return;
+    g.answer = false;
+    Command(records, player, now, g.answer_drive, g.commands);
 }
 
 u64 PS4_SYSV_ABI FrameHook(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, __m128 x0, __m128 x1, __m128 x2, __m128 x3,

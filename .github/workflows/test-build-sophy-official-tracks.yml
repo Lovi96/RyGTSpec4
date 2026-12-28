@@ -1,8 +1,8 @@
-# Test build, not for upstream: the Sophy start test build + FIX-GT7-343, renderer only.
-name: Trophy cup flash test build
+# Test build, not for upstream: the units test build + FIX-GT7-350, renderer only.
+name: Sophy fast forward test build
 on:
   push:
-    branches: [gt7-trophy-cup-flash-test]
+    branches: [gt7-sophy-fast-forward-test]
   workflow_dispatch:
 permissions:
   contents: read
