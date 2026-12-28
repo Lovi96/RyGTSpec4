@@ -12,6 +12,7 @@
 //
 // As in GT4 the screen shows a part of the map, and glides over it to the chosen place, or with the pointer
 // where the game has one. The icons lie on the map, as far from each other as GT7 has them, and move with it.
+// GT7 lets the D-pad choose only what is on the screen. While it searches, the icons are where GT7 put them.
 
 #include <algorithm>
 #include <array>
@@ -25,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -58,8 +60,8 @@ constexpr Point kScreen{1920, 1080};
 /// The map is as wide as the screen would be without the zoom, and higher: 4:3.
 constexpr Point kMapFrom{0, -180}, kMapSize{1920, 1440};
 
-/// GT4 shows 440 of its map's 1080 lines.
-constexpr float kZoom = 1080 / (kMapSize.y * 440 / 1080);
+/// A little less than in GT4, which shows 440 of its map's 1080 lines (1.84 here).
+constexpr float kZoom = 1.65f;
 constexpr Point kSeen{kScreen.x / kZoom, kScreen.y / kZoom};
 
 /// The part of the way to the chosen place that the view goes in each 60th of a second: GT4's own.
@@ -116,7 +118,7 @@ T& At(Widget* widget, u64 place) {
     return *reinterpret_cast<T*>(reinterpret_cast<u8*>(widget) + place);
 }
 constexpr u64 kName = 0x28, kParent = 0xa0, kPicturePath = 0x470, kPictureFrom = 0x498, kPictureWanted = 0x4c8, kPictureShown = 0x4d8;
-constexpr u64 kCorners = 0x430, kSize = 0xe0, kMenus = 0x78;
+constexpr u64 kCorners = 0x430, kPosition = 0xd8, kSize = 0xe0, kChanged = 0x1c4, kMenus = 0x78;
 /// In what the menus share: the chosen widget; the pointer, and two flags that are set where it moves freely.
 constexpr u64 kChosen = 0x2b0, kPointer = 0x368, kPointerFree = 0x458;
 
@@ -128,9 +130,14 @@ std::string_view NameOf(Widget* widget) {
 using Draw = void(PS4_SYSV_ABI*)(Widget*, void* context);
 using SetPicture = void(PS4_SYSV_ABI*)(Widget*, const Text* path, u32 again);
 using SetPlace = void(PS4_SYSV_ABI*)(Widget*, float* x, float* y, float* width, float* height);
+/// The D-pad's search for what is next in a direction, and what it calls to choose it.
+using Search = u64(PS4_SYSV_ABI*)(void* search, void* menus, u32, u32, float x, float y);
+using Choose = u64(PS4_SYSV_ABI*)(void* menus, Widget*, u64, u64, u64, u64, double, double, double, double);
 using OwnPicture = void**(PS4_SYSV_ABI*)(void** out, Widget*);
 Draw g_draw_scene, g_draw_picture;
 OwnPicture g_own_picture;
+Search g_search;
+Choose g_choose;
 SetPicture g_set_picture;
 SetPlace g_set_place;
 u32 g_waited;              // frames until the picture was there
@@ -174,6 +181,9 @@ class View {
 public:
     void Restart() { *this = {}; }
 
+    /// The D-pad has chosen a place. GT7 takes the pointer there, which is not the player's hand.
+    static void ChosenByPad() { by_pad_ = true; }
+
     void Move(Widget* map) {
         const auto now = Clock::now();
         const float seconds = std::clamp(std::chrono::duration<float>(now - moved_).count(), 0.0f, 0.1f);
@@ -190,9 +200,13 @@ public:
         u8 free[2]{};
         Point pointer;
         const bool has_pointer = Peek(menus_, kPointerFree, free) && free[0] && free[1] && Peek(menus_, kPointer, pointer) && std::isfinite(pointer.x) && std::isfinite(pointer.y);
-        const bool pointed = has_pointer && had_pointer_ && (pointer.x != pointer_.x || pointer.y != pointer_.y);
+        const bool pointed = has_pointer && had_pointer_ && std::hypot(pointer.x - pointer_.x, pointer.y - pointer_.y) > 1;
         // Choosing a place can put the pointer there at once: only one that moves on picture after picture is led by hand.
-        steps_ = pointed ? steps_ + 1 : 0;
+        if (by_pad_.exchange(false)) {
+            led_ = false;
+            pad_at_ = now;
+        }
+        steps_ = pointed && now - pad_at_ > std::chrono::milliseconds{1500} ? steps_ + 1 : 0;
         if (steps_ >= 3) {
             if (!led_) std::fprintf(stderr, "[gt4 map] the view follows the pointer\n");
             led_ = true;
@@ -201,8 +215,9 @@ public:
             // The map gliding on under a still pointer can choose a place as well, hence the wait.
             led_ = false;
         }
-        if (!told_ || (first_ && chosen)) std::fprintf(stderr, "[gt4 map] chosen: %s, pointer: %d %d at %.0f %.0f\n", chosen ? chosen->name.data() : "none", free[0], free[1], pointer.x, pointer.y);
+        if (!told_ || (!told_chosen_ && chosen)) std::fprintf(stderr, "[gt4 map] chosen: %s, pointer: %d %d at %.0f %.0f\n", chosen ? chosen->name.data() : "none", free[0], free[1], pointer.x, pointer.y);
         told_ = true;
+        told_chosen_ |= chosen != nullptr;
         chosen_ = chosen;
         pointer_ = pointer;
         had_pointer_ = has_pointer;
@@ -237,15 +252,26 @@ private:
     }
 
     Point at_ = Around({kScreen.x / 2, kScreen.y / 2}), to_ = at_;
-    bool first_ = true, told_ = false;
-    Clock::time_point moved_{}, led_at_{};
+    bool first_ = true, told_ = false, told_chosen_ = false;
+    Clock::time_point moved_{}, led_at_{}, pad_at_{};
     const Place* chosen_ = nullptr;
     const void* menus_ = nullptr;
     Point pointer_;
     bool had_pointer_ = false, led_ = false;
     int steps_ = 0;
+    static inline std::atomic<bool> by_pad_;
 };
 View g_view;
+
+// The places' icons in the latest picture, and where GT7 wanted them.
+struct Icon {
+    Widget* widget;
+    Point top_left, position;
+};
+std::mutex g_icons_lock;
+std::vector<Icon> g_icons;
+std::chrono::steady_clock::time_point g_drawn;
+std::vector<Icon> g_moved; // those that are at GT7's places while the D-pad searches
 
 void PS4_SYSV_ABI HandleDrawScene(Widget* widget, void* context) {
     if (!IsWorldMap(widget)) return g_draw_scene(widget, context);
@@ -273,6 +299,11 @@ void PS4_SYSV_ABI HandleDrawScene(Widget* widget, void* context) {
         g_view.Move(widget);
         g_view.SetCorners(widget);
     }
+    {
+        const std::scoped_lock lock{g_icons_lock};
+        g_icons.clear();
+        g_drawn = std::chrono::steady_clock::now();
+    }
     g_flat = flat;
     g_world = true;
     g_draw_scene(widget, context);
@@ -292,12 +323,56 @@ void** PS4_SYSV_ABI HandleOwnPicture(void** out, Widget* widget) {
 void PS4_SYSV_ABI HandleSetPlace(Widget* widget, float* x, float* y, float* width, float* height) {
     if (g_flat) {
         if (const Place* const place = FindPlace(NameOf(widget))) {
+            {
+                const std::scoped_lock lock{g_icons_lock};
+                g_icons.push_back({widget, {*x, *y}, {}});
+            }
             const Point middle = g_view.OnScreen(place->at), size = At<Point>(widget, kSize);
             *x = middle.x - size.x / 2;
             *y = middle.y - size.y / 2;
         }
     }
     g_set_place(widget, x, y, width, height);
+}
+
+void MoveBack() {
+    for (const Icon& icon : g_moved) {
+        At<Point>(icon.widget, kPosition) = icon.position;
+        // As the game marks a widget that was moved.
+        std::atomic_ref{At<u32>(icon.widget, kChanged)}.fetch_or(3);
+    }
+    g_moved.clear();
+}
+
+u64 PS4_SYSV_ABI HandleSearch(void* search, void* menus, u32 a, u32 b, float x, float y) {
+    if (!g_moved.empty()) return g_search(search, menus, a, b, x, y);
+    {
+        const std::scoped_lock lock{g_icons_lock};
+        // Only while the world map is there: its widgets are gone with it.
+        if (std::chrono::steady_clock::now() - g_drawn < std::chrono::milliseconds{250}) g_moved = g_icons;
+    }
+    const bool world = !g_moved.empty();
+    for (Icon& icon : g_moved) {
+        icon.position = At<Point>(icon.widget, kPosition);
+        g_set_place(icon.widget, &icon.top_left.x, &icon.top_left.y, nullptr, nullptr);
+    }
+    const u64 found = g_search(search, menus, a, b, x, y);
+    MoveBack();
+    if (world) {
+        if (found & 0xff) g_view.ChosenByPad();
+        if (static int told = 0; told < 20) {
+            ++told;
+            const Place* const chosen = ChosenPlace(menus);
+            std::fprintf(stderr, "[gt4 map] d-pad %.1f %.1f: %s, %s\n", x, y, found & 0xff ? "moved" : "nothing there", chosen ? chosen->name.data() : "no place");
+        }
+    }
+    return found;
+}
+
+// What the search found is chosen where it is seen.
+u64 PS4_SYSV_ABI HandleChoose(void* menus, Widget* widget, u64 a, u64 b, u64 c, u64 d, double e, double f, double g, double h) {
+    MoveBack();
+    return g_choose(menus, widget, a, b, c, d, e, f, g, h);
 }
 
 // GT4's file with the map: in the folder of GT4's files or, if that is one of the music folders, beside it.
@@ -388,9 +463,12 @@ void Install() {
 
     // GT7 1.73.
     constexpr u64 kDrawScene = 0xc2b0e0, kOwnPictureCall = 0xc2b18a, kOwnPicture = 0x1691ce0, kDrawPicture = 0x168bed0, kSetPicture = 0x1694150, kSetPlaceCall = 0xc2c783, kSetPlace = 0x174ef30;
+    constexpr u64 kSearch = 0x1788c40, kChooseCall = 0x178989e, kChoose = 0x1715250;
     constexpr std::array<u8, 20> kDrawSceneCode{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0xe8, 0x02, 0x00, 0x00};
     constexpr std::array<u8, 5> kOwnPictureCallCode{0xe8, 0x51, 0x6b, 0xa6, 0x00};
     constexpr std::array<u8, 5> kSetPlaceCallCode{0xe8, 0xa8, 0x27, 0xb2, 0x00};
+    constexpr std::array<u8, 5> kChooseCallCode{0xe8, 0xad, 0xb9, 0xf8, 0xff};
+    constexpr std::array<u8, 20> kSearchCode{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x98, 0x00, 0x00, 0x00};
     constexpr std::array<u8, 20> kDrawPictureCode{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x58, 0x4c, 0x8b, 0x25};
     constexpr std::array<u8, 20> kSetPictureCode{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x38, 0x4c, 0x8b, 0x25};
     u8* const base = reinterpret_cast<u8*>(GetModuleHandleW(nullptr));
@@ -398,7 +476,7 @@ void Install() {
         MEMORY_BASIC_INFORMATION info{};
         return VirtualQuery(base + rva, &info, sizeof(info)) && info.State == MEM_COMMIT && !std::memcmp(base + rva, code.data(), code.size());
     };
-    if (!is(kDrawScene, kDrawSceneCode) || !is(kOwnPictureCall, kOwnPictureCallCode) || !is(kSetPlaceCall, kSetPlaceCallCode) || !is(kDrawPicture, kDrawPictureCode) || !is(kSetPicture, kSetPictureCode)) {
+    if (!is(kDrawScene, kDrawSceneCode) || !is(kOwnPictureCall, kOwnPictureCallCode) || !is(kSetPlaceCall, kSetPlaceCallCode) || !is(kSearch, kSearchCode) || !is(kChooseCall, kChooseCallCode) || !is(kDrawPicture, kDrawPictureCode) || !is(kSetPicture, kSetPictureCode)) {
         std::fprintf(stderr, "[gt4 map] off: not GT7 1.73\n");
         return;
     }
@@ -413,7 +491,11 @@ void Install() {
         g_set_picture = reinterpret_cast<SetPicture>(base + kSetPicture);
         g_own_picture = reinterpret_cast<OwnPicture>(base + kOwnPicture);
         g_set_place = reinterpret_cast<SetPlace>(base + kSetPlace);
+        g_choose = reinterpret_cast<Choose>(base + kChoose);
         static Native::NearCode code{base};
+        g_search = reinterpret_cast<Search>(Native::HookEntry(code, base, kSearch - Native::kEbootToExe, std::span{kSearchCode}.first(6), reinterpret_cast<void*>(&HandleSearch), "GT4's map, D-pad"));
+        if (!g_search) throw std::runtime_error{"the D-pad's search cannot be changed"};
+        Redirect(code, base + kChooseCall, reinterpret_cast<const void*>(&HandleChoose));
         Redirect(code, base + kSetPlaceCall, reinterpret_cast<const void*>(&HandleSetPlace));
         Redirect(code, base + kOwnPictureCall, reinterpret_cast<const void*>(&HandleOwnPicture));
         g_draw_scene = reinterpret_cast<Draw>(Native::HookEntry(code, base, kDrawScene - Native::kEbootToExe, std::span{kDrawSceneCode}.first(6), reinterpret_cast<void*>(&HandleDrawScene), "GT4's map"));
