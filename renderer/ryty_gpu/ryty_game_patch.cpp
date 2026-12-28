@@ -8555,6 +8555,136 @@ void InstallGt7NoSpectators(u8* base) {
     std::fprintf(stderr, "[patch] GT7 no spectators: unsupported executable, not applied\n");
 }
 
+// FEAT-GT7-349: GT7's units of measurement, chosen by the player. The game keeps seven numbers (speed,
+// power, torque, fuel use, temperature, size, weight) that every page and the HUD ask for the value and its
+// label. Only the game's language sets them (eboot 1.71 0x33ab400, 1.73 0x34d0490), at the end of the
+// function that takes a new language. That last jump now goes to a stub: the game's own function first,
+// then the chosen units over it. The scripts' own setters (MUnit::SetUnitOf...) leave a chosen unit alone.
+// Units that are not chosen stay as the language has them.
+// SHADGT_GT7_UNITS=speed:mph;power:kw;... (the Display page's Units).
+struct Gt7UnitChoice {
+    std::string_view kind, name;
+    u8 field, value; ///< the number's place among the seven, and what it becomes
+};
+constexpr Gt7UnitChoice kGt7UnitChoices[] = {
+    {"speed", "kmh", 0, 0},      {"speed", "mph", 0, 1},      {"power", "ps", 1, 0},
+    {"power", "hp", 1, 1},       {"power", "kw", 1, 2},       {"torque", "kgfm", 2, 0},
+    {"torque", "ftlb", 2, 1},    {"torque", "nm", 2, 2},      {"fuel", "kml", 3, 0},
+    {"fuel", "mpg_us", 3, 1},    {"fuel", "mpg_uk", 3, 2},    {"fuel", "l100km", 3, 3},
+    {"temperature", "c", 4, 1},  {"temperature", "f", 4, 2},  {"size", "mm", 5, 0},
+    {"size", "in", 5, 1},        {"weight", "kg", 6, 0},      {"weight", "lbs", 6, 1},
+};
+
+void InstallGt7Units(u8* base) {
+    const char* env = std::getenv("SHADGT_GT7_UNITS");
+    if (!env || !env[0] || !Common::IsGt7()) return;
+    std::array<int, 7> chosen;
+    chosen.fill(-1);
+    bool any = false;
+    for (std::string_view rest{env}; !rest.empty();) {
+        const std::string_view entry = rest.substr(0, rest.find(';'));
+        rest.remove_prefix(std::min(rest.size(), entry.size() + 1));
+        const size_t colon = entry.find(':');
+        const auto* const found = std::ranges::find_if(kGt7UnitChoices, [&](const Gt7UnitChoice& unit) {
+            return colon != entry.npos && entry.substr(0, colon) == unit.kind && entry.substr(colon + 1) == unit.name;
+        });
+        if (found == std::end(kGt7UnitChoices)) {
+            std::fprintf(stderr, "[patch] FEAT-GT7-349: unknown unit \"%.*s\"\n", static_cast<int>(entry.size()),
+                         entry.data());
+            continue;
+        }
+        chosen[found->field] = found->value;
+        any = true;
+    }
+    if (!any) return;
+
+    const bool v173 = Gt7Is173();
+    const u32 language_jump = v173 ? 0x34e05a4 : 0x33bb514; // jmp to the function below
+    const u32 by_language = v173 ? 0x34e0490 : 0x33bb400;   // void(int language): sets all seven
+    const u32 units = v173 ? 0x5d67298 : 0x5963668;         // the seven numbers
+    const u32 setters = v173 ? 0x1902ec0 : 0x1a61bb0;       // four setters, 16 bytes each
+    const u32 hp_labels = v173 ? 0x5919000 : 0x54f6310;     // const char*[27], one a language
+    const auto relative = [](u64 to, u64 after) {
+        std::array<u8, 4> bytes;
+        const s32 distance = static_cast<s32>(static_cast<s64>(to) - static_cast<s64>(after));
+        std::memcpy(bytes.data(), &distance, 4);
+        return bytes;
+    };
+    const auto append = [](std::vector<u8>& code, const auto& bytes) {
+        code.insert(code.end(), std::begin(bytes), std::end(bytes));
+    };
+
+    // The setters: mov rax, [rsi]; mov eax, [rax]; mov [unit], eax; ret. In this order.
+    constexpr u8 kSetterFields[] = {1, 4, 2, 0};
+    std::vector<Patch> patches;
+    for (u32 i = 0; i < std::size(kSetterFields); ++i) {
+        const u8 field = kSetterFields[i];
+        const u32 rva = setters + 16 * i;
+        std::vector<u8> original{0x48, 0x8b, 0x06, 0x8b, 0x00, 0x89, 0x05};
+        append(original, relative(units + 4 * field, rva + 11));
+        original.push_back(0xc3);
+        if (chosen[field] < 0) continue;
+        std::vector<u8> kept = original;
+        std::fill(kept.begin() + 5, kept.begin() + 11, u8{0x90});
+        patches.push_back({rva, original, kept, "FEAT-GT7-349 a script's unit setter"});
+    }
+    std::vector<u8> jump{0xe9};
+    append(jump, relative(by_language, language_jump + 5));
+    constexpr u8 kByLanguage[] = {0x83, 0xff, 0x01, 0x75, 0x22, 0xc5, 0xf8, 0x57, 0xc0};
+    const auto matches = [&](u32 rva, std::span<const u8> bytes) {
+        return ReadableRange(base + rva, bytes.size()) && std::memcmp(base + rva, bytes.data(), bytes.size()) == 0;
+    };
+    if (!matches(language_jump, jump) || !matches(by_language, kByLanguage) ||
+        !std::ranges::all_of(patches, [&](const Patch& patch) { return matches(patch.rva, patch.original); })) {
+        std::fprintf(stderr, "[patch] FEAT-GT7-349 units: unsupported executable, not applied\n");
+        return;
+    }
+
+    u8* const stub = AllocNear(base);
+    if (!stub) {
+        std::fprintf(stderr, "[patch] FEAT-GT7-349: no memory near the game's code, not applied\n");
+        return;
+    }
+    const auto address = [](const u8* at) { return reinterpret_cast<u64>(at); };
+    std::vector<u8> code{0x48, 0x83, 0xec, 0x08, 0xe8}; // sub rsp, 8; call by_language
+    append(code, relative(address(base + by_language), address(stub) + code.size() + 4));
+    append(code, std::array<u8, 4>{0x48, 0x83, 0xc4, 0x08}); // add rsp, 8
+    for (u32 field = 0; field < chosen.size(); ++field) {
+        if (chosen[field] < 0) continue;
+        append(code, std::array<u8, 2>{0xc7, 0x05}); // mov dword [unit], value
+        append(code, relative(address(base + units + 4 * field), address(stub) + code.size() + 8));
+        append(code, std::array<u8, 4>{static_cast<u8>(chosen[field]), 0, 0, 0});
+    }
+    code.push_back(0xc3);
+    std::memcpy(stub, code.data(), code.size());
+    DWORD previous = 0;
+    if (!VirtualProtect(stub, 0x1000, PAGE_EXECUTE_READ, &previous)) {
+        std::fprintf(stderr, "[patch] FEAT-GT7-349: stub not executable, not applied\n");
+        VirtualFree(stub, 0, MEM_RELEASE);
+        return;
+    }
+    FlushInstructionCache(GetCurrentProcess(), stub, code.size());
+    std::vector<u8> to_stub{0xe9};
+    append(to_stub, relative(address(stub), address(base + language_jump + 5)));
+    if (!Apply(base, Patch{language_jump, jump, to_stub, "FEAT-GT7-349 the chosen units"})) return;
+    for (const Patch& patch : patches) Apply(base, patch);
+
+    // The game has no label for HP in four of its languages, whose own unit is another: the first one's.
+    if (chosen[1] == 1 && ReadableRange(base + hp_labels, 27 * 8)) {
+        const auto label = [&](u32 language) {
+            std::vector<u8> bytes(8);
+            std::memcpy(bytes.data(), base + hp_labels + 8 * language, 8);
+            return bytes;
+        };
+        for (u32 language = 20; language < 24; ++language) {
+            const char* text = nullptr;
+            std::memcpy(&text, label(language).data(), 8);
+            if (!ReadableRange(text, 1) || text[0] != '\0') continue;
+            Apply(base, Patch{hp_labels + 8 * language, label(language), label(0), "FEAT-GT7-349 the label HP"});
+        }
+    }
+}
+
 // PERF-GT7-113: GT7's file cipher. The game decrypts what it reads (ChaCha20: 20 rounds, a 32-bit
 // block counter in state word 12, 16 state words at +8 of the cipher object) one 64-byte block at
 // a time and XORs the keystream one byte at a time: while a race loads its file thread (FexpR)
@@ -11113,6 +11243,7 @@ void RytyApplyGamePatches() {
     InstallDebugSettingsTab(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallGt7SkipIntro(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallGt7NoSpectators(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
+    InstallGt7Units(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallExperimentalSceneViewport(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMenuSnapshotSessionGuard(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallIdleKeyboardClose(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
