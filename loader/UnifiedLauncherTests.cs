@@ -206,6 +206,24 @@ namespace RyGT
                   ((System.Windows.Forms.ComboBox)pages["Game"].Controls.Find("PlayerCountry", true).Single()).Items.Count > 200,
                   "The Game page has the player name and country");
             var display = pages["Display"];
+            // FEAT-GT7-349: GT7's units, one list each, saved together as the renderer takes them.
+            Func<LoaderForm, string, System.Windows.Forms.ComboBox> unitList = (shown, name) =>
+                (System.Windows.Forms.ComboBox)((Dictionary<string, System.Windows.Forms.Panel>)typeof(LoaderForm)
+                    .GetField("pages", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(shown))["Display"].Controls.Find("Unit_" + name, true).SingleOrDefault();
+            Check((unitList(form, "speed") != null) == (game.Kind == GameKind.GT7), "Units are on GT7's Display page only");
+            if (game.Kind == GameKind.GT7)
+            {
+                foreach (string[] unit in LoaderForm.UnitSettings)
+                    Check(unitList(form, unit[1]).SelectedIndex == 0 && unitList(form, unit[1]).Items.Count == unit.Length / 2, unit[0] + ": the game language's unless chosen");
+                unitList(form, "speed").SelectedItem = "mph, miles";
+                unitList(form, "power").SelectedItem = "kW";
+                Check(File.ReadAllText(game.ConfigPath(root)).Contains("\"units\":\"speed:mph;power:kw\""), "The chosen units are saved");
+                using (var again = new LoaderForm(game.Kind, root))
+                    Check((string)unitList(again, "speed").SelectedItem == "mph, miles" && (string)unitList(again, "power").SelectedItem == "kW" &&
+                          unitList(again, "weight").SelectedIndex == 0, "The chosen units are shown again");
+                unitList(form, "speed").SelectedIndex = unitList(form, "power").SelectedIndex = 0;
+                Check(File.ReadAllText(game.ConfigPath(root)).Contains("\"units\":\"\""), "No units are saved for the game language's");
+            }
             var scene = (System.Windows.Forms.ComboBox)display.Controls.Find("SceneResolution", true).Single();
             var output = (System.Windows.Forms.ComboBox)display.Controls.Find("OutputResolution", true).Single();
             Check((string)scene.SelectedItem == "Game default", "Existing profiles use the game's scene size");

@@ -166,6 +166,9 @@ void Apply() {
     // FEAT-RT-032: the game language (General.system_language, a PS4 language id).
     const std::string language = Setting(config, "system_language");
     if (!language.empty()) SetIfMissing("RYGT_SYSTEM_LANGUAGE", language);
+    // FEAT-GT7-349: the units (General.units, as the renderer takes them).
+    const std::string units = Setting(config, "units");
+    if (!units.empty()) SetIfMissing("SHADGT_GT7_UNITS", units);
     std::fprintf(stderr, "[launch] started without the launcher: its settings applied from %s\n",
                  config.empty() ? "defaults" : configPath.substr(root.size()).c_str());
 }

@@ -9,6 +9,8 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FEAT-GT7-349: GT7's Display page has Units: a list each for speed and distance, weight, power, torque, fuel economy,
+  temperature and car dimensions, so they no longer depend on the game language (SHADGT_GT7_UNITS).
 * FIX-GT7-330: Play keeps a GT7 1.73 executable that a mod has edited. It ran Set up again and replaced the mod
   every time. A changed dump, update or offline profile still runs Set up again, which removes such a mod.
 * FEAT-GT7-317: GT7's Race frame rate (Graphics page and RecompLauncher) also offers 90, 120, 144 and 240 fps.
