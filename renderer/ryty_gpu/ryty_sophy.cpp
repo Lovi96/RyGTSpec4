@@ -40,6 +40,10 @@
 #include "ryty_gpu/ryty_sophy.h"
 #include "ryty_gpu/ryty_vr_places.h"
 
+namespace Vulkan {
+bool RytyGt7RaceBeforeStart(); // FIX-GT7-339, ryty_game_patch.cpp
+}
+
 namespace RytySophy {
 namespace {
 
@@ -72,7 +76,7 @@ constexpr u64 kEntryCommand = 0x24, kEntryPending = 0x48, kEntryLife = 0x4c, kEn
 // In a car's state.
 constexpr u64 kStatePosition = 0, kStateSpeed = 0x9c, kStateGear = 0xb0, kStateDistance = 0xb8,
               kStateEdges = 0x13c, kStateControls = 0x164, kStateOff = 0x2a4, kStateHitCar = 0x2b2,
-              kStateHitWall = 0x2b3, kStateThere = 0x2c2;
+              kStateHitWall = 0x2b3, kStatePit = 0x2b9, kStateThere = 0x2c2;
 
 constexpr double kDecision = 0.1; // Sophy decides ten times a second, as in the PS5 game
 
@@ -382,11 +386,13 @@ struct Racing {
     bool asked_for_race = false;
     bool driving = false;        // command entries are in use
     std::vector<int> driven;     // the cars whose entries are in use
+    std::vector<int> named;      // the cars whose names are marked
     double last_frame = 0.0, since_decision = 0.0, last_answer = 0.0;
     float last_position[3] = {};
     bool told_no_track = false;
     double number_asked = 0.0;   // FIX-GT7-466: since when the track's number is waited for
     bool specs_there = false;    // the cars' data was filled with the cars in place
+    bool told_bad = false;       // FIX-GT7-340
 };
 Racing r;
 
@@ -440,12 +446,48 @@ void MarkName(int car, bool on) {
     }
 }
 
+// FIX-GT7-340: neither infinite nor "not a number". By its bits, whatever the compiler assumes about floats.
+bool Finite(const u8* value) {
+    u32 bits;
+    std::memcpy(&bits, value, sizeof(bits));
+    return (bits & 0x7f800000u) != 0x7f800000u;
+}
+
+// FIX-GT7-340: one line a race on which value of which car went bad, from what the game's records say now.
+void TellBad(int car, const u8* command, const u8* states) {
+    if (r.told_bad) return;
+    r.told_bad = true;
+    float c[3];
+    std::memcpy(c, command, sizeof(c));
+    std::fprintf(stderr, "[sophy] FIX-GT7-340: car %d got no valid command (%g %g %g), the game drives it. Bad values (car:field):", car,
+                 c[0], c[1], c[2]);
+    // The fields of a state that are floats and that she reads.
+    constexpr struct { u64 from, to; } kFloats[]{{0x0, 0xac}, {0xb8, 0xbc}, {0x134, 0x174}, {0x180, 0x194}, {0x1a4, 0x1f4}};
+    int told = 0;
+    for (int i = 0; i < kMaxCars; ++i) {
+        const u8* state = states + kStatesHead + kStateStride * i;
+        if (!state[kStateThere]) continue;
+        for (const auto& range : kFloats) {
+            for (u64 at = range.from; at < range.to; at += 4) {
+                if (!Finite(state + at) && told++ < 24) std::fprintf(stderr, " %d:%llx", i, static_cast<unsigned long long>(at));
+            }
+        }
+    }
+    std::fprintf(stderr, " (%d in all)\n", told);
+}
+
+void SignName(int car) {
+    MarkName(car, true);
+    if (std::find(r.named.begin(), r.named.end(), car) == r.named.end()) r.named.push_back(car);
+}
+
 // Gives the cars back to the game's own drivers.
 void Release() {
+    for (int car : r.named) MarkName(car, false);
+    r.named.clear();
     if (!r.driving) return;
     r.driving = false;
     g_driven_count.store(0, std::memory_order_relaxed);
-    for (int car : r.driven) MarkName(car, false);
     if (!Readable(r.records, kCommandsOn + 1)) return;
     for (int car : r.driven) {
         ClearEntry(r.records, car);
@@ -464,6 +506,7 @@ void NewRace(u64 race, u64 course, u64 records) {
     r.told_no_track = false;
     r.number_asked = 0.0;
     r.specs_there = false;
+    r.told_bad = false;
     r.since_decision = 0.0;
     std::lock_guard lock(g.mutex);
     ++g.race_id;
@@ -570,21 +613,54 @@ void OnFrame() {
     if (!ready) return;
 
     const u8* states = reinterpret_cast<const u8*>(records + kStates);
+    // FIX-GT7-339: before the countdown the cars are the game's, as on the PS5. She was given them as soon as the race was
+    // loaded, and revved and steered them on the grid while the cameras still showed it. The names have her sign already.
+    if (Vulkan::RytyGt7RaceBeforeStart()) {
+        if (r.driving) Release(); // the race was started again
+        r.since_decision += passed;
+        if (r.since_decision < kDecision || player < 0) return;
+        r.since_decision = 0.0;
+        for (int c = 0; c < kMaxCars; ++c) {
+            if (c != player && states[kStatesHead + kStateStride * c + kStateThere]) SignName(c);
+        }
+        return;
+    }
     if (answer) {
         // Sophy's commands: the entry's command with "from outside" set, kept until the next one.
         for (size_t i = 0; i < answer_drive.size(); ++i) {
             const int car = answer_drive[i];
             if (car == player) continue;
             u8* entry = reinterpret_cast<u8*>(records + kEntries + car * kEntryStride);
+            // FIX-GT7-339: a car in the pits is the game's too (0: on the track, 4: parked in practice or qualifying). She
+            // held the throttle of the parked ones down and turned their wheels until the game sent them out.
+            if (states[kStatesHead + kStateStride * car + kStatePit] != 0) {
+                if (std::erase(r.driven, car)) {
+                    ClearEntry(records, car);
+                    *reinterpret_cast<u8*>(records + kActive + car * kEntryStride + kActiveOn) = 0;
+                }
+                SignName(car);
+                continue;
+            }
             u8 command[kCommandSize];
             std::memcpy(command, commands + kCommandSize * i, kCommandSize);
+            // FIX-GT7-340: one car with a bad value in its data can spoil the commands of all. The game takes them as they
+            // are; such a car goes back to its own driver until she has a valid one again.
+            if (!Finite(command) || !Finite(command + 4) || !Finite(command + 8)) {
+                TellBad(car, command, states);
+                if (std::erase(r.driven, car)) {
+                    ClearEntry(records, car);
+                    *reinterpret_cast<u8*>(records + kActive + car * kEntryStride + kActiveOn) = 0;
+                }
+                MarkName(car, false);
+                continue;
+            }
             command[0x1d] = 1;
             std::memcpy(entry + kEntryCommand, command, kCommandSize);
             std::memset(entry + kEntryLife, 0, 4);
             entry[kEntryKeep] = 1;
             entry[kEntryPending] = 1;
             if (std::find(r.driven.begin(), r.driven.end(), car) == r.driven.end()) r.driven.push_back(car);
-            MarkName(car, true); // again with every answer: a restart of the race writes the names anew
+            SignName(car); // again with every answer: a restart of the race writes the names anew
         }
         *reinterpret_cast<u8*>(records + kCommandsOn) = 1;
         g_driven_count.store(int(r.driven.size()), std::memory_order_relaxed);
