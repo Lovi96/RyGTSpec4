@@ -3553,6 +3553,20 @@ const ArcadeSite kPrepareTourSites[] = {
     {"gt7/menu/system/projects.swift", "Finalize", 35, 1, 2, 0, MakeTourSceneRelease, 0, 0, 12, 3, 9, 38},
 };
 
+// FEAT-GT7-341: any button skips the cameras that show the grid before a race (the Power Pack's).
+// GridIntroductionRootEvent.onKeyPress ends them on F1 in the game's debug build only:
+//   <here> if (GetVersionBuild() == "debug" && keyEvent.keysym == 65470) { <skip> }
+// The jump added goes past that check. The skip stays the game's own, with its exception for
+// introductions of the type RollingLong. SHADGT_GT7_SKIP_GRID_SHOWCASE=0 turns it off.
+void MakeGridSkip(AdhocCode& code, const ArcadeSite& site) {
+    code.JumpToOriginal(13, site.after);
+}
+
+const ArcadeSite kGridSkipSites[] = {
+    {"gt7/menu/component/race_common/events/GridIntroductionRootEvent.swift", "onKeyPress", 105, 10, 6, 57,
+     MakeGridSkip, 0, 67, 0, 0, 0},
+};
+
 // Copies a script file, changing the symbol indices and jumps that the added code moves.
 class ArcadeScriptPatch {
 public:
@@ -3833,11 +3847,12 @@ struct ScriptCopy {
     bool loaded;
 };
 bool g_arcade_memory = false;
+bool g_grid_skip = false; // FEAT-GT7-341
 bool g_prepare_tour = false; // FEAT-SGT-127: on once its load hooks are in (InstallPrepareTour)
 std::vector<ScriptCopy> g_script_copies;
 
 bool AnyScriptPatch() {
-    return g_arcade_memory || g_prepare_tour;
+    return g_arcade_memory || g_grid_skip || g_prepare_tour;
 }
 
 void PS4_SYSV_ABI MakeScriptStreamHook(void** out, void* in, void* iv) {
@@ -3895,6 +3910,16 @@ u64 ReadScriptCopy(ScriptCopy& copy, u8* to, u64 size) {
                 data.swap(changed);
             } else if (patch.Placed() != 0) {
                 std::fprintf(stderr, "[patch] FIX-GT7-060: Arcade's scripts differ, not applied\n");
+            }
+        }
+        if (g_grid_skip) {
+            ArcadeScriptPatch patch{data, kGridSkipSites};
+            std::vector<u8> changed;
+            if (patch.Run(changed)) {
+                std::fprintf(stderr, "[patch] FEAT-GT7-341 any button skips the grid's introduction\n");
+                data.swap(changed);
+            } else if (patch.Seen()) {
+                std::fprintf(stderr, "[patch] FEAT-GT7-341: the grid introduction's script differs, not applied\n");
             }
         }
         if (g_prepare_tour) {
@@ -3967,6 +3992,8 @@ void InstallGt7ScriptDump(u8* base) {
         return;
     }
     g_arcade_memory = !(memory && memory[0] == '0');
+    const char* grid_skip = std::getenv("SHADGT_GT7_SKIP_GRID_SHOWCASE"); // FEAT-GT7-341
+    g_grid_skip = !(grid_skip && grid_skip[0] == '0');
     // FEAT-SGT-127: wanted with the preparation's capture; InstallPrepareTour keeps it only if its
     // load hooks go in. FEAT-SGT-322: SHADGT_PREPARE_SHADERS=auto, the hooks and the script's code go
     // in too, and the store decides later whether the tour runs (kPrepareOffFile).
@@ -3994,6 +4021,7 @@ void InstallGt7ScriptDump(u8* base) {
     if (!stubs) {
         std::fprintf(stderr, "[patch] DIAG-GT7-043: no memory near the game's code for the hooks\n");
         g_arcade_memory = false;
+        g_grid_skip = false;
         g_prepare_tour = false;
         return;
     }
