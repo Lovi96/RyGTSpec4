@@ -12,7 +12,7 @@
 //
 // As in GT4 the screen shows a part of the map, and glides over it to the chosen place, or with the pointer
 // where the game has one. The icons lie on the map, as far from each other as GT7 has them, and move with it.
-// GT7 lets the D-pad choose only what is on the screen. While it searches, the icons are where GT7 put them.
+// GT7 lets the D-pad choose only what is on the screen. While it searches, it is told that the icons are where GT7 wants them.
 
 #include <algorithm>
 #include <array>
@@ -118,7 +118,7 @@ T& At(Widget* widget, u64 place) {
     return *reinterpret_cast<T*>(reinterpret_cast<u8*>(widget) + place);
 }
 constexpr u64 kName = 0x28, kParent = 0xa0, kPicturePath = 0x470, kPictureFrom = 0x498, kPictureWanted = 0x4c8, kPictureShown = 0x4d8;
-constexpr u64 kCorners = 0x430, kPosition = 0xd8, kSize = 0xe0, kChanged = 0x1c4, kMenus = 0x78;
+constexpr u64 kCorners = 0x430, kSize = 0xe0, kMenus = 0x78;
 /// In what the menus share: the chosen widget; the pointer, and two flags that are set where it moves freely.
 constexpr u64 kChosen = 0x2b0, kPointer = 0x368, kPointerFree = 0x458;
 
@@ -130,14 +130,17 @@ std::string_view NameOf(Widget* widget) {
 using Draw = void(PS4_SYSV_ABI*)(Widget*, void* context);
 using SetPicture = void(PS4_SYSV_ABI*)(Widget*, const Text* path, u32 again);
 using SetPlace = void(PS4_SYSV_ABI*)(Widget*, float* x, float* y, float* width, float* height);
-/// The D-pad's search for what is next in a direction, and what it calls to choose it.
+/// The D-pad's search for what is next in a direction, and what it reads each widget's rectangle with.
 using Search = u64(PS4_SYSV_ABI*)(void* search, void* menus, u32, u32, float x, float y);
-using Choose = u64(PS4_SYSV_ABI*)(void* menus, Widget*, u64, u64, u64, u64, double, double, double, double);
+struct Rectangle {
+    Point top_left, size;
+};
+using ReadRectangle = u64(PS4_SYSV_ABI*)(Widget*, Rectangle* out);
 using OwnPicture = void**(PS4_SYSV_ABI*)(void** out, Widget*);
 Draw g_draw_scene, g_draw_picture;
 OwnPicture g_own_picture;
 Search g_search;
-Choose g_choose;
+ReadRectangle g_read_rectangle;
 SetPicture g_set_picture;
 SetPlace g_set_place;
 u32 g_waited;              // frames until the picture was there
@@ -263,15 +266,15 @@ private:
 };
 View g_view;
 
-// The places' icons in the latest picture, and where GT7 wanted them.
+// The places' icons in the latest picture: where GT7 wanted them, and where they are.
 struct Icon {
     Widget* widget;
-    Point top_left, position;
+    Point wanted, top_left;
 };
 std::mutex g_icons_lock;
 std::vector<Icon> g_icons;
 std::chrono::steady_clock::time_point g_drawn;
-std::vector<Icon> g_moved; // those that are at GT7's places while the D-pad searches
+std::vector<Icon> g_searched; // those the D-pad searches among
 
 void PS4_SYSV_ABI HandleDrawScene(Widget* widget, void* context) {
     if (!IsWorldMap(widget)) return g_draw_scene(widget, context);
@@ -323,56 +326,36 @@ void** PS4_SYSV_ABI HandleOwnPicture(void** out, Widget* widget) {
 void PS4_SYSV_ABI HandleSetPlace(Widget* widget, float* x, float* y, float* width, float* height) {
     if (g_flat) {
         if (const Place* const place = FindPlace(NameOf(widget))) {
-            {
-                const std::scoped_lock lock{g_icons_lock};
-                g_icons.push_back({widget, {*x, *y}, {}});
-            }
-            const Point middle = g_view.OnScreen(place->at), size = At<Point>(widget, kSize);
+            const Point middle = g_view.OnScreen(place->at), size = At<Point>(widget, kSize), wanted{*x, *y};
             *x = middle.x - size.x / 2;
             *y = middle.y - size.y / 2;
+            const std::scoped_lock lock{g_icons_lock};
+            g_icons.push_back({widget, wanted, {*x, *y}});
         }
     }
     g_set_place(widget, x, y, width, height);
 }
 
-void MoveBack() {
-    for (const Icon& icon : g_moved) {
-        At<Point>(icon.widget, kPosition) = icon.position;
-        // As the game marks a widget that was moved.
-        std::atomic_ref{At<u32>(icon.widget, kChanged)}.fetch_or(3);
-    }
-    g_moved.clear();
-}
-
 u64 PS4_SYSV_ABI HandleSearch(void* search, void* menus, u32 a, u32 b, float x, float y) {
-    if (!g_moved.empty()) return g_search(search, menus, a, b, x, y);
     {
         const std::scoped_lock lock{g_icons_lock};
         // Only while the world map is there: its widgets are gone with it.
-        if (std::chrono::steady_clock::now() - g_drawn < std::chrono::milliseconds{250}) g_moved = g_icons;
-    }
-    const bool world = !g_moved.empty();
-    for (Icon& icon : g_moved) {
-        icon.position = At<Point>(icon.widget, kPosition);
-        g_set_place(icon.widget, &icon.top_left.x, &icon.top_left.y, nullptr, nullptr);
+        if (std::chrono::steady_clock::now() - g_drawn < std::chrono::milliseconds{250}) g_searched = g_icons;
     }
     const u64 found = g_search(search, menus, a, b, x, y);
-    MoveBack();
-    if (world) {
-        if (found & 0xff) g_view.ChosenByPad();
-        if (static int told = 0; told < 20) {
-            ++told;
-            const Place* const chosen = ChosenPlace(menus);
-            std::fprintf(stderr, "[gt4 map] d-pad %.1f %.1f: %s, %s\n", x, y, found & 0xff ? "moved" : "nothing there", chosen ? chosen->name.data() : "no place");
-        }
-    }
+    if (!g_searched.empty() && found & 0xff) View::ChosenByPad();
+    g_searched.clear();
     return found;
 }
 
-// What the search found is chosen where it is seen.
-u64 PS4_SYSV_ABI HandleChoose(void* menus, Widget* widget, u64 a, u64 b, u64 c, u64 d, double e, double f, double g, double h) {
-    MoveBack();
-    return g_choose(menus, widget, a, b, c, d, e, f, g, h);
+// The widgets are left alone: moved for the search, they were seen there for some pictures.
+u64 PS4_SYSV_ABI HandleReadRectangle(Widget* widget, Rectangle* out) {
+    const u64 result = g_read_rectangle(widget, out);
+    if (const auto icon = std::ranges::find(g_searched, widget, &Icon::widget); icon != g_searched.end()) {
+        out->top_left.x += icon->wanted.x - icon->top_left.x;
+        out->top_left.y += icon->wanted.y - icon->top_left.y;
+    }
+    return result;
 }
 
 // GT4's file with the map: in the folder of GT4's files or, if that is one of the music folders, beside it.
@@ -463,11 +446,12 @@ void Install() {
 
     // GT7 1.73.
     constexpr u64 kDrawScene = 0xc2b0e0, kOwnPictureCall = 0xc2b18a, kOwnPicture = 0x1691ce0, kDrawPicture = 0x168bed0, kSetPicture = 0x1694150, kSetPlaceCall = 0xc2c783, kSetPlace = 0x174ef30;
-    constexpr u64 kSearch = 0x1788c40, kChooseCall = 0x178989e, kChoose = 0x1715250;
+    constexpr u64 kSearch = 0x1788c40, kReadRectangle = 0x174e6f0;
+    // Where the search reads a rectangle.
+    constexpr u64 kReadRectangleCalls[] = {0x1783b18, 0x17831e9, 0x1788fef, 0x1788353, 0x1787355, 0x1783e91, 0x17840fa, 0x1784958, 0x1784977, 0x178935e, 0x1789a22};
     constexpr std::array<u8, 20> kDrawSceneCode{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0xe8, 0x02, 0x00, 0x00};
     constexpr std::array<u8, 5> kOwnPictureCallCode{0xe8, 0x51, 0x6b, 0xa6, 0x00};
     constexpr std::array<u8, 5> kSetPlaceCallCode{0xe8, 0xa8, 0x27, 0xb2, 0x00};
-    constexpr std::array<u8, 5> kChooseCallCode{0xe8, 0xad, 0xb9, 0xf8, 0xff};
     constexpr std::array<u8, 20> kSearchCode{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x98, 0x00, 0x00, 0x00};
     constexpr std::array<u8, 20> kDrawPictureCode{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x58, 0x4c, 0x8b, 0x25};
     constexpr std::array<u8, 20> kSetPictureCode{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x38, 0x4c, 0x8b, 0x25};
@@ -476,7 +460,13 @@ void Install() {
         MEMORY_BASIC_INFORMATION info{};
         return VirtualQuery(base + rva, &info, sizeof(info)) && info.State == MEM_COMMIT && !std::memcmp(base + rva, code.data(), code.size());
     };
-    if (!is(kDrawScene, kDrawSceneCode) || !is(kOwnPictureCall, kOwnPictureCallCode) || !is(kSetPlaceCall, kSetPlaceCallCode) || !is(kSearch, kSearchCode) || !is(kChooseCall, kChooseCallCode) || !is(kDrawPicture, kDrawPictureCode) || !is(kSetPicture, kSetPictureCode)) {
+    const auto reads = [&](u64 call) {
+        std::array<u8, 5> code{0xe8};
+        const s32 distance = static_cast<s32>(kReadRectangle) - static_cast<s32>(call + 5);
+        std::memcpy(&code[1], &distance, sizeof(distance));
+        return is(call, code);
+    };
+    if (!is(kDrawScene, kDrawSceneCode) || !is(kOwnPictureCall, kOwnPictureCallCode) || !is(kSetPlaceCall, kSetPlaceCallCode) || !is(kSearch, kSearchCode) || !std::ranges::all_of(kReadRectangleCalls, reads) || !is(kDrawPicture, kDrawPictureCode) || !is(kSetPicture, kSetPictureCode)) {
         std::fprintf(stderr, "[gt4 map] off: not GT7 1.73\n");
         return;
     }
@@ -491,11 +481,11 @@ void Install() {
         g_set_picture = reinterpret_cast<SetPicture>(base + kSetPicture);
         g_own_picture = reinterpret_cast<OwnPicture>(base + kOwnPicture);
         g_set_place = reinterpret_cast<SetPlace>(base + kSetPlace);
-        g_choose = reinterpret_cast<Choose>(base + kChoose);
+        g_read_rectangle = reinterpret_cast<ReadRectangle>(base + kReadRectangle);
         static Native::NearCode code{base};
         g_search = reinterpret_cast<Search>(Native::HookEntry(code, base, kSearch - Native::kEbootToExe, std::span{kSearchCode}.first(6), reinterpret_cast<void*>(&HandleSearch), "GT4's map, D-pad"));
         if (!g_search) throw std::runtime_error{"the D-pad's search cannot be changed"};
-        Redirect(code, base + kChooseCall, reinterpret_cast<const void*>(&HandleChoose));
+        for (const u64 call : kReadRectangleCalls) Redirect(code, base + call, reinterpret_cast<const void*>(&HandleReadRectangle));
         Redirect(code, base + kSetPlaceCall, reinterpret_cast<const void*>(&HandleSetPlace));
         Redirect(code, base + kOwnPictureCall, reinterpret_cast<const void*>(&HandleOwnPicture));
         g_draw_scene = reinterpret_cast<Draw>(Native::HookEntry(code, base, kDrawScene - Native::kEbootToExe, std::span{kDrawSceneCode}.first(6), reinterpret_cast<void*>(&HandleDrawScene), "GT4's map"));
