@@ -294,12 +294,15 @@ float Setting(const char* set, float otherwise, float least, float most) {
 
 void KeepOffKerbs(Track& track) {
     if (track.course != kKerbCourse && track.course_other != kKerbCourse) return;
-    static const float metres = Setting(std::getenv("SHADGT_GT7_SOPHY_KERB_MARGIN"), 2.5f, 0.0f, 5.0f);
+    // Tuned in the game: at 80 km/h she uses the flat kerbs with these and stays off the sausages.
+    static const float first = Setting(std::getenv("SHADGT_GT7_SOPHY_KERB_MARGIN_RIGHT"), 0.3f, 0.0f, 5.0f);
+    static const float second = Setting(std::getenv("SHADGT_GT7_SOPHY_KERB_MARGIN"), 1.4f, 0.0f, 5.0f);
     struct Kerb {
         TrackLine& edge;
         float from, to; // metres along the lap
+        float metres;
     };
-    for (const Kerb& kerb : {Kerb{track.left, 4380.0f, 4412.0f}, Kerb{track.right, 4406.0f, 4440.0f}}) {
+    for (const Kerb& kerb : {Kerb{track.left, 4380.0f, 4412.0f, first}, Kerb{track.right, 4406.0f, 4440.0f, second}}) {
         for (auto& point : kerb.edge) {
             if (point[3] < kerb.from || point[3] > kerb.to) continue;
             const auto away = [&](const auto& c) { return std::hypot(c[0] - point[0], c[2] - point[2]); };
@@ -309,7 +312,7 @@ void KeepOffKerbs(Track& track) {
             if (distance < 1.0f) continue;
             // the full width in the middle of the kerb, less and less towards its ends
             const float part = std::min({1.0f, (point[3] - kerb.from) / 8.0f + 0.2f, (kerb.to - point[3]) / 8.0f + 0.2f});
-            const float move = std::min(metres * part, distance - 1.0f) / distance;
+            const float move = std::min(kerb.metres * part, distance - 1.0f) / distance;
             point[0] += (middle[0] - point[0]) * move;
             point[2] += (middle[2] - point[2]) * move;
         }
