@@ -1,8 +1,8 @@
 # Test build, not for upstream: RyGT development + the user's open GT7 fixes, renderer only.
-name: Sophy lap length test build
+name: Rumble strip side test build
 on:
   push:
-    branches: [gt7-sophy-lap-length-test]
+    branches: [gt7-rumble-strip-side-test]
   workflow_dispatch:
 permissions:
   contents: read
