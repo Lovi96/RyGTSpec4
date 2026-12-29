@@ -198,6 +198,23 @@ bool TrainedButNotOffered(int course) {
     }
 }
 
+// The lap's length from its centre line. On some tracks the line's first point carries it (and is really at 0), on others
+// the last, which is the first again. FIX-GT7-352: on others still both are at 0 (Watkins Glen's short course), and
+// the last part, from the point with the largest distance to the first one, is missing: 37 m at Watkins Glen. The
+// cars that start behind that part braked and turned into the wall before it.
+float LapLength(const TrackLine& centre) {
+    float length = 0.0f;
+    for (size_t i = 0; i < centre.size(); ++i) {
+        const auto& a = centre[i];
+        const auto& b = centre[(i + 1) % centre.size()];
+        length = std::max(length, a[3]);
+        if (b[3] >= a[3]) continue;
+        const float part = std::hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+        if (part < 500.0f) length = std::max(length, a[3] + part - b[3]); // more: a course that is no lap
+    }
+    return length;
+}
+
 // The race's track: a centre line and two edges, each point with its distance along the track.
 bool ReadTrack(u64 course, Track& track) {
     if (!Readable(course, 0x70)) return false;
@@ -217,10 +234,7 @@ bool ReadTrack(u64 course, Track& track) {
         if (side == 1) track.left = std::move(line), left = true;
     }
     if (!right || !left) return false;
-    // The lap's length is the centre line's largest distance: on some tracks the first point carries it (and is
-    // really at 0), on others the last point, which is the first again, does.
-    track.length = 0.0f;
-    for (const auto& point : track.centre) track.length = std::max(track.length, point[3]);
+    track.length = LapLength(track.centre);
     for (TrackLine* line : {&track.right, &track.left, &track.centre}) {
         if ((*line)[0][3] > (*line)[1][3]) (*line)[0][3] = 0.0f;
         const auto& a = line->front();
