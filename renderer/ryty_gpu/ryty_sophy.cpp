@@ -282,13 +282,19 @@ bool ReadTrack(u64 course, Track& track) {
 }
 
 // FIX-GT7-353: she sees a track's edges but not how high a kerb is. At the chicane near the end of Tokyo Expressway's
-// South Clockwise the edges lie on the far side of the two sausage kerbs: she cuts across them at 145 km/h, the first
-// throws the car into the air, and it lands in the barrier behind the second. There the edge is moved inwards for her,
-// so that the kerbs lie outside: with it her code brakes earlier and turns in less.
+// South Clockwise the edges lie on the far side of the two sausage kerbs: she cut across them at 145 km/h, the first
+// threw the car into the air, and it landed in the barrier behind the second. There the edge is moved inwards for her,
+// so that the kerbs lie outside. That alone kept her off the kerbs, but she braked for it too late and hit the outer
+// wall at about 100 km/h: without the kerbs the chicane is a turn of 50 m radius. So her speed is limited there too.
+constexpr int kKerbCourse = 362;
+
+float Setting(const char* set, float otherwise, float least, float most) {
+    return set && *set ? std::clamp(std::strtof(set, nullptr), least, most) : otherwise;
+}
+
 void KeepOffKerbs(Track& track) {
-    if (track.course != 362 && track.course_other != 362) return;
-    float metres = 4.0f;
-    if (const char* set = std::getenv("SHADGT_GT7_SOPHY_KERB_MARGIN")) metres = std::clamp(std::strtof(set, nullptr), 0.0f, 5.0f);
+    if (track.course != kKerbCourse && track.course_other != kKerbCourse) return;
+    static const float metres = Setting(std::getenv("SHADGT_GT7_SOPHY_KERB_MARGIN"), 2.5f, 0.0f, 5.0f);
     struct Kerb {
         TrackLine& edge;
         float from, to; // metres along the lap
@@ -308,6 +314,18 @@ void KeepOffKerbs(Track& track) {
             point[2] += (middle[2] - point[2]) * move;
         }
     }
+}
+
+// Brakes for the chicane in her place where she is too fast for it. Speeds in m/s, the distance along the lap in metres.
+void SlowForKerbs(float distance, float speed, float& throttle, float& brake) {
+    constexpr float kFrom = 4150.0f, kTurn = 4385.0f, kEnd = 4430.0f, kBraking = 6.5f;
+    static const float most = Setting(std::getenv("SHADGT_GT7_SOPHY_KERB_SPEED"), 80.0f, 0.0f, 300.0f) / 3.6f;
+    if (most <= 0.0f || distance < kFrom || distance > kEnd) return;
+    const float allowed = std::sqrt(most * most + 2.0f * kBraking * std::max(0.0f, kTurn - distance));
+    const float over = speed - allowed;
+    throttle = std::min(throttle, std::clamp(-over / 2.0f, 0.0f, 1.0f));
+    // in the turn itself the tyres are needed for turning: only a clear excess is braked away there
+    if (const float excess = distance < kTurn ? over : over - 2.0f; excess > 0.0f) brake = std::max(brake, std::min(excess / 2.0f, 1.0f));
 }
 
 // ---- Sophy's thread ----------------------------------------------------------------------------------------
@@ -471,6 +489,7 @@ struct Racing {
     float last_position[3] = {};
     bool told_no_track = false;
     double number_asked = 0.0;   // FIX-GT7-466: since when the track's number is waited for
+    bool kerbs = false;          // FIX-GT7-353: the track with the kerbs she does not see
     bool specs_there = false;    // the cars' data was filled with the cars in place
     bool told_bad = false;       // FIX-GT7-340
 };
@@ -585,6 +604,7 @@ void NewRace(u64 race, u64 course, u64 records) {
     r.asked_for_race = false;
     r.told_no_track = false;
     r.number_asked = 0.0;
+    r.kerbs = false;
     r.specs_there = false;
     r.told_bad = false;
     r.since_decision = 0.0;
@@ -623,6 +643,15 @@ void Command(u64 records, int player, double now, const std::vector<int>& answer
             }
             MarkName(car, false);
             continue;
+        }
+        if (r.kerbs) {
+            const u8* state = states + kStatesHead + kStateStride * car;
+            float place[2], pedals[2]; // throttle, brake
+            std::memcpy(&place[0], state + kStateDistance, 4);
+            std::memcpy(&place[1], state + kStateSpeed, 4);
+            std::memcpy(pedals, command, sizeof(pedals));
+            SlowForKerbs(place[0], place[1] / 3.6f, pedals[0], pedals[1]);
+            std::memcpy(command, pedals, sizeof(pedals));
         }
         command[0x1d] = 1;
         std::memcpy(entry + kEntryCommand, command, kCommandSize);
@@ -738,6 +767,7 @@ void OnFrame() {
         track.course = numbers.a;
         track.course_other = numbers.b;
         KeepOffKerbs(track);
+        r.kerbs = track.course == kKerbCourse || track.course_other == kKerbCourse;
         r.asked_for_race = true;
         std::lock_guard lock(g.mutex);
         g.track = std::move(track);
