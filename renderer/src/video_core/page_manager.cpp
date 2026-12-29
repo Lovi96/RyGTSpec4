@@ -1173,6 +1173,9 @@ struct SignalImpl : public PageManager::Impl {
         // needless GPU drains, indexing the 40-bit guest table with a host
         // address can fault recursively and hide the original exception.
         if (!IsTrackedGuestAddress(addr)) return false;
+        // FIX-SGT-525: nor is a null pointer guest memory (Windows maps nothing below 64 KB). One
+        // in this handler's own code must reach the crash report, not come back here without end.
+        if (addr < 64_KB) return false;
         if (ProtectMapOn()) {
             NoteProtectMap(addr, 0, 2); // PERF-GT7-051
         }
