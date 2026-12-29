@@ -1,8 +1,8 @@
 # Test build, not for upstream: RyGT development + the user's open GT7 fixes, renderer only.
-name: Sophy Tokyo chicane test build
+name: Crash after race test build
 on:
   push:
-    branches: [gt7-sophy-tokyo-chicane-test]
+    branches: [gt7-crash-after-race-test]
   workflow_dispatch:
 permissions:
   contents: read
