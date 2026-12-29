@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // FEAT-GTS-436: telemetry haptics on a USB DualSense. The effects play on the controller's
-// actuators through its sound card, on top of the controller's own motor rumble (the controller
-// mixes the two), each scaled by the launcher's HD rumble settings (Input::Feel), which can be
-// changed while playing. Over Bluetooth there is no sound card and nothing plays.
+// actuators through its sound card, each scaled by the launcher's HD rumble settings (Input::Feel),
+// which can be changed while playing. Over Bluetooth there is no sound card and nothing plays.
 #include "input/telemetry_haptics_output.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +29,8 @@ struct State {
     Clock::time_point last{};
     std::uint32_t last_packet{};
     bool have_last{};
+    bool driving{};
+    std::atomic<bool> playing{}; // the sound card is open
     // Written by the device thread while the stream is paused or closed.
     DualSenseAudio::Device device;
     std::vector<float> buffer;
@@ -81,6 +83,7 @@ void Run() {
             std::string error;
             if (DualSenseAudio::Open(state.device, &Feed, nullptr, error)) {
                 SDL_ResumeAudioStreamDevice(state.device.stream);
+                state.playing = true;
                 LOG_INFO(Input, "Telemetry haptics (FEAT-GTS-436) play on '{}' ({} channels)",
                          state.device.name, state.device.channels);
                 std::fprintf(stderr, "[haptics] FEAT-GTS-436 telemetry haptics play on '%s'\n",
@@ -93,6 +96,7 @@ void Run() {
                                      "haptics start when one appears\n");
             }
         } else if (!DualSenseAudio::Present(state.device.id)) {
+            state.playing = false;
             DualSenseAudio::Close(state.device);
             std::fprintf(stderr, "[haptics] the DualSense sound card went away\n");
         }
@@ -119,6 +123,7 @@ void Publish(const std::uint8_t* packet) {
     state.last = now;
     state.last_packet = frame.packet;
     state.have_last = true;
+    state.driving = Driving(frame.flags);
     const Events events = state.analyzer.Update(frame, dt, GainsFrom(settings));
     state.synth.SetStrength(settings.haptics / 100.0f);
     state.synth.Apply(events);
@@ -133,5 +138,15 @@ void Publish(const std::uint8_t* packet) {
                      events.knock[1], events.slip[0], events.slip[1], events.engine,
                      events.engine_hz);
     }
+}
+
+bool PlayRumble(std::uint8_t heavy, std::uint8_t light) {
+    auto& state = Get();
+    const bool wanted = Feel::Get().haptics > 0;
+    std::lock_guard lock(state.mutex);
+    const bool play = wanted && state.playing && state.driving &&
+                      Clock::now() - state.last <= std::chrono::milliseconds(250);
+    state.synth.SetRumble(play ? heavy / 255.0f : 0.0f, play ? light / 255.0f : 0.0f);
+    return play;
 }
 } // namespace Input::TelemetryHaptics

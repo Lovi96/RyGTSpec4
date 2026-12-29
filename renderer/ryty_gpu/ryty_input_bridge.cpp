@@ -29,6 +29,7 @@
 #include "common/singleton.h"
 #include "input/controller.h"
 #include "input/input_handler.h"
+#include "input/telemetry_haptics_output.h"
 #include "video_core/renderdoc.h"
 #include "ryty_gpu/ryty_input_bridge.h"
 #include "ryty_gpu/ryty_camera.h"
@@ -319,6 +320,7 @@ void ForwardInput() {
     first.fill(true);
     std::array<std::uint32_t, MaxPlayers> output_seen{};
     std::array<RytyPadOutputState, MaxPlayers> last_output{};
+    std::array<u8, MaxPlayers> sent_heavy{}, sent_light{};
     std::uint32_t last_mask = ~0u;
     const int keyboard_player = players > 1 ? KeyboardPlayer() : 1;
     if (keyboard_player > 1) {
@@ -401,24 +403,31 @@ void ForwardInput() {
                                      : fetch_output && fetch_output(&output_seen[slot], &output);
             if (changed) {
                 auto& previous = last_output[slot];
-                if (output.vibrationLarge != previous.vibrationLarge ||
-                    output.vibrationSmall != previous.vibrationSmall) {
-                    const bool sent =
-                        controller.SetVibration(output.vibrationSmall, output.vibrationLarge);
-                    static int logged = 0;
-                    if (logged++ < 10) {
-                        LOG_INFO(Input, "Ryty: player {} rumble large {} small {} -> controller ({})",
-                                 slot + 1, output.vibrationLarge, output.vibrationSmall,
-                                 controller.m_sdl_gamepad ? (sent ? "sent" : "refused")
-                                                          : "no gamepad");
-                    }
-                }
                 if (output.lightBarValid &&
                     std::memcmp(output.lightBar, previous.lightBar, sizeof(output.lightBar)) != 0) {
                     controller.SetLightBarRGB(output.lightBar[0], output.lightBar[1],
                                               output.lightBar[2]);
                 }
                 previous = output;
+            }
+            u8 heavy = last_output[slot].vibrationLarge, light = last_output[slot].vibrationSmall;
+            // FIX-SGT-524: motor rumble would silence a DualSense's telemetry haptics.
+            if (slot == 0 && controller.m_sdl_gamepad &&
+                SDL_GetGamepadType(controller.m_sdl_gamepad) == SDL_GAMEPAD_TYPE_PS5 &&
+                Input::TelemetryHaptics::PlayRumble(heavy, light)) {
+                heavy = light = 0;
+            }
+            if (heavy != sent_heavy[slot] || light != sent_light[slot]) {
+                sent_heavy[slot] = heavy;
+                sent_light[slot] = light;
+                const bool sent = controller.SetVibration(light, heavy);
+                static int logged = 0;
+                if (logged++ < 10) {
+                    LOG_INFO(Input, "Ryty: player {} rumble large {} small {} -> controller ({})",
+                             slot + 1, heavy, light,
+                             controller.m_sdl_gamepad ? (sent ? "sent" : "refused")
+                                                      : "no gamepad");
+                }
             }
             // Telemetry describes the locally driven car (player 1 only). Explicit
             // game trigger commands take priority, including an explicit release.

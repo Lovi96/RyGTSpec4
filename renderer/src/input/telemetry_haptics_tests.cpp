@@ -171,6 +171,32 @@ int main() {
               "unknown names and bad values are rejected");
         Check(std::size(Input::Feel::Keys) == 13, "every setting has a config key");
     }
+    // FIX-SGT-524: the game's own rumble follows the side of the kerb.
+    for (unsigned side = 0; side < 2; ++side) {
+        Analyzer analyzer;
+        Synth synth;
+        Frame frame = Cruising();
+        Events events;
+        for (int i = 0; i < 3; ++i) events = analyzer.Update(frame, dt);
+        Check(events.rumble_side[0] == 1 && events.rumble_side[1] == 1, "on an even road the rumble is on both sides");
+        for (int i = 0; i < 30; ++i) {
+            frame.suspension[side] = i % 2 ? 0.05f : 0.06f;
+            events = analyzer.Update(frame, dt);
+            Check(events.rumble_side[side] == 1 && events.rumble_side[side ^ 1] < 0.01f, "a kerb keeps the rumble on its side");
+        }
+        Events only;
+        only.rumble_side = events.rumble_side;
+        synth.Apply(only);
+        Peak(synth, 48000, 2);
+        synth.SetRumble(1, 0);
+        Peak(synth, 9600, 2);
+        Check(Peak(synth, 4800, 2 + side) > 0.4f && Peak(synth, 4800, 3 - side) < 0.02f, "the rumble plays on the kerb's actuator");
+        synth.Stop();
+        Peak(synth, 48000, 2);
+        Check(Peak(synth, 4800, 2 + side) < 0.01f, "stopping ends the rumble");
+        frame.flags = 0;
+        Check(analyzer.Update(frame, dt).rumble_side[side ^ 1] == 1, "the side is forgotten off the track");
+    }
     std::puts("telemetry haptics tests passed");
     return 0;
 }

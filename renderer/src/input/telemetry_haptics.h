@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // FEAT-GTS-436: DualSense haptics from the game's Simulator Interface telemetry. The controller's
-// own motor rumble (the game's two motors) keeps playing; these are short events layered on top
-// through the controller's voice-coil actuators, on the side of the car they happen on: kerbs and
-// bumps under the left or right wheels, wheel lock and wheelspin per side, gear changes, the rev
-// limiter and impacts.
+// voice-coil actuators play short events on the side of the car they happen on: kerbs and bumps
+// under the left or right wheels, wheel lock and wheelspin per side, gear changes, the rev limiter
+// and impacts.
+// FIX-SGT-524: the game's own rumble (its two motors) is played here too. A DualSense that is sent
+// motor rumble switches these effects off, and its heavy motor is on the left whichever side the
+// kerb is on.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -71,6 +73,7 @@ struct Events {
     std::array<float, 2> knock_noise{};          // 0 = clean thud, 1 = a rough crash
     float engine{};                              // engine hum level, 0-1
     float engine_hz{};                           // its pitch, following the RPM
+    std::array<float, 2> rumble_side{1.0f, 1.0f}; // the game's own rumble on each side
 };
 
 // Tuning, in the packet's units. Suspension heights are metres; at 60 frames a second a kerb or a
@@ -99,8 +102,10 @@ public:
         if (!driving || !have_previous) {
             Remember(frame);
             limiter_frames = 0;
+            road = {};
             return events;
         }
+        for (float& side : road) side *= std::exp(-dt / 0.25f);
         // Bumps and kerbs: how sharply each wheel's suspension changed direction.
         for (unsigned wheel = 0; wheel < 4; ++wheel) {
             const float second = std::abs(frame.suspension[wheel] - 2 * previous.suspension[wheel] +
@@ -108,7 +113,15 @@ public:
             const float level = std::clamp((second - tuning.bump_floor) / tuning.bump_range, 0.0f, 1.0f);
             const unsigned side = wheel & 1;
             Knock(events, side, level * gains.road, 50.0f, 0.3f);
+            road[side] = std::max(road[side], level);
             last_bump[wheel] = second;
+        }
+        // The game's rumble goes to the side the road is rough on, to both on an even road.
+        const float roughest = std::max(road[0], road[1]);
+        const float uneven = std::clamp((roughest - 0.05f) / 0.15f, 0.0f, 1.0f);
+        for (unsigned side = 0; side < 2 && uneven > 0; ++side) {
+            const float share = road[side] / roughest;
+            events.rumble_side[side] = 1 - uneven * (1 - share * share);
         }
         // Wheel lock and wheelspin, per side.
         if (frame.speed > 3) {
@@ -147,7 +160,7 @@ public:
         Remember(frame);
         return events;
     }
-    void Reset() { have_previous = false; limiter_frames = 0; }
+    void Reset() { have_previous = false; limiter_frames = 0; road = {}; }
     static void Knock(Events& events, unsigned side, float level, float hz, float noise) {
         if (level <= 0 || level <= events.knock[side]) return;
         events.knock[side] = level;
@@ -166,6 +179,7 @@ private:
     }
     Frame previous{};
     std::array<float, 4> before_previous{};
+    std::array<float, 2> road{}; // how rough the road was lately under each side, 0-1
     bool have_previous{};
     unsigned limiter_frames{};
 };
@@ -187,15 +201,19 @@ public:
             }
             slip_target[side] = events.slip[side];
         }
+        side_target = events.rumble_side;
         engine_target = events.engine;
         if (events.engine_hz > 0) engine_hz_target = events.engine_hz;
     }
     void SetStrength(float value) { strength = value; }
+    // The game's own rumble, 0-1: the heavy (low) and the light (high) motor.
+    void SetRumble(float heavy, float light) { motor_target = {heavy, light}; }
     // Silences everything (menus, pause, stale telemetry).
     void Stop() {
         knock = {};
         slip_target = {};
         engine_target = 0;
+        motor_target = {};
     }
     void Render(float* out, int frames, int stride, int left, int right) {
         static const float knock_decay = std::exp(-1.0f / (0.035f * SampleRate));
@@ -212,6 +230,13 @@ public:
             // A pulsing hum (each firing a soft push) rather than a pure, buzzy sine.
             const float firing = std::sin(engine_phase);
             const float hum = engine * firing * std::abs(firing);
+            float motors = 0;
+            for (unsigned i = 0; i < 2; ++i) {
+                motor[i] += (motor_target[i] - motor[i]) * slip_follow;
+                motor_phase[i] += TwoPi * (i == 0 ? 60.0f : 160.0f) / SampleRate;
+                if (motor_phase[i] > TwoPi) motor_phase[i] -= TwoPi;
+                motors += (i == 0 ? 0.6f : 0.4f) * motor[i] * std::sin(motor_phase[i]);
+            }
             float* sample = out + static_cast<std::size_t>(frame) * stride;
             for (unsigned side = 0; side < 2; ++side) {
                 knock[side] *= knock_decay;
@@ -224,7 +249,9 @@ public:
                 low[side] += 0.08f * (Noise() - low[side]); // low-passed noise for a rough knock
                 const float body = (1 - 0.5f * knock_noise[side]) * std::sin(knock_phase[side]) +
                                    (0.3f + 0.9f * knock_noise[side]) * low[side];
-                const float value = knock[side] * body + tick[side] * Noise() + hum;
+                side_level[side] += (side_target[side] - side_level[side]) * slip_follow;
+                const float value = knock[side] * body + tick[side] * Noise() + hum +
+                                    motors * side_level[side];
                 sample[side == 0 ? left : right] = std::clamp(value * 0.9f * strength, -1.0f, 1.0f);
             }
         }
@@ -241,6 +268,8 @@ private:
     std::uint32_t seed = 0x12345678u;
     std::array<float, 2> knock{}, knock_hz{50.0f, 50.0f}, knock_noise{}, knock_phase{};
     std::array<float, 2> slip{}, slip_target{}, tick{}, low{};
+    std::array<float, 2> motor{}, motor_target{}, motor_phase{}; // heavy, light
+    std::array<float, 2> side_level{1.0f, 1.0f}, side_target{1.0f, 1.0f};
 };
 
 } // namespace Input::TelemetryHaptics
