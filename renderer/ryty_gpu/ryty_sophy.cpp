@@ -281,6 +281,35 @@ bool ReadTrack(u64 course, Track& track) {
     return track.length > 100.0f && track.length < 100000.0f;
 }
 
+// FIX-GT7-353: she sees a track's edges but not how high a kerb is. At the chicane near the end of Tokyo Expressway's
+// South Clockwise the edges lie on the far side of the two sausage kerbs: she cuts across them at 145 km/h, the first
+// throws the car into the air, and it lands in the barrier behind the second. There the edge is moved inwards for her,
+// so that the kerbs lie outside: with it her code brakes earlier and turns in less.
+void KeepOffKerbs(Track& track) {
+    if (track.course != 362 && track.course_other != 362) return;
+    float metres = 4.0f;
+    if (const char* set = std::getenv("SHADGT_GT7_SOPHY_KERB_MARGIN")) metres = std::clamp(std::strtof(set, nullptr), 0.0f, 5.0f);
+    struct Kerb {
+        TrackLine& edge;
+        float from, to; // metres along the lap
+    };
+    for (const Kerb& kerb : {Kerb{track.left, 4380.0f, 4412.0f}, Kerb{track.right, 4406.0f, 4440.0f}}) {
+        for (auto& point : kerb.edge) {
+            if (point[3] < kerb.from || point[3] > kerb.to) continue;
+            const auto away = [&](const auto& c) { return std::hypot(c[0] - point[0], c[2] - point[2]); };
+            const auto& middle = *std::min_element(track.centre.begin(), track.centre.end(),
+                                                   [&](const auto& a, const auto& b) { return away(a) < away(b); });
+            const float distance = away(middle);
+            if (distance < 1.0f) continue;
+            // the full width in the middle of the kerb, less and less towards its ends
+            const float part = std::min({1.0f, (point[3] - kerb.from) / 8.0f + 0.2f, (kerb.to - point[3]) / 8.0f + 0.2f});
+            const float move = std::min(metres * part, distance - 1.0f) / distance;
+            point[0] += (middle[0] - point[0]) * move;
+            point[2] += (middle[2] - point[2]) * move;
+        }
+    }
+}
+
 // ---- Sophy's thread ----------------------------------------------------------------------------------------
 
 struct Shared {
@@ -708,6 +737,7 @@ void OnFrame() {
         }
         track.course = numbers.a;
         track.course_other = numbers.b;
+        KeepOffKerbs(track);
         r.asked_for_race = true;
         std::lock_guard lock(g.mutex);
         g.track = std::move(track);
